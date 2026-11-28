@@ -854,6 +854,16 @@ successfully and both saved-view controls rejected the stale access.
 The two DynamicArray loops, the String append loop and the array of
 owned strings still exhausted the production loop budget.
 
+The owned-string controls use the same `make_text` producer and push
+path. The straight-line control forces growth from capacity one, selects
+the first element afterward, checks its byte, and verifies that destroying
+the array releases all allocator-owned storage. The stale control selects
+the first element before growth and fails at the later byte read with the
+ended-root diagnostic. With the same producer in `array_owned_strings`,
+the compiler fails at the loop header with nonconvergence. All three
+were checked with the installed Debug compiler, one frontend worker and
+the frontend cache disabled.
+
 The reduced DynamicArray controls also live under `plan/safety_repros`.
 At `b056072a0`, `dynamic_array_growth` and `dynamic_array_reserved`
 both report nonconvergence in the helper's loop. They differ only in
