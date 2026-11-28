@@ -3,6 +3,7 @@
 const std = @import("std");
 const Observation = @import("loop_observation.zig").Observation;
 const Initialization = @import("value_state.zig").Initialization;
+const AccessRestriction = @import("facts.zig").AccessRestriction;
 
 /// Possible outstanding obligations. Positive bits cannot authorize a
 /// move or destruction. That requires a separate unique selection proof.
@@ -25,25 +26,20 @@ pub const Custody = packed struct(u2) {
 
 /// Suspended authority from a statically named execution site. Historical
 /// restrictions can represent several still-pending receipts.
-const Restriction = packed struct(u4) {
-    current_read: bool = false,
-    current_write: bool = false,
-    historical_read: bool = false,
-    historical_write: bool = false,
+const Restriction = packed struct(u6) {
+    current: AccessRestriction = .{},
+    historical: AccessRestriction = .{},
 
     fn include(self: Restriction, incoming: Restriction) Restriction {
-        return @bitCast(@as(u4, @bitCast(self)) | @as(u4, @bitCast(incoming)));
+        return .{ .current = self.current.join(incoming.current), .historical = self.historical.join(incoming.historical) };
     }
 
     fn covers(self: Restriction, incoming: Restriction) bool {
-        return @as(u4, @bitCast(self.include(incoming))) == @as(u4, @bitCast(self));
+        return @as(u6, @bitCast(self.include(incoming))) == @as(u6, @bitCast(self));
     }
 
     fn age(self: Restriction) Restriction {
-        return .{
-            .historical_read = self.current_read or self.historical_read,
-            .historical_write = self.current_write or self.historical_write,
-        };
+        return .{ .historical = self.current.join(self.historical) };
     }
 };
 
@@ -257,8 +253,8 @@ pub const Slots = struct {
         reference_post_states: []const ReferenceWrite,
         select: Selection,
         extract_opaque_element: struct { selection: Selection, domain: OpaqueRows, result_producer: usize },
-        require_access: struct { slot: usize, mode: Access },
-        suspend_access: struct { slot: usize, receipt_site: usize, exclusive: bool },
+        require_access: struct { slot: usize, mode: Access, concurrent: bool = false },
+        suspend_access: struct { slot: usize, receipt_site: usize, exclusive: bool, concurrent: bool = false },
         start_execution: usize,
         complete_execution: usize,
 
@@ -351,7 +347,7 @@ pub const Slots = struct {
             if (self == .require_access) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const access = self.require_access;
-                if (state.accessSuspended(access.slot, access.mode)) return error.UnprovedAuthority;
+                if (state.isAccessBlocked(access.slot, access.mode, access.concurrent)) return error.UnprovedAuthority;
             }
             if (self == .retain_relocated_opaque_contents) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
@@ -445,7 +441,7 @@ pub const Slots = struct {
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
                 .require_access => {},
-                .suspend_access => |loan| state.suspendAccess(loan.slot, loan.receipt_site, loan.exclusive),
+                .suspend_access => |loan| state.suspendLoan(loan.slot, loan.receipt_site, if (loan.exclusive) .write else .read, loan.concurrent),
                 .start_execution => |site| state.ageExecution(site),
                 .complete_execution => |site| state.completeCurrent(site),
                 .extract_opaque_element => |extraction| state.extractOpaqueElement(extraction.selection, extraction.domain, extraction.result_producer),
@@ -700,9 +696,12 @@ pub const Slots = struct {
     /// The caller has checked compatibility and supplies every overlapping
     /// slot. Shared loans suspend writes; exclusive loans suspend both.
     pub fn suspendAccess(self: Slots, slot: usize, receipt_site: usize, exclusive: bool) void {
+        self.suspendLoan(slot, receipt_site, if (exclusive) .write else .read, false);
+    }
+
+    fn suspendLoan(self: Slots, slot: usize, receipt_site: usize, mode: Access, concurrent: bool) void {
         const loan = self.restriction(slot, receipt_site);
-        loan.current_read = loan.current_read or exclusive;
-        loan.current_write = true;
+        loan.current = loan.current.join(.fromLoan(mode, concurrent));
     }
 
     fn restriction(self: Slots, slot: usize, receipt_site: usize) *Restriction {
@@ -711,27 +710,30 @@ pub const Slots = struct {
     }
 
     pub fn accessSuspended(self: Slots, slot: usize, mode: Access) bool {
+        return self.isAccessBlocked(slot, mode, false);
+    }
+
+    fn isAccessBlocked(self: Slots, slot: usize, mode: Access, concurrent: bool) bool {
         if (self.layout.receipt_sites == 0) return false;
         for (self.layout.unknown_overlaps) |unknown| {
             if (unknown == slot) {
-                for (0..self.layout.slots) |candidate| if (self.hasRestriction(candidate, mode)) return true;
+                for (0..self.layout.slots) |candidate| if (self.hasRestriction(candidate, mode, concurrent)) return true;
                 return false;
             }
-            if (self.hasRestriction(unknown, mode)) return true;
+            if (self.hasRestriction(unknown, mode, concurrent)) return true;
         }
-        if (self.hasRestriction(slot, mode)) return true;
+        if (self.hasRestriction(slot, mode, concurrent)) return true;
         for (self.layout.overlaps) |pair| {
-            if (pair[0] == slot and self.hasRestriction(pair[1], mode)) return true;
-            if (pair[1] == slot and self.hasRestriction(pair[0], mode)) return true;
+            if (pair[0] == slot and self.hasRestriction(pair[1], mode, concurrent)) return true;
+            if (pair[1] == slot and self.hasRestriction(pair[0], mode, concurrent)) return true;
         }
         return false;
     }
 
-    fn hasRestriction(self: Slots, slot: usize, mode: Access) bool {
+    fn hasRestriction(self: Slots, slot: usize, mode: Access, concurrent: bool) bool {
         for (0..self.layout.receipt_sites) |site| {
             const loan = self.restriction(slot, site).*;
-            if (loan.current_read or loan.historical_read) return true;
-            if (mode == .write and (loan.current_write or loan.historical_write)) return true;
+            if (loan.current.join(loan.historical).blocks(mode, concurrent)) return true;
         }
         return false;
     }
@@ -749,8 +751,7 @@ pub const Slots = struct {
     pub fn completeCurrent(self: Slots, receipt_site: usize) void {
         for (0..self.layout.slots) |slot| {
             const loan = self.restriction(slot, receipt_site);
-            loan.current_read = false;
-            loan.current_write = false;
+            loan.current = .{};
         }
     }
 
@@ -1108,6 +1109,18 @@ pub const Program = struct {
         return left.covers(right);
     }
 };
+
+test "safety finite authority preserves concurrent reference compatibility" {
+    const a = std.testing.allocator;
+    const state = try Slots.initEntry(a, .{ .slots = 1, .producers = 0, .receipt_sites = 1 });
+    defer state.deinit(a);
+    const lend: Slots.Transfer = .{ .suspend_access = .{ .slot = 0, .receipt_site = 0, .exclusive = true, .concurrent = true } };
+    try lend.apply(state, a);
+    const shared: Slots.Transfer = .{ .require_access = .{ .slot = 0, .mode = .write, .concurrent = true } };
+    const ordinary: Slots.Transfer = .{ .require_access = .{ .slot = 0, .mode = .read } };
+    try shared.apply(state, a);
+    try std.testing.expectError(error.UnprovedAuthority, ordinary.apply(state, a));
+}
 
 test "safety finite summary accesses check all entry candidates before completion" {
     const facts = @import("facts.zig");

@@ -28,6 +28,30 @@ pub const commonVirtualNoAccess = base.commonVirtualNoAccess;
 
 // Identities name logical executions, not threads or validity generations.
 pub const ExecutionId = enum(u32) { _ };
+/// Authority suspended by pending loans of overlapping storage.
+pub const AccessRestriction = packed struct(u3) {
+    read: bool = false,
+    write: bool = false,
+    concurrent: bool = false,
+
+    pub fn fromLoan(mode: AccessMode, concurrent_reference: bool) AccessRestriction {
+        if (concurrent_reference) return .{ .read = true, .write = true };
+        return .{ .read = mode == .write, .write = true, .concurrent = true };
+    }
+
+    pub fn join(self: AccessRestriction, incoming: AccessRestriction) AccessRestriction {
+        return @bitCast(@as(u3, @bitCast(self)) | @as(u3, @bitCast(incoming)));
+    }
+
+    pub fn blocks(self: AccessRestriction, mode: AccessMode, concurrent_reference: bool) bool {
+        if (concurrent_reference) return self.concurrent;
+        return switch (mode) {
+            .read => self.read,
+            .write => self.write,
+        };
+    }
+};
+
 pub const ExecutionLoan = struct {
     storage: ?Place = null,
     symbolic: ?SymbolicPointeeId = null,
@@ -43,9 +67,7 @@ pub const ExecutionLoan = struct {
     }
 
     pub fn allowsOverlap(self: ExecutionLoan, other: AccessMode, other_concurrent: bool) bool {
-        if (self.concurrent_reference or other_concurrent)
-            return self.concurrent_reference and other_concurrent;
-        return self.mode == .read and other == .read;
+        return !AccessRestriction.fromLoan(self.mode, self.concurrent_reference).blocks(other, other_concurrent);
     }
 };
 pub const ExecutionState = struct {
