@@ -5762,12 +5762,7 @@ pub const SafetyChecker = struct {
             const entry_initializedness = state.initializednessAtPlace(target);
             if (post_state.initializedness == .initialized and !post_state.requires_available_destination and
                 entry_initializedness != .initialized and post_state.initialization == .preserved) continue;
-            const written = post_state.initializationFacts();
-            const initialization = if (post_state.initializedness == .initialized and
-                !post_state.requires_available_destination and post_state.initialization == .possible)
-                state.initializationAtPlace(target).weakWrite(written)
-            else
-                written;
+            const initialization = post_state.initializationAfter(state.initializationAtPlace(target));
             const initializedness = initialization.toLegacy();
 
             if (post_state.requires_available_destination) {

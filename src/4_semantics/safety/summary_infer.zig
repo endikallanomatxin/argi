@@ -4268,6 +4268,17 @@ pub const Infer = struct {
                 existing_state = existing;
                 break;
             };
+            var post: facts.PlacePostState = .{
+                .target = target,
+                .initializedness = initializedness,
+                .value = value,
+                .ends_previous_roots = ends_roots,
+                .refreshes_storage_generation = refreshes_storage_generation,
+                .requires_available_destination = requires_available_destination,
+                .initialization = selected_initialization,
+                .may_repopulate_opaque_storage = may_repopulate_opaque_storage,
+            };
+            post.setInitializationFacts(possibilities);
             if (existing_state) |existing| {
                 const was_deinitialized = existing.initializedness != .initialized;
                 existing.initialization = if (initializedness != .initialized)
@@ -4278,7 +4289,7 @@ pub const Infer = struct {
                     .possible
                 else
                     .preserved;
-                existing.setInitializationFacts(possibilities);
+                existing.setInitializationFacts(post.initializationAfter(existing.initializationFacts()));
                 existing.value = value;
                 existing.reference_targets = null;
                 existing.reference_refresh = false;
@@ -4292,17 +4303,6 @@ pub const Infer = struct {
                 existing.may_repopulate_opaque_storage =
                     existing.may_repopulate_opaque_storage or may_repopulate_opaque_storage;
             } else {
-                var post: facts.PlacePostState = .{
-                    .target = target,
-                    .initializedness = initializedness,
-                    .value = value,
-                    .ends_previous_roots = ends_roots,
-                    .refreshes_storage_generation = refreshes_storage_generation,
-                    .requires_available_destination = requires_available_destination,
-                    .initialization = selected_initialization,
-                    .may_repopulate_opaque_storage = may_repopulate_opaque_storage,
-                };
-                post.setInitializationFacts(possibilities);
                 try states.append(post);
             }
         }
@@ -10095,6 +10095,11 @@ test "input post-state joins retain caller-visible transitions" {
     states.clearRetainingCapacity();
     try inference.recordInputPostState(&states, &.{target}, possibilities, .{}, false, false, false, false, .preserved);
     try std.testing.expectEqual(possibilities, states.items[0].initializationFacts());
+
+    states.clearRetainingCapacity();
+    try inference.recordInputPostState(&states, &.{target}, .{ .deinitialized = true }, .{}, true, false, false, false, .preserved);
+    try inference.recordInputPostState(&states, &.{target}, .{ .initialized = true }, .{}, false, false, false, false, .possible);
+    try std.testing.expectEqual(value_state.Initialization{ .initialized = true, .deinitialized = true }, states.items[0].initializationFacts());
 }
 
 test "scalar record post-state joins keep generation and contents separate" {

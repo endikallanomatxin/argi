@@ -400,6 +400,13 @@ pub const PlacePostState = struct {
         return self.possible_initialization orelse .fromLegacy(self.initializedness);
     }
 
+    pub fn initializationAfter(self: PlacePostState, before: value_state.Initialization) value_state.Initialization {
+        const written = self.initializationFacts();
+        if (self.initializedness == .initialized and !self.requires_available_destination and self.initialization == .possible)
+            return before.weakWrite(written);
+        return written;
+    }
+
     pub fn setInitializationFacts(self: *PlacePostState, possibilities: value_state.Initialization) void {
         self.initializedness = possibilities.toLegacy();
         self.possible_initialization = if (@as(u3, @bitCast(possibilities)) == @as(u3, @bitCast(value_state.Initialization.fromLegacy(self.initializedness))))
