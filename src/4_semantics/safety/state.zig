@@ -445,6 +445,10 @@ pub const State = struct {
     }
 
     pub fn setPlace(self: *State, storage: facts.Place, initializedness: value_state.Initializedness, value: facts.ValueFacts) !void {
+        try self.setPlaceInitialization(storage, .fromLegacy(initializedness), value);
+    }
+
+    pub fn setPlaceInitialization(self: *State, storage: facts.Place, initialization: value_state.Initialization, value: facts.ValueFacts) !void {
         self.invalidateChoiceRefinements(storage);
         // Replacing an aggregate invalidates facts recorded for its old
         // projections. Otherwise a later read can observe stale facts from a
@@ -458,15 +462,15 @@ pub const State = struct {
         self.places.shrinkRetainingCapacity(kept);
         var stored = false;
         for (self.places.items) |*entry| if (entry.storage.eql(storage)) {
-            entry.initializedness = initializedness;
-            if (initializedness != .moved) entry.moved_at = null;
+            entry.initialization = initialization;
+            if (initialization.toLegacy() != .moved) entry.moved_at = null;
             entry.value = value;
             stored = true;
             break;
         };
         if (!stored)
-            try self.places.append(.{ .storage = storage, .initializedness = initializedness, .value = value });
-        if (initializedness == .initialized)
+            try self.places.append(.{ .storage = storage, .initialization = initialization, .value = value });
+        if (initialization.definitelyInitialized())
             try self.recordKnownChoiceVariants(storage, value);
     }
 
@@ -587,11 +591,19 @@ pub const State = struct {
         self: *const State,
         storage: facts.Place,
     ) value_state.Initializedness {
+        return if (self.inheritedPlace(storage)) |stored| stored.initializedness() else .initialized;
+    }
+
+    pub fn initializationAtPlace(self: *const State, storage: facts.Place) value_state.Initialization {
+        return if (self.inheritedPlace(storage)) |stored| stored.initialization else .{ .initialized = true };
+    }
+
+    fn inheritedPlace(self: *const State, storage: facts.Place) ?*const facts.PlaceFacts {
         var projection_count = storage.projections.len;
         while (true) {
             const prefix = facts.Place{ .root = storage.root, .projections = storage.projections[0..projection_count] };
-            if (self.findPlace(prefix)) |stored| return stored.initializedness;
-            if (projection_count == 0) return .initialized;
+            if (self.findPlace(prefix)) |stored| return stored;
+            if (projection_count == 0) return null;
             projection_count -= 1;
         }
     }
@@ -1255,10 +1267,10 @@ fn cloneAllocationFailures(allocator: std.mem.Allocator) !void {
     defer copied.deinit();
     try std.testing.expectEqual(state.elementCount(), copied.elementCount());
     try std.testing.expect(!copied.reachable);
-    copied.getPlace(storage).?.initializedness = .moved;
+    copied.getPlace(storage).?.initialization = .{ .moved = true };
     try copied.setActiveVariant(storage, 4);
     copied.tracker.end(root);
-    try std.testing.expectEqual(.initialized, state.findPlace(storage).?.initializedness);
+    try std.testing.expectEqual(.initialized, state.findPlace(storage).?.initializedness());
     try std.testing.expectEqual(@as(?u32, 2), state.activeVariant(storage));
     try std.testing.expect(state.tracker.isAlive(root));
 }

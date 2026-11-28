@@ -1635,7 +1635,7 @@ pub const SafetyChecker = struct {
                 const storage = facts.Place{ .root = binding };
                 try self.requireExecutionAccess(node.source, storage, null, .read, state);
                 const place = state.getPlace(storage) orelse break :blk .{};
-                try self.requirePlaceInitialized(function, node.source, storage, place.initializedness, state);
+                try self.requirePlaceInitialized(function, node.source, storage, place.initializedness(), state);
                 try self.requireDescendantsInitialized(function, node.source, storage, state);
                 var value = try self.refineGeneralValue(try self.reconstructPlaceValue(state, storage, place.value), state);
                 value.known_choice_variant = state.activeVariant(storage) orelse value.known_choice_variant;
@@ -2501,7 +2501,7 @@ pub const SafetyChecker = struct {
             // Root places are reconstructed so an overwritten field cannot
             // contribute a discriminant retained in an older aggregate fact.
             for (state.places.items) |place| {
-                if (place.storage.projections.len != 0 or place.initializedness != .initialized) continue;
+                if (place.storage.projections.len != 0 or !place.initialization.definitelyInitialized()) continue;
                 try self.collectCallChoiceFacts(state, place.storage, try self.reconstructPlaceValue(state, place.storage, place.value), guarded.call, &terms);
             }
             const known = try @import("choice_conditions.zig").normalize(self.allocator, terms.items);
@@ -4325,7 +4325,7 @@ pub const SafetyChecker = struct {
         try self.collectOpaqueDomainsAccessedBy(state, pointer, storages);
         if (storages.items.len != 0) return;
         for (state.places.items) |candidate| {
-            if (candidate.initializedness != .initialized) continue;
+            if (candidate.initializedness() != .initialized) continue;
             for (pointer.dependencies) |dependency| {
                 if (!valueContainsOwnedRoot(candidate.value, dependency.root)) continue;
                 try appendStorageIdentity(storages, .{ .place = candidate.storage });
@@ -5734,28 +5734,30 @@ pub const SafetyChecker = struct {
                 // earlier writes even when this call definitely writes one.
                 const previous = try self.reconstructPlaceValue(state, target, self.valueAtPlace(state, target) orelse .{});
                 const merged = try self.joinObservedSymbolicValues(previous, value, null, null, &.{});
-                try state.setPlace(target, state.initializednessAtPlace(target), merged);
+                try state.setPlaceInitialization(target, state.initializationAtPlace(target), merged);
                 continue;
             }
 
             const entry_initializedness = state.initializednessAtPlace(target);
             if (post_state.initializedness == .initialized and !post_state.requires_available_destination and
                 entry_initializedness != .initialized and post_state.initialization == .preserved) continue;
-            const initializedness = if (post_state.initializedness == .initialized and !post_state.requires_available_destination and
-                entry_initializedness != .initialized and post_state.initialization == .possible)
-                value_state.Initializedness.maybe_initialized
+            const written = value_state.Initialization.fromLegacy(post_state.initializedness);
+            const initialization = if (post_state.initializedness == .initialized and
+                !post_state.requires_available_destination and post_state.initialization == .possible)
+                state.initializationAtPlace(target).weakWrite(written)
             else
-                post_state.initializedness;
+                written;
+            const initializedness = initialization.toLegacy();
 
             if (post_state.requires_available_destination) {
                 if (state.getPlace(target)) |current| {
-                    if (!try self.requireAvailableRelocationDestination(source, current.initializedness))
+                    if (!try self.requireAvailableRelocationDestination(source, current.initializedness()))
                         continue;
                 }
             }
 
             const reinitializes_dead_place = initializedness == .initialized and
-                (if (state.getPlace(target)) |current| current.initializedness == .deinitialized else false);
+                (if (state.getPlace(target)) |current| current.initializedness() == .deinitialized else false);
             const previous_value = self.valueAtPlace(state, target);
             if (post_state.ends_previous_roots) if (previous_value) |previous| {
                 var owned = std.array_list.Managed(facts.ValidityRootId).init(self.allocator);
@@ -5792,7 +5794,7 @@ pub const SafetyChecker = struct {
 
             if (!(post_state.reference_refresh and post_state.initialization == .preserved)) {
                 const value = post_values[post_index] orelse facts.ValueFacts{};
-                try state.setPlace(target, initializedness, value);
+                try state.setPlaceInitialization(target, initialization, value);
             }
         }
         for (summary.input_post_states, 0..) |post, index| {
@@ -7287,9 +7289,9 @@ pub const SafetyChecker = struct {
     fn requireDescendantsInitialized(self: *SafetyChecker, function: graph_mod.GlobalFunctionId, source: primitives.SourceRef, storage: facts.Place, state: *FunctionState) !void {
         const dynamic = firstDynamicIndex(storage) != null;
         for (state.places.items) |projected| {
-            if (projected.initializedness == .initialized or projected.storage.isPrefixOf(storage)) continue;
+            if (projected.initializedness() == .initialized or projected.storage.isPrefixOf(storage)) continue;
             if (storage.isPrefixOf(projected.storage) or (dynamic and self.storageMayOverlap(storage, projected.storage)))
-                try self.requirePlaceInitialized(function, source, projected.storage, projected.initializedness, state);
+                try self.requirePlaceInitialized(function, source, projected.storage, projected.initializedness(), state);
         }
     }
 
@@ -7425,7 +7427,8 @@ pub const SafetyChecker = struct {
             const ancestor = facts.Place{ .root = storage.root, .projections = storage.projections[0..depth] };
             if (state.findPlace(ancestor)) |place| return .{
                 .storage = storage,
-                .initializedness = place.initializedness,
+                .initialization = place.initialization,
+                .moved_at = place.moved_at,
                 .value = try self.projectValueFacts(place.value, storage.projections[depth..]),
             };
         }
@@ -7897,7 +7900,7 @@ pub const SafetyChecker = struct {
             if (!dependency_is_hidden) continue;
 
             for (state.places.items) |candidate| {
-                if (candidate.initializedness != .moved) continue;
+                if (candidate.initializedness() != .moved) continue;
                 if (valueContainsOwnedRoot(candidate.value, dependency.root))
                     try appendStorageIdentity(domains, .{ .place = candidate.storage });
             }
@@ -8186,7 +8189,7 @@ pub const SafetyChecker = struct {
         for (roots.items) |root| {
             for (state.places.items) |candidate| {
                 if (consumed_source) |consumed| if (consumed.isPrefixOf(candidate.storage)) continue;
-                if (candidate.initializedness != .initialized or !valueDependsOnRoot(candidate.value, root)) continue;
+                if (candidate.initializedness() != .initialized or !valueDependsOnRoot(candidate.value, root)) continue;
                 try self.report(source, "opaque ownership storage requires no live external aliases to the consumed root", .{});
                 return;
             }
@@ -8713,8 +8716,8 @@ pub const SafetyChecker = struct {
             var readiness: StorageReadiness = .complete;
             for (state.places.items) |descendant| {
                 if (storage.eql(descendant.storage) or !storage.isPrefixOf(descendant.storage)) continue;
-                if (descendant.initializedness == .deinitialized or descendant.initializedness == .moved) return .unavailable;
-                if (descendant.initializedness == .maybe_initialized) readiness = .possible;
+                if (descendant.initializedness() == .deinitialized or descendant.initializedness() == .moved) return .unavailable;
+                if (descendant.initializedness() == .maybe_initialized) readiness = .possible;
             }
             return readiness;
         }
@@ -8784,13 +8787,13 @@ pub const SafetyChecker = struct {
         try self.activate_conditional_owner_roots(state, value);
         try self.activate_conditional_capabilities(state, value);
         for (state.places.items) |*entry| {
-            if (storage.isPrefixOf(entry.storage) and entry.initializedness == .maybe_initialized)
-                entry.initializedness = .initialized;
+            if (storage.isPrefixOf(entry.storage) and entry.initializedness() == .maybe_initialized)
+                entry.initialization = .{ .initialized = true };
         }
         if (state.getPlace(storage)) |entry| {
-            entry.initializedness = .initialized;
+            entry.initialization = .{ .initialized = true };
             entry.value = value;
-        } else try state.places.append(.{ .storage = storage, .initializedness = .initialized, .value = value });
+        } else try state.places.append(.{ .storage = storage, .value = value });
         for (state.storage_generations.items) |*generation| {
             if (!generation.storage.eql(storage)) continue;
             const root = state.tracker.roots.items[@intFromEnum(generation.generation)];
@@ -9191,7 +9194,7 @@ pub const SafetyChecker = struct {
         // These candidates never justify a strong update, even when singleton.
         for (pointer.mutation_places) |place| {
             const previous = try self.reconstructPlaceValue(state, place, self.valueAtPlace(state, place) orelse .{});
-            try state.setPlace(place, state.initializednessAtPlace(place), try self.joinObservedSymbolicValues(previous, value, null, null, &.{}));
+            try state.setPlaceInitialization(place, state.initializationAtPlace(place), try self.joinObservedSymbolicValues(previous, value, null, null, &.{}));
         }
         for (pointer.symbolic_pointees) |identity| {
             const strong = definite and exactSymbolicTarget(pointer) == identity and !state.symbolicStorageHasDynamicIndex(identity);
@@ -10015,7 +10018,7 @@ pub const SafetyChecker = struct {
             // Returning the parent also returns those updated projections.
             for (state.places.items) |place| {
                 if (place.storage.eql(storage) or !storage.isPrefixOf(place.storage)) continue;
-                if (place.initializedness != .initialized) continue;
+                if (!place.initialization.definitelyInitialized()) continue;
                 try self.rejectEscapingLocalRoots(function, source, place.value, state);
             }
         }
@@ -10375,9 +10378,9 @@ pub const SafetyChecker = struct {
             // A projection written on only one path still has a value on the
             // other path: it inherits that path's nearest aggregate record.
             const right_place = if (findStorageEntry(right.places.items, left_place.storage, index)) |exact| right.places.items[exact] else try self.inheritedPlaceFacts(right, left_place.storage);
-            merged.initializedness = joinInitializedness(left_place.initializedness, right_place.initializedness);
-            merged.moved_at = if (merged.initializedness == .moved)
-                if (left_place.initializedness == .moved) left_place.moved_at else right_place.moved_at
+            merged.initialization = left_place.initialization.join(right_place.initialization);
+            merged.moved_at = if (merged.initialization.moved)
+                left_place.moved_at orelse right_place.moved_at
             else
                 null;
             merged.value = try self.joinObservedSymbolicValues(left_place.value, right_place.value, left, right, generations.items);
@@ -10388,9 +10391,9 @@ pub const SafetyChecker = struct {
             if (findStorageEntry(left.places.items, right_place.storage, index) == null) {
                 const left_place = try self.inheritedPlaceFacts(left, right_place.storage);
                 var merged = right_place;
-                merged.initializedness = joinInitializedness(left_place.initializedness, right_place.initializedness);
-                merged.moved_at = if (merged.initializedness == .moved)
-                    if (left_place.initializedness == .moved) left_place.moved_at else right_place.moved_at
+                merged.initialization = left_place.initialization.join(right_place.initialization);
+                merged.moved_at = if (merged.initialization.moved)
+                    left_place.moved_at orelse right_place.moved_at
                 else
                     null;
                 merged.value = try self.joinObservedSymbolicValues(left_place.value, right_place.value, left, right, generations.items);
@@ -11415,7 +11418,7 @@ pub const SafetyChecker = struct {
         var projection_count = target.projections.len;
         while (true) {
             const prefix = facts.Place{ .root = target.root, .projections = target.projections[0..projection_count] };
-            if (other.findPlace(prefix)) |stored| return stored.initializedness == .initialized;
+            if (other.findPlace(prefix)) |stored| return stored.initialization.definitelyInitialized();
             if (projection_count == 0) return false;
             projection_count -= 1;
         }
@@ -11520,12 +11523,12 @@ pub const SafetyChecker = struct {
                     try self.endStorageGenerationsUnder(outcome.source, state, outcome.storage.place);
                     try state.setPlace(outcome.storage.place, .moved, .{});
                     destination_root.state = .alive;
-                    if (state.getPlace(relocation.destination)) |place| place.initializedness = .initialized;
+                    if (state.getPlace(relocation.destination)) |place| place.initialization = .{ .initialized = true };
                 } else {
                     try self.endStorageGenerationsUnder(outcome.source, state, relocation.destination);
                     try state.setPlace(relocation.destination, relocation.available_state, .{});
                     root.state = .alive;
-                    if (state.getPlace(outcome.storage.place)) |place| place.initializedness = .initialized;
+                    if (state.getPlace(outcome.storage.place)) |place| place.initialization = .{ .initialized = true };
                 }
                 continue;
             }
@@ -11548,7 +11551,7 @@ pub const SafetyChecker = struct {
                             entry.outcome_guard = 0;
                         }
                     }
-                    if (state.getPlace(outcome.storage.place)) |place| place.initializedness = .initialized;
+                    if (state.getPlace(outcome.storage.place)) |place| place.initialization = .{ .initialized = true };
                 }
                 continue;
             }
@@ -12576,7 +12579,7 @@ fn compareLoopStates(left: *const SafetyChecker.FunctionState, right: *const Saf
     for (left.places.items, 0..) |left_place, index| {
         const right_index = findStorageEntry(right.places.items, left_place.storage, index) orelse return false;
         const right_place = right.places.items[right_index];
-        if (left_place.initializedness != right_place.initializedness or !std.meta.eql(left_place.moved_at, right_place.moved_at) or !valueFactsEqual(left_place.value, right_place.value)) return false;
+        if (!std.meta.eql(left_place.initialization, right_place.initialization) or !std.meta.eql(left_place.moved_at, right_place.moved_at) or !valueFactsEqual(left_place.value, right_place.value)) return false;
     }
     for (left.storage_generations.items, 0..) |entry, index| {
         const right_index = findStorageEntry(right.storage_generations.items, entry.storage, index) orelse return false;
@@ -12749,8 +12752,8 @@ test "opaque writes retain all transferred destination candidates" {
     const owner: facts.ValidityRootId = @enumFromInt(0);
     const first: facts.Place = .{ .root = @enumFromInt(0) };
     const second: facts.Place = .{ .root = @enumFromInt(1) };
-    try state.places.append(.{ .storage = first, .initializedness = .moved, .value = .{ .owned_roots = &.{owner} } });
-    try state.places.append(.{ .storage = second, .initializedness = .moved, .value = .{ .owned_roots = &.{owner} } });
+    try state.places.append(.{ .storage = first, .initialization = .{ .moved = true }, .value = .{ .owned_roots = &.{owner} } });
+    try state.places.append(.{ .storage = second, .initialization = .{ .moved = true }, .value = .{ .owned_roots = &.{owner} } });
     try state.opaque_storages.append(.{ .storage = .{ .symbolic = @enumFromInt(0) }, .hidden_dependencies = &.{owner} });
     var domains = std.array_list.Managed(facts.StorageIdentity).init(allocator);
     defer domains.deinit();
@@ -12759,8 +12762,8 @@ test "opaque writes retain all transferred destination candidates" {
     try std.testing.expectEqual(@as(usize, 2), domains.items.len);
     try std.testing.expect(domains.items[0].eql(.{ .place = first }));
     try std.testing.expect(domains.items[1].eql(.{ .place = second }));
-    state.places.items[0].initializedness = .initialized;
-    state.places.items[1].initializedness = .initialized;
+    state.places.items[0].initialization = .{ .initialized = true };
+    state.places.items[1].initialization = .{ .initialized = true };
     domains.clearRetainingCapacity();
     try checker.collectOpaqueWriteDomains(&state, pointer, &domains);
     try std.testing.expectEqual(@as(usize, 2), domains.items.len);
@@ -12812,13 +12815,6 @@ test "loop joins do not infer a lazy generation from a refreshed symbolic row" {
     refreshed.generation = try right.tracker.establish(.fresh);
     try right.symbolic_pointees.append(refreshed);
     try std.testing.expect(!checker.storageGenerationWasOnlyMaterializedIn(old.generation, &left, &right));
-}
-
-fn joinInitializedness(left: value_state.Initializedness, right: value_state.Initializedness) value_state.Initializedness {
-    // Preserve the lexical move diagnostic until lexical slots retain
-    // the full set of initialization alternatives.
-    if (left == .moved or right == .moved) return .moved;
-    return value_state.joinInitializedness(left, right);
 }
 
 fn isPointer(graph: *const graph_mod.GlobalSemanticGraph, ty: graph_mod.GlobalTypeId) bool {
@@ -13350,7 +13346,7 @@ test "relocate primitive preserves owned root identity" {
         &state,
     );
     try std.testing.expect(state.tracker.isAlive(root));
-    try std.testing.expectEqual(value_state.Initializedness.moved, state.getPlace(source_storage).?.initializedness);
+    try std.testing.expectEqual(value_state.Initializedness.moved, state.getPlace(source_storage).?.initializedness());
     const destination_value = state.getPlace(destination).?.value;
     try std.testing.expectEqualSlices(facts.ValidityRootId, &.{root}, destination_value.owned_roots);
 }
@@ -13545,12 +13541,11 @@ test "rich safety join preserves all compact state dimensions" {
     const storage = facts.Place{ .root = @as(graph_mod.GlobalBindingId, @enumFromInt(0)) };
     try left.places.append(.{
         .storage = storage,
-        .initializedness = .initialized,
+        .initialization = .{ .initialized = true },
         .value = .{ .dependencies = &.{.{ .root = left_dependency }} },
     });
     try right.places.append(.{
         .storage = storage,
-        .initializedness = .initialized,
         .value = .{ .dependencies = &.{.{ .root = right_dependency }} },
     });
 
@@ -13638,11 +13633,11 @@ test "loop root widening is stable and preserves historical aliases" {
     entry.tracker.roots.items[@intFromEnum(old)].owned_resource = true;
     const child = try entry.tracker.establish(.fresh);
     entry.tracker.roots.items[@intFromEnum(child)].owned_resource = true;
-    try entry.places.append(.{ .storage = owner, .initializedness = .initialized, .value = .{
+    try entry.places.append(.{ .storage = owner, .value = .{
         .dependencies = &.{.{ .root = old }},
         .owned_roots = &.{old},
     } });
-    try entry.places.append(.{ .storage = alias, .initializedness = .initialized, .value = .{
+    try entry.places.append(.{ .storage = alias, .value = .{
         .dependencies = &.{.{ .root = old }},
     } });
 
@@ -14439,6 +14434,10 @@ test "ordinary call writes reactivate cleanup only for unavailable caller storag
             .definite => .initialized,
         };
         try std.testing.expectEqual(expected, state.initializednessAtPlace(storage));
+        const possible = state.initializationAtPlace(storage);
+        try std.testing.expectEqual(initialization != .preserved, possible.initialized);
+        try std.testing.expectEqual(initialization != .definite, possible.deinitialized);
+        try std.testing.expect(!possible.moved);
     }
 }
 

@@ -416,9 +416,14 @@ pub const VariantFacts = struct {
 
 pub const PlaceFacts = struct {
     storage: Place,
-    initializedness: value_state.Initializedness = .initialized,
+    initialization: value_state.Initialization = .{ .initialized = true },
     moved_at: ?primitives.SourceRef = null,
     value: ValueFacts = .{},
+
+    pub fn initializedness(self: PlaceFacts) value_state.Initializedness {
+        if (self.initialization.moved and self.moved_at != null) return .moved;
+        return self.initialization.toLegacy();
+    }
 };
 
 /// Symbolic observations distinguish embedded storage from an erased resource.
@@ -728,14 +733,14 @@ pub const Tracker = struct {
     }
 
     pub fn moveValue(source: *PlaceFacts, destination: *PlaceFacts) void {
-        destination.initializedness = .initialized;
+        destination.initialization = .{ .initialized = true };
         destination.value = source.value;
-        source.initializedness = .moved;
+        source.initialization = .{ .moved = true };
         source.value = .{};
     }
 
     pub fn deinitialize(place_facts: *PlaceFacts) void {
-        place_facts.initializedness = .deinitialized;
+        place_facts.initialization = .{ .deinitialized = true };
         place_facts.value = .{};
     }
 };
@@ -759,7 +764,7 @@ test "indexed safety facts key places by GlobalBindingId" {
     defer tracker.deinit();
     const root = try tracker.establish(.fresh);
     var source = PlaceFacts{ .storage = storage, .value = .{ .dependencies = &.{.{ .root = root }}, .owned_roots = &.{root} } };
-    var destination = PlaceFacts{ .storage = storage, .initializedness = .deinitialized };
+    var destination = PlaceFacts{ .storage = storage, .initialization = .{ .deinitialized = true } };
     Tracker.moveValue(&source, &destination);
     try std.testing.expectEqual(binding, destination.storage.root);
     try std.testing.expectEqual(root, destination.value.owned_roots[0]);
