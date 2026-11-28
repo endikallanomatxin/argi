@@ -138,6 +138,22 @@ pub const Slots = struct {
         mode: Access = .read,
     };
 
+    /// Lower the observation component of a checked selection result. A
+    /// backing relation proves extent only. The resolver supplies separate
+    /// checked initializedness and authority evidence for the chosen region.
+    pub fn lowerSelection(
+        effect: @import("facts.zig").ValueEffect,
+        destination: usize,
+        mode: Access,
+        resolver: anytype,
+    ) !Transfer {
+        const relation = effect.reference_relation orelse return error.UnsupportedFiniteSelection;
+        if (!@import("facts.zig").ReferenceRelation.implies(relation.grade, .checked_backing))
+            return error.UnsupportedFiniteSelection;
+        const resolved = resolver.initializedRegion(relation.source, mode) orelse return error.UnresolvedFiniteSelection;
+        return .{ .select = .{ .destination = destination, .receiver = resolved.receiver, .region = resolved.region, .mode = mode } };
+    }
+
     pub const ReferenceWrite = struct {
         destination: usize,
         source: usize,
@@ -1043,6 +1059,34 @@ pub const Program = struct {
         return left.covers(right);
     }
 };
+
+test "safety finite selection lowering requires checked extent and initialized region evidence" {
+    const facts = @import("facts.zig");
+    const Resolver = struct {
+        initialized: bool,
+
+        fn initializedRegion(self: @This(), path: facts.InputPath, mode: Slots.Access) ?struct { receiver: usize, region: usize } {
+            if (!self.initialized or path.input_index != 0 or mode != .read) return null;
+            return .{ .receiver = 0, .region = 0 };
+        }
+    };
+    var effect: facts.ValueEffect = .{ .reference_relation = .{
+        .source = .{ .input_index = 0 },
+        .grade = .backing,
+    } };
+    try std.testing.expectError(error.UnsupportedFiniteSelection, Slots.lowerSelection(effect, 1, .read, Resolver{ .initialized = true }));
+    effect.reference_relation.?.grade = .checked_backing;
+    try std.testing.expectError(error.UnresolvedFiniteSelection, Slots.lowerSelection(effect, 1, .read, Resolver{ .initialized = false }));
+    const selection = try Slots.lowerSelection(effect, 1, .read, Resolver{ .initialized = true });
+    const a = std.testing.allocator;
+    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 1 });
+    defer state.deinit(a);
+    state.observeCurrent(0, 0);
+    try selection.apply(state, a);
+    try std.testing.expect(state.observation(1, 0).provesCurrent());
+    state.age(0);
+    try std.testing.expectError(error.UnprovedObservation, selection.apply(state, a));
+}
 
 test "safety finite guarded obligations are checked only on feasible edges" {
     const a = std.testing.allocator;

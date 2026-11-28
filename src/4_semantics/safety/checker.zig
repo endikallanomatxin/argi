@@ -1230,6 +1230,7 @@ pub const SafetyChecker = struct {
             for (@field(value, field)) |path| try registerEntryProjectionPath(state, path);
         }
         if (value.input_backing_observation) |path| try registerEntryProjectionPath(state, path);
+        if (value.reference_relation) |relation| try registerEntryProjectionPath(state, relation.source);
         if (value.virtual_receiver_input) |path| try registerEntryProjectionPath(state, path);
         for (value.input_captured_storages) |capture| try registerEntryProjectionPath(state, capture.path);
         if (value.staged_output) |staged| try registerValueEntryPaths(state, staged.*);
