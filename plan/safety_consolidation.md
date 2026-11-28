@@ -806,6 +806,19 @@ each loop execution. Validate fresh access, extraction, and full
 cleanup of a container holding several historical owners, alongside a
 saved view invalidated by a later reallocation.
 
+The instrumented `bridge-grow` run separates the backing field update
+from the receiver update. The summary marks both post-states as possible
+writes that end previous roots and refresh storage. The whole receiver
+post-value names one new backing owner per visit. The post-value for its
+embedded allocation field progressively retains the previous backing
+alternatives as well. In that run the first backing root was 14, followed
+by 29 and 42. All three eventually appeared as possibly alive. The
+backedge join retained separate symbolic projections and opaque rows for
+successive incarnations, even though the number of lexical places stayed
+at five. Thus the receiver and its field need a shared current backing
+partition across the join. A saved view needs to keep the observation of
+the incarnation it originally saw.
+
 Use a product of finite components over those keys. Value slots contain
 possible targets, validity dependencies and owner associations. Authority
 records possible outstanding restrictions and definite grants separately.

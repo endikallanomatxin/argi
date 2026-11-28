@@ -10526,6 +10526,11 @@ pub const SafetyChecker = struct {
             try registerValueProducerRoles(state, site, execution.inputs.*);
             if (execution.result == .updated_input) try registerValueProducerRoles(state, site, execution.result.updated_input.*);
         }
+        if (value.staged_output) |staged| try registerValueProducerRoles(state, site, staged.*);
+        for (value.domain_values) |domain| {
+            try registerValueProducerRoles(state, site, domain.value.*);
+            if (domain.required_reads) |reads| try registerValueProducerRoles(state, site, reads.*);
+        }
         for (value.fields) |field| try registerValueProducerRoles(state, site, field.value.*);
         for (value.variants) |variant| try registerValueProducerRoles(state, site, variant.value.*);
     }
@@ -12190,7 +12195,7 @@ test "loop execution reduction retains observed and exit receipts" {
     try std.testing.expect(@intFromEnum(try header.establishExecution(&.{})) > @intFromEnum(exits));
 }
 
-test "safety loop producer inventory includes execution snapshots and results" {
+test "safety loop producer inventory includes nested summary payloads" {
     const a = std.testing.allocator;
     var namespace: facts.Tracker.RootNamespace = .{};
     defer namespace.deinit(a);
@@ -12200,18 +12205,25 @@ test "safety loop producer inventory includes execution snapshots and results" {
     const site: facts.Tracker.RootNamespace.ProducerSite = .{ .virtual_call = @enumFromInt(0) };
     const inputs: facts.ValueEffect = .{ .fresh_owned_roots = &.{3} };
     const output: facts.ValueEffect = .{ .fresh_dependencies = &.{4} };
-    const value: facts.ValueEffect = .{ .fresh_executions = &.{.{
-        .source = 0,
-        .inputs = &inputs,
-        .input_type = 0,
-        .result = .{ .updated_input = &output },
-    }} };
+    const staged: facts.ValueEffect = .{ .fresh_dependencies = &.{5} };
+    const captured: facts.ValueEffect = .{ .fresh_owned_roots = &.{6} };
+    const reads: facts.ValueEffect = .{ .fresh_dependencies = &.{7} };
+    const value: facts.ValueEffect = .{
+        .staged_output = &staged,
+        .domain_values = &.{.{ .domain_index = 0, .value = &captured, .required_reads = &reads }},
+        .fresh_executions = &.{.{
+            .source = 0,
+            .inputs = &inputs,
+            .input_type = 0,
+            .result = .{ .updated_input = &output },
+        }},
+    };
     try SafetyChecker.registerValueProducerRoles(&state, site, value);
-    try std.testing.expectEqual(@as(usize, 2), namespace.producers.count());
+    try std.testing.expectEqual(@as(usize, 5), namespace.producers.count());
     try std.testing.expectEqual(@as(u32, 0), namespace.next_id);
     try std.testing.expectEqual(@as(u32, 0), namespace.next_execution_id);
     try SafetyChecker.registerValueProducerRoles(&state, site, value);
-    try std.testing.expectEqual(@as(usize, 2), namespace.producers.count());
+    try std.testing.expectEqual(@as(usize, 5), namespace.producers.count());
 }
 
 test "safety summary layout registers a nested reference leaf without creating observations" {
