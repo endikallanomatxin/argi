@@ -678,6 +678,16 @@ one frontend worker and the frontend cache disabled. The build took
 reference stopped in Safety at the bridge diagnostic, so its peak
 does not measure the cost of reaching code generation.
 
+A later ReleaseSafe baseline at `81ba9f904`, with a local pending-loan
+backedge check, used one frontend worker, disabled the frontend cache
+and put the compiler bundle and temporary files on disk. Building the
+compiler took 125.52 seconds and peaked at 2,919,484 KiB RSS. The small
+`dynamic_array_growth` fixture stopped in Safety after 0.19 seconds at
+110,624 KiB. The geometry kernel stopped in Safety after 61.18 seconds
+at 946,752 KiB. It reported non-convergence in `topology/bridge.rg:224`
+and other loops. These are failure-path measurements, with no codegen
+or kernel execution.
+
 Three alternating Debug builds per revision, with one frontend worker
 and the frontend cache disabled, measured the fixed-identity controls:
 
