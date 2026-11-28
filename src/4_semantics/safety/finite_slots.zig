@@ -177,13 +177,18 @@ pub const Slots = struct {
     /// Transfer operands are resolved against the immutable layout before
     /// solving. The lowering must prove each exact destination and encode
     /// only the success edge of a checked selection.
+    pub const Relocation = struct {
+        domain: OpaqueRows,
+        receiver: usize,
+        /// Exact storage slots assigned by the same relocation. The
+        /// lowering proves their relation to the receiver's backing field.
+        updated_fields: []const usize = &.{},
+        conditional: bool = false,
+    };
+
     pub const Transfer = union(enum) {
         produce: usize,
-        relocate_backing: struct {
-            domain: OpaqueRows,
-            receiver: usize,
-            conditional: bool = false,
-        },
+        relocate_backing: Relocation,
         // The contents effect of a checked element relocation. Its
         // observation retirements are supplied separately by the lowering.
         // Selected indices need not identify singleton rows.
@@ -211,13 +216,7 @@ pub const Slots = struct {
         fn valid(self: Transfer, layout: Layout) bool {
             return switch (self) {
                 .produce => |producer| producer < layout.producers,
-                .relocate_backing => |relocation| hasDomain(layout, relocation.domain) and
-                    validSelection(layout, .{
-                        .receiver = relocation.receiver,
-                        .destination = relocation.receiver,
-                        .region = relocation.domain.current,
-                        .mode = .write,
-                    }),
+                .relocate_backing => |relocation| validRelocation(layout, relocation),
                 .retain_relocated_opaque_contents => |move| hasDomain(layout, move.source) and hasDomain(layout, move.destination) and
                     validSelection(layout, domainAccess(move.source_receiver, move.source)) and
                     validSelection(layout, domainAccess(move.destination_receiver, move.destination)),
@@ -247,6 +246,15 @@ pub const Slots = struct {
                 .suspend_access => |loan| loan.slot < layout.slots and loan.receipt_site < layout.receipt_sites,
                 .start_execution, .complete_execution => |site| site < layout.receipt_sites,
             };
+        }
+
+        fn validRelocation(layout: Layout, relocation: Relocation) bool {
+            if (!hasDomain(layout, relocation.domain) or
+                !validSelection(layout, domainAccess(relocation.receiver, relocation.domain))) return false;
+            for (relocation.updated_fields) |field| {
+                if (!validSelection(layout, domainAccess(field, relocation.domain))) return false;
+            }
+            return true;
         }
 
         fn domainAccess(receiver: usize, domain: OpaqueRows) Selection {
@@ -297,12 +305,10 @@ pub const Slots = struct {
             if (self == .relocate_backing) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const relocation = self.relocate_backing;
-                if (!state.canSelect(.{
-                    .receiver = relocation.receiver,
-                    .destination = relocation.receiver,
-                    .region = relocation.domain.current,
-                    .mode = .write,
-                }) or state.accessSuspended(relocation.receiver, .write)) return error.UnprovedObservation;
+                if (!state.canUpdateBacking(relocation.receiver, relocation.domain)) return error.UnprovedObservation;
+                for (relocation.updated_fields) |field| {
+                    if (!state.canUpdateBacking(field, relocation.domain)) return error.UnprovedObservation;
+                }
                 const hidden = state.observation(relocation.domain.current, relocation.domain.producer);
                 if (hidden.current_live) return error.UnprovedObservation;
             }
@@ -345,10 +351,10 @@ pub const Slots = struct {
                     if (relocation.conditional) {
                         const relocated = try state.clone(allocator);
                         defer relocated.deinit(allocator);
-                        relocated.relocateOpaqueReceiver(relocation.domain, relocation.receiver);
+                        relocated.relocateOpaqueBacking(relocation);
                         state.include(relocated);
                     } else {
-                        state.relocateOpaqueReceiver(relocation.domain, relocation.receiver);
+                        state.relocateOpaqueBacking(relocation);
                     }
                 },
                 .retain_relocated_opaque_contents => |move| state.includeOpaqueContents(move.destination.current, move.source.current),
@@ -739,11 +745,18 @@ pub const Slots = struct {
         self.renewProducer(domain.producer, domain.current);
     }
 
-    fn relocateOpaqueReceiver(self: Slots, domain: OpaqueRows, receiver: usize) void {
-        self.renewRelocatingOpaque(domain);
-        // The resolved receiver is the one updated by the call. Its other
-        // dependencies and its availability survive the backing change.
-        self.observationRow(receiver)[domain.producer] = .{ .current_live = true };
+    fn canUpdateBacking(self: Slots, slot: usize, domain: OpaqueRows) bool {
+        return self.canSelect(Transfer.domainAccess(slot, domain)) and !self.accessSuspended(slot, .write);
+    }
+
+    fn relocateOpaqueBacking(self: Slots, relocation: Relocation) void {
+        const producer = relocation.domain.producer;
+        self.renewRelocatingOpaque(relocation.domain);
+        // Only checked post-value destinations observe the newly stored
+        // backing. Other aliases retain their aged observations.
+        self.observationRow(relocation.receiver)[producer] = .{ .current_live = true };
+        for (relocation.updated_fields) |field|
+            self.observationRow(field)[producer] = .{ .current_live = true };
     }
 
     fn renewProducer(self: Slots, producer: usize, relocated_row: ?usize) void {
@@ -997,18 +1010,19 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     const fresh = 2;
     const contents: Slots.OpaqueRows = .{ .producer = backing, .current = 3, .historical = 4 };
     const local_owner = 5;
-    const layout: Slots.Layout = .{ .slots = 6, .producers = 2, .opaque_rows = &.{contents} };
+    const backing_field = 6;
+    const layout: Slots.Layout = .{ .slots = 7, .producers = 2, .opaque_rows = &.{contents} };
     const insert = [_]Slots.Transfer{
         .{ .establish_owner = .{ .slot = local_owner, .producer = element } },
         .{ .move_owner_to_opaque = .{ .source = local_owner, .receiver = receiver, .domain = contents } },
     };
     const relocate: []const Slots.Transfer = &.{
-        .{ .relocate_backing = .{ .domain = contents, .receiver = receiver, .conditional = true } },
+        .{ .relocate_backing = .{ .domain = contents, .receiver = receiver, .updated_fields = &.{backing_field}, .conditional = true } },
     };
     const domain: Program = .{
         .allocator = std.testing.allocator,
         .edges_by_block = &.{
-            &.{.{ .destination = 2, .operations = &(insert ++ [_]Slots.Transfer{.{ .select = .{ .destination = saved, .receiver = receiver, .region = contents.current } }}) }},
+            &.{.{ .destination = 2, .operations = &(insert ++ [_]Slots.Transfer{.{ .copy_reference = .{ .destination = saved, .source = backing_field, .definite = true } }}) }},
             &.{.{ .destination = 2, .operations = &insert }},
             &.{
                 .{ .destination = 2, .operations = relocate },
@@ -1020,6 +1034,7 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     };
     const initial = try Slots.initEntry(domain.allocator, layout);
     initial.observeCurrent(receiver, backing);
+    initial.observeCurrent(backing_field, backing);
     var headers: [4]?Slots = @splat(null);
     defer for (headers) |header| if (header) |state| domain.release(state);
     try domain.solve(&headers, 0, initial);
@@ -1035,6 +1050,7 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     try std.testing.expectEqual(Custody{ .current = true, .historical = true }, after.owner(contents.current, element).*);
     try std.testing.expect(after.initialization[local_owner].moved);
     try std.testing.expectEqual(Custody{}, after.owner(local_owner, element).*);
+    try std.testing.expect(after.observation(backing_field, backing).provesCurrent());
     try std.testing.expect(after.observation(fresh, backing).provesCurrent());
     try std.testing.expect(!after.observation(saved, backing).provesCurrent());
 }
