@@ -64,22 +64,35 @@ pub fn storageOverlaps(
     defer pairs.deinit(allocator);
     var unknown: std.ArrayList(usize) = .empty;
     defer unknown.deinit(allocator);
-    var places: std.ArrayList(usize) = .empty;
-    defer places.deinit(allocator);
+    const graph_mod = @import("../global/graph.zig");
+    var last_by_root: std.AutoHashMapUnmanaged(graph_mod.GlobalBindingId, usize) = .empty;
+    defer last_by_root.deinit(allocator);
+    const previous = try allocator.alloc(?usize, storage.len);
+    defer allocator.free(previous);
     for (storage, 0..) |left, i| {
-        if (left == .symbolic) {
+        if (left == .symbolic or hasIndirectProjection(left.place)) {
             try unknown.append(allocator, i);
             continue;
         }
-        for (places.items) |j| {
+        const group = try last_by_root.getOrPut(allocator, left.place.root);
+        previous[i] = if (group.found_existing) group.value_ptr.* else null;
+        group.value_ptr.* = i;
+        var candidate = previous[i];
+        while (candidate) |j| : (candidate = previous[j]) {
             if (@import("access_bounds.zig").storageMayOverlap(graph, left.place, storage[j].place))
                 try pairs.append(allocator, .{ j, i });
         }
-        try places.append(allocator, i);
     }
     const owned_pairs = try pairs.toOwnedSlice(allocator);
     errdefer allocator.free(owned_pairs);
     return .{ .pairs = owned_pairs, .unknown = try unknown.toOwnedSlice(allocator) };
+}
+
+fn hasIndirectProjection(storage: @import("facts.zig").Place) bool {
+    for (storage.projections) |projection| {
+        if (projection == .dereference) return true;
+    }
+    return false;
 }
 
 pub const Slots = struct {
@@ -1518,7 +1531,7 @@ test "safety finite access restrictions follow symmetric nontransitive storage o
     try std.testing.expect(!state.accessSuspended(2, .read));
 }
 
-test "safety finite overlap does not infer disjointness from symbolic identity" {
+test "safety finite overlap does not infer disjointness from unresolved storage" {
     const a = std.testing.allocator;
     const graph: @import("../global/graph.zig").GlobalSemanticGraph = .{};
     const identities: []const @import("facts.zig").StorageIdentity = &.{
@@ -1526,11 +1539,13 @@ test "safety finite overlap does not infer disjointness from symbolic identity" 
         .{ .place = .{ .root = @enumFromInt(1) } },
         .{ .symbolic = @enumFromInt(0) },
         .{ .symbolic = @enumFromInt(1) },
+        .{ .place = .{ .root = @enumFromInt(2), .projections = &.{.dereference} } },
+        .{ .place = .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 0 }} } },
     };
     const overlaps = try storageOverlaps(a, &graph, identities);
     defer overlaps.deinit(a);
-    try std.testing.expectEqual(@as(usize, 0), overlaps.pairs.len);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, overlaps.unknown);
+    try std.testing.expectEqualSlices([2]usize, &.{.{ 0, 5 }}, overlaps.pairs);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4 }, overlaps.unknown);
     const state = try Slots.init(a, .{
         .slots = identities.len,
         .producers = 0,
@@ -1541,6 +1556,8 @@ test "safety finite overlap does not infer disjointness from symbolic identity" 
     defer state.deinit(a);
     state.suspendAccess(0, 0, true);
     try std.testing.expect(state.accessSuspended(2, .read));
+    try std.testing.expect(state.accessSuspended(4, .read));
+    try std.testing.expect(state.accessSuspended(5, .read));
     try std.testing.expect(!state.accessSuspended(1, .write));
     state.suspendAccess(3, 0, false);
     try std.testing.expect(state.accessSuspended(1, .write));
