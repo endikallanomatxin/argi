@@ -3519,6 +3519,17 @@ pub const Infer = struct {
                 try self.recordStorageObservation(path, if (backedge.reachable) backedge.states.items else &.{});
             }
         }
+        // When no path reaches the next condition, the loop has no
+        // second iteration to summarize. For literal true, only a break
+        // reaches the continuation.
+        if (!backedge.reachable and (loop.literalCondition(self.graph) orelse false)) {
+            if (transfers.break_flow) |*broken| {
+                std.mem.swap(InputPostStateFlow, flow, broken);
+            } else {
+                flow.reachable = false;
+            }
+            return;
+        }
         if (backedge.reachable) {
             try self.joinInputPostStates(&flow.states, &flow.states, &backedge.states);
             for (backedge.domains.items) |domain| try appendDomain(&flow.domains, domain);
