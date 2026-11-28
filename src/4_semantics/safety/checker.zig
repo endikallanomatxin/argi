@@ -1224,11 +1224,13 @@ pub const SafetyChecker = struct {
         inline for (.{
             "input_places",                   "input_generation_dependencies", "input_place_values",
             "input_owned_roots",              "input_receiver_values",         "opaque_storage_dependencies",
-            "opaque_generation_dependencies",
+            "opaque_generation_dependencies", "input_storage_capabilities",    "input_storage_authorizations",
+            "input_acquisition_origins",      "input_execution_receipts",      "concurrent_receiver_inputs",
         }) |field| {
             for (@field(value, field)) |path| try registerEntryProjectionPath(state, path);
         }
         if (value.input_backing_observation) |path| try registerEntryProjectionPath(state, path);
+        if (value.virtual_receiver_input) |path| try registerEntryProjectionPath(state, path);
         for (value.input_captured_storages) |capture| try registerEntryProjectionPath(state, capture.path);
         if (value.staged_output) |staged| try registerValueEntryPaths(state, staged.*);
         for (value.fresh_executions) |execution| {
@@ -1252,19 +1254,31 @@ pub const SafetyChecker = struct {
     fn registerSummaryEntryPaths(state: *FunctionState, summary: facts.SafetySummary) anyerror!void {
         for (summary.outputs) |output| try registerValueEntryPaths(state, output);
         for (summary.input_accesses) |access| try registerEntryProjectionPath(state, access.target);
-        for (summary.storage_observations) |path| try registerEntryProjectionPath(state, path);
-        for (summary.required_opaque_inputs) |path| try registerEntryProjectionPath(state, path);
+        inline for (.{
+            "storage_observations", "required_opaque_inputs", "required_live_inputs",      "required_transfers",
+            "retired_input_owners", "opaque_storage_empties", "opaque_relocation_sources", "completed_executions",
+        }) |field| {
+            for (@field(summary, field)) |path| try registerEntryProjectionPath(state, path);
+        }
+        for (summary.storage_capability_uses) |use| try registerEntryProjectionPath(state, use.target);
+        for (summary.storage_capability_conflicts) |conflict| {
+            try registerEntryProjectionPath(state, conflict.first);
+            try registerEntryProjectionPath(state, conflict.second);
+        }
+        for (summary.storage_observation_conflicts) |conflict| {
+            try registerEntryProjectionPath(state, conflict.observed);
+            try registerEntryProjectionPath(state, conflict.incompatible);
+        }
         for (summary.input_post_states) |post| {
             try registerEntryProjectionPath(state, post.target);
             try registerValueEntryPaths(state, post.value);
+            for (post.reference_targets orelse &.{}) |target| try registerEntryProjectionPath(state, target);
             if (post.opaque_storage) |storage| try registerEntryProjectionPath(state, storage);
         }
         for (summary.opaque_storage_effects) |effect| {
             try registerEntryProjectionPath(state, effect.storage);
             try registerValueEntryPaths(state, effect.hidden_dependencies);
         }
-        for (summary.opaque_storage_empties) |path| try registerEntryProjectionPath(state, path);
-        for (summary.opaque_relocation_sources) |path| try registerEntryProjectionPath(state, path);
         for (summary.invalidated_domains) |domain| {
             var path = domain.path;
             path.storage_domain = domain.domain_index;
@@ -1273,9 +1287,16 @@ pub const SafetyChecker = struct {
         for (summary.outcome_post_states) |outcome| try registerSummaryEntryPaths(state, .{
             .input_post_states = outcome.input_post_states,
             .opaque_storage_empties = outcome.opaque_storage_empties,
+            .completed_executions = outcome.completed_executions,
             .invalidated_domains = outcome.invalidated_domains,
         });
-        for (summary.guarded_effects) |guarded| try registerSummaryEntryPaths(state, guarded.effects.*);
+        for (summary.guarded_effects) |guarded| {
+            for (guarded.conditions.terms) |term| {
+                if (term.subject != .entry_input) continue;
+                try registerEntryProjectionPath(state, .{ .input_index = term.index, .projections = term.projections });
+            }
+            try registerSummaryEntryPaths(state, guarded.effects.*);
+        }
     }
 
     fn seedFunctionInputs(self: *SafetyChecker, id: graph_mod.GlobalFunctionId, function: graph_mod.Function, state: *FunctionState) !void {
@@ -12247,9 +12268,29 @@ test "safety summary layout registers a nested reference leaf without creating o
     try SafetyChecker.registerSummaryEntryPaths(&state, .{
         .storage_observations = &.{.{ .input_index = 0, .projections = &indirect }},
         .outputs = &.{.{ .opaque_storage_dependencies = &.{path}, .staged_output = &capture }},
+        .outcome_post_states = &.{.{
+            .variant_index = 0,
+            .input_post_states = &.{},
+            .completed_executions = &.{.{ .input_index = 0, .projections = &.{ prefix[0], prefix[1], .{ .field = 6 } } }},
+        }},
+        .guarded_effects = &.{.{
+            .conditions = .{ .terms = &.{.{
+                .subject = .entry_input,
+                .index = 0,
+                .projections = &.{ prefix[0], prefix[1], .{ .field = 7 } },
+                .variant_index = 0,
+            }} },
+            .effects = &.{},
+        }},
     });
     try std.testing.expectEqual(count, namespace.next_id);
     try std.testing.expectEqual(@as(usize, 0), namespace.projected_storage.items.len);
+    for ([_]u32{ 6, 7 }) |index| {
+        try std.testing.expect(namespace.lookupProjectionPartition(.{
+            .parent = .{ .input = leaf.identity },
+            .selector = .{ .projection = .{ .field = index } },
+        }) != null);
+    }
     const field = namespace.lookupProjectionPartition(.{ .parent = .{ .input = leaf.identity }, .selector = .{ .projection = .{ .field = 2 } } }).?;
     try std.testing.expect(namespace.lookupProjectionPartition(.{ .parent = .{ .projected = field }, .selector = .{ .domain = 0 } }) != null);
     const indexed = namespace.lookupProjectionPartition(.{ .parent = .{ .input = leaf.identity }, .selector = .{ .projection = .dynamic_index } }).?;
