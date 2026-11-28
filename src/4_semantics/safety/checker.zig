@@ -4462,7 +4462,7 @@ pub const SafetyChecker = struct {
                 var dependencies = std.array_list.Managed(facts.ValidityDependency).init(self.allocator);
                 try dependencies.appendSlice(value.dependencies);
                 for (provenances.items) |provenance| for (state.opaque_storages.items) |domain| {
-                    if (!domain.storage.eql(provenance.storage)) continue;
+                    if (!state.opaqueStorageMayMatch(domain, provenance.storage, false)) continue;
                     for (domain.hidden_dependencies) |dependency| {
                         if (!self.opaqueDependencyIsInternalToStorage(state, domain.storage, dependency))
                             try appendDependencyFact(&dependencies, .{ .root = dependency });
@@ -4539,7 +4539,7 @@ pub const SafetyChecker = struct {
             defer provenances.deinit();
             try self.collectOpaqueProvenancesRecursively(state, value, &provenances);
             for (provenances.items) |provenance| for (state.opaque_storages.items) |domain| {
-                if (!domain.storage.eql(provenance.storage)) continue;
+                if (!state.opaqueStorageMayMatch(domain, provenance.storage, false)) continue;
                 for (domain.hidden_dependencies) |dependency| {
                     if (self.opaqueDependencyIsInternalToStorage(state, domain.storage, dependency)) continue;
                     if (state.tracker.roots.items[@intFromEnum(dependency)].state != .alive) {
@@ -7559,7 +7559,7 @@ pub const SafetyChecker = struct {
             // stored there, including dependencies that have already ended.
             // Filtering to live roots would hide precisely the stale read.
             for (provenances.items) |provenance| for (state.opaque_storages.items) |domain| {
-                if (!domain.storage.eql(provenance.storage)) continue;
+                if (!state.opaqueStorageMayMatch(domain, provenance.storage, false)) continue;
                 for (domain.hidden_dependencies) |dependency| {
                     if (!self.opaqueDependencyIsInternalToStorage(state, domain.storage, dependency))
                         try appendDependencyFact(&dependencies, .{ .root = dependency });
@@ -13307,6 +13307,43 @@ test "choice variant projection retains nested reference dependencies" {
     const choice = facts.ValueFacts{ .variants = &.{.{ .index = 1, .value = &payload }} };
     const projected = try checker.projectValueFacts(choice, &.{ .{ .variant = 1 }, .{ .field = 0 } });
     try std.testing.expectEqual(root, projected.dependencies[0].root);
+}
+
+test "opaque reads retain dependencies from historical rows of the selected partition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var graph: graph_mod.GlobalSemanticGraph = .{};
+    defer graph.deinit(a);
+    try graph.types.appendSlice(a, &.{
+        .{ .builtin = .Int32 },
+        .{ .pointer = .{ .child = @enumFromInt(0), .mutability = .read_only } },
+    });
+    var checker = SafetyChecker.init(a, undefined, &graph);
+    defer checker.deinit();
+    var namespace: facts.Tracker.RootNamespace = .{};
+    defer namespace.deinit(a);
+    var state = SafetyChecker.FunctionState.init(a);
+    defer state.deinit();
+    state.tracker.namespace = &namespace;
+    var parent = try state.establishSymbolicInput(@enumFromInt(0), null);
+    const old = (try state.projectSymbolicDomain(parent, 0)).?;
+    const hidden = try state.tracker.establish(.fresh);
+    try state.opaque_storages.append(.{
+        .storage = .{ .symbolic = old.identity },
+        .hidden_dependencies = &.{hidden},
+        .historical = true,
+    });
+    state.tracker.end(parent.generation.?);
+    parent.generation = try state.tracker.establish(.fresh);
+    state.symbolic_pointees.items[0] = parent;
+    const current = (try state.projectSymbolicDomain(parent, 0)).?;
+    const borrowed = try checker.envelopeOpaqueRead(&state, .{}, @enumFromInt(1), .{
+        .opaque_provenance = &.{.{ .storage = .{ .symbolic = current.identity }, .generation = current.generation }},
+    });
+    try std.testing.expect(valueDependsOnRoot(borrowed, hidden));
+    state.tracker.end(hidden);
+    try std.testing.expect(!state.tracker.dependenciesAreAlive(borrowed));
 }
 
 test "opaque read envelopes distinguish scalar and reference values" {
