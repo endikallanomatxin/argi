@@ -736,20 +736,28 @@ pub const Program = struct {
         operations: []const Slots.Transfer,
     };
 
+    pub const Failure = struct {
+        block: usize,
+        edge: usize,
+        operation: usize,
+    };
+
     allocator: std.mem.Allocator,
     edges_by_block: []const []const Edge,
+    failure: ?*?Failure = null,
 
     /// Validate operands before publishing any header. The solver owns
     /// the initial allocation through publication or validation failure.
     pub fn solve(self: Program, headers: []?State, entry: usize, initial: State) !void {
+        if (self.failure) |failure| failure.* = null;
         self.validate(headers, entry, initial.layout) catch |err| {
             self.release(initial);
             return err;
         };
         try @import("finite_dataflow.zig").solve(Program, self.allocator, headers, entry, initial, self);
-        for (headers, self.edges_by_block) |header, edges| {
+        for (headers, self.edges_by_block, 0..) |header, edges, block_index| {
             const state = header orelse continue;
-            for (edges) |edge| {
+            for (edges, 0..) |edge, edge_index| {
                 var last_check: ?usize = null;
                 for (edge.operations, 0..) |op, index| {
                     if (op.requiredSelection() != null) last_check = index;
@@ -757,7 +765,18 @@ pub const Program = struct {
                 const last = last_check orelse continue;
                 const scratch = try state.clone(self.allocator);
                 defer self.release(scratch);
-                for (edge.operations[0 .. last + 1]) |op| try op.apply(scratch, self.allocator);
+                for (edge.operations[0 .. last + 1], 0..) |op, operation_index| {
+                    op.apply(scratch, self.allocator) catch |err| {
+                        if (err == error.UnprovedObservation) {
+                            if (self.failure) |failure| failure.* = .{
+                                .block = block_index,
+                                .edge = edge_index,
+                                .operation = operation_index,
+                            };
+                        }
+                        return err;
+                    };
+                }
             }
         }
     }
@@ -1062,13 +1081,15 @@ test "safety finite solver checks selection after a backedge invalidates its rec
     const a = std.testing.allocator;
     const initial = try Slots.initEntry(a, .{ .slots = 2, .producers = 1 });
     initial.observeCurrent(0, 0);
-    const program: Program = .{ .allocator = a, .edges_by_block = &.{
+    var failure: ?Program.Failure = null;
+    const program: Program = .{ .allocator = a, .failure = &failure, .edges_by_block = &.{
         &.{.{ .destination = 1, .operations = &.{.{ .select = .{ .destination = 1, .receiver = 0, .region = 0 } }} }},
         &.{.{ .destination = 0, .operations = &.{.{ .produce = 0 }} }},
     } };
     var headers: [2]?Slots = @splat(null);
     defer for (headers) |header| if (header) |state| program.release(state);
     try std.testing.expectError(error.UnprovedObservation, program.solve(&headers, 0, initial));
+    try std.testing.expectEqual(Program.Failure{ .block = 0, .edge = 0, .operation = 0 }, failure.?);
     try std.testing.expect(headers[1].?.observation(1, 0).historical);
 }
 
