@@ -55,13 +55,17 @@ pub const Flow = struct {
     blocks: []const Block,
     entry: usize,
     normal_exit: usize = 0,
+    return_exit: ?usize = null,
 
     pub fn lower(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
         var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
         defer builder.blocks.deinit(allocator);
-        const exit = try builder.append(.{ .action = .none, .successors = .{ null, null } });
-        const entry = try builder.lowerBlock(body, exit, null);
-        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit };
+        const terminal: Block = .{ .action = .none, .successors = .{ null, null } };
+        const exit = try builder.append(terminal);
+        const return_exit = try builder.append(terminal);
+        builder.abort_exit = try builder.append(terminal);
+        const entry = try builder.lowerBlock(body, exit, return_exit, null);
+        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit, .return_exit = return_exit };
     }
 
     /// Solve a lowered body using the operation semantics of a finite
@@ -172,6 +176,7 @@ const Builder = struct {
     allocator: std.mem.Allocator,
     semantic: *const graph.GlobalSemanticGraph,
     blocks: std.ArrayList(Flow.Block) = .empty,
+    abort_exit: ?usize = null,
 
     const LoopTargets = struct { on_break: usize, on_continue: usize };
 
@@ -185,10 +190,11 @@ const Builder = struct {
         return self.append(.{ .action = .{ .leave_scope = id }, .successors = .{ target, null } });
     }
 
-    fn lowerBlock(self: *Builder, id: graph.GlobalBlockId, exit: usize, parent: ?LoopTargets) anyerror!usize {
+    fn lowerBlock(self: *Builder, id: graph.GlobalBlockId, exit: usize, return_exit: usize, parent: ?LoopTargets) anyerror!usize {
         const block = self.semantic.blocks.items[@intFromEnum(id)];
         const nodes = self.semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
         var next = try self.leaveScope(id, exit);
+        const on_return = try self.leaveScope(id, return_exit);
         const loop: ?LoopTargets = if (parent) |targets| .{
             .on_break = try self.leaveScope(id, targets.on_break),
             .on_continue = try self.leaveScope(id, targets.on_continue),
@@ -196,39 +202,36 @@ const Builder = struct {
         var index = nodes.len;
         while (index != 0) {
             index -= 1;
-            next = try self.lowerNode(nodes[index], next, loop);
+            next = try self.lowerNode(nodes[index], next, on_return, loop);
         }
         return next;
     }
 
-    fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, parent: ?LoopTargets) anyerror!usize {
+    fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const node = self.semantic.node(id);
         switch (node.content) {
             .while_statement, .for_statement => {
                 const loop = SemanticLoop.fromNode(node);
                 const header = try self.append(.{ .action = .none, .successors = .{ null, null } });
-                const increment = if (loop.control.increment) |advance| try self.lowerNode(advance, header, parent) else header;
-                const body = try self.lowerBlock(loop.body, increment, .{ .on_break = next, .on_continue = increment });
+                const increment = if (loop.control.increment) |advance| try self.lowerNode(advance, header, on_return, parent) else header;
+                const body = try self.lowerBlock(loop.body, increment, on_return, .{ .on_break = next, .on_continue = increment });
                 const condition = try self.lowerCondition(loop.control.condition, id, body, next);
                 self.blocks.items[header].successors[0] = condition;
-                return if (loop.initializer) |init| self.lowerNode(init, header, parent) else header;
+                return if (loop.initializer) |init| self.lowerNode(init, header, on_return, parent) else header;
             },
             .if_statement => |branch| {
-                const take = try self.lowerBlock(branch.then_block, next, parent);
-                const skip = if (branch.else_block) |other| try self.lowerBlock(other, next, parent) else next;
+                const take = try self.lowerBlock(branch.then_block, next, on_return, parent);
+                const skip = if (branch.else_block) |other| try self.lowerBlock(other, next, on_return, parent) else next;
                 return self.lowerCondition(branch.condition, id, take, skip);
             },
-            .code_block => |block| return self.lowerBlock(block, next, parent),
+            .code_block => |block| return self.lowerBlock(block, next, on_return, parent),
             .break_statement => return (parent orelse return error.InvalidLoopControl).on_break,
             .continue_statement => return (parent orelse return error.InvalidLoopControl).on_continue,
-            .return_statement, .abort_statement => {
-                // Even without a lexical continuation, the statement can
-                // evaluate a value and perform cleanup. Its private exit
-                // keeps that transfer separate from normal fallthrough.
-                const terminal = try self.append(.{ .action = .none, .successors = .{ null, null } });
-                return self.append(.{ .action = .{ .statement = id }, .successors = .{ terminal, null } });
-            },
-            .switch_statement => |selection| return self.lowerSwitch(selection, next, parent),
+            // Execute the return value and explicit cleanup before retiring
+            // lexical storage, then publish the normal return state.
+            .return_statement => return self.append(.{ .action = .{ .statement = id }, .successors = .{ on_return, null } }),
+            .abort_statement => return self.append(.{ .action = .{ .statement = id }, .successors = .{ self.abort_exit, null } }),
+            .switch_statement => |selection| return self.lowerSwitch(selection, next, on_return, parent),
             else => return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } }),
         }
     }
@@ -262,10 +265,10 @@ const Builder = struct {
         return choiceTestFromCondition(self.semantic, expression);
     }
 
-    fn lowerSwitch(self: *Builder, id: graph.GlobalSwitchId, next: usize, parent: ?LoopTargets) anyerror!usize {
+    fn lowerSwitch(self: *Builder, id: graph.GlobalSwitchId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const selection = self.semantic.switches.items[@intFromEnum(id)];
         var unmatched: ?usize = if (selection.default_block) |default|
-            try self.lowerBlock(default, next, parent)
+            try self.lowerBlock(default, next, on_return, parent)
         else if (selection.exhaustive)
             null
         else
@@ -275,7 +278,7 @@ const Builder = struct {
             remaining -= 1;
             const index = selection.cases.start + remaining;
             const case = self.semantic.switch_cases.items[index];
-            const matched = try self.lowerBlock(case.body, next, parent);
+            const matched = try self.lowerBlock(case.body, next, on_return, parent);
             unmatched = try self.append(.{
                 .action = .{ .switch_case = .{ .selection = id, .case = @enumFromInt(index) } },
                 .successors = .{ matched, unmatched },
@@ -364,6 +367,32 @@ test "safety structured flow routes continue through the increment and break pas
     const outer_exit = flow.blocks[header.successors[1].?];
     try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(0)), outer_exit.action.leave_scope);
     try std.testing.expectEqual(flow.normal_exit, outer_exit.successors[0].?);
+}
+
+test "safety structured return retires nested storage before publishing the exit" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .ty = null, .source = source, .content = .{ .code_block = @enumFromInt(1) } },
+        .{ .ty = null, .source = source, .content = .{ .return_statement = .{ .expression = null, .cleanup = .{ .start = 0, .len = 0 } } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(0), @enumFromInt(1) });
+    try semantic.blocks.appendSlice(a, &.{
+        .{ .nodes = .{ .start = 0, .len = 1 } },
+        .{ .nodes = .{ .start = 1, .len = 1 } },
+    });
+    const flow = try Flow.lower(a, &semantic, @enumFromInt(0));
+    defer flow.deinit(a);
+    const statement = flow.blocks[flow.entry];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(1)), statement.action.statement);
+    const inner = flow.blocks[statement.successors[0].?];
+    const outer = flow.blocks[inner.successors[0].?];
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), inner.action.leave_scope);
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(0)), outer.action.leave_scope);
+    try std.testing.expectEqual(flow.return_exit, outer.successors[0]);
+    try std.testing.expect(flow.return_exit.? != flow.normal_exit);
 }
 
 test "safety structured switch preserves case identity and evaluates its subject once" {
