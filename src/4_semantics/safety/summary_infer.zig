@@ -2796,6 +2796,7 @@ pub const Infer = struct {
         var broken: ?CapabilityFlow = null;
         defer if (broken) |*exit| exit.deinit();
         const budget = 64 +| header.bindings.count();
+        var can_repeat = false;
         for (0..budget) |_| {
             try self.cancellation.check();
             var transfers: LoopTransfersFor(CapabilityFlow) = .{};
@@ -2825,19 +2826,28 @@ pub const Infer = struct {
                 }
             }
             if (!backedge.reachable) break;
+            can_repeat = true;
 
             var next = CapabilityFlow.init(self.allocator);
             defer next.deinit();
             // The header includes entry and every previously reached
             // alternative. Keep that evidence when propagating a new turn.
             try self.join_capability_flows(&next, &header, &backedge);
-            if (self.capabilityLoopStateEqual(&header, &next)) {
-                std.mem.swap(CapabilityFlow, &header, &next);
-                break;
-            }
+            if (self.capabilityLoopStateEqual(&header, &next)) break;
             std.mem.swap(CapabilityFlow, &header, &next);
         } else return error.CapabilityLoopDidNotConverge;
 
+        if (loop.literalCondition(self.graph) orelse false) {
+            // Repeating paths can exercise authority even if they never
+            // return. Preserve their effects separately from fallthrough.
+            if (can_repeat) try self.join_capability_alternative(&header, exits);
+            if (broken) |*exit| {
+                std.mem.swap(CapabilityFlow, flow, exit);
+            } else {
+                flow.reachable = false;
+            }
+            return;
+        }
         if (broken) |*exit| try self.join_capability_flows(&header, &header, exit);
         std.mem.swap(CapabilityFlow, flow, &header);
     }
@@ -10214,6 +10224,40 @@ test "opaque ownership post-state joins preserve storage correlation" {
     try inference.joinInputPostStates(&ambiguous, &opaque_branch, &other);
     try std.testing.expectEqual(facts.OpaqueOwnershipConsumption.ambiguous, ambiguous.items[0].opaque_ownership);
     try std.testing.expect(ambiguous.items[0].opaque_storage == null);
+}
+
+test "safety capability summary has no false exit from literal true loop" {
+    const a = std.testing.allocator;
+    var graph: graph_mod.GlobalSemanticGraph = .{};
+    defer graph.deinit(a);
+    const source: @import("../primitives/schema.zig").SourceRef = .{ .file_index = 0, .offset = 0 };
+    try graph.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .bool_literal = true } });
+    try graph.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 0 } });
+    var engine = summaries.Engine.init(a);
+    defer engine.deinit();
+    var infer = Infer.init(a, &graph, &engine);
+    defer infer.deinit();
+    var flow = Infer.CapabilityFlow.init(a);
+    defer flow.deinit();
+    var exits: ?Infer.CapabilityFlow = null;
+    defer if (exits) |*exit| exit.deinit();
+    const loop: @import("finite_dataflow.zig").SemanticLoop = .{
+        .body = @enumFromInt(0),
+        .control = .{ .condition = @enumFromInt(0) },
+    };
+    try infer.inferLoopCapabilities(@enumFromInt(0), loop, &flow, &exits);
+    try std.testing.expect(!flow.reachable);
+    try std.testing.expect(exits != null);
+    exits.?.deinit();
+    exits = null;
+
+    try graph.nodes.append(a, .{ .source = source, .ty = null, .content = .break_statement });
+    try graph.node_refs.append(a, @enumFromInt(1));
+    graph.blocks.items[0].nodes.len = 1;
+    flow.reachable = true;
+    try infer.inferLoopCapabilities(@enumFromInt(0), loop, &flow, &exits);
+    try std.testing.expect(flow.reachable);
+    try std.testing.expect(exits == null);
 }
 
 test "safety capability loop equality ignores alternative insertion order" {
