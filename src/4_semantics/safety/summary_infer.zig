@@ -2283,6 +2283,11 @@ pub const Infer = struct {
                 },
                 .if_statement => |statement| {
                     _ = try self.evaluateExpression(function_id, statement.condition, outputs);
+                    if (@import("finite_dataflow.zig").constantCondition(self.graph, statement.condition)) |take| {
+                        if (if (take) statement.then_block else statement.else_block) |child|
+                            try self.inferBlock(function_id, child, outputs);
+                        continue;
+                    }
                     var alternatives = try OutputAlternatives.init(self, outputs);
                     defer alternatives.deinit();
                     try self.inferBlock(function_id, statement.then_block, outputs);
@@ -2925,6 +2930,11 @@ pub const Infer = struct {
 
             .if_statement => |branch| {
                 try self.infer_capability_node(function, branch.condition, flow, exits);
+                if (@import("finite_dataflow.zig").constantCondition(self.graph, branch.condition)) |take| {
+                    if (if (take) branch.then_block else branch.else_block) |child|
+                        try self.infer_capability_block(function, child, flow, exits);
+                    return;
+                }
                 var left = try flow.clone(self.allocator);
                 defer left.deinit();
                 var right = try flow.clone(self.allocator);
@@ -3414,6 +3424,11 @@ pub const Infer = struct {
             },
             .if_statement => |statement| {
                 try self.inferInputPostStatesExpression(function_id, statement.condition, states, exits);
+                if (@import("finite_dataflow.zig").constantCondition(self.graph, statement.condition)) |take| {
+                    if (if (take) statement.then_block else statement.else_block) |child|
+                        try self.inferInputPostStates(function_id, child, flow, exits);
+                    return;
+                }
                 var then_flow = try flow.clone(self.allocator);
                 defer then_flow.deinit();
                 try self.inferInputPostStates(function_id, statement.then_block, &then_flow, exits);
@@ -10291,6 +10306,22 @@ test "safety summaries have no false exit from literal true loop" {
     try infer.inferLoopCapabilities(@enumFromInt(0), loop, &flow, &exits);
     try std.testing.expect(flow.reachable);
     try std.testing.expect(exits == null);
+
+    try graph.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .bool_literal = false } });
+    try graph.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .if_statement = .{
+        .condition = @enumFromInt(2),
+        .then_block = @enumFromInt(1),
+        .else_block = null,
+    } } });
+    try graph.node_refs.append(a, @enumFromInt(3));
+    try graph.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    graph.blocks.items[0].nodes.start = 1;
+    post_flow.reachable = true;
+    flow.reachable = true;
+    try infer.inferLoopCapabilities(@enumFromInt(0), loop, &flow, &exits);
+    try infer.inferLoopPostStates(@enumFromInt(0), loop, &post_flow, &post_exits);
+    try std.testing.expect(!flow.reachable);
+    try std.testing.expect(!post_flow.reachable);
 }
 
 test "safety capability loop equality ignores alternative insertion order" {

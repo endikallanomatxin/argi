@@ -1498,6 +1498,11 @@ pub const SafetyChecker = struct {
                 },
                 .if_statement => |statement| {
                     _ = try self.evaluate(function, statement.condition, state);
+                    if (@import("finite_dataflow.zig").constantCondition(self.graph, statement.condition)) |take| {
+                        if (if (take) statement.then_block else statement.else_block) |child|
+                            try self.validateBlock(function, child, state, loop_transfers);
+                        continue;
+                    }
                     var then_state = try self.cloneState(state);
                     defer then_state.deinit();
                     if (statement.choice_test) |choice_test| try self.refineChoice(&then_state, choice_test.choice_value, choice_test.variant, choice_test.then_has_variant);
