@@ -35,10 +35,7 @@ pub const SemanticLoop = struct {
     control: LoopControl(graph.GlobalNodeId),
 
     pub fn literalCondition(self: SemanticLoop, semantic: *const graph.GlobalSemanticGraph) ?bool {
-        return switch (semantic.node(self.control.condition).content) {
-            .bool_literal => |value| value,
-            else => null,
-        };
+        return constantCondition(semantic, self.control.condition);
     }
 
     pub fn bodyIsUnreachable(self: SemanticLoop, semantic: *const graph.GlobalSemanticGraph) bool {
@@ -57,6 +54,23 @@ pub const SemanticLoop = struct {
         };
     }
 };
+
+/// A statically selected condition edge. Only follow the evaluated
+/// operands, so a selected edge requires no skipped expression effects.
+pub fn constantCondition(semantic: *const @import("../global/graph.zig").GlobalSemanticGraph, node: @import("../global/graph.zig").GlobalNodeId) ?bool {
+    return switch (semantic.node(node).content) {
+        .bool_literal => |value| value,
+        .logical_operation => |logic| blk: {
+            const left = constantCondition(semantic, logic.left) orelse break :blk null;
+            switch (logic.operator) {
+                .and_ => if (!left) break :blk false,
+                .or_ => if (left) break :blk true,
+            }
+            break :blk constantCondition(semantic, logic.right);
+        },
+        else => null,
+    };
+}
 
 test "safety loop control separates entry, backedge and break effects" {
     const loop: LoopControl(u8) = .{ .condition = 5, .increment = 7 };

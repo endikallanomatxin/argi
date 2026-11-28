@@ -5,7 +5,8 @@ const std = @import("std");
 const primitives = @import("../primitives/schema.zig");
 const types = @import("../global/types.zig");
 const graph = @import("../global/graph.zig");
-const SemanticLoop = @import("finite_dataflow.zig").SemanticLoop;
+const dataflow = @import("finite_dataflow.zig");
+const SemanticLoop = dataflow.SemanticLoop;
 
 pub const Flow = struct {
     pub const Block = struct {
@@ -226,8 +227,8 @@ const Builder = struct {
     }
 
     fn lowerCondition(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId, take: usize, skip: usize) anyerror!usize {
+        if (dataflow.constantCondition(self.semantic, expression)) |value| return if (value) take else skip;
         switch (self.semantic.node(expression).content) {
-            .bool_literal => |value| return if (value) take else skip,
             .logical_operation => |logic| {
                 const right = try self.lowerCondition(logic.right, statement, take, skip);
                 return switch (logic.operator) {
@@ -446,6 +447,13 @@ test "safety structured false conjunction bypasses an unreachable right operand"
     const take = try builder.append(.{ .action = .none, .successors = .{ null, null } });
     const skip = try builder.append(.{ .action = .none, .successors = .{ null, null } });
     try std.testing.expectEqual(skip, try builder.lowerCondition(@enumFromInt(2), @enumFromInt(2), take, skip));
+    const loop: SemanticLoop = .{ .body = @enumFromInt(0), .control = .{ .condition = @enumFromInt(2) } };
+    try std.testing.expect(loop.bodyIsUnreachable(&semantic));
+
+    semantic.nodes.items[2].content.logical_operation.left = @enumFromInt(1);
+    semantic.nodes.items[2].content.logical_operation.right = @enumFromInt(0);
+    try std.testing.expectEqual(null, loop.literalCondition(&semantic));
+    try std.testing.expect(!loop.bodyIsUnreachable(&semantic));
 }
 
 test "safety structured flow solves only feasible branch edges" {
