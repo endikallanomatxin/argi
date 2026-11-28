@@ -179,7 +179,11 @@ pub const Slots = struct {
     /// only the success edge of a checked selection.
     pub const Transfer = union(enum) {
         produce: usize,
-        relocate_backing: OpaqueRows,
+        relocate_backing: struct {
+            domain: OpaqueRows,
+            receiver: usize,
+            conditional: bool = false,
+        },
         destroy_opaque_contents: OpaqueRows,
         retain_owner: struct { slot: usize, producer: usize },
         observe: struct { slot: usize, producer: usize },
@@ -195,7 +199,14 @@ pub const Slots = struct {
         fn valid(self: Transfer, layout: Layout) bool {
             return switch (self) {
                 .produce => |producer| producer < layout.producers,
-                .relocate_backing, .destroy_opaque_contents => |domain| hasDomain(layout, domain),
+                .relocate_backing => |relocation| hasDomain(layout, relocation.domain) and
+                    validSelection(layout, .{
+                        .receiver = relocation.receiver,
+                        .destination = relocation.receiver,
+                        .region = relocation.domain.current,
+                        .mode = .write,
+                    }),
+                .destroy_opaque_contents => |domain| hasDomain(layout, domain),
                 .retain_owner => |retained| retained.slot < layout.slots and retained.producer < layout.producers,
                 .observe => |reference| reference.slot < layout.slots and reference.producer < layout.producers,
                 .copy_reference => |write| validWrite(layout, write),
@@ -245,7 +256,23 @@ pub const Slots = struct {
             };
         }
 
+        fn requiresObservation(self: Transfer) bool {
+            return self.requiredSelection() != null or self == .relocate_backing;
+        }
+
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
+            if (self == .relocate_backing) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const relocation = self.relocate_backing;
+                if (!state.canSelect(.{
+                    .receiver = relocation.receiver,
+                    .destination = relocation.receiver,
+                    .region = relocation.domain.current,
+                    .mode = .write,
+                }) or state.accessSuspended(relocation.receiver, .write)) return error.UnprovedObservation;
+                const hidden = state.observation(relocation.domain.current, relocation.domain.producer);
+                if (hidden.current_live) return error.UnprovedObservation;
+            }
             if (self.requiredSelection()) |selected| {
                 if (!state.canSelect(selected)) return error.UnprovedObservation;
             }
@@ -257,7 +284,16 @@ pub const Slots = struct {
         fn propagate(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
             switch (self) {
                 .produce => |producer| state.age(producer),
-                .relocate_backing => |domain| state.renewRelocatingOpaque(domain),
+                .relocate_backing => |relocation| {
+                    if (relocation.conditional) {
+                        const relocated = try state.clone(allocator);
+                        defer relocated.deinit(allocator);
+                        relocated.relocateOpaqueReceiver(relocation.domain, relocation.receiver);
+                        state.include(relocated);
+                    } else {
+                        state.relocateOpaqueReceiver(relocation.domain, relocation.receiver);
+                    }
+                },
                 .destroy_opaque_contents => |domain| state.destroyOpaqueContents(domain),
                 .retain_owner => |retained| state.owner(retained.slot, retained.producer).current = true,
                 .observe => |reference| state.observeCurrent(reference.slot, reference.producer),
@@ -622,6 +658,13 @@ pub const Slots = struct {
         self.renewProducer(domain.producer, domain.current);
     }
 
+    fn relocateOpaqueReceiver(self: Slots, domain: OpaqueRows, receiver: usize) void {
+        self.renewRelocatingOpaque(domain);
+        // The resolved receiver is the one updated by the call. Its other
+        // dependencies and its availability survive the backing change.
+        self.observationRow(receiver)[domain.producer] = .{ .current_live = true };
+    }
+
     fn renewProducer(self: Slots, producer: usize, relocated_row: ?usize) void {
         std.debug.assert(producer < self.layout.producers);
         for (0..self.layout.slots) |slot| {
@@ -806,7 +849,7 @@ pub const Program = struct {
             for (edges, 0..) |edge, edge_index| {
                 var last_check: ?usize = null;
                 for (edge.operations, 0..) |op, index| {
-                    if (op.requiredSelection() != null) last_check = index;
+                    if (op.requiresObservation()) last_check = index;
                 }
                 const last = last_check orelse continue;
                 const scratch = try state.clone(self.allocator);
@@ -878,8 +921,7 @@ test "safety finite dataflow covers repeated owned element insertion and backing
         .{ .retain_owner = .{ .slot = contents.current, .producer = element } },
     };
     const relocate: []const Slots.Transfer = &.{
-        .{ .relocate_backing = contents },
-        .{ .observe = .{ .slot = receiver, .producer = backing } },
+        .{ .relocate_backing = .{ .domain = contents, .receiver = receiver, .conditional = true } },
     };
     const domain: Program = .{
         .allocator = std.testing.allocator,
@@ -911,6 +953,29 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     try std.testing.expectEqual(Custody{ .current = true, .historical = true }, after.owner(contents.current, element).*);
     try std.testing.expect(after.observation(fresh, backing).provesCurrent());
     try std.testing.expect(!after.observation(saved, backing).provesCurrent());
+}
+
+test "safety finite relocation rejects stale receivers and self-dependent contents" {
+    const a = std.testing.allocator;
+    const domain: Slots.OpaqueRows = .{ .producer = 0, .current = 2, .historical = 3 };
+    const state = try Slots.initEntry(a, .{ .slots = 4, .producers = 2, .opaque_rows = &.{domain} });
+    defer state.deinit(a);
+    const relocation: Slots.Transfer = .{ .relocate_backing = .{ .domain = domain, .receiver = 0 } };
+    state.observeCurrent(0, 0);
+    state.observeCurrent(1, 0);
+    state.age(0);
+    try std.testing.expectError(error.UnprovedObservation, relocation.apply(state, a));
+
+    state.observeCurrent(0, 0);
+    state.retainOpaqueObservation(domain, false, 0, .{ .current_live = true });
+    try std.testing.expectError(error.UnprovedObservation, relocation.apply(state, a));
+
+    state.emptyCurrentOpaque(domain);
+    state.observationRow(0)[1] = .{ .current_live = true };
+    try relocation.apply(state, a);
+    try std.testing.expect(state.observation(0, 0).provesCurrent());
+    try std.testing.expect(state.observation(0, 1).provesCurrent());
+    try std.testing.expect(!state.observation(1, 0).provesCurrent());
 }
 
 test "safety finite layouts reject overlapping opaque domain rows" {
