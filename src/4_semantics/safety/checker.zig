@@ -10545,6 +10545,7 @@ pub const SafetyChecker = struct {
         for (existing_places) |place_facts| _ = try state.storageGeneration(place_facts.storage);
 
         _ = try self.evaluate(function, condition, state);
+        if (!state.reachable) return;
         var entry = try self.cloneState(state);
         defer entry.deinit();
         var current = try self.cloneState(state);
@@ -10559,7 +10560,7 @@ pub const SafetyChecker = struct {
         const choice_test = @import("structured_flow.zig").choiceTestFromCondition(self.graph, condition);
         var exits: ?FunctionState = null;
         defer if (exits) |*exit_state| exit_state.deinit();
-        for (0..propagation_budget) |_| {
+        for (0..propagation_budget) |turn| {
             try self.cancellation.check();
             var iteration = try self.cloneState(&current);
             defer iteration.deinit();
@@ -10587,6 +10588,11 @@ pub const SafetyChecker = struct {
                 }
             }
 
+            // Only a first transfer without a reachable backedge proves
+            // that the loop cannot repeat. Later visits may already have
+            // contributed reachable states to the header.
+            if (turn == 0 and !iteration.reachable) break;
+
             var next = FunctionState.initWithAllocators(self.allocator, self.state_allocator);
             defer next.deinit();
             try self.joinState(&next, &entry, &iteration);
@@ -10605,30 +10611,27 @@ pub const SafetyChecker = struct {
             try self.trimCompletedLoopExecutions(&next, &entry, join_context.exits);
             try forgetUnobservedOpaqueGuards(&next, &entry, join_context.exits);
             try forgetUnobservedRetirementMarks(&next, &entry, join_context.exits);
-            if (compareLoopStates(&current, &next, .covers)) {
-                // Publish the header that covered the transfer, including
-                // any extra reaching writes it retained.
-                if (loop.literalCondition(self.graph) orelse false) {
-                    // A literal true condition contributes no false exit.
-                    // Breaks retain the facts from their own transfers.
-                    if (exits) |*exit_state| {
-                        try self.copyState(state, exit_state);
-                    } else {
-                        state.reachable = false;
-                    }
-                    return;
-                }
-                if (choice_test) |test_info|
-                    try self.refineChoice(&current, test_info.choice_value, test_info.variant, !test_info.then_has_variant);
-                if (exits) |*exit_state| try self.mergeLoopTransfer(&current, exit_state);
-                try self.copyState(state, &current);
-                return;
-            }
+            if (compareLoopStates(&current, &next, .covers)) break;
             std.mem.swap(FunctionState, &current, &next);
+        } else {
+            try self.report(self.graph.node(condition).source, "loop safety analysis did not converge", .{});
+            state.reachable = false;
+            return;
         }
 
-        try self.report(self.graph.node(condition).source, "loop safety analysis did not converge", .{});
-        state.reachable = false;
+        if (loop.literalCondition(self.graph) orelse false) {
+            // A literal true condition contributes no false exit.
+            if (exits) |*exit_state| {
+                try self.copyState(state, exit_state);
+            } else {
+                state.reachable = false;
+            }
+            return;
+        }
+        if (choice_test) |test_info|
+            try self.refineChoice(&current, test_info.choice_value, test_info.variant, !test_info.then_has_variant);
+        if (exits) |*exit_state| try self.mergeLoopTransfer(&current, exit_state);
+        try self.copyState(state, &current);
     }
 
     fn widenLoopOwnedRoots(
