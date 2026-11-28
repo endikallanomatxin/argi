@@ -184,6 +184,15 @@ pub const Slots = struct {
             receiver: usize,
             conditional: bool = false,
         },
+        // The contents effect of a checked element relocation. Its
+        // observation retirements are supplied separately by the lowering.
+        // Selected indices need not identify singleton rows.
+        retain_relocated_opaque_contents: struct {
+            source: OpaqueRows,
+            source_receiver: usize,
+            destination: OpaqueRows,
+            destination_receiver: usize,
+        },
         destroy_opaque_contents: OpaqueRows,
         establish_owner: struct { slot: usize, producer: usize },
         // The lowering certifies a whole owning source slot and the checked
@@ -209,6 +218,9 @@ pub const Slots = struct {
                         .region = relocation.domain.current,
                         .mode = .write,
                     }),
+                .retain_relocated_opaque_contents => |move| hasDomain(layout, move.source) and hasDomain(layout, move.destination) and
+                    validSelection(layout, domainAccess(move.source_receiver, move.source)) and
+                    validSelection(layout, domainAccess(move.destination_receiver, move.destination)),
                 .destroy_opaque_contents => |domain| hasDomain(layout, domain),
                 .establish_owner => |new_owner| new_owner.slot < layout.slots and new_owner.producer < layout.producers,
                 .move_owner_to_opaque => |move| hasDomain(layout, move.domain) and move.source != move.receiver and
@@ -235,6 +247,10 @@ pub const Slots = struct {
                 .suspend_access => |loan| loan.slot < layout.slots and loan.receipt_site < layout.receipt_sites,
                 .start_execution, .complete_execution => |site| site < layout.receipt_sites,
             };
+        }
+
+        fn domainAccess(receiver: usize, domain: OpaqueRows) Selection {
+            return .{ .receiver = receiver, .destination = receiver, .region = domain.current, .mode = .write };
         }
 
         fn validWrite(layout: Layout, write: ReferenceWrite) bool {
@@ -267,10 +283,17 @@ pub const Slots = struct {
         }
 
         fn requiresObservation(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
+            if (self == .retain_relocated_opaque_contents) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const move = self.retain_relocated_opaque_contents;
+                if (!state.canSelect(domainAccess(move.source_receiver, move.source)) or
+                    !state.canSelect(domainAccess(move.destination_receiver, move.destination)))
+                    return error.UnprovedObservation;
+            }
             if (self == .relocate_backing) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const relocation = self.relocate_backing;
@@ -328,6 +351,7 @@ pub const Slots = struct {
                         state.relocateOpaqueReceiver(relocation.domain, relocation.receiver);
                     }
                 },
+                .retain_relocated_opaque_contents => |move| state.includeOpaqueContents(move.destination.current, move.source.current),
                 .destroy_opaque_contents => |domain| state.destroyOpaqueContents(domain),
                 .establish_owner => |new_owner| {
                     state.age(new_owner.producer);
@@ -681,6 +705,14 @@ pub const Slots = struct {
         self.unobserved[slot] = false;
     }
 
+    fn includeOpaqueContents(self: Slots, destination: usize, source: usize) void {
+        for (self.observationRow(destination), self.observationRow(source), 0..) |*retained, incoming, producer| {
+            retained.* = retained.join(incoming);
+            const custody = self.owner(destination, producer);
+            custody.* = custody.join(self.owner(source, producer).*);
+        }
+    }
+
     fn transferContents(self: Slots, from: usize, to: usize) void {
         const source = self.observationRow(from);
         const destination = self.observationRow(to);
@@ -1005,6 +1037,31 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     try std.testing.expectEqual(Custody{}, after.owner(local_owner, element).*);
     try std.testing.expect(after.observation(fresh, backing).provesCurrent());
     try std.testing.expect(!after.observation(saved, backing).provesCurrent());
+}
+
+test "safety finite opaque element relocation preserves custody for remaining source elements" {
+    const a = std.testing.allocator;
+    const source: Slots.OpaqueRows = .{ .producer = 0, .current = 2, .historical = 3 };
+    const destination: Slots.OpaqueRows = .{ .producer = 1, .current = 4, .historical = 5 };
+    const state = try Slots.initEntry(a, .{ .slots = 6, .producers = 4, .opaque_rows = &.{ source, destination } });
+    defer state.deinit(a);
+    state.observeCurrent(0, 0);
+    state.observeCurrent(1, 1);
+    state.owner(source.current, 2).* = .{ .historical = true };
+    state.retainOpaqueObservation(source, false, 3, .{ .current_live = true });
+    const move: Slots.Transfer = .{ .retain_relocated_opaque_contents = .{
+        .source = source,
+        .source_receiver = 0,
+        .destination = destination,
+        .destination_receiver = 1,
+    } };
+    try move.apply(state, a);
+    for ([_]Slots.OpaqueRows{ source, destination }) |domain| {
+        try std.testing.expect(state.owner(domain.current, 2).historical);
+        try std.testing.expect(state.observation(domain.current, 3).provesCurrent());
+    }
+    state.age(1);
+    try std.testing.expectError(error.UnprovedObservation, move.apply(state, a));
 }
 
 test "safety finite opaque insertion consumes the lexical owner once" {
