@@ -12,6 +12,7 @@ pub const Flow = struct {
         pub const Action = union(enum) {
             none,
             statement: graph.GlobalNodeId,
+            leave_scope: graph.GlobalBlockId,
             condition: struct {
                 expression: graph.GlobalNodeId,
                 statement: graph.GlobalNodeId,
@@ -52,13 +53,14 @@ pub const Flow = struct {
 
     blocks: []const Block,
     entry: usize,
+    normal_exit: usize = 0,
 
     pub fn lower(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
         var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
         defer builder.blocks.deinit(allocator);
         const exit = try builder.append(.{ .action = .none, .successors = .{ null, null } });
         const entry = try builder.lowerBlock(body, exit, null);
-        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry };
+        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit };
     }
 
     /// Solve a lowered body using the operation semantics of a finite
@@ -128,10 +130,18 @@ const Builder = struct {
         return index;
     }
 
-    fn lowerBlock(self: *Builder, id: graph.GlobalBlockId, exit: usize, loop: ?LoopTargets) anyerror!usize {
+    fn leaveScope(self: *Builder, id: graph.GlobalBlockId, target: usize) !usize {
+        return self.append(.{ .action = .{ .leave_scope = id }, .successors = .{ target, null } });
+    }
+
+    fn lowerBlock(self: *Builder, id: graph.GlobalBlockId, exit: usize, parent: ?LoopTargets) anyerror!usize {
         const block = self.semantic.blocks.items[@intFromEnum(id)];
         const nodes = self.semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
-        var next = exit;
+        var next = try self.leaveScope(id, exit);
+        const loop: ?LoopTargets = if (parent) |targets| .{
+            .on_break = try self.leaveScope(id, targets.on_break),
+            .on_continue = try self.leaveScope(id, targets.on_continue),
+        } else null;
         var index = nodes.len;
         while (index != 0) {
             index -= 1;
@@ -288,10 +298,21 @@ test "safety structured flow routes continue through the increment and break pas
     defer flow.deinit(a);
     const header = flow.blocks[flow.blocks[flow.entry].successors[0].?];
     const branch = flow.blocks[header.successors[0].?];
-    const increment = flow.blocks[branch.successors[0].?];
+    const continue_inner = flow.blocks[branch.successors[0].?];
+    const continue_body = flow.blocks[continue_inner.successors[0].?];
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(2)), continue_inner.action.leave_scope);
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), continue_body.action.leave_scope);
+    const increment = flow.blocks[continue_body.successors[0].?];
     try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(1)), increment.action.statement);
     try std.testing.expectEqual(flow.entry, increment.successors[0].?);
-    try std.testing.expectEqual(header.successors[1], branch.successors[1]);
+    const break_inner = flow.blocks[branch.successors[1].?];
+    const break_body = flow.blocks[break_inner.successors[0].?];
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(3)), break_inner.action.leave_scope);
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), break_body.action.leave_scope);
+    try std.testing.expectEqual(header.successors[1], break_body.successors[0]);
+    const outer_exit = flow.blocks[header.successors[1].?];
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(0)), outer_exit.action.leave_scope);
+    try std.testing.expectEqual(flow.normal_exit, outer_exit.successors[0].?);
 }
 
 test "safety structured switch preserves case identity and evaluates its subject once" {
