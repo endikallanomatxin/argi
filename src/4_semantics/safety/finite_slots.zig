@@ -185,7 +185,10 @@ pub const Slots = struct {
             conditional: bool = false,
         },
         destroy_opaque_contents: OpaqueRows,
-        retain_owner: struct { slot: usize, producer: usize },
+        establish_owner: struct { slot: usize, producer: usize },
+        // The lowering certifies a whole owning source slot and the checked
+        // insertion of its value into the destination region.
+        move_owner_to_opaque: struct { source: usize, receiver: usize, domain: OpaqueRows },
         observe: struct { slot: usize, producer: usize },
         copy_reference: ReferenceWrite,
         copy_reference_to_candidates: struct { source: usize, destinations: []const usize },
@@ -207,7 +210,14 @@ pub const Slots = struct {
                         .mode = .write,
                     }),
                 .destroy_opaque_contents => |domain| hasDomain(layout, domain),
-                .retain_owner => |retained| retained.slot < layout.slots and retained.producer < layout.producers,
+                .establish_owner => |new_owner| new_owner.slot < layout.slots and new_owner.producer < layout.producers,
+                .move_owner_to_opaque => |move| hasDomain(layout, move.domain) and move.source != move.receiver and
+                    validSelection(layout, .{
+                        .receiver = move.receiver,
+                        .destination = move.source,
+                        .region = move.domain.current,
+                        .mode = .write,
+                    }),
                 .observe => |reference| reference.slot < layout.slots and reference.producer < layout.producers,
                 .copy_reference => |write| validWrite(layout, write),
                 .copy_reference_to_candidates => |write| blk: {
@@ -257,7 +267,7 @@ pub const Slots = struct {
         }
 
         fn requiresObservation(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
@@ -272,6 +282,30 @@ pub const Slots = struct {
                 }) or state.accessSuspended(relocation.receiver, .write)) return error.UnprovedObservation;
                 const hidden = state.observation(relocation.domain.current, relocation.domain.producer);
                 if (hidden.current_live) return error.UnprovedObservation;
+            }
+            if (self == .establish_owner) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const slot = self.establish_owner.slot;
+                if (state.initialization[slot].initialized or state.accessSuspended(slot, .write))
+                    return error.UnprovedObservation;
+                for (0..state.layout.producers) |producer| {
+                    const custody = state.owner(slot, producer).*;
+                    if (custody.current or custody.historical) return error.UnprovedObservation;
+                }
+            }
+            if (self == .move_owner_to_opaque) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const move = self.move_owner_to_opaque;
+                if (!state.canSelect(.{
+                    .receiver = move.receiver,
+                    .destination = move.source,
+                    .region = move.domain.current,
+                    .mode = .write,
+                }) or !state.initialization[move.source].definitelyInitialized() or
+                    state.accessSuspended(move.source, .write)) return error.UnprovedObservation;
+                for (state.observationRow(move.source)) |dependency| {
+                    if (dependency.current_ended or dependency.historical) return error.UnprovedObservation;
+                }
             }
             if (self.requiredSelection()) |selected| {
                 if (!state.canSelect(selected)) return error.UnprovedObservation;
@@ -295,7 +329,15 @@ pub const Slots = struct {
                     }
                 },
                 .destroy_opaque_contents => |domain| state.destroyOpaqueContents(domain),
-                .retain_owner => |retained| state.owner(retained.slot, retained.producer).current = true,
+                .establish_owner => |new_owner| {
+                    state.age(new_owner.producer);
+                    state.clearValue(new_owner.slot, .{ .initialized = true });
+                    state.owner(new_owner.slot, new_owner.producer).current = true;
+                },
+                .move_owner_to_opaque => |move| {
+                    state.transferContents(move.source, move.domain.current);
+                    state.clearValue(move.source, .{ .moved = true });
+                },
                 .observe => |reference| state.observeCurrent(reference.slot, reference.producer),
                 .copy_reference => |write| state.writeReference(write.destination, write.source, write.definite),
                 .copy_reference_to_candidates => |write| {
@@ -632,7 +674,14 @@ pub const Slots = struct {
         self.emptyCurrentOpaque(domain);
     }
 
-    fn moveOpaqueContents(self: Slots, from: usize, to: usize) void {
+    fn clearValue(self: Slots, slot: usize, initialization: Initialization) void {
+        @memset(self.observationRow(slot), .{});
+        for (0..self.layout.producers) |producer| self.owner(slot, producer).* = .{};
+        self.initialization[slot] = initialization;
+        self.unobserved[slot] = false;
+    }
+
+    fn transferContents(self: Slots, from: usize, to: usize) void {
         const source = self.observationRow(from);
         const destination = self.observationRow(to);
         for (destination, source, 0..) |*retained, *moved, dependency_producer| {
@@ -675,7 +724,7 @@ pub const Slots = struct {
         }
         for (self.layout.opaque_rows) |domain| {
             if (domain.producer != producer or domain.current == relocated_row) continue;
-            self.moveOpaqueContents(domain.current, domain.historical);
+            self.transferContents(domain.current, domain.historical);
         }
     }
 
@@ -915,10 +964,11 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     const saved = 1;
     const fresh = 2;
     const contents: Slots.OpaqueRows = .{ .producer = backing, .current = 3, .historical = 4 };
-    const layout: Slots.Layout = .{ .slots = 5, .producers = 2, .opaque_rows = &.{contents} };
+    const local_owner = 5;
+    const layout: Slots.Layout = .{ .slots = 6, .producers = 2, .opaque_rows = &.{contents} };
     const insert = [_]Slots.Transfer{
-        .{ .produce = element },
-        .{ .retain_owner = .{ .slot = contents.current, .producer = element } },
+        .{ .establish_owner = .{ .slot = local_owner, .producer = element } },
+        .{ .move_owner_to_opaque = .{ .source = local_owner, .receiver = receiver, .domain = contents } },
     };
     const relocate: []const Slots.Transfer = &.{
         .{ .relocate_backing = .{ .domain = contents, .receiver = receiver, .conditional = true } },
@@ -951,8 +1001,28 @@ test "safety finite dataflow covers repeated owned element insertion and backing
     }
     const after = headers[3].?;
     try std.testing.expectEqual(Custody{ .current = true, .historical = true }, after.owner(contents.current, element).*);
+    try std.testing.expect(after.initialization[local_owner].moved);
+    try std.testing.expectEqual(Custody{}, after.owner(local_owner, element).*);
     try std.testing.expect(after.observation(fresh, backing).provesCurrent());
     try std.testing.expect(!after.observation(saved, backing).provesCurrent());
+}
+
+test "safety finite opaque insertion consumes the lexical owner once" {
+    const a = std.testing.allocator;
+    const domain: Slots.OpaqueRows = .{ .producer = 0, .current = 2, .historical = 3 };
+    const state = try Slots.initEntry(a, .{ .slots = 4, .producers = 3, .opaque_rows = &.{domain} });
+    defer state.deinit(a);
+    state.observeCurrent(0, 0);
+    const create: Slots.Transfer = .{ .establish_owner = .{ .slot = 1, .producer = 1 } };
+    const insert: Slots.Transfer = .{ .move_owner_to_opaque = .{ .source = 1, .receiver = 0, .domain = domain } };
+    try create.apply(state, a);
+    try std.testing.expectError(error.UnprovedObservation, create.apply(state, a));
+    state.observationRow(1)[2] = .{ .current_live = true };
+    try insert.apply(state, a);
+    try std.testing.expectError(error.UnprovedObservation, insert.apply(state, a));
+    try std.testing.expectEqual(Custody{}, state.owner(1, 1).*);
+    try std.testing.expect(state.owner(domain.current, 1).current);
+    try std.testing.expect(state.observation(domain.current, 2).provesCurrent());
 }
 
 test "safety finite relocation rejects stale receivers and self-dependent contents" {
