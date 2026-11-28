@@ -211,6 +211,8 @@ pub const Slots = struct {
         produce: usize,
         set_choice: ChoiceFact,
         forget_choice: usize,
+        /// Explicit cleanup or a move has discharged the slot's custody.
+        end_lexical_slot: struct { slot: usize, producer: usize },
         relocate_backing: Relocation,
         // The contents effect of a checked element relocation. Its
         // observation retirements are supplied separately by the lowering.
@@ -241,6 +243,7 @@ pub const Slots = struct {
                 .produce => |producer| producer < layout.producers,
                 .set_choice => |fact| fact.test_index < layout.choice_tests,
                 .forget_choice => |test_index| test_index < layout.choice_tests,
+                .end_lexical_slot => |end| end.slot < layout.slots and end.producer < layout.producers,
                 .relocate_backing => |relocation| validRelocation(layout, relocation),
                 .retain_relocated_opaque_contents => |move| hasDomain(layout, move.source) and hasDomain(layout, move.destination) and
                     validSelection(layout, domainAccess(move.source_receiver, move.source)) and
@@ -316,7 +319,7 @@ pub const Slots = struct {
         }
 
         fn requiresObservation(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
@@ -337,15 +340,18 @@ pub const Slots = struct {
                 const hidden = state.observation(relocation.domain.current, relocation.domain.producer);
                 if (hidden.current_live) return error.UnprovedObservation;
             }
+            if (self == .end_lexical_slot) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const slot = self.end_lexical_slot.slot;
+                if (state.accessSuspended(slot, .write) or state.hasCustody(slot))
+                    return error.UnprovedObservation;
+            }
             if (self == .establish_owner) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const slot = self.establish_owner.slot;
                 if (state.initialization[slot].initialized or state.accessSuspended(slot, .write))
                     return error.UnprovedObservation;
-                for (0..state.layout.producers) |producer| {
-                    const custody = state.owner(slot, producer).*;
-                    if (custody.current or custody.historical) return error.UnprovedObservation;
-                }
+                if (state.hasCustody(slot)) return error.UnprovedObservation;
             }
             if (self == .move_owner_to_opaque) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
@@ -374,6 +380,10 @@ pub const Slots = struct {
                 .produce => |producer| state.age(producer),
                 .set_choice => |fact| state.choices[fact.test_index] = choiceMask(fact.matches),
                 .forget_choice => |test_index| state.choices[test_index] = 3,
+                .end_lexical_slot => |end| {
+                    state.retireObservations(end.producer, true);
+                    state.clearValue(end.slot, .{ .deinitialized = true });
+                },
                 .relocate_backing => |relocation| {
                     if (relocation.conditional) {
                         const relocated = try state.clone(allocator);
@@ -752,6 +762,14 @@ pub const Slots = struct {
         self.emptyCurrentOpaque(domain);
     }
 
+    fn hasCustody(self: Slots, slot: usize) bool {
+        for (0..self.layout.producers) |producer| {
+            const custody = self.owner(slot, producer).*;
+            if (custody.current or custody.historical) return true;
+        }
+        return false;
+    }
+
     fn clearValue(self: Slots, slot: usize, initialization: Initialization) void {
         @memset(self.observationRow(slot), .{});
         for (0..self.layout.producers) |producer| self.owner(slot, producer).* = .{};
@@ -1059,6 +1077,24 @@ pub const Program = struct {
         return left.covers(right);
     }
 };
+
+test "safety finite lexical exit retires aliases and requires custody and loans to be discharged" {
+    const a = std.testing.allocator;
+    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 1, .receipt_sites = 1 });
+    defer state.deinit(a);
+    state.observeCurrent(0, 0);
+    state.observeCurrent(1, 0);
+    const end: Slots.Transfer = .{ .end_lexical_slot = .{ .slot = 0, .producer = 0 } };
+    state.suspendAccess(0, 0, false);
+    try std.testing.expectError(error.UnprovedObservation, end.apply(state, a));
+    state.completeCurrent(0);
+    state.owner(0, 0).current = true;
+    try std.testing.expectError(error.UnprovedObservation, end.apply(state, a));
+    state.owner(0, 0).current = false;
+    try end.apply(state, a);
+    try std.testing.expect(state.initialization[0].deinitialized);
+    try std.testing.expect(state.observation(1, 0).current_ended);
+}
 
 test "safety finite selection lowering requires checked extent and initialized region evidence" {
     const facts = @import("facts.zig");
