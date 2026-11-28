@@ -12539,8 +12539,9 @@ fn compareLoopStates(left: *const SafetyChecker.FunctionState, right: *const Saf
 
     for (left.symbolic_pointees.items, 0..) |pointee, index| {
         const other = right.symbolicPointeeAt(pointee.identity, index) orelse return false;
-        if (other.ty != pointee.ty or !std.meta.eql(other.initializedness, pointee.initializedness) or
-            other.backing != pointee.backing or other.generation != pointee.generation) return false;
+        if (other.ty != pointee.ty or other.backing != pointee.backing or other.generation != pointee.generation) return false;
+        if (!pointee.initializedness.covers(other.initializedness)) return false;
+        if (relation == .equal and !other.initializedness.covers(pointee.initializedness)) return false;
         if ((other.input_path == null) != (pointee.input_path == null)) return false;
         if (other.input_path) |path| if (!sameInputPath(path, pointee.input_path.?)) return false;
     }
@@ -12646,6 +12647,27 @@ test "loop state coverage permits weak writes and still compares opaque obligati
     try std.testing.expect(!statesEqual(&header, &successor));
     header.opaque_storages.items[0].outcome_guard = 1;
     try std.testing.expect(!compareLoopStates(&header, &successor, .covers));
+}
+
+test "loop coverage includes all reaching symbolic initialization cases" {
+    const a = std.testing.allocator;
+    var header = SafetyChecker.FunctionState.init(a);
+    defer header.deinit();
+    var incoming = SafetyChecker.FunctionState.init(a);
+    defer incoming.deinit();
+    try header.symbolic_pointees.append(.{
+        .identity = @enumFromInt(0),
+        .initializedness = .{ .moved = true, .deinitialized = true },
+    });
+    try incoming.symbolic_pointees.append(.{
+        .identity = @enumFromInt(0),
+        .initializedness = .{ .deinitialized = true },
+    });
+    try std.testing.expect(compareLoopStates(&header, &incoming, .covers));
+    try std.testing.expect(!compareLoopStates(&incoming, &header, .covers));
+    try std.testing.expect(!statesEqual(&header, &incoming));
+    incoming.symbolic_pointees.items[0].initializedness = .{ .initialized = true };
+    try std.testing.expect(!compareLoopStates(&header, &incoming, .covers));
 }
 
 test "loop state coverage admits ended instances of the same historical partition" {
