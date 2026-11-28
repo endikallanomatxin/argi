@@ -10556,6 +10556,7 @@ pub const SafetyChecker = struct {
         // This limit bounds work. Only a stable header can certify the
         // loop; exhausting the limit reports an unproved backedge.
         const propagation_budget = @max(8, entry.places.items.len +| 1);
+        const choice_test = @import("structured_flow.zig").choiceTestFromCondition(self.graph, condition);
         var exits: ?FunctionState = null;
         defer if (exits) |*exit_state| exit_state.deinit();
         for (0..propagation_budget) |_| {
@@ -10565,6 +10566,8 @@ pub const SafetyChecker = struct {
             var transfers: LoopTransfers = .{};
             defer transfers.deinit();
 
+            if (choice_test) |test_info|
+                try self.refineChoice(&iteration, test_info.choice_value, test_info.variant, test_info.then_has_variant);
             try self.validateBlock(function, loop.body, &iteration, &transfers);
             if (transfers.break_state) |*break_state| try self.mergeLoopTransfer(&exits, break_state);
             if (transfers.continue_state) |*continue_state|
@@ -10615,6 +10618,8 @@ pub const SafetyChecker = struct {
                     }
                     return;
                 }
+                if (choice_test) |test_info|
+                    try self.refineChoice(&current, test_info.choice_value, test_info.variant, !test_info.then_has_variant);
                 if (exits) |*exit_state| try self.mergeLoopTransfer(&current, exit_state);
                 try self.copyState(state, &current);
                 return;
