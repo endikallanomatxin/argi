@@ -5554,9 +5554,9 @@ pub const SafetyChecker = struct {
         state: *FunctionState,
     ) !void {
         if (summary.input_post_states.len == 0) return;
-        var fresh_roots = std.AutoHashMap(facts.FreshEffectSource, facts.ValidityRootId).init(self.allocator);
+        var fresh_roots = std.AutoHashMap(facts.FreshEffectSource, facts.ValidityRootId).init(self.state_allocator);
         defer fresh_roots.deinit();
-        var fresh_capabilities = std.AutoHashMap(facts.FreshEffectSource, facts.StorageCapabilityId).init(self.allocator);
+        var fresh_capabilities = std.AutoHashMap(facts.FreshEffectSource, facts.StorageCapabilityId).init(self.state_allocator);
         defer fresh_capabilities.deinit();
 
         // A summary describes the post-state of all inputs at once. Materialize
@@ -5564,9 +5564,11 @@ pub const SafetyChecker = struct {
         // from an input that the same summary subsequently marks as moved. Capture
         // destinations too: retargeting one reference field must not redirect
         // another effect that describes its entry referent.
-        const post_values = try self.allocator.alloc(?facts.ValueFacts, summary.input_post_states.len);
+        const post_values = try self.state_allocator.alloc(?facts.ValueFacts, summary.input_post_states.len);
+        defer self.state_allocator.free(post_values);
         @memset(post_values, null);
-        const post_targets = try self.allocator.alloc(?facts.Place, summary.input_post_states.len);
+        const post_targets = try self.state_allocator.alloc(?facts.Place, summary.input_post_states.len);
+        defer self.state_allocator.free(post_targets);
         for (summary.input_post_states, post_targets) |post_state, *target|
             target.* = try self.resolveSummaryInputPath(post_state.target, argument_ids, arguments, state);
         // Resolve symbolic destinations in the same entry state as concrete
@@ -5622,7 +5624,8 @@ pub const SafetyChecker = struct {
         for (captures.items) |capture| if (capture.storage) |storage|
             try self.validatePostCaptureWrites(source, capture.input_index, &.{storage});
 
-        const reference_generations = try self.allocator.alloc(?facts.ValidityRootId, summary.input_post_states.len);
+        const reference_generations = try self.state_allocator.alloc(?facts.ValidityRootId, summary.input_post_states.len);
+        defer self.state_allocator.free(reference_generations);
         @memset(reference_generations, null);
         for (summary.input_post_states, 0..) |post, index| if (post.reference_refresh) {
             if (post_values[index]) |pointer| reference_generations[index] = try state.referenceObservationGeneration(pointer);
