@@ -53,7 +53,7 @@ pub const ChoiceTemporaryActive = struct { expression: graph_mod.GlobalNodeId, v
 pub const SymbolicPointeeState = struct {
     identity: facts.SymbolicPointeeId,
     ty: ?graph_mod.GlobalTypeId = null,
-    initializedness: value_state.Initializedness,
+    initializedness: value_state.Initialization,
     // Entry-relative source for deferred caller alias obligations, not a proof
     // of disjointness. Projected observations derive their path from this root.
     input_path: ?facts.InputPath = null,
@@ -66,10 +66,10 @@ pub const SymbolicPointeeState = struct {
         var result = self;
         if (other) |opposite| {
             std.debug.assert(self.identity == opposite.identity);
-            result.initializedness = value_state.joinInitializedness(self.initializedness, opposite.initializedness);
+            result.initializedness = self.initializedness.join(opposite.initializedness);
             if (self.backing != opposite.backing) result.backing = null;
             if (self.generation != opposite.generation) result.generation = null;
-        } else result.initializedness = .maybe_initialized;
+        } else result.initializedness = value_state.Initialization.fromLegacy(.maybe_initialized);
         return result;
     }
 };
@@ -395,7 +395,7 @@ pub const State = struct {
     pub fn setSymbolicInitializedness(self: *State, identity: facts.SymbolicPointeeId, initializedness: value_state.Initializedness) void {
         for (self.symbolic_pointees.items) |*entry| if (entry.identity == identity) {
             // Availability alone never renews a reference's observed incarnation.
-            entry.initializedness = initializedness;
+            entry.initializedness = value_state.Initialization.fromLegacy(initializedness);
             return;
         };
     }
@@ -711,7 +711,7 @@ pub const State = struct {
         const input: SymbolicPointeeState = .{
             .identity = @enumFromInt(identity),
             .ty = ty,
-            .initializedness = .initialized,
+            .initializedness = value_state.Initialization.fromLegacy(.initialized),
             .backing = backing,
             .generation = generation,
         };
@@ -777,14 +777,14 @@ pub const State = struct {
         var generation: ?facts.ValidityRootId = null;
         for (self.symbolic_pointees.items) |*entry| if (entry.identity == identity.?) {
             if (entry.generation) |current| {
-                if (entry.initializedness == .initialized and !self.tracker.isAlive(current)) {
+                if (entry.initializedness.definitelyInitialized() and !self.tracker.isAlive(current)) {
                     // A joined write can leave a complete value with several
                     // possible incarnations. A new address observes the current
                     // value; historical references retain the old incarnation.
                     generation = try self.tracker.establish(.fresh);
                     entry.generation = generation;
                 } else generation = current;
-            } else if (entry.initializedness == .initialized) {
+            } else if (entry.initializedness.definitelyInitialized()) {
                 generation = try self.tracker.establish(.fresh);
                 entry.generation = generation;
             } else {
@@ -805,7 +805,7 @@ pub const State = struct {
             generation = initial;
             self.symbolic_pointees.appendAssumeCapacity(.{
                 .identity = identity.?,
-                .initializedness = .initialized,
+                .initializedness = value_state.Initialization.fromLegacy(.initialized),
                 .ty = child_type,
                 .backing = backing,
                 .generation = generation,
@@ -1069,7 +1069,7 @@ pub const State = struct {
         const index = namespace.projectionIndex(identity) orelse return null;
         const projected = namespace.projected_storage.items[index];
         if (self.symbolicPointee(projected.parent)) |parent| {
-            if (parent.generation != projected.parent_generation or parent.initializedness != .initialized or
+            if (parent.generation != projected.parent_generation or !parent.initializedness.definitelyInitialized() or
                 !self.tracker.isAlive(projected.parent_generation)) return null;
         } else {
             const parent = self.initialProjectedPointee(projected.parent) orelse return null;
@@ -1080,7 +1080,7 @@ pub const State = struct {
             const roots = self.tracker.roots.items;
             if (ordinal < roots.len and roots[ordinal].present and !self.tracker.isAlive(root)) return null;
         }
-        return .{ .identity = identity, .ty = projected.ty, .initializedness = .initialized, .backing = projected.backing, .generation = projected.generation };
+        return .{ .identity = identity, .ty = projected.ty, .initializedness = value_state.Initialization.fromLegacy(.initialized), .backing = projected.backing, .generation = projected.generation };
     }
 
     pub fn symbolicVariant(self: *const State, identity: facts.SymbolicPointeeId) ?u32 {
@@ -1093,7 +1093,7 @@ pub const State = struct {
         if (pointer.reference_target_incomplete or pointer.symbolic_pointees.len != 1 or pointer.opaque_provenance.len != 0) return null;
         const identity = pointer.symbolic_pointees[0];
         for (self.symbolic_pointees.items, 0..) |entry, index| {
-            if (entry.identity != identity or entry.initializedness != .deinitialized) continue;
+            if (entry.identity != identity or entry.initializedness.toLegacy() != .deinitialized) continue;
             const backing = entry.backing orelse return null;
             const previous = entry.generation orelse return null;
             if (!self.tracker.isAlive(backing)) return null;
@@ -1241,7 +1241,7 @@ fn cloneAllocationFailures(allocator: std.mem.Allocator) !void {
     const storage: facts.Place = .{ .root = @enumFromInt(0) };
     const root = try state.tracker.establish(.fresh);
     try state.setPlace(storage, .initialized, .{});
-    try state.symbolic_pointees.append(.{ .identity = @enumFromInt(0), .initializedness = .initialized });
+    try state.symbolic_pointees.append(.{ .identity = @enumFromInt(0), .initializedness = value_state.Initialization.fromLegacy(.initialized) });
     try state.symbolic_values.append(.{ .identity = @enumFromInt(0), .value = .{} });
     try state.storage_capabilities.append(.available);
     try state.storage_generations.append(.{ .storage = storage, .generation = root });
@@ -1337,7 +1337,7 @@ test "Safety symbolic inputs publish identities and roots together" {
                 try std.testing.expectEqual(first.backing, second.backing);
                 try std.testing.expect(first.identity != second.identity);
                 try std.testing.expect(first.generation != second.generation);
-                try std.testing.expectEqual(value_state.Initializedness.initialized, first.initializedness);
+                try std.testing.expectEqual(value_state.Initializedness.initialized, first.initializedness.toLegacy());
                 try std.testing.expect(state.tracker.isAlive(first.backing.?));
                 try std.testing.expect(state.tracker.isAlive(first.generation.?));
                 try std.testing.expect(state.tracker.isAlive(second.generation.?));
@@ -1356,7 +1356,7 @@ test "Safety symbolic projection publication preserves branch identities on allo
             state.tracker.namespace = &namespace;
             const backing = try state.tracker.establish(.fresh);
             const generation = try state.tracker.establish(.fresh);
-            const parent: SymbolicPointeeState = .{ .identity = @enumFromInt(0), .initializedness = .initialized, .backing = backing, .generation = generation };
+            const parent: SymbolicPointeeState = .{ .identity = @enumFromInt(0), .initializedness = value_state.Initialization.fromLegacy(.initialized), .backing = backing, .generation = generation };
             try state.symbolic_pointees.append(parent);
             var other = try state.clone(a);
             defer other.deinit();
@@ -1556,12 +1556,16 @@ test "Safety capability allocation failure preserves namespace and exhaustion ca
 test "Safety symbolic joins separate initialization backing and observed generation" {
     const initializations = std.meta.tags(value_state.Initializedness);
     for (initializations) |left_init| for (initializations) |right_init| {
-        const left = SymbolicPointeeState{ .identity = @enumFromInt(0), .initializedness = left_init, .backing = @enumFromInt(1), .generation = @enumFromInt(2) };
+        const left = SymbolicPointeeState{ .identity = @enumFromInt(0), .initializedness = value_state.Initialization.fromLegacy(left_init), .backing = @enumFromInt(1), .generation = @enumFromInt(2) };
         var right = left;
-        right.initializedness = right_init;
+        right.initializedness = value_state.Initialization.fromLegacy(right_init);
         const joined = left.join(right);
         try std.testing.expectEqualDeep(joined, right.join(left));
-        try std.testing.expectEqual(if (left_init == right_init) left_init else .maybe_initialized, joined.initializedness);
+        if (left_init == .moved and right_init == .deinitialized) {
+            try std.testing.expect(!joined.initializedness.initialized);
+            try std.testing.expect(joined.initializedness.moved and joined.initializedness.deinitialized);
+        }
+        try std.testing.expectEqual(if (left_init == right_init) left_init else .maybe_initialized, joined.initializedness.toLegacy());
         try std.testing.expectEqual(left.backing, joined.backing);
         try std.testing.expectEqual(left.generation, joined.generation);
         right.generation = @enumFromInt(3);
@@ -1570,7 +1574,7 @@ test "Safety symbolic joins separate initialization backing and observed generat
         right.backing = @enumFromInt(4);
         try std.testing.expectEqual(null, left.join(right).backing);
         try std.testing.expectEqualDeep(left.join(right), right.join(left));
-        try std.testing.expectEqual(.maybe_initialized, left.join(null).initializedness);
+        try std.testing.expectEqual(.maybe_initialized, left.join(null).initializedness.toLegacy());
     };
 }
 
@@ -1611,7 +1615,7 @@ test "Safety symbolic initialization alone cannot renew a historical reference" 
     const old = try state.tracker.establish(.fresh);
     const current = try state.tracker.establish(.fresh);
     const identity: facts.SymbolicPointeeId = @enumFromInt(0);
-    try state.symbolic_pointees.append(.{ .identity = identity, .initializedness = .deinitialized, .backing = backing, .generation = current });
+    try state.symbolic_pointees.append(.{ .identity = identity, .initializedness = value_state.Initialization.fromLegacy(.deinitialized), .backing = backing, .generation = current });
     state.tracker.end(old);
     const historical: facts.ValueFacts = .{ .symbolic_pointees = &.{identity}, .dependencies = &.{ .{ .root = backing }, .{ .root = old } } };
     try std.testing.expect(try state.renewSymbolicAccess(historical) == null);
@@ -1620,7 +1624,7 @@ test "Safety symbolic initialization alone cannot renew a historical reference" 
     state.tracker.end(current);
     state.setSymbolicInitializedness(identity, .deinitialized);
     state.initializeLiveSymbolicTargets(.{ .symbolic_pointees = &.{identity} });
-    try std.testing.expectEqual(.deinitialized, state.symbolicPointee(identity).?.initializedness);
+    try std.testing.expectEqual(.deinitialized, state.symbolicPointee(identity).?.initializedness.toLegacy());
     try std.testing.expect(!state.tracker.isAlive(old));
 }
 
@@ -1685,7 +1689,7 @@ test "Safety symbolic overlap compares unequal-depth paths at their common ances
     defer state.deinit();
     state.tracker.namespace = &namespace;
     const generation: facts.ValidityRootId = @enumFromInt(0);
-    try state.symbolic_pointees.append(.{ .identity = @enumFromInt(0), .generation = generation, .initializedness = .initialized, .ty = @enumFromInt(0) });
+    try state.symbolic_pointees.append(.{ .identity = @enumFromInt(0), .generation = generation, .initializedness = value_state.Initialization.fromLegacy(.initialized), .ty = @enumFromInt(0) });
     // owner.first.shape and owner.second.allocation.receipt have different
     // depths but remain disjoint. Unknown array indices remain conservative.
     const edges = [_]struct { parent: u32, field: facts.Projection }{
@@ -1891,7 +1895,7 @@ test "virtual captured domains have stable identities distinct from handle bytes
     defer state.deinit();
     state.tracker.namespace = &namespace;
     const generation = try state.tracker.establish(.fresh);
-    const parent: SymbolicPointeeState = .{ .identity = @enumFromInt(0), .initializedness = .initialized, .generation = generation };
+    const parent: SymbolicPointeeState = .{ .identity = @enumFromInt(0), .initializedness = value_state.Initialization.fromLegacy(.initialized), .generation = generation };
     try state.symbolic_pointees.append(parent);
     const first = (try state.projectSymbolicDomain(parent, 0)).?;
     const second = (try state.projectSymbolicDomain(parent, 1)).?;
@@ -1968,12 +1972,12 @@ test "Safety incomplete symbolic targets cannot renew or initialize a candidate"
     const backing = try state.tracker.establish(.fresh);
     const generation = try state.tracker.establish(.fresh);
     const identity: facts.SymbolicPointeeId = @enumFromInt(0);
-    try state.symbolic_pointees.append(.{ .identity = identity, .initializedness = .deinitialized, .backing = backing, .generation = generation });
+    try state.symbolic_pointees.append(.{ .identity = identity, .initializedness = value_state.Initialization.fromLegacy(.deinitialized), .backing = backing, .generation = generation });
     const pointer: facts.ValueFacts = .{ .symbolic_pointees = &.{identity}, .dependencies = &.{ .{ .root = backing }, .{ .root = generation } } };
     var partial = pointer;
     partial.reference_target_incomplete = true;
     state.initializeLiveSymbolicTargets(partial);
-    try std.testing.expectEqual(.deinitialized, state.symbolicPointee(identity).?.initializedness);
+    try std.testing.expectEqual(.deinitialized, state.symbolicPointee(identity).?.initializedness.toLegacy());
     state.tracker.end(generation);
     try std.testing.expect(try state.renewSymbolicAccess(partial) == null);
     try std.testing.expect(!state.tracker.isAlive(generation));
