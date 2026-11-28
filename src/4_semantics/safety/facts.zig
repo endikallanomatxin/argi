@@ -3,6 +3,7 @@ const graph = @import("../global/graph.zig");
 const place_mod = @import("place.zig");
 const base = @import("safety_facts.zig");
 const value_state = @import("value_state.zig");
+const Observation = @import("loop_observation.zig").Observation;
 const primitives = @import("../primitives/schema.zig");
 
 pub const Place = place_mod.PlaceFor(graph.GlobalBindingId);
@@ -714,8 +715,7 @@ pub const Tracker = struct {
     }
 
     pub fn isAlive(self: *const Tracker, id: ValidityRootId) bool {
-        const root = self.roots.items[@intFromEnum(id)];
-        return !root.summarized_instances and root.state == .alive;
+        return self.dependencyObservation(.{ .root = id }).provesCurrent();
     }
 
     pub fn dependenciesAreAlive(self: *const Tracker, facts: ValueFacts) bool {
@@ -724,12 +724,25 @@ pub const Tracker = struct {
     }
 
     pub fn dependencyIsAlive(self: *const Tracker, dependency: ValidityDependency) bool {
+        return self.dependencyObservation(dependency).provesCurrent();
+    }
+
+    /// Project a checker witness into the observation lattice. A matching
+    /// retirement mark belongs to this dependency, independently of custody.
+    pub fn dependencyObservation(self: *const Tracker, dependency: ValidityDependency) Observation {
         const root = self.roots.items[@intFromEnum(dependency.root)];
-        if (root.summarized_instances) return false;
-        if (root.state == .alive) return true;
-        return root.state == .maybe_alive and self.namespace != null and
-            dependency.retirement_mark != 0 and dependency.retirement_mark != untracked_retirement and
-            root.retirement_mark == dependency.retirement_mark;
+        if (root.summarized_instances) return .{ .historical = true };
+        return switch (root.state) {
+            .alive => .{ .current_live = true },
+            .dead => .{ .current_ended = true },
+            .conditional => .{ .current_live = true, .current_ended = true },
+            .maybe_alive => .{
+                .current_live = true,
+                .current_ended = self.namespace == null or dependency.retirement_mark == 0 or
+                    dependency.retirement_mark == untracked_retirement or
+                    root.retirement_mark != dependency.retirement_mark,
+            },
+        };
     }
 
     pub fn moveValue(source: *PlaceFacts, destination: *PlaceFacts) void {
@@ -768,6 +781,27 @@ test "indexed safety facts key places by GlobalBindingId" {
     Tracker.moveValue(&source, &destination);
     try std.testing.expectEqual(binding, destination.storage.root);
     try std.testing.expectEqual(root, destination.value.owned_roots[0]);
+}
+
+test "safety tracker projects retirement evidence into finite observations" {
+    const a = std.testing.allocator;
+    var namespace: Tracker.RootNamespace = .{};
+    defer namespace.deinit(a);
+    var tracker = Tracker.init(a);
+    defer tracker.deinit();
+    tracker.namespace = &namespace;
+    const id = try tracker.establish(.fresh);
+    const old: ValidityDependency = .{ .root = id, .retirement_mark = namespace.retirement_mark };
+    try std.testing.expect(tracker.dependencyObservation(old).provesCurrent());
+
+    tracker.markPossiblyRetired(id);
+    const current: ValidityDependency = .{ .root = id, .retirement_mark = namespace.retirement_mark };
+    try std.testing.expectEqual(Observation{ .current_live = true, .current_ended = true }, tracker.dependencyObservation(old));
+    try std.testing.expect(tracker.dependencyObservation(current).provesCurrent());
+    try std.testing.expect(!tracker.isAlive(id));
+
+    tracker.end(id);
+    try std.testing.expectEqual(Observation{ .current_ended = true }, tracker.dependencyObservation(current));
 }
 
 test "history roots cannot authorize a live dependency or retire every instance" {
