@@ -154,6 +154,29 @@ pub const Slots = struct {
         return .{ .select = .{ .destination = destination, .receiver = resolved.receiver, .region = resolved.region, .mode = mode } };
     }
 
+    /// Call access requirements run against the entry state. Resolve each
+    /// may-target, including aliases. An unresolved footprint cannot be
+    /// interpreted as an empty set of accesses.
+    pub fn lowerSummaryAccesses(
+        allocator: std.mem.Allocator,
+        summary: @import("facts.zig").SafetySummary,
+        resolver: anytype,
+    ) ![]Transfer {
+        if (summary.unknown_access) return error.UnsupportedFiniteAccess;
+        var operations: std.ArrayList(Transfer) = .empty;
+        defer operations.deinit(allocator);
+        for (summary.input_accesses) |access| {
+            const candidates = resolver.inputAccessSlots(access) orelse return error.UnresolvedFiniteAccess;
+            if (candidates.len == 0) return error.UnresolvedFiniteAccess;
+            for (candidates) |slot| try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = access.mode } });
+        }
+        for (summary.global_accesses) |access| {
+            const slot = resolver.globalAccessSlot(access) orelse return error.UnresolvedFiniteAccess;
+            try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = access.mode } });
+        }
+        return operations.toOwnedSlice(allocator);
+    }
+
     pub const ReferenceWrite = struct {
         destination: usize,
         source: usize,
@@ -234,6 +257,7 @@ pub const Slots = struct {
         reference_post_states: []const ReferenceWrite,
         select: Selection,
         extract_opaque_element: struct { selection: Selection, domain: OpaqueRows, result_producer: usize },
+        require_access: struct { slot: usize, mode: Access },
         suspend_access: struct { slot: usize, receipt_site: usize, exclusive: bool },
         start_execution: usize,
         complete_execution: usize,
@@ -271,6 +295,7 @@ pub const Slots = struct {
                 .extract_opaque_element => |op| hasDomain(layout, op.domain) and validSelection(layout, op.selection) and
                     op.selection.mode == .write and op.selection.region == op.domain.current and
                     op.result_producer < layout.producers and op.result_producer != op.domain.producer,
+                .require_access => |access| access.slot < layout.slots,
                 .suspend_access => |loan| loan.slot < layout.slots and loan.receipt_site < layout.receipt_sites,
                 .start_execution, .complete_execution => |site| site < layout.receipt_sites,
             };
@@ -318,11 +343,16 @@ pub const Slots = struct {
             };
         }
 
-        fn requiresObservation(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot;
+        fn requiresCheck(self: Transfer) bool {
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
+            if (self == .require_access) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const access = self.require_access;
+                if (state.accessSuspended(access.slot, access.mode)) return error.UnprovedAuthority;
+            }
             if (self == .retain_relocated_opaque_contents) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const move = self.retain_relocated_opaque_contents;
@@ -414,6 +444,7 @@ pub const Slots = struct {
                     for (write.destinations) |destination| state.writeReferenceValue(destination, value, false);
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
+                .require_access => {},
                 .suspend_access => |loan| state.suspendAccess(loan.slot, loan.receipt_site, loan.exclusive),
                 .start_execution => |site| state.ageExecution(site),
                 .complete_execution => |site| state.completeCurrent(site),
@@ -664,7 +695,7 @@ pub const Slots = struct {
         return &self.custody[slot * self.layout.producers + producer];
     }
 
-    pub const Access = enum { read, write };
+    pub const Access = @import("facts.zig").AccessMode;
 
     /// The caller has checked compatibility and supplies every overlapping
     /// slot. Shared loans suspend writes; exclusive loans suspend both.
@@ -1013,7 +1044,7 @@ pub const Program = struct {
             for (edges, 0..) |edge, edge_index| {
                 var last_check: ?usize = null;
                 for (edge.operations, 0..) |op, index| {
-                    if (op.requiresObservation()) last_check = index;
+                    if (op.requiresCheck()) last_check = index;
                 }
                 const last = last_check orelse continue;
                 const scratch = try state.clone(self.allocator);
@@ -1021,7 +1052,7 @@ pub const Program = struct {
                 if (!scratch.refineChoices(edge.guards)) continue;
                 for (edge.operations[0 .. last + 1], 0..) |op, operation_index| {
                     op.apply(scratch, self.allocator) catch |err| {
-                        if (err == error.UnprovedObservation) {
+                        if (err == error.UnprovedObservation or err == error.UnprovedAuthority) {
                             if (self.failure) |failure| failure.* = .{
                                 .block = block_index,
                                 .edge = edge_index,
@@ -1077,6 +1108,31 @@ pub const Program = struct {
         return left.covers(right);
     }
 };
+
+test "safety finite summary accesses check all entry candidates before completion" {
+    const facts = @import("facts.zig");
+    const Resolver = struct {
+        fn inputAccessSlots(_: @This(), access: facts.InputAccess) ?[]const usize {
+            return if (access.target.input_index == 0) &.{ 0, 1 } else null;
+        }
+        fn globalAccessSlot(_: @This(), _: facts.GlobalAccess) ?usize {
+            return null;
+        }
+    };
+    const a = std.testing.allocator;
+    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 0, .receipt_sites = 1 });
+    defer state.deinit(a);
+    const summary: facts.SafetySummary = .{ .input_accesses = &.{.{ .target = .{ .input_index = 0 }, .mode = .write }} };
+    const accesses = try Slots.lowerSummaryAccesses(a, summary, Resolver{});
+    defer a.free(accesses);
+    try std.testing.expectEqual(@as(usize, 2), accesses.len);
+    state.suspendAccess(1, 0, false);
+    try accesses[0].apply(state, a);
+    try std.testing.expectError(error.UnprovedAuthority, accesses[1].apply(state, a));
+    state.completeCurrent(0);
+    try accesses[1].apply(state, a);
+    try std.testing.expectError(error.UnsupportedFiniteAccess, Slots.lowerSummaryAccesses(a, .{ .unknown_access = true }, Resolver{}));
+}
 
 test "safety finite lexical exit retires aliases and requires custody and loans to be discharged" {
     const a = std.testing.allocator;
