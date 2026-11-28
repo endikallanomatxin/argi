@@ -3529,16 +3529,17 @@ pub const Infer = struct {
                 try self.recordStorageObservation(path, if (backedge.reachable) backedge.states.items else &.{});
             }
         }
-        // When no path reaches the next condition, the loop has no
-        // second iteration to summarize. For literal true, only a break
-        // reaches the continuation.
-        if (!backedge.reachable and (loop.literalCondition(self.graph) orelse false)) {
-            if (transfers.break_flow) |*broken| {
-                std.mem.swap(InputPostStateFlow, flow, broken);
-            } else {
+        if (loop.literalCondition(self.graph) orelse false) {
+            // Repeating paths have no false condition edge. They can
+            // contribute observations, but only a break reaches the continuation.
+            const broken = if (transfers.break_flow) |*exit| exit else {
                 flow.reachable = false;
+                return;
+            };
+            if (!backedge.reachable) {
+                std.mem.swap(InputPostStateFlow, flow, broken);
+                return;
             }
-            return;
         }
         if (backedge.reachable) {
             try self.joinInputPostStates(&flow.states, &flow.states, &backedge.states);
@@ -10245,7 +10246,7 @@ test "opaque ownership post-state joins preserve storage correlation" {
     try std.testing.expect(ambiguous.items[0].opaque_storage == null);
 }
 
-test "safety capability summary has no false exit from literal true loop" {
+test "safety summaries have no false exit from literal true loop" {
     const a = std.testing.allocator;
     var graph: graph_mod.GlobalSemanticGraph = .{};
     defer graph.deinit(a);
@@ -10264,6 +10265,14 @@ test "safety capability summary has no false exit from literal true loop" {
         .body = @enumFromInt(0),
         .control = .{ .condition = @enumFromInt(0) },
     };
+    var post_flow = Infer.InputPostStateFlow.init(a);
+    defer post_flow.deinit();
+    var post_exits: ?std.array_list.Managed(facts.PlacePostState) = null;
+    defer if (post_exits) |*exit| exit.deinit();
+    try infer.inferLoopPostStates(@enumFromInt(0), loop, &post_flow, &post_exits);
+    try std.testing.expect(!post_flow.reachable);
+    try std.testing.expect(post_exits == null);
+
     try infer.inferLoopCapabilities(@enumFromInt(0), loop, &flow, &exits);
     try std.testing.expect(!flow.reachable);
     try std.testing.expect(exits != null);
@@ -10273,6 +10282,11 @@ test "safety capability summary has no false exit from literal true loop" {
     try graph.nodes.append(a, .{ .source = source, .ty = null, .content = .break_statement });
     try graph.node_refs.append(a, @enumFromInt(1));
     graph.blocks.items[0].nodes.len = 1;
+    post_flow.reachable = true;
+    try infer.inferLoopPostStates(@enumFromInt(0), loop, &post_flow, &post_exits);
+    try std.testing.expect(post_flow.reachable);
+    try std.testing.expect(post_exits == null);
+
     flow.reachable = true;
     try infer.inferLoopCapabilities(@enumFromInt(0), loop, &flow, &exits);
     try std.testing.expect(flow.reachable);
