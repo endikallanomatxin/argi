@@ -113,6 +113,11 @@ pub const Flow = struct {
         try @import("finite_dataflow.zig").solve(Adapter, allocator, headers, self.entry, initial, adapter, cancellation);
     }
 
+    pub const ResolvedEdge = struct {
+        operations: []const @import("finite_slots.zig").Slots.Transfer = &.{},
+        guards: []const @import("finite_slots.zig").Slots.ChoiceFact = &.{},
+    };
+
     /// Resolve operations once against the caller's immutable slot layout.
     /// A resolver must reject unsupported actions before any header is
     /// published. The resulting program checks obligations at the fixed point.
@@ -139,9 +144,11 @@ pub const Flow = struct {
             var buffer: [2]Edge = undefined;
             const successors = self.edges(index, &buffer);
             for (successors, storage[0..successors.len]) |edge, *entry| {
+                const resolved_edge = try resolver.resolve(index, block.action, edge);
                 entry.* = .{
                     .destination = edge.destination,
-                    .operations = try resolver.operations(index, block.action, edge),
+                    .operations = resolved_edge.operations,
+                    .guards = resolved_edge.guards,
                 };
             }
             resolved.* = storage[0..successors.len];
@@ -489,8 +496,8 @@ test "safety structured slot solving validates observations after covering the b
     const Slots = @import("finite_slots.zig").Slots;
     const Program = @import("finite_slots.zig").Program;
     const Resolver = struct {
-        fn operations(_: @This(), _: usize, action: Flow.Block.Action, edge: Flow.Edge) error{}![]const Slots.Transfer {
-            return switch (action) {
+        fn resolve(_: @This(), _: usize, action: Flow.Block.Action, edge: Flow.Edge) error{}!Flow.ResolvedEdge {
+            return .{ .operations = switch (action) {
                 .condition => if (edge.outcome == .matched) &.{
                     .{ .produce = 0 },
                     .{ .observe = .{ .slot = 0, .producer = 0 } },
@@ -498,7 +505,7 @@ test "safety structured slot solving validates observations after covering the b
                     .{ .select = .{ .receiver = 1, .destination = 2, .region = 1 } },
                 },
                 else => &.{},
-            };
+            } };
         }
     };
     const a = std.testing.allocator;

@@ -99,6 +99,7 @@ pub const Slots = struct {
         slots: usize,
         producers: usize,
         receipt_sites: usize = 0,
+        choice_tests: usize = 0,
         opaque_rows: []const OpaqueRows = &.{},
         /// Symmetric pairs from the typed overlap analysis. Overlap is not
         /// transitive: disjoint siblings may both overlap a whole record.
@@ -186,8 +187,14 @@ pub const Slots = struct {
         conditional: bool = false,
     };
 
+    /// A proposition about a fixed selector. Lowering must set or forget
+    /// affected propositions when an operation replaces their subject.
+    pub const ChoiceFact = struct { test_index: usize, matches: bool };
+
     pub const Transfer = union(enum) {
         produce: usize,
+        set_choice: ChoiceFact,
+        forget_choice: usize,
         relocate_backing: Relocation,
         // The contents effect of a checked element relocation. Its
         // observation retirements are supplied separately by the lowering.
@@ -216,6 +223,8 @@ pub const Slots = struct {
         fn valid(self: Transfer, layout: Layout) bool {
             return switch (self) {
                 .produce => |producer| producer < layout.producers,
+                .set_choice => |fact| fact.test_index < layout.choice_tests,
+                .forget_choice => |test_index| test_index < layout.choice_tests,
                 .relocate_backing => |relocation| validRelocation(layout, relocation),
                 .retain_relocated_opaque_contents => |move| hasDomain(layout, move.source) and hasDomain(layout, move.destination) and
                     validSelection(layout, domainAccess(move.source_receiver, move.source)) and
@@ -347,6 +356,8 @@ pub const Slots = struct {
         fn propagate(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
             switch (self) {
                 .produce => |producer| state.age(producer),
+                .set_choice => |fact| state.choices[fact.test_index] = choiceMask(fact.matches),
+                .forget_choice => |test_index| state.choices[test_index] = 3,
                 .relocate_backing => |relocation| {
                     if (relocation.conditional) {
                         const relocated = try state.clone(allocator);
@@ -392,6 +403,7 @@ pub const Slots = struct {
     unobserved: []bool,
     custody: []Custody,
     restrictions: []Restriction,
+    choices: []u2,
 
     pub fn init(allocator: std.mem.Allocator, layout: Layout) !Slots {
         const count = try std.math.mul(usize, layout.slots, layout.producers);
@@ -405,13 +417,16 @@ pub const Slots = struct {
         errdefer allocator.free(custody);
         const restrictions = try allocator.alloc(Restriction, restriction_count);
         errdefer allocator.free(restrictions);
+        const choices = try allocator.alloc(u2, layout.choice_tests);
+        errdefer allocator.free(choices);
+        @memset(choices, 0);
         const unobserved = try allocator.alloc(bool, layout.slots);
         @memset(unobserved, false);
         @memset(restrictions, .{});
         @memset(custody, .{});
         @memset(initialization, .{});
         @memset(observations, .{});
-        return .{ .layout = layout, .initialization = initialization, .observations = observations, .custody = custody, .restrictions = restrictions, .unobserved = unobserved };
+        return .{ .layout = layout, .initialization = initialization, .observations = observations, .custody = custody, .restrictions = restrictions, .unobserved = unobserved, .choices = choices };
     }
 
     /// Entry slots exist even when the first trip around a loop never
@@ -419,6 +434,7 @@ pub const Slots = struct {
     pub fn initEntry(allocator: std.mem.Allocator, layout: Layout) !Slots {
         const state = try init(allocator, layout);
         @memset(state.initialization, .{ .deinitialized = true });
+        @memset(state.choices, 3);
         return state;
     }
 
@@ -432,16 +448,32 @@ pub const Slots = struct {
         errdefer allocator.free(custody);
         const restrictions = try allocator.dupe(Restriction, self.restrictions);
         errdefer allocator.free(restrictions);
+        const choices = try allocator.dupe(u2, self.choices);
+        errdefer allocator.free(choices);
         const unobserved = try allocator.dupe(bool, self.unobserved);
-        return .{ .layout = self.layout, .initialization = initialization, .observations = observations, .custody = custody, .restrictions = restrictions, .unobserved = unobserved };
+        return .{ .layout = self.layout, .initialization = initialization, .observations = observations, .custody = custody, .restrictions = restrictions, .unobserved = unobserved, .choices = choices };
     }
 
     pub fn deinit(self: Slots, allocator: std.mem.Allocator) void {
+        allocator.free(self.choices);
         allocator.free(self.unobserved);
         allocator.free(self.restrictions);
         allocator.free(self.custody);
         allocator.free(self.observations);
         allocator.free(self.initialization);
+    }
+
+    fn choiceMask(matches: bool) u2 {
+        return if (matches) 1 else 2;
+    }
+
+    fn refineChoices(self: Slots, guards: []const ChoiceFact) bool {
+        for (guards) |guard| {
+            const possible = &self.choices[guard.test_index];
+            possible.* &= choiceMask(guard.matches);
+            if (possible.* == 0) return false;
+        }
+        return true;
     }
 
     pub fn observation(self: Slots, slot: usize, producer: usize) Observation {
@@ -777,6 +809,7 @@ pub const Slots = struct {
         return self.layout.slots == incoming.layout.slots and
             self.layout.producers == incoming.layout.producers and
             self.layout.receipt_sites == incoming.layout.receipt_sites and
+            self.layout.choice_tests == incoming.layout.choice_tests and
             self.layout.unknown_overlaps.ptr == incoming.layout.unknown_overlaps.ptr and
             self.layout.unknown_overlaps.len == incoming.layout.unknown_overlaps.len and
             self.layout.overlaps.ptr == incoming.layout.overlaps.ptr and
@@ -792,6 +825,7 @@ pub const Slots = struct {
         for (self.unobserved, incoming.unobserved) |a, b| if (!a and b) return false;
         for (self.custody, incoming.custody) |a, b| if (!a.covers(b)) return false;
         for (self.restrictions, incoming.restrictions) |a, b| if (!a.covers(b)) return false;
+        for (self.choices, incoming.choices) |a, b| if (a & b != b) return false;
         return true;
     }
 
@@ -802,6 +836,7 @@ pub const Slots = struct {
         for (self.unobserved, incoming.unobserved) |*a, b| a.* = a.* or b;
         for (self.custody, incoming.custody) |*a, b| a.* = a.join(b);
         for (self.restrictions, incoming.restrictions) |*a, b| a.* = a.include(b);
+        for (self.choices, incoming.choices) |*a, b| a.* |= b;
     }
 };
 
@@ -915,6 +950,7 @@ pub const Program = struct {
     pub const Edge = struct {
         destination: usize,
         operations: []const Slots.Transfer,
+        guards: []const Slots.ChoiceFact = &.{},
     };
 
     pub const Failure = struct {
@@ -948,6 +984,7 @@ pub const Program = struct {
                 const last = last_check orelse continue;
                 const scratch = try state.clone(self.allocator);
                 defer self.release(scratch);
+                if (!scratch.refineChoices(edge.guards)) continue;
                 for (edge.operations[0 .. last + 1], 0..) |op, operation_index| {
                     op.apply(scratch, self.allocator) catch |err| {
                         if (err == error.UnprovedObservation) {
@@ -969,6 +1006,7 @@ pub const Program = struct {
         for (headers) |header| if (header != null) return error.InvalidFiniteGraph;
         for (self.edges_by_block) |edges| for (edges) |edge| {
             if (edge.destination >= headers.len) return error.InvalidFiniteGraph;
+            for (edge.guards) |guard| if (guard.test_index >= layout.choice_tests) return error.InvalidFiniteOperand;
             for (edge.operations) |operation|
                 if (!operation.valid(layout)) return error.InvalidFiniteOperand;
         };
@@ -989,6 +1027,10 @@ pub const Program = struct {
     pub fn transfer(self: Program, _: usize, edge: Edge, state: State) !?State {
         const next = try state.clone(self.allocator);
         errdefer next.deinit(self.allocator);
+        if (!next.refineChoices(edge.guards)) {
+            self.release(next);
+            return null;
+        }
         for (edge.operations) |operation| try operation.propagate(next, self.allocator);
         return next;
     }
@@ -1001,6 +1043,31 @@ pub const Program = struct {
         return left.covers(right);
     }
 };
+
+test "safety finite guarded obligations are checked only on feasible edges" {
+    const a = std.testing.allocator;
+    const positive: Slots.ChoiceFact = .{ .test_index = 0, .matches = true };
+    const negative: Slots.ChoiceFact = .{ .test_index = 0, .matches = false };
+    const program: Program = .{
+        .allocator = a,
+        .edges_by_block = &.{
+            &.{.{ .destination = 1, .operations = &.{.{ .set_choice = positive }} }},
+            &.{
+                .{ .destination = 1, .guards = &.{positive}, .operations = &.{} },
+                .{ .destination = 2, .guards = &.{negative}, .operations = &.{.{
+                    .select = .{ .receiver = 0, .destination = 1, .region = 0 },
+                }} },
+            },
+            &.{},
+        },
+    };
+    const initial = try Slots.initEntry(a, .{ .slots = 2, .producers = 1, .choice_tests = 1 });
+    var states: [3]?Slots = @splat(null);
+    defer for (states) |state| if (state) |owned| program.release(owned);
+    try program.solve(&states, 0, initial);
+    try std.testing.expectEqual(@as(u2, 1), states[1].?.choices[0]);
+    try std.testing.expect(states[2] == null);
+}
 
 test "safety finite dataflow covers repeated owned element insertion and backing relocation" {
     const backing = 0;
