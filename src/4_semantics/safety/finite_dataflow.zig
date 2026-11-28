@@ -1,6 +1,7 @@
 //! Forward solver for finite safety domains. A domain supplies a monotone
 //! edge transfer, coverage and a least upper bound on states.
 const std = @import("std");
+pub const Cancellation = @import("../../1_base/cancellation.zig").Token;
 
 /// The control transfers of a structured loop. Entry has already
 /// executed any initializer. Only fallthrough and continue run the
@@ -78,8 +79,10 @@ pub fn solve(
     entry: usize,
     initial: Domain.State,
     domain: Domain,
+    cancellation: Cancellation,
 ) !void {
     headers[entry] = initial;
+    try cancellation.check();
     const queued = try allocator.alloc(bool, headers.len);
     defer allocator.free(queued);
     @memset(queued, false);
@@ -90,6 +93,7 @@ pub fn solve(
     queued[entry] = true;
 
     while (count != 0) {
+        try cancellation.check();
         count -= 1;
         const block = pending[count];
         queued[block] = false;
@@ -173,7 +177,7 @@ test "finite safety worklist covers a backedge and preserves its stale observati
 
     var headers: [3]?Domain.State = @splat(null);
     const domain: Domain = .{};
-    try solve(Domain, std.testing.allocator, &headers, 0, .{}, domain);
+    try solve(Domain, std.testing.allocator, &headers, 0, .{}, domain, .{});
     const header = headers[1].?;
     const after = headers[2].?;
     try std.testing.expect(domain.covers(header, (try domain.transfer(1, 1, header)).?));

@@ -745,6 +745,7 @@ pub const Program = struct {
     allocator: std.mem.Allocator,
     edges_by_block: []const []const Edge,
     failure: ?*?Failure = null,
+    cancellation: @import("finite_dataflow.zig").Cancellation = .{},
 
     /// Validate operands before publishing any header. The solver owns
     /// the initial allocation through publication or validation failure.
@@ -754,9 +755,10 @@ pub const Program = struct {
             self.release(initial);
             return err;
         };
-        try @import("finite_dataflow.zig").solve(Program, self.allocator, headers, entry, initial, self);
+        try @import("finite_dataflow.zig").solve(Program, self.allocator, headers, entry, initial, self, self.cancellation);
         for (headers, self.edges_by_block, 0..) |header, edges, block_index| {
             const state = header orelse continue;
+            try self.cancellation.check();
             for (edges, 0..) |edge, edge_index| {
                 var last_check: ?usize = null;
                 for (edge.operations, 0..) |op, index| {
@@ -1137,4 +1139,24 @@ test "safety finite selection checks hidden obligations independently of the rec
     try std.testing.expect(!state.borrowSelected(.{ .destination = 0, .receiver = 1, .region = 1 }));
     try std.testing.expect(state.observation(0, 0).provesCurrent());
     try std.testing.expect(!state.borrowSelected(select));
+}
+
+test "safety finite cancellation leaves snapshots owned by the caller" {
+    const a = std.testing.allocator;
+    const state = try Slots.initEntry(a, .{ .slots = 1, .producers = 0 });
+    const cancel = struct {
+        fn check(_: ?*const anyopaque) bool {
+            return true;
+        }
+    }.check;
+    const program: Program = .{
+        .allocator = a,
+        .edges_by_block = &.{ &.{.{ .destination = 1, .operations = &.{} }}, &.{} },
+        .cancellation = .{ .is_cancelled = cancel },
+    };
+    var headers: [2]?Slots = @splat(null);
+    defer for (headers) |header| if (header) |snapshot| program.release(snapshot);
+    try std.testing.expectError(error.Cancelled, program.solve(&headers, 0, state));
+    try std.testing.expect(headers[0] != null);
+    try std.testing.expect(headers[1] == null);
 }
