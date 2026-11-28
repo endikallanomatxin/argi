@@ -819,6 +819,16 @@ at five. Thus the receiver and its field need a shared current backing
 partition across the join. A saved view needs to keep the observation of
 the incarnation it originally saw.
 
+The `array_owned_strings_loop_saved` and
+`array_owned_strings_loop_refreshed` reproducers use the same insertion
+loop and start with an initialized element. The only semantic difference
+is whether they select element zero before or after the loop. The saved
+reference must be rejected as stale after growth. The fresh reference
+must read the original live string and allow complete cleanup. Both
+currently stop at the loop convergence diagnostic, which does not
+satisfy either check. The straight-line stale reproducers still test the
+independent lifetime diagnostic.
+
 Use a product of finite components over those keys. Value slots contain
 possible targets, validity dependencies and owner associations. Authority
 records possible outstanding restrictions and definite grants separately.
