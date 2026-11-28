@@ -143,6 +143,37 @@ pub const Slots = struct {
         definite: bool,
     };
 
+    /// Lower the copied-reference component of an already selected summary.
+    /// Resolve paths against entry storage. The resolver certifies reference
+    /// slots and reports whether the destination is a singleton.
+    pub fn lowerReferencePostStates(
+        allocator: std.mem.Allocator,
+        posts: []const @import("facts.zig").PlacePostState,
+        resolver: anytype,
+    ) ![]ReferenceWrite {
+        const writes = try allocator.alloc(ReferenceWrite, posts.len);
+        errdefer allocator.free(writes);
+        for (posts, writes) |post, *write| {
+            if (post.initializedness != .initialized or post.initialization == .preserved or
+                post.reference_targets != null or post.reference_refresh or post.ends_previous_roots or post.refreshes_storage_generation or
+                post.requires_available_destination or post.opaque_ownership != .none or
+                post.opaque_storage != null or post.may_repopulate_opaque_storage)
+                return error.UnsupportedFinitePostState;
+            const sources = post.value.input_place_values;
+            if (sources.len != 1 or !@import("summaries.zig").valueEffectEql(post.value, .{ .input_place_values = sources }))
+                return error.UnsupportedFinitePostState;
+            const source = resolver.referenceSlot(sources[0]) orelse return error.UnresolvedFinitePostState;
+            if (!source.singleton) return error.UnresolvedFinitePostState;
+            const target = resolver.referenceSlot(post.target) orelse return error.UnresolvedFinitePostState;
+            write.* = .{
+                .destination = target.slot,
+                .source = source.slot,
+                .definite = target.singleton and post.initialization == .definite,
+            };
+        }
+        return writes;
+    }
+
     /// Transfer operands are resolved against the immutable layout before
     /// solving. The lowering must prove each exact destination and encode
     /// only the success edge of a checked selection.
@@ -1159,4 +1190,37 @@ test "safety finite cancellation leaves snapshots owned by the caller" {
     try std.testing.expectError(error.Cancelled, program.solve(&headers, 0, state));
     try std.testing.expect(headers[0] != null);
     try std.testing.expect(headers[1] == null);
+}
+
+test "safety finite summary lowering copies both reference slots from entry" {
+    const facts = @import("facts.zig");
+    const a = std.testing.allocator;
+    const Resolver = struct {
+        fn referenceSlot(_: @This(), path: facts.InputPath) ?struct { slot: usize, singleton: bool } {
+            if (path.projections.len != 0 or path.storage_domain != null or path.input_index > 1) return null;
+            return .{ .slot = path.input_index, .singleton = true };
+        }
+    };
+    const first: facts.InputPath = .{ .input_index = 0 };
+    const second: facts.InputPath = .{ .input_index = 1 };
+    var posts = [_]facts.PlacePostState{
+        .{ .target = first, .initialization = .definite, .initializedness = .initialized, .value = .{ .input_place_values = &.{second} } },
+        .{ .target = second, .initialization = .definite, .initializedness = .initialized, .value = .{ .input_place_values = &.{first} } },
+    };
+    const writes = try Slots.lowerReferencePostStates(a, &posts, Resolver{});
+    defer a.free(writes);
+    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 2 });
+    defer state.deinit(a);
+    state.observeCurrent(0, 0);
+    state.observeCurrent(1, 1);
+    try (Slots.Transfer{ .reference_post_states = writes }).apply(state, a);
+    try std.testing.expect(state.observation(0, 1).provesCurrent());
+    try std.testing.expect(state.observation(1, 0).provesCurrent());
+    try std.testing.expectEqual(Observation{}, state.observation(1, 1));
+
+    posts[0].refreshes_storage_generation = true;
+    try std.testing.expectError(error.UnsupportedFinitePostState, Slots.lowerReferencePostStates(a, &posts, Resolver{}));
+    posts[0].refreshes_storage_generation = false;
+    posts[0].reference_targets = &.{second};
+    try std.testing.expectError(error.UnsupportedFinitePostState, Slots.lowerReferencePostStates(a, &posts, Resolver{}));
 }
