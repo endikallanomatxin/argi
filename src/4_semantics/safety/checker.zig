@@ -10605,6 +10605,16 @@ pub const SafetyChecker = struct {
             if (compareLoopStates(&current, &next, .covers)) {
                 // Publish the header that covered the transfer, including
                 // any extra reaching writes it retained.
+                if (loop.literalCondition(self.graph) orelse false) {
+                    // A literal true condition contributes no false exit.
+                    // Breaks retain the facts from their own transfers.
+                    if (exits) |*exit_state| {
+                        try self.copyState(state, exit_state);
+                    } else {
+                        state.reachable = false;
+                    }
+                    return;
+                }
                 if (exits) |*exit_state| try self.mergeLoopTransfer(&current, exit_state);
                 try self.copyState(state, &current);
                 return;

@@ -33,11 +33,15 @@ pub const SemanticLoop = struct {
     body: graph.GlobalBlockId,
     control: LoopControl(graph.GlobalNodeId),
 
-    pub fn bodyIsUnreachable(self: SemanticLoop, semantic: *const graph.GlobalSemanticGraph) bool {
+    pub fn literalCondition(self: SemanticLoop, semantic: *const graph.GlobalSemanticGraph) ?bool {
         return switch (semantic.node(self.control.condition).content) {
-            .bool_literal => |value| !value,
-            else => false,
+            .bool_literal => |value| value,
+            else => null,
         };
+    }
+
+    pub fn bodyIsUnreachable(self: SemanticLoop, semantic: *const graph.GlobalSemanticGraph) bool {
+        return !(self.literalCondition(semantic) orelse true);
     }
 
     pub fn fromNode(node: graph.Node) SemanticLoop {
