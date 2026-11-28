@@ -12548,7 +12548,8 @@ fn compareLoopStates(left: *const SafetyChecker.FunctionState, right: *const Saf
     for (left.symbolic_values.items) |stored| {
         var found = false;
         for (right.symbolic_values.items) |other| if (other.identity == stored.identity) {
-            if (stored.definite != other.definite or !valueFactsEqual(stored.value, other.value)) return false;
+            if (stored.definite != other.definite and (relation == .equal or stored.definite)) return false;
+            if (!valueFactsEqual(stored.value, other.value)) return false;
             found = true;
             break;
         };
@@ -12647,6 +12648,23 @@ test "loop state coverage permits weak writes and still compares opaque obligati
     try std.testing.expect(!statesEqual(&header, &successor));
     header.opaque_storages.items[0].outcome_guard = 1;
     try std.testing.expect(!compareLoopStates(&header, &successor, .covers));
+}
+
+test "loop coverage preserves possible symbolic writes and their full payload" {
+    const a = std.testing.allocator;
+    var header = SafetyChecker.FunctionState.init(a);
+    defer header.deinit();
+    var incoming = SafetyChecker.FunctionState.init(a);
+    defer incoming.deinit();
+    const identity: facts.SymbolicPointeeId = @enumFromInt(0);
+    const value: facts.ValueFacts = .{ .reference_target_incomplete = true };
+    try header.symbolic_values.append(.{ .identity = identity, .value = value, .definite = false });
+    try incoming.symbolic_values.append(.{ .identity = identity, .value = value });
+    try std.testing.expect(compareLoopStates(&header, &incoming, .covers));
+    try std.testing.expect(!compareLoopStates(&incoming, &header, .covers));
+    try std.testing.expect(!statesEqual(&header, &incoming));
+    incoming.symbolic_values.items[0].value.dependencies = &.{.{ .root = @enumFromInt(0) }};
+    try std.testing.expect(!compareLoopStates(&header, &incoming, .covers));
 }
 
 test "loop coverage includes all reaching symbolic initialization cases" {
