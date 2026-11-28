@@ -112,6 +112,49 @@ pub const Flow = struct {
         try @import("finite_dataflow.zig").solve(Adapter, allocator, headers, self.entry, initial, adapter, cancellation);
     }
 
+    /// Resolve operations once against the caller's immutable slot layout.
+    /// A resolver must reject unsupported actions before any header is
+    /// published. The resulting program checks obligations at the fixed point.
+    /// Operation slices remain owned by the resolver through this call.
+    pub fn solveSlots(
+        self: Flow,
+        allocator: std.mem.Allocator,
+        headers: []?@import("finite_slots.zig").Slots,
+        initial: @import("finite_slots.zig").Slots,
+        resolver: anytype,
+        failure: ?*?@import("finite_slots.zig").Program.Failure,
+        cancellation: @import("finite_dataflow.zig").Cancellation,
+    ) !void {
+        const Program = @import("finite_slots.zig").Program;
+        if (failure) |result| result.* = null;
+        var owned = true;
+        defer if (owned) initial.deinit(allocator);
+        const edges_by_block = try allocator.alloc([]const Program.Edge, self.blocks.len);
+        defer allocator.free(edges_by_block);
+        const edge_storage = try allocator.alloc([2]Program.Edge, self.blocks.len);
+        defer allocator.free(edge_storage);
+        for (self.blocks, edges_by_block, edge_storage, 0..) |block, *resolved, *storage, index| {
+            try cancellation.check();
+            var buffer: [2]Edge = undefined;
+            const successors = self.edges(index, &buffer);
+            for (successors, storage[0..successors.len]) |edge, *entry| {
+                entry.* = .{
+                    .destination = edge.destination,
+                    .operations = try resolver.operations(index, block.action, edge),
+                };
+            }
+            resolved.* = storage[0..successors.len];
+        }
+        const program: Program = .{
+            .allocator = allocator,
+            .edges_by_block = edges_by_block,
+            .failure = failure,
+            .cancellation = cancellation,
+        };
+        owned = false;
+        try program.solve(headers, self.entry, initial);
+    }
+
     pub fn deinit(self: Flow, allocator: std.mem.Allocator) void {
         allocator.free(self.blocks);
     }
@@ -432,4 +475,40 @@ test "safety structured flow solves only feasible branch edges" {
     var headers: [3]?Domain.State = @splat(null);
     try flow.solve(Domain, std.testing.allocator, &headers, 1, .{}, .{});
     try std.testing.expectEqual([3]?Domain.State{ 3, 3, null }, headers);
+}
+
+test "safety structured slot solving validates observations after covering the backedge" {
+    const Slots = @import("finite_slots.zig").Slots;
+    const Program = @import("finite_slots.zig").Program;
+    const Resolver = struct {
+        fn operations(_: @This(), _: usize, action: Flow.Block.Action, edge: Flow.Edge) error{}![]const Slots.Transfer {
+            return switch (action) {
+                .condition => if (edge.outcome == .matched) &.{
+                    .{ .produce = 0 },
+                    .{ .observe = .{ .slot = 0, .producer = 0 } },
+                } else &.{
+                    .{ .select = .{ .receiver = 1, .destination = 2, .region = 1 } },
+                },
+                else => &.{},
+            };
+        }
+    };
+    const a = std.testing.allocator;
+    const flow: Flow = .{ .entry = 0, .normal_exit = 2, .blocks = &.{
+        .{ .action = .{ .condition = .{ .expression = @enumFromInt(0), .statement = @enumFromInt(1) } }, .successors = .{ 1, 2 } },
+        .{ .action = .{ .leave_scope = @enumFromInt(0) }, .successors = .{ 0, null } },
+        .{ .action = .none, .successors = .{ null, null } },
+    } };
+    const initial = try Slots.initEntry(a, .{ .slots = 3, .producers = 1 });
+    initial.observeCurrent(0, 0);
+    initial.observeCurrent(1, 0);
+    var headers: [3]?Slots = @splat(null);
+    defer for (headers) |header| {
+        if (header) |state| state.deinit(a);
+    };
+    var failure: ?Program.Failure = null;
+    try std.testing.expectError(error.UnprovedObservation, flow.solveSlots(a, &headers, initial, Resolver{}, &failure, .{}));
+    try std.testing.expectEqual(Program.Failure{ .block = 0, .edge = 1, .operation = 0 }, failure.?);
+    try std.testing.expect(headers[0].?.observation(0, 0).provesCurrent());
+    try std.testing.expect(headers[0].?.observation(1, 0).historical);
 }
