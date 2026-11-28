@@ -210,7 +210,6 @@ pub const Slots = struct {
                 .select => |selection| validSelection(layout, selection),
                 .extract_opaque_element => |op| hasDomain(layout, op.domain) and validSelection(layout, op.selection) and
                     op.selection.mode == .write and op.selection.region == op.domain.current and
-                    op.selection.destination != op.domain.current and op.selection.destination != op.domain.historical and
                     op.result_producer < layout.producers and op.result_producer != op.domain.producer,
                 .suspend_access => |loan| loan.slot < layout.slots and loan.receipt_site < layout.receipt_sites,
                 .start_execution, .complete_execution => |site| site < layout.receipt_sites,
@@ -222,7 +221,15 @@ pub const Slots = struct {
         }
 
         fn validSelection(layout: Layout, selection: Selection) bool {
-            return selection.destination < layout.slots and selection.receiver < layout.slots and selection.region < layout.slots;
+            if (selection.destination >= layout.slots or selection.receiver >= layout.slots or selection.region >= layout.slots)
+                return false;
+            for (layout.opaque_rows) |domain| {
+                if (selection.region == domain.historical or
+                    selection.receiver == domain.current or selection.receiver == domain.historical or
+                    selection.destination == domain.current or selection.destination == domain.historical)
+                    return false;
+            }
+            return true;
         }
 
         fn hasDomain(layout: Layout, domain: OpaqueRows) bool {
@@ -448,6 +455,7 @@ pub const Slots = struct {
     }
 
     fn canSelect(self: Slots, selection: Selection) bool {
+        if (!Transfer.validSelection(self.layout, selection)) return false;
         if (self.accessSuspended(selection.receiver, .read) or self.accessSuspended(selection.region, selection.mode)) return false;
         if (self.unobserved[selection.receiver] or !self.initialization[selection.receiver].definitelyInitialized()) return false;
         const source = self.observationRow(selection.receiver);
@@ -458,6 +466,7 @@ pub const Slots = struct {
         }
         for (self.layout.opaque_rows) |domain| {
             if (selection.region != domain.current) continue;
+            if (!source[domain.producer].provesCurrent()) return false;
             for (self.observationRow(domain.current)) |dependency| {
                 if (dependency.current_ended or dependency.historical) return false;
             }
@@ -741,7 +750,11 @@ test "safety checked selection borrows old owned elements from a current contain
     }
     try std.testing.expectEqual(Custody{ .current = true, .historical = true }, state.owner(domain.current, 1).*);
     try std.testing.expect(!state.borrowSelected(.{ .destination = 1, .receiver = 0, .region = domain.current }));
+    state.observeCurrent(0, 1);
+    try std.testing.expect(!state.borrowSelected(.{ .destination = 1, .receiver = 0, .region = domain.current }));
     state.observeCurrent(0, 0);
+    try std.testing.expect(!state.borrowSelected(.{ .destination = 1, .receiver = 0, .region = domain.historical }));
+    try std.testing.expect(!state.borrowSelected(.{ .destination = domain.current, .receiver = 0, .region = domain.current }));
     try std.testing.expect(state.borrowSelected(.{ .destination = 1, .receiver = 0, .region = domain.current }));
     try std.testing.expect(state.observation(1, 0).provesCurrent());
     try std.testing.expectEqual(Observation{}, state.observation(1, 1));
