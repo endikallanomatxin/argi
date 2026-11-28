@@ -864,6 +864,14 @@ the compiler fails at the loop header with nonconvergence. All three
 were checked with the installed Debug compiler, one frontend worker and
 the frontend cache disabled.
 
+At `d9c5c63cd`, the owned-string controls isolate the remaining
+failure. `array_owned_strings_straight` inserts two independently
+allocated strings, reads the first and confirms that whole-array cleanup
+releases the allocations. It builds and runs with one frontend worker.
+`array_owned_strings_stale` rejects the saved element reference after
+the backing changes. `array_owned_strings` still fails at the backedge
+before the first element selection is reached.
+
 The reduced DynamicArray controls also live under `plan/safety_repros`.
 At `b056072a0`, `dynamic_array_growth` and `dynamic_array_reserved`
 both report nonconvergence in the helper's loop. They differ only in
