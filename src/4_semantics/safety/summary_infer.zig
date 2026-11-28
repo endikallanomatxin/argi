@@ -531,7 +531,7 @@ pub const Infer = struct {
             for (outcome.input_post_states) |post| {
                 if (self.findInputPostState(fallback_states.items, post.target) == null) {
                     var fallback = post;
-                    if (fallback.initializedness == .deinitialized or fallback.initializedness == .moved or fallback.requires_available_destination) fallback.initializedness = .maybe_initialized;
+                    if (fallback.initializedness == .deinitialized or fallback.initializedness == .moved or fallback.requires_available_destination) fallback.setInitializationFacts(.fromLegacy(.maybe_initialized));
                     try fallback_states.append(fallback);
                 }
             }
@@ -1225,7 +1225,7 @@ pub const Infer = struct {
                 try self.recordInputPostState(
                     &post_states,
                     &.{target},
-                    .deinitialized,
+                    .{ .deinitialized = true },
                     .{},
                     true,
                     false,
@@ -3362,7 +3362,7 @@ pub const Infer = struct {
                 try self.recordInputPostState(
                     states,
                     targets,
-                    .initialized,
+                    .{ .initialized = true },
                     try self.inferExpression(function_id, assignment.value),
                     false,
                     false,
@@ -3381,7 +3381,7 @@ pub const Infer = struct {
                 try self.recordInputPostState(
                     states,
                     targets,
-                    .initialized,
+                    .{ .initialized = true },
                     try self.inferExpression(function_id, store.value),
                     false,
                     false,
@@ -3401,7 +3401,7 @@ pub const Infer = struct {
                 try self.recordInputPostState(
                     states,
                     targets,
-                    .initialized,
+                    .{ .initialized = true },
                     try self.inferExpression(function_id, store.value),
                     false,
                     false,
@@ -3933,13 +3933,13 @@ pub const Infer = struct {
             const source_targets = try self.inferInputPaths(function_id, arguments[0].value);
             const destination_targets = try self.inferInputPaths(function_id, arguments[1].value);
             for (source_targets) |source| {
-                try self.recordInputPostState(states, &.{source}, .moved, .{}, false, false, false, false, .preserved);
+                try self.recordInputPostState(states, &.{source}, .{ .moved = true }, .{}, false, false, false, false, .preserved);
                 const transferred = try self.inputPlaceValueEffect(source);
                 for (destination_targets) |destination|
                     try self.recordInputPostState(
                         states,
                         &.{destination},
-                        .initialized,
+                        .{ .initialized = true },
                         transferred,
                         false,
                         true,
@@ -4054,7 +4054,7 @@ pub const Infer = struct {
                 const argument = arguments[domain.path.input_index].value;
                 const value = (try self.localPointeeEffect(function_id, argument)) orelse try self.inferExpression(function_id, argument);
                 for (value.domain_values) |mapped| if (mapped.domain_index == domain.domain_index) {
-                    try self.recordInputPostState(states, mapped.value.input_generation_dependencies, .initialized, .{}, false, true, false, false, .preserved);
+                    try self.recordInputPostState(states, mapped.value.input_generation_dependencies, .{ .initialized = true }, .{}, false, true, false, false, .preserved);
                     for (mapped.value.input_domains) |input| try appendDomain(self.post_domain_sink orelse &self.domain_invalidations, input);
                     resolved = true;
                 };
@@ -4119,7 +4119,7 @@ pub const Infer = struct {
             try self.recordInputPostState(
                 states,
                 targets,
-                post_state.initializedness,
+                post_state.initializationFacts(),
                 value,
                 post_state.ends_previous_roots,
                 post_state.refreshes_storage_generation,
@@ -4150,7 +4150,7 @@ pub const Infer = struct {
         // lexical cleanup, so preserve this storage effect explicitly. Capture
         // its identity before RHS inference, just like both executable backends.
         if (self.replacement_storage) |replacement| if (replacement.cleanup == auto_id) {
-            try self.recordInputPostState(states, replacement.targets, .deinitialized, .{}, true, false, false, false, .preserved);
+            try self.recordInputPostState(states, replacement.targets, .{ .deinitialized = true }, .{}, true, false, false, false, .preserved);
         };
     }
 
@@ -4206,7 +4206,7 @@ pub const Infer = struct {
         self: *Infer,
         states: *std.array_list.Managed(facts.PlacePostState),
         targets: []const facts.InputPath,
-        initializedness: value_state.Initializedness,
+        possibilities: value_state.Initialization,
         value: facts.ValueEffect,
         ends_roots: bool,
         refreshes_storage_generation: bool,
@@ -4214,6 +4214,7 @@ pub const Infer = struct {
         may_repopulate_opaque_storage: bool,
         initialization: facts.PlacePostState.Initialization,
     ) !void {
+        const initializedness = possibilities.toLegacy();
         if (targets.len > 1 and initialization == .definite and initializedness == .initialized) {
             // For each candidate the write can also leave the slot untouched.
             // Join against the incoming contents before publishing the value.
@@ -4225,7 +4226,7 @@ pub const Infer = struct {
             for (targets) |target| {
                 written.clearRetainingCapacity();
                 try written.appendSlice(states.items);
-                try self.recordInputPostState(&written, &.{target}, initializedness, value, ends_roots, refreshes_storage_generation, requires_available_destination, may_repopulate_opaque_storage, initialization);
+                try self.recordInputPostState(&written, &.{target}, possibilities, value, ends_roots, refreshes_storage_generation, requires_available_destination, may_repopulate_opaque_storage, initialization);
                 try self.joinInputPostStates(&joined, &joined, &written);
             }
             std.mem.swap(std.array_list.Managed(facts.PlacePostState), states, &joined);
@@ -4255,7 +4256,7 @@ pub const Infer = struct {
                     if (!embedded) continue;
                     existing.refreshes_storage_generation = existing.refreshes_storage_generation or
                         existing.initializedness != .initialized;
-                    existing.initializedness = .initialized;
+                    existing.setInitializationFacts(.{ .initialized = true });
                     existing.initialization = .definite;
                     existing.value = projected;
                     existing.reference_targets = null;
@@ -4277,7 +4278,7 @@ pub const Infer = struct {
                     .possible
                 else
                     .preserved;
-                existing.initializedness = initializedness;
+                existing.setInitializationFacts(possibilities);
                 existing.value = value;
                 existing.reference_targets = null;
                 existing.reference_refresh = false;
@@ -4290,16 +4291,20 @@ pub const Infer = struct {
                     existing.requires_available_destination or requires_available_destination;
                 existing.may_repopulate_opaque_storage =
                     existing.may_repopulate_opaque_storage or may_repopulate_opaque_storage;
-            } else try states.append(.{
-                .target = target,
-                .initializedness = initializedness,
-                .value = value,
-                .ends_previous_roots = ends_roots,
-                .refreshes_storage_generation = refreshes_storage_generation,
-                .requires_available_destination = requires_available_destination,
-                .initialization = selected_initialization,
-                .may_repopulate_opaque_storage = may_repopulate_opaque_storage,
-            });
+            } else {
+                var post: facts.PlacePostState = .{
+                    .target = target,
+                    .initializedness = initializedness,
+                    .value = value,
+                    .ends_previous_roots = ends_roots,
+                    .refreshes_storage_generation = refreshes_storage_generation,
+                    .requires_available_destination = requires_available_destination,
+                    .initialization = selected_initialization,
+                    .may_repopulate_opaque_storage = may_repopulate_opaque_storage,
+                };
+                post.setInitializationFacts(possibilities);
+                try states.append(post);
+            }
         }
     }
 
@@ -4363,7 +4368,7 @@ pub const Infer = struct {
             var merged = left_state;
             if (self.findInputPostState(right.items, left_state.target)) |right_state| {
                 merged.initialization = if (left_state.initialization == right_state.initialization) left_state.initialization else .possible;
-                merged.initializedness = value_state.joinInitializedness(left_state.initializedness, right_state.initializedness);
+                merged.setInitializationFacts(left_state.initializationFacts().join(right_state.initializationFacts()));
                 merged.value = try self.joinStorageAlternatives(self.postStateValueType(left_state.target), left_state.value, right_state.value);
                 merged.reference_refresh = left_state.reference_refresh and right_state.reference_refresh;
                 merged.reference_targets = if (left_state.reference_targets != null and right_state.reference_targets != null)
@@ -4385,7 +4390,7 @@ pub const Infer = struct {
                 // An untouched relocation destination remains available. It
                 // contributes no initialized value to the joined post-state.
                 if (left_state.initializedness != .initialized or left_state.requires_available_destination) {
-                    merged.initializedness = .maybe_initialized;
+                    merged.setInitializationFacts(.fromLegacy(.maybe_initialized));
                 } else {
                     merged.value = try self.joinStorageAlternatives(
                         self.postStateValueType(left_state.target),
@@ -4409,7 +4414,7 @@ pub const Infer = struct {
             merged.reference_refresh = false;
             if (merged.initialization != .preserved) merged.initialization = .possible;
             if (right_state.initializedness != .initialized or right_state.requires_available_destination) {
-                merged.initializedness = .maybe_initialized;
+                merged.setInitializationFacts(.fromLegacy(.maybe_initialized));
             } else {
                 merged.value = try self.joinStorageAlternatives(
                     self.postStateValueType(right_state.target),
@@ -10063,13 +10068,13 @@ test "input post-state joins retain caller-visible transitions" {
     defer states.deinit();
     const target = facts.InputPath{ .input_index = 0 };
 
-    try inference.recordInputPostState(&states, &.{target}, .initialized, .{}, false, false, false, false, .preserved);
+    try inference.recordInputPostState(&states, &.{target}, .{ .initialized = true }, .{}, false, false, false, false, .preserved);
     try std.testing.expectEqual(@as(usize, 1), states.items.len);
     try std.testing.expectEqual(value_state.Initializedness.initialized, states.items[0].initializedness);
     try std.testing.expect(!states.items[0].refreshes_storage_generation);
 
-    try inference.recordInputPostState(&states, &.{target}, .deinitialized, .{}, true, false, false, false, .preserved);
-    try inference.recordInputPostState(&states, &.{target}, .initialized, .{}, false, false, false, false, .preserved);
+    try inference.recordInputPostState(&states, &.{target}, .{ .deinitialized = true }, .{}, true, false, false, false, .preserved);
+    try inference.recordInputPostState(&states, &.{target}, .{ .initialized = true }, .{}, false, false, false, false, .preserved);
     try std.testing.expect(states.items[0].refreshes_storage_generation);
 
     var changed = std.array_list.Managed(facts.PlacePostState).init(std.testing.allocator);
@@ -10081,6 +10086,15 @@ test "input post-state joins retain caller-visible transitions" {
     defer joined.deinit();
     try inference.joinInputPostStates(&joined, &changed, &unchanged);
     try std.testing.expectEqual(value_state.Initializedness.maybe_initialized, joined.items[0].initializedness);
+
+    try unchanged.append(.{ .target = target, .initializedness = .deinitialized });
+    try inference.joinInputPostStates(&joined, &changed, &unchanged);
+    const possibilities = joined.items[0].initializationFacts();
+    try std.testing.expectEqual(value_state.Initialization{ .moved = true, .deinitialized = true }, possibilities);
+
+    states.clearRetainingCapacity();
+    try inference.recordInputPostState(&states, &.{target}, possibilities, .{}, false, false, false, false, .preserved);
+    try std.testing.expectEqual(possibilities, states.items[0].initializationFacts());
 }
 
 test "scalar record post-state joins keep generation and contents separate" {
@@ -10111,7 +10125,7 @@ test "scalar record post-state joins keep generation and contents separate" {
     var joined = std.array_list.Managed(facts.PlacePostState).init(a);
     const target: facts.InputPath = .{ .input_index = 0 };
     const replacement: facts.ValueEffect = .{ .fields = &.{.{ .index = 0, .value = &facts.empty_value_effect }} };
-    try infer.recordInputPostState(&written, &.{target}, .initialized, replacement, false, true, false, false, .definite);
+    try infer.recordInputPostState(&written, &.{target}, .{ .initialized = true }, replacement, false, true, false, false, .definite);
     try infer.joinInputPostStates(&joined, &written, &unchanged);
     const post = joined.items[0];
     try std.testing.expect(post.refreshes_storage_generation);
@@ -10138,16 +10152,16 @@ test "initialization effects distinguish definite writes from preserved entry va
     var joined = std.array_list.Managed(facts.PlacePostState).init(allocator);
     defer joined.deinit();
     const target = facts.InputPath{ .input_index = 0 };
-    try inference.recordInputPostState(&written, &.{target}, .initialized, .{}, false, false, false, false, .definite);
+    try inference.recordInputPostState(&written, &.{target}, .{ .initialized = true }, .{}, false, false, false, false, .definite);
     try inference.joinInputPostStates(&joined, &written, &untouched);
     // Both exits assume an initialized input, but only one writes a new value.
     try std.testing.expectEqual(.initialized, joined.items[0].initializedness);
     try std.testing.expectEqual(.possible, joined.items[0].initialization);
     try inference.joinInputPostStates(&joined, &written, &written);
     try std.testing.expectEqual(.definite, joined.items[0].initialization);
-    try inference.recordInputPostState(&written, &.{target}, .deinitialized, .{}, true, false, false, false, .preserved);
+    try inference.recordInputPostState(&written, &.{target}, .{ .deinitialized = true }, .{}, true, false, false, false, .preserved);
     try std.testing.expectEqual(.preserved, written.items[0].initialization);
-    try inference.recordInputPostState(&written, &.{target}, .initialized, .{}, false, false, false, false, .definite);
+    try inference.recordInputPostState(&written, &.{target}, .{ .initialized = true }, .{}, false, false, false, false, .definite);
     try std.testing.expectEqual(.definite, written.items[0].initialization);
     try std.testing.expect(written.items[0].refreshes_storage_generation);
     // Either branch writes the cell, but only one publishes its referent.
@@ -10694,9 +10708,9 @@ test "definite aggregate replacement renews embedded post-states but preserves b
     defer states.deinit();
     const child = facts.InputPath{ .input_index = 0, .projections = &.{.{ .field = 0 }} };
     const borrowed = facts.InputPath{ .input_index = 0, .projections = &.{ .{ .field = 1 }, .dereference } };
-    try inference.recordInputPostState(&states, &.{child}, .deinitialized, .{}, true, false, false, false, .preserved);
-    try inference.recordInputPostState(&states, &.{borrowed}, .deinitialized, .{}, true, false, false, false, .preserved);
-    try inference.recordInputPostState(&states, &.{.{ .input_index = 0 }}, .initialized, .{}, false, false, false, false, .definite);
+    try inference.recordInputPostState(&states, &.{child}, .{ .deinitialized = true }, .{}, true, false, false, false, .preserved);
+    try inference.recordInputPostState(&states, &.{borrowed}, .{ .deinitialized = true }, .{}, true, false, false, false, .preserved);
+    try inference.recordInputPostState(&states, &.{.{ .input_index = 0 }}, .{ .initialized = true }, .{}, false, false, false, false, .definite);
     try std.testing.expectEqual(.initialized, states.items[0].initializedness);
     try std.testing.expectEqual(.definite, states.items[0].initialization);
     try std.testing.expect(states.items[0].ends_previous_roots);

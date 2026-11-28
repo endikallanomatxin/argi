@@ -381,6 +381,7 @@ pub const PlacePostState = struct {
     target: InputPath,
     initialization: Initialization = .preserved,
     initializedness: value_state.Initializedness,
+    possible_initialization: ?value_state.Initialization = null,
     value: ValueEffect = .{},
     /// Proven entry-relative destinations of the reference stored in this slot.
     /// Lifetime dependencies alone never establish these identities.
@@ -394,6 +395,18 @@ pub const PlacePostState = struct {
     opaque_ownership: OpaqueOwnershipConsumption = .none,
     opaque_storage: ?InputPath = null,
     may_repopulate_opaque_storage: bool = false,
+
+    pub fn initializationFacts(self: PlacePostState) value_state.Initialization {
+        return self.possible_initialization orelse .fromLegacy(self.initializedness);
+    }
+
+    pub fn setInitializationFacts(self: *PlacePostState, possibilities: value_state.Initialization) void {
+        self.initializedness = possibilities.toLegacy();
+        self.possible_initialization = if (@as(u3, @bitCast(possibilities)) == @as(u3, @bitCast(value_state.Initialization.fromLegacy(self.initializedness))))
+            null
+        else
+            possibilities;
+    }
 };
 
 pub const OpaqueOwnershipConsumption = enum {

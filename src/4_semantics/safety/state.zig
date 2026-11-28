@@ -393,9 +393,13 @@ pub const State = struct {
     }
 
     pub fn setSymbolicInitializedness(self: *State, identity: facts.SymbolicPointeeId, initializedness: value_state.Initializedness) void {
+        self.setSymbolicInitialization(identity, .fromLegacy(initializedness));
+    }
+
+    pub fn setSymbolicInitialization(self: *State, identity: facts.SymbolicPointeeId, initialization: value_state.Initialization) void {
         for (self.symbolic_pointees.items) |*entry| if (entry.identity == identity) {
             // Availability alone never renews a reference's observed incarnation.
-            entry.initializedness = value_state.Initialization.fromLegacy(initializedness);
+            entry.initializedness = initialization;
             return;
         };
     }

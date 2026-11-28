@@ -5639,7 +5639,7 @@ pub const SafetyChecker = struct {
             if (cleanupTransition(summary, post_state)) {
                 const identities = if (symbolic_access) |access| access.symbolic_pointees else &.{};
                 for (identities) |identity| {
-                    state.setSymbolicInitializedness(identity, if (post_state.requires_available_destination) .maybe_initialized else post_state.initializedness);
+                    state.setSymbolicInitialization(identity, if (post_state.requires_available_destination) .fromLegacy(.maybe_initialized) else post_state.initializationFacts());
                 }
             }
 
@@ -5741,7 +5741,7 @@ pub const SafetyChecker = struct {
             const entry_initializedness = state.initializednessAtPlace(target);
             if (post_state.initializedness == .initialized and !post_state.requires_available_destination and
                 entry_initializedness != .initialized and post_state.initialization == .preserved) continue;
-            const written = value_state.Initialization.fromLegacy(post_state.initializedness);
+            const written = post_state.initializationFacts();
             const initialization = if (post_state.initializedness == .initialized and
                 !post_state.requires_available_destination and post_state.initialization == .possible)
                 state.initializationAtPlace(target).weakWrite(written)

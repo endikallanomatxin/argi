@@ -346,7 +346,7 @@ fn postStateEql(a: facts.PlacePostState, b: facts.PlacePostState) bool {
     if (!inputPathEql(a.target, b.target) or
         a.initialization != b.initialization or
         a.reference_refresh != b.reference_refresh or
-        a.initializedness != b.initializedness or
+        !std.meta.eql(a.initializationFacts(), b.initializationFacts()) or
         a.ends_previous_roots != b.ends_previous_roots or
         a.refreshes_storage_generation != b.refreshes_storage_generation or
         a.requires_available_destination != b.requires_available_destination or
