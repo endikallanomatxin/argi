@@ -4080,10 +4080,20 @@ pub const Infer = struct {
                 for (paths) |path| try appendDomain(self.post_domain_sink orelse &self.domain_invalidations, .{ .path = path, .domain_index = domain.domain_index });
             }
         }
+        if (summary.input_post_states.len == 0) return;
+        var argument_buffer: [4]ArgumentFacts = undefined;
+        var entry = try SubstitutionContext.init(self, function_id, arguments, &argument_buffer);
+        defer entry.deinit(&argument_buffer);
+        const may_promote = self.captureArgumentsMayPromote(arguments);
         const mapped_targets = try self.allocator.alloc([]const facts.InputPath, summary.input_post_states.len);
-        const may_miss_target = try self.allocator.alloc(bool, mapped_targets.len);
-        @memset(may_miss_target, false);
+        defer self.allocator.free(mapped_targets);
         const mapped_references = try self.allocator.alloc(?[]const facts.InputPath, summary.input_post_states.len);
+        defer self.allocator.free(mapped_references);
+        const mapped_values = try self.allocator.alloc(facts.ValueEffect, summary.input_post_states.len);
+        defer self.allocator.free(mapped_values);
+        // All destinations and values refer to the same entry snapshot.
+        // A post-state that retargets a reference must not affect how a
+        // sibling post-state reads through the former reference.
         for (summary.input_post_states, 0..) |post, index| {
             mapped_targets[index] = try self.currentReferenceTargets(try self.substituteInputPath(function_id, post.target, arguments, override, .place), states.items);
             mapped_references[index] = null;
@@ -4095,6 +4105,13 @@ pub const Infer = struct {
                 }
                 if (mapped.items.len != 0) mapped_references[index] = try mapped.toOwnedSlice();
             }
+            if (post.target.input_index >= arguments.len or post.opaque_ownership != .none) continue;
+            const post_value = if (capture_call) |call|
+                try self.rebaseFreshSources(post.value, call)
+            else
+                post.value;
+            const substituted = try self.substituteOutputInContext(post_value, override, &entry);
+            mapped_values[index] = try self.captureCallPhases(function_id, capture_call, substituted, may_promote);
         }
         for (summary.input_post_states, 0..) |post_state, post_index| {
             if (post_state.target.input_index >= arguments.len) continue;
@@ -4118,25 +4135,11 @@ pub const Infer = struct {
                 );
                 continue;
             }
-            const post_value = if (capture_call) |call|
-                try self.rebaseFreshSources(post_state.value, call)
-            else
-                post_state.value;
-            const substituted = try self.substituteOutputWithOverride(
-                function_id,
-                post_value,
-                arguments,
-                override,
-            );
-            const value = try self.captureCallPhases(function_id, capture_call, substituted, self.captureArgumentsMayPromote(arguments));
-            var unchanged = std.array_list.Managed(facts.PlacePostState).init(self.allocator);
-            defer unchanged.deinit();
-            if (may_miss_target[post_index]) try unchanged.appendSlice(states.items);
             try self.recordInputPostState(
                 states,
                 targets,
                 post_state.initializationFacts(),
-                value,
+                mapped_values[post_index],
                 post_state.ends_previous_roots,
                 post_state.refreshes_storage_generation,
                 post_state.requires_available_destination,
@@ -4144,7 +4147,6 @@ pub const Infer = struct {
                 post_state.initialization,
             );
             self.setReferenceTargets(states, targets, mapped_references[post_index], post_state.reference_refresh);
-            if (may_miss_target[post_index]) try self.joinInputPostStates(states, states, &unchanged);
         }
     }
 
