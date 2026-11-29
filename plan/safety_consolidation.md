@@ -2483,3 +2483,11 @@ The graph regression checks that a fresh observation can authorize
 a move inside its scope and that moving the declaration into a nested
 block makes the same use fail after that block exits. This uses the
 same scope edges as loop backedges and early exits.
+
+The compiled custody control now includes a body that moves its
+input into a local owner, takes a local reference and moves out
+through that reference. The graph infers both private coordinates.
+They start empty or invalid and are projected away at publication.
+Cleanup on the empty path is verified; live destruction remains
+outside this fragment. Both forwarding bodies infer the same
+public custody relation.

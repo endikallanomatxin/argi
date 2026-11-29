@@ -124,7 +124,30 @@ pub fn inferWithEvidence(
     defer observations.deinit(allocator);
     try observations.appendSlice(allocator, evidence.custody_observations);
     const published_width = try std.math.add(usize, bindings.len, evidence.extra_slots);
-    var width = published_width;
+    var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer custody.deinit(allocator);
+    try custody.appendSlice(allocator, evidence.custody);
+    if (evidence.custody.len != 0) {
+        for (flow.blocks) |block| {
+            if (block.action != .statement) continue;
+            const node = semantic.node(block.action.statement).content;
+            if (node != .binding_declaration) continue;
+            const id = node.binding_declaration;
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, id) != null or
+                std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, id) != null) continue;
+            const local = semantic.binding(id);
+            if (local.deferred_initialization) continue;
+            const initializer = semantic.node(local.initialization orelse continue).content;
+            if (initializer != .move_value) continue;
+            for (evidence.custody) |owner| {
+                if (!types.equal(semantic, local.ty, semantic.binding(owner).ty)) continue;
+                try custody.append(allocator, id);
+                break;
+            }
+        }
+    }
+    const local_owners = custody.items[evidence.custody.len..];
+    var width = try std.math.add(usize, published_width, local_owners.len);
     if (evidence.custody.len != 0) {
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
@@ -137,7 +160,7 @@ pub fn inferWithEvidence(
                 const local = semantic.binding(binding);
                 if (local.mutability != .constant or local.deferred_initialization) continue;
                 const initializer = local.initialization orelse continue;
-                const target = freshCustodyTarget(semantic, evidence.custody, initializer) orelse continue;
+                const target = freshCustodyTarget(semantic, custody.items, initializer) orelse continue;
                 try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
                 width = try std.math.add(usize, width, 1);
             }
@@ -154,7 +177,9 @@ pub fn inferWithEvidence(
         .calls = calls,
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
-        .custody = evidence.custody,
+        .custody = custody.items,
+        .local_owners = local_owners,
+        .local_start = published_width,
         .custody_observations = observations.items,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
@@ -324,6 +349,8 @@ const Domain = struct {
     references: []const ReferenceInput,
     exact_referents: []const graph.GlobalBindingId,
     custody: []const graph.GlobalBindingId,
+    local_owners: []const graph.GlobalBindingId,
+    local_start: usize,
     custody_observations: []const Evidence.CustodyObservation,
     explicit_custody_observations: usize,
 
@@ -414,6 +441,7 @@ const Domain = struct {
     }
 
     fn access(self: Domain, slot: Slot, write: bool) !decision.Formula {
+        if (@intFromEnum(slot) >= self.bindings.len) return .yes;
         const binding = self.bindings[@intFromEnum(slot)];
         for (self.authority) |permission| {
             if (permission.binding == binding)
@@ -434,9 +462,11 @@ const Domain = struct {
     }
 
     fn coordinate(self: Domain, binding: graph.GlobalBindingId) !Slot {
-        const index = std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding) orelse
-            return error.MissingCoordinate;
-        return self.footprint[index];
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding)) |index|
+            return self.footprint[index];
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding)) |index|
+            return self.footprint[self.local_start + index];
+        return error.MissingCoordinate;
     }
 
     const Target = struct { when_false: Slot, when_true: Slot, selector: decision.Formula = .no, live: decision.Formula = .yes, ready: decision.Formula = .yes };
@@ -802,16 +832,27 @@ const Domain = struct {
             .none => return state,
             .leave_scope => |block| {
                 const scope = self.semantic.blocks.items[@intFromEnum(block)];
+                const statements = self.semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len];
                 if (scope.ret_val) |value| {
-                    // Flow already executed an in-list result as a statement.
-                    if (scope.nodes.len == 0 or
-                        self.semantic.node_refs.items[scope.nodes.start + scope.nodes.len - 1] != value)
+                    // Flow already executed an in-list result before cleanup.
+                    const ordinal = std.mem.indexOfScalar(graph.GlobalNodeId, statements, value) orelse
                         return error.UnsupportedTransformerNode;
+                    for (statements[ordinal + 1 ..]) |tail| {
+                        if (self.semantic.node(tail).content != .auto_deinit_binding)
+                            return error.UnsupportedTransformerNode;
+                    }
                 }
                 const allocator = self.context.allocator;
                 var retired: std.ArrayList(decision.Write) = .empty;
                 defer retired.deinit(allocator);
-                const statements = self.semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len];
+                var safe: decision.Formula = .yes;
+                for (statements) |id| {
+                    const node = self.semantic.node(id).content;
+                    if (node != .binding_declaration or
+                        std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, node.binding_declaration) == null) continue;
+                    const occupied = try self.context.variable(try self.coordinate(node.binding_declaration));
+                    safe = try self.context.select(occupied, .no, safe);
+                }
                 for (self.custody_observations[self.explicit_custody_observations..]) |local| {
                     for (statements) |id| {
                         const node = self.semantic.node(id).content;
@@ -820,7 +861,7 @@ const Domain = struct {
                         break;
                     }
                 }
-                if (retired.items.len != 0) return try self.apply(state, .yes, retired.items);
+                if (safe != .yes or retired.items.len != 0) return try self.apply(state, safe, retired.items);
                 return state;
             },
             .condition => |condition| {
@@ -838,6 +879,8 @@ const Domain = struct {
                     const declaration = self.semantic.binding(binding);
                     if (declaration.deferred_initialization) return error.UnsupportedTransformerNode;
                     const initializer = declaration.initialization orelse return error.UnsupportedTransformerNode;
+                    if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) != null)
+                        return try self.custodyMove(state, .{ .binding = binding }, initializer);
                     for (self.custody_observations) |observation| {
                         if (observation.binding == binding)
                             return try self.bindCustodyObservation(state, observation, initializer, .yes);
@@ -861,6 +904,17 @@ const Domain = struct {
                     const effect = try decision.Transformer.branch(target.selector, .{ .writes = &yes }, .{ .writes = &no }, self.context, allocator);
                     defer allocator.free(effect.writes);
                     return try self.apply(state, safe, effect.writes);
+                },
+                .auto_deinit_binding => |cleanup_id| {
+                    const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
+                    const binding = cleanup.ownerBinding() orelse return error.UnsupportedTransformerNode;
+                    if (cleanup.storage != .binding or
+                        std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) == null)
+                        return error.UnsupportedTransformerNode;
+                    // Only the empty path skips cleanup. A live owner
+                    // requires a separate summary of actual destruction.
+                    const occupied = try self.context.variable(try self.coordinate(binding));
+                    return try self.apply(state, try self.context.select(occupied, .no, .yes), &.{});
                 },
                 .function_call => |call| return try self.directCall(state, call, null),
                 .virtual_call => |call| return try self.dispatch(call, state),

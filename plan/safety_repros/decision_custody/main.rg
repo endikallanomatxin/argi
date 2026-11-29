@@ -5,8 +5,15 @@ forward_owner := (.value: Owner) -> (.result: Owner) {
     result = ~value
 }
 
+forward_borrowed := (.value: Owner) -> (.result: Owner) {
+    local ::= ~value
+    borrow := $&local
+    result = ~borrow&
+}
+
 main := () -> () {
     source ::= Owner(.number = 7)
-    received ::= forward_owner(.value = ~source).result
+    initial ::= forward_owner(.value = ~source).result
+    received ::= forward_borrowed(.value = ~initial).result
     if received.number != 7 { abort }
 }
