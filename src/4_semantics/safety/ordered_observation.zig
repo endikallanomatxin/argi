@@ -72,34 +72,83 @@ pub const Summary = struct {
     }
 };
 
-/// Project the lifetime transition of selected destruction on normal return.
-/// The caller must separately evaluate the body and establish normal return.
-/// This operation does not summarize body effects or discharge custody.
-pub fn lowerDestruction(
-    graph: *const Graph,
-    node: graph_mod.GlobalNodeId,
-    formals: []const graph_mod.GlobalBindingId,
-    allocator: std.mem.Allocator,
-) !?Summary {
+pub const LoweredReplacement = struct {
+    lifetime: Summary,
+    transfer: model.ReplacementSummary,
+};
+
+/// Lower a graph-proven straight-line fragment into callee coordinates.
+/// Entry authority, destination custody and observation validity remain
+/// requirements of the resulting transformer.
+pub fn lowerReplacement(graph: *const Graph, id: graph_mod.GlobalFunctionId) !?LoweredReplacement {
+    const function = graph.function(id);
+    const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
+    if (function.flags.is_once or function.output.len != 0 or function.input_bindings.len != 1 or body.nodes.len != 2) return null;
+    const formal = graph.binding_refs.items[function.input_bindings.start];
+    const nodes = graph.node_refs.items[body.nodes.start..][0..2];
+    if (body.ret_val != null and body.ret_val != nodes[1]) return null;
+    if (!isEmptyDestruction(graph, nodes[0], formal)) return null;
+    if (graph.node(nodes[1]).content != .replacement) return null;
+    const replacement = try @import("../global/replacement.zig").plan(graph, nodes[1]);
+    const write = graph.node(replacement.write).content;
+    if (write != .pointer_assignment) return null;
+    const destination = graph.node(write.pointer_assignment.pointer).content;
+    if (destination != .binding_use or destination.binding_use != formal) return null;
+    const initializer = graph.binding(replacement.prepared).initialization orelse return null;
+    if (!isClosedPreparation(graph, initializer)) return null;
+    return .{
+        .lifetime = .{ .reads = &.{0}, .retires = &.{0} },
+        .transfer = model.ReplacementSummary.infer(),
+    };
+}
+
+fn isEmptyDestruction(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) bool {
+    const id = directReceiverCall(graph, node, binding) orelse return false;
+    const callee = graph.function(id);
+    if (!callee.flags.is_deinit) return false;
+    const formal = graph.fields.items[callee.input.start];
+    if (!std.mem.eql(u8, graph.text(formal.name), "self")) return false;
+    const ty = graph.semanticType(formal.ty);
+    if (ty != .pointer or ty.pointer.mutability != .read_write) return false;
+    const body = graph.blocks.items[@intFromEnum(callee.body orelse return false)];
+    if (body.nodes.len == 0) return body.ret_val == null;
+    if (body.nodes.len != 1 or callee.input_bindings.len != 1) return false;
+    const forwarded = graph.node_refs.items[body.nodes.start];
+    if (body.ret_val != null and body.ret_val != forwarded) return false;
+    const receiver = graph.binding_refs.items[callee.input_bindings.start];
+    const implementation = graph.function(directReceiverCall(graph, forwarded, receiver) orelse return false);
+    const implementation_body = graph.blocks.items[@intFromEnum(implementation.body orelse return false)];
+    return implementation_body.nodes.len == 0 and implementation_body.ret_val == null;
+}
+
+fn directReceiverCall(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) ?graph_mod.GlobalFunctionId {
     const content = graph.node(node).content;
     if (content != .function_call) return null;
     const call = content.function_call;
     if (call.callee_value != null) return null;
     const callee = graph.function(call.callee);
-    if (!callee.flags.is_deinit or callee.input.len != 1 or callee.output.len != 0) return null;
-    const formal = graph.fields.items[callee.input.start];
-    if (!std.mem.eql(u8, graph.text(formal.name), "self")) return null;
-    const ty = graph.semanticType(formal.ty);
-    if (ty != .pointer or ty.pointer.mutability != .read_write) return null;
+    if (callee.flags.is_once or callee.input.len != 1 or callee.output.len != 0) return null;
     const arguments = graph.node(call.input).content;
     if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1 or
         arguments.struct_value_literal.assumed_fields.len != 0) return null;
     const argument = graph.node(graph.value_fields.items[arguments.struct_value_literal.fields.start].value).content;
-    if (argument != .binding_use) return null;
-    const index = std.mem.indexOfScalar(graph_mod.GlobalBindingId, formals, argument.binding_use) orelse return null;
-    const coordinate = try allocator.dupe(Coordinate, &.{@intCast(index)});
-    defer allocator.free(coordinate);
-    return try (Summary{ .reads = coordinate }).then(.{ .retires = coordinate }, allocator);
+    if (argument != .binding_use or argument.binding_use != binding) return null;
+    return call.callee;
+}
+
+/// Fresh literal values create a local owner without changing external storage.
+fn isClosedPreparation(graph: *const Graph, id: graph_mod.GlobalNodeId) bool {
+    switch (graph.node(id).content) {
+        .int_literal => return true,
+        .struct_value_literal => |record| {
+            if (record.assumed_fields.len != 0) return false;
+            for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+                if (!isClosedPreparation(graph, field.value)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 /// Resolve a borrow through the same immutable aliases used by lexical cleanup.

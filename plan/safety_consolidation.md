@@ -1973,9 +1973,11 @@ storage resolution, then composes the relevant comparison read in
 source order. The projection agrees with the baseline for the read
 before replacement, the disjoint view and the stale view, assuming
 that both entry observations are live.
-It does not verify intervening statements, the destructor body, or
-the replacement commit. It is a differential probe for invalidation,
-not an alternative acceptance decision.
+Graph lowering checks that the selected destructor body is empty
+or forwards its sole receiver directly to an empty implementation,
+and that the replacement plan updates the same formal. Bodies with
+other effects fall outside this projection. The lifetime-only
+result remains a differential probe for invalidation.
 
 The replacement projection also composes destruction, commit and the
 selected or saved read as normalized guarded updates. Each update is a

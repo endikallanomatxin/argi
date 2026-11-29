@@ -313,21 +313,8 @@ fn measureObservationCalls(
         const node = semantic.node(id).content;
         if (node != .function_call or node.function_call.callee_value != null) continue;
         const invocation = node.function_call;
-        const callee = semantic.function(invocation.callee);
-        const callee_body = semantic.blocks.items[@intFromEnum(callee.body orelse continue)];
-        if (callee.input_bindings.len != 1 or callee_body.nodes.len != 2) continue;
-        const formal = semantic.binding_refs.items[callee.input_bindings.start..][0..1];
-        const callee_nodes = semantic.node_refs.items[callee_body.nodes.start..][0..2];
-        const destruction = try ordered.lowerDestruction(semantic, callee_nodes[0], formal, allocator) orelse continue;
-        if (semantic.node(callee_nodes[1]).content != .replacement) continue;
-        const replacement = try @import("4_semantics/global/replacement.zig").plan(semantic, callee_nodes[1]);
-        const write = semantic.node(replacement.write).content;
-        if (write != .pointer_assignment) continue;
-        const destination = semantic.node(write.pointer_assignment.pointer).content;
-        if (destination != .binding_use or destination.binding_use != formal[destruction.retires[0]]) continue;
-        const initializer = semantic.binding(replacement.prepared).initialization orelse continue;
-        if (!isClosedPreparation(semantic, initializer)) continue;
-        const replacement_summary = comptime observations.ReplacementSummary.infer();
+        const replacement = try ordered.lowerReplacement(semantic, invocation.callee) orelse continue;
+        const destruction = replacement.lifetime;
         const arguments = semantic.node(invocation.input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
         const actual = semantic.value_fields.items[arguments.struct_value_literal.fields.start].value;
@@ -359,7 +346,7 @@ fn measureObservationCalls(
                     .retire => .covered,
                     else => unreachable,
                 } else .disjoint;
-                const accepts_with_commit = replacement_summary.allowsRead(overlap, selected, call_index < read_index, .{
+                const accepts_with_commit = replacement.transfer.allowsRead(overlap, selected, call_index < read_index, .{
                     .selected = .{ .current_live = true },
                     .saved = .{ .current_live = true },
                     .destination_owns = true,
@@ -371,25 +358,6 @@ fn measureObservationCalls(
                 });
             }
         }
-    }
-}
-
-// This projection supports fresh scalar and record values. Other
-// initializers must be interpreted before producing a custody fact.
-fn isClosedPreparation(
-    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
-    id: @import("4_semantics/global/graph.zig").GlobalNodeId,
-) bool {
-    switch (semantic.node(id).content) {
-        .int_literal => return true,
-        .struct_value_literal => |record| {
-            if (record.assumed_fields.len != 0) return false;
-            for (semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
-                if (!isClosedPreparation(semantic, field.value)) return false;
-            }
-            return true;
-        },
-        else => return false,
     }
 }
 
