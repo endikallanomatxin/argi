@@ -1553,3 +1553,25 @@ benchmark, median totals were 186.976 ms and 63.809 ms. The deterministic
 arena dropped to 323,492,326 bytes and the correlated arena reached
 89,296,108 bytes. This shortcut leaves the cost of reordering the full
 relation largely intact for the tested rotations.
+
+### Deferred binding of sparse summary rows
+
+The caller-coordinate remapping benchmark measures eager reorder cost.
+The next experiment keeps access rows in their original InputPath
+coordinates and borrows both the summary and the evaluated ValueFacts
+arguments. Querying one row selects its snapshot without allocating,
+renaming the rest of the summary, or consulting a variable ordering.
+Known places, symbolic pointees, and possible mutation targets remain
+separate. Two inputs may resolve to the same place while retaining
+different observations.
+
+The first slice covers explicitly represented aggregate paths ending in
+a dereference. Multi-hop reads, implicit receiver dereferences, opaque
+domains, and Virtual dispatch need the checker’s state and typed
+resolution. Their obligations remain unresolved in this experiment.
+Local condition formulas can stay in their original context and use an
+environment of caller facts when queried. Composition across calls
+still needs a strategy for sharing those predicates and comparing
+substituted effects. The access experiment establishes allocation-free
+lookup for its supported slice. It has no production timing or
+convergence result.
