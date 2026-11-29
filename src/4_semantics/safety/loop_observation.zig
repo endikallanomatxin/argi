@@ -668,29 +668,64 @@ test "safety symbolic replacement agrees with every dense relation row" {
 /// the frame grows. This computes only finite outcomes.
 const ReplacementClosure = struct {
     prefixes: std.ArrayList(ReplacementTransfer) = .empty,
-    // Every choice is feasible in this experiment. The union of failure
-    // sets is the complement of the intersection of success guards.
-    all_safe: struct {
+    failures: std.ArrayList(Guard) = .empty,
+
+    const Branch = struct {
+        // Positive tests are restricted to copy-or-constant slots,
+        // as in the obligations of ReplacementTransfer.
+        when: Guard = .{},
+        transfer: ReplacementTransfer,
+    };
+
+    const Guard = struct {
         positive: u9 = 0,
         negative: u9 = 0,
-        impossible: bool = false,
 
-        fn intersect(self: *@This(), transfer: ReplacementTransfer) void {
-            self.positive |= transfer.positive;
-            self.negative |= transfer.negative;
-            self.impossible = self.impossible or transfer.impossible or self.positive & self.negative != 0;
+        fn matches(self: Guard, bits: u9) bool {
+            return bits & self.positive == self.positive and bits & self.negative == 0;
         }
+    };
 
-        fn accepts(self: @This(), bits: u9) bool {
-            return !self.impossible and bits & self.positive == self.positive and bits & self.negative == 0;
+    fn addFailure(self: *ReplacementClosure, allocator: std.mem.Allocator, guard: Guard) !void {
+        if (guard.positive & guard.negative != 0) return;
+        for (self.failures.items) |known| {
+            if (known.positive & guard.positive == known.positive and
+                known.negative & guard.negative == known.negative) return;
         }
-    } = .{},
+        try self.failures.append(allocator, guard);
+    }
 
-    fn init(allocator: std.mem.Allocator, branches: []const ReplacementTransfer) !ReplacementClosure {
+    fn recordFailures(self: *ReplacementClosure, allocator: std.mem.Allocator, prefix: ReplacementTransfer, step: ReplacementTransfer) !void {
+        const guard: Guard = .{ .positive = prefix.positive, .negative = prefix.negative };
+        if (step.impossible) return self.addFailure(allocator, guard);
+        for (prefix.values, 0..) |value, index| {
+            const bit = ReplacementTransfer.mask(@intCast(index));
+            if (step.positive & bit != 0 and !value.set)
+                try self.addFailure(allocator, .{ .positive = guard.positive, .negative = guard.negative | value.inputs });
+            if (step.negative & bit == 0) continue;
+            if (value.set) {
+                try self.addFailure(allocator, guard);
+            } else {
+                var inputs = value.inputs;
+                while (inputs != 0) {
+                    const input = ReplacementTransfer.mask(@intCast(@ctz(inputs)));
+                    try self.addFailure(allocator, .{ .positive = guard.positive | input, .negative = guard.negative });
+                    inputs &= inputs - 1;
+                }
+            }
+        }
+    }
+
+    fn deinit(self: *ReplacementClosure, allocator: std.mem.Allocator) void {
+        self.prefixes.deinit(allocator);
+        self.failures.deinit(allocator);
+    }
+
+    fn init(allocator: std.mem.Allocator, branches: []const Branch) !ReplacementClosure {
         var seen: std.AutoHashMapUnmanaged(ReplacementTransfer, void) = .empty;
         defer seen.deinit(allocator);
         var result: ReplacementClosure = .{};
-        errdefer result.prefixes.deinit(allocator);
+        errdefer result.deinit(allocator);
         const identity: ReplacementTransfer = .{};
         try seen.put(allocator, identity, {});
         try result.prefixes.append(allocator, identity);
@@ -698,8 +733,10 @@ const ReplacementClosure = struct {
         while (next < result.prefixes.items.len) : (next += 1) {
             const prefix = result.prefixes.items[next];
             for (branches) |branch| {
-                const extended = prefix.then(branch);
-                if (!result.all_safe.impossible) result.all_safe.intersect(extended);
+                const feasible = prefix.then(.{ .positive = branch.when.positive, .negative = branch.when.negative });
+                if (feasible.impossible) continue;
+                try result.recordFailures(allocator, feasible, branch.transfer);
+                const extended = feasible.then(branch.transfer);
                 if (extended.impossible) continue;
                 const entry = try seen.getOrPut(allocator, extended);
                 if (!entry.found_existing) try result.prefixes.append(allocator, extended);
@@ -709,7 +746,12 @@ const ReplacementClosure = struct {
     }
 
     fn evaluate(self: ReplacementClosure, entry: ReplacementState) Relation(3).Row {
-        var outcome: Relation(3).Row = .{ .violation = !self.all_safe.accepts(@bitCast(entry)) };
+        var outcome: Relation(3).Row = .{};
+        for (self.failures.items) |failure| {
+            if (!failure.matches(@bitCast(entry))) continue;
+            outcome.violation = true;
+            break;
+        }
         for (self.prefixes.items) |prefix| {
             if (prefix.evaluate(entry)) |exit| outcome.returns |= Relation(3).bit(@bitCast(exit));
         }
@@ -736,8 +778,8 @@ test "safety symbolic closure matches dense fixed point including later violatio
         dense_read.then(dense_destroy).then(dense_prepare).then(dense_commit),
         dense_destroy,
     }) |body, dense_body| {
-        var closure = try ReplacementClosure.init(std.testing.allocator, &.{body});
-        defer closure.prefixes.deinit(std.testing.allocator);
+        var closure = try ReplacementClosure.init(std.testing.allocator, &.{.{ .transfer = body }});
+        defer closure.deinit(std.testing.allocator);
         const reference = dense_body.repeat();
         for (reference.rows, 0..) |expected, index| {
             const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
@@ -753,11 +795,10 @@ test "safety symbolic closure preserves mixed branch returns and violations" {
     const commit: Lifecycle = .commit;
     const d = ReplacementTransfer.lower(destroy);
     const initialize = ReplacementTransfer.lower(prepare).then(ReplacementTransfer.lower(commit));
-    var closure = try ReplacementClosure.init(std.testing.allocator, &.{ d, initialize, d });
-    defer closure.prefixes.deinit(std.testing.allocator);
+    var closure = try ReplacementClosure.init(std.testing.allocator, &.{ .{ .transfer = d }, .{ .transfer = initialize }, .{ .transfer = d } });
+    defer closure.deinit(std.testing.allocator);
     const dense_init = Dense.liftState(ReplacementState, prepare).then(Dense.liftState(ReplacementState, commit));
     const reference = Dense.liftState(ReplacementState, destroy).join(dense_init).repeat();
-    try std.testing.expect(closure.all_safe.impossible);
     for (closure.prefixes.items) |prefix| try std.testing.expect(!prefix.impossible);
     for (reference.rows, 0..) |expected, index| {
         const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
@@ -774,4 +815,25 @@ test "safety symbolic closure preserves mixed branch returns and violations" {
     const outcome = closure.evaluate(entry);
     try std.testing.expect(outcome.violation);
     try std.testing.expect(outcome.returns & Dense.bit(@bitCast(after_both)) != 0);
+}
+
+test "safety loop distinguishes disabled destruction from denied destruction" {
+    const Dense = Relation(3);
+    const operation: Lifecycle = .{ .destroy = .retire };
+    const owns = ReplacementTransfer.mask(ReplacementTransfer.field("destination_owns"));
+    var closure = try ReplacementClosure.init(std.testing.allocator, &.{.{
+        .when = .{ .positive = owns },
+        .transfer = ReplacementTransfer.lower(operation),
+    }});
+    defer closure.deinit(std.testing.allocator);
+    var dense = Dense.liftState(ReplacementState, operation);
+    for (&dense.rows, 0..) |*row, index| {
+        const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
+        if (!entry.destination_owns) row.* = .{};
+    }
+    const expected = dense.repeat();
+    for (expected.rows, 0..) |row, index| {
+        const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
+        try std.testing.expectEqualDeep(row, closure.evaluate(entry));
+    }
 }

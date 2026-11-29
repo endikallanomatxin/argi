@@ -2051,3 +2051,14 @@ incrementally and retains only prefixes capable of a normal return,
 still preserving their correlated post-states. This reduction does
 not apply unchanged once branch guards can make a path infeasible:
 skipping an infeasible branch must not be counted as a violation.
+
+Guarded branches require separate success and failure projections.
+The closure first pulls branch feasibility back through the prefix,
+then records only failures reachable under that guard. Complementing
+the branch's individual requirements produces a union of entry guards
+for failures. The implementation suppresses a new failure guard when
+one already stored covers it. Unlike the single-cube result for
+unconditional choices, this union can require multiple guards. The
+enumerable regression checks conditional destruction: empty slots
+disable the branch, while a live destination without write authority
+can still reach a violation.
