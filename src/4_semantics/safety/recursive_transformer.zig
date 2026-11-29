@@ -42,11 +42,44 @@ pub fn solve(
         };
     }
 
+    const Evaluator = struct {
+        definitions: []const Equation,
+        decision_context: *decision.Context,
+
+        pub fn evaluate(self: @This(), index: usize, current: []const decision.Relation) !decision.Relation {
+            const equation = self.definitions[index];
+            var next = equation.direct;
+            for (equation.alternatives) |alternative| {
+                var path = alternative.suffix;
+                var remaining = alternative.calls.len;
+                while (remaining != 0) {
+                    remaining -= 1;
+                    const call = alternative.calls[remaining];
+                    path = try (try call.prefix.then(current[call.callee], self.decision_context)).then(path, self.decision_context);
+                }
+                next = try next.join(path, self.decision_context);
+            }
+            return next;
+        }
+    };
+    try solveWorklist(callers, results, allocator, cancellation, Evaluator{ .definitions = equations, .decision_context = context });
+}
+
+/// The evaluator must be monotone in the summaries it reads. Caller
+/// lists are fixed and include every dependency used by evaluation.
+pub fn solveWorklist(
+    callers: []const std.ArrayList(usize),
+    results: []decision.Relation,
+    allocator: std.mem.Allocator,
+    cancellation: Cancellation,
+    evaluator: anytype,
+) !void {
+    std.debug.assert(callers.len == results.len);
     @memset(results, .{});
-    const queued = try allocator.alloc(bool, equations.len);
+    const queued = try allocator.alloc(bool, results.len);
     defer allocator.free(queued);
     @memset(queued, true);
-    const pending = try allocator.alloc(usize, equations.len);
+    const pending = try allocator.alloc(usize, results.len);
     defer allocator.free(pending);
     for (pending, 0..) |*index, value| index.* = value;
     var count = pending.len;
@@ -55,18 +88,7 @@ pub fn solve(
         count -= 1;
         const index = pending[count];
         queued[index] = false;
-        const equation = equations[index];
-        var next = equation.direct;
-        for (equation.alternatives) |alternative| {
-            var path = alternative.suffix;
-            var remaining = alternative.calls.len;
-            while (remaining != 0) {
-                remaining -= 1;
-                const call = alternative.calls[remaining];
-                path = try (try call.prefix.then(results[call.callee], context)).then(path, context);
-            }
-            next = try next.join(path, context);
-        }
+        const next = try evaluator.evaluate(index, results);
 
         // Canonical roots are the complete return and violation relations.
         if (std.meta.eql(results[index], next)) continue;

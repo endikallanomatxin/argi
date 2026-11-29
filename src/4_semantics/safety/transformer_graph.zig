@@ -129,6 +129,81 @@ pub fn inferWithEvidence(
     return result;
 }
 
+pub const GroupMember = struct { function: graph.GlobalFunctionId, body: graph.GlobalBlockId };
+
+/// Analyze a recursive group sharing exact caller coordinates. This
+/// entry point supports the argument-free, caller-frame call form.
+pub fn inferGroup(
+    semantic: *const graph.GlobalSemanticGraph,
+    bindings: []const graph.GlobalBindingId,
+    members: []const GroupMember,
+    results: []decision.Relation,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !void {
+    if (members.len != results.len) return error.InvalidRecursiveGroup;
+    const allocator = context.allocator;
+    const Lists = std.ArrayList(usize);
+    const callers = try allocator.alloc(Lists, members.len);
+    defer allocator.free(callers);
+    const dependencies = try allocator.alloc(Lists, members.len);
+    defer allocator.free(dependencies);
+    @memset(callers, .empty);
+    @memset(dependencies, .empty);
+    defer for (callers, dependencies) |*uses, *deps| {
+        uses.deinit(allocator);
+        deps.deinit(allocator);
+    };
+    var indices: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, usize) = .empty;
+    defer indices.deinit(allocator);
+    for (members, 0..) |member, index| {
+        const slot = try indices.getOrPut(allocator, member.function);
+        if (slot.found_existing) return error.InvalidRecursiveGroup;
+        slot.value_ptr.* = index;
+    }
+    for (members, 0..) |member, caller| {
+        try cancellation.check();
+        const flow = try flow_mod.Flow.lower(allocator, semantic, member.body);
+        defer flow.deinit(allocator);
+        for (flow.blocks) |block| {
+            if (block.action != .statement) continue;
+            const node = semantic.node(block.action.statement).content;
+            if (node != .function_call) continue;
+            const callee = indices.get(node.function_call.callee) orelse continue;
+            const uses = &callers[callee];
+            if (uses.items.len != 0 and uses.items[uses.items.len - 1] == caller) continue;
+            try uses.append(allocator, caller);
+            try dependencies[caller].append(allocator, callee);
+        }
+    }
+    const Evaluator = struct {
+        graph_ref: *const graph.GlobalSemanticGraph,
+        ordered_bindings: []const graph.GlobalBindingId,
+        group: []const GroupMember,
+        deps: []const Lists,
+        decision_context: *decision.Context,
+        token: Cancellation,
+
+        pub fn evaluate(self: @This(), index: usize, current: []const decision.Relation) !decision.Relation {
+            const allocator_inner = self.decision_context.allocator;
+            const calls = try allocator_inner.alloc(ResolvedCall, self.deps[index].items.len);
+            defer allocator_inner.free(calls);
+            for (self.deps[index].items, calls) |callee, *resolved| {
+                resolved.* = .{ .callee = self.group[callee].function, .effect = current[callee] };
+            }
+            return (try inferWithCalls(self.graph_ref, self.group[index].body, self.ordered_bindings, calls, self.decision_context, self.token)) orelse .{};
+        }
+    };
+    try @import("recursive_transformer.zig").solveWorklist(callers, results, allocator, cancellation, Evaluator{
+        .graph_ref = semantic,
+        .ordered_bindings = bindings,
+        .group = members,
+        .deps = dependencies,
+        .decision_context = context,
+        .token = cancellation,
+    });
+}
+
 const Domain = struct {
     pub const State = decision.Relation;
     semantic: *const graph.GlobalSemanticGraph,
@@ -711,6 +786,68 @@ test "safety transformer semantic graph virtual dispatch keeps handle and receiv
         for (0..16) |raw| {
             const exit: u4 = @intCast(raw);
             try std.testing.expectEqual(ready and (exit == entry or exit == entry & ~@as(u4, 2)), context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }));
+        }
+    }
+}
+
+test "safety transformer infers mutually recursive semantic graph bodies" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const boolean: graph.GlobalTypeId = @enumFromInt(0);
+    const flag: graph.GlobalBindingId = @enumFromInt(0);
+    const output: graph.GlobalBindingId = @enumFromInt(1);
+    const first: graph.GlobalFunctionId = @enumFromInt(2);
+    const second: graph.GlobalFunctionId = @enumFromInt(9);
+    try semantic.types.append(a, .{ .builtin = .Bool });
+    for (0..2) |_| try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = source,
+        .ty = boolean,
+        .mutability = .variable,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = flag } },
+        .{ .source = source, .ty = boolean, .content = .{ .bool_literal = false } },
+        .{ .source = source, .ty = boolean, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 0 } } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = flag, .value = @enumFromInt(1) } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = output, .value = @enumFromInt(2) } } },
+        .{ .source = source, .ty = null, .content = .{ .function_call = .{ .callee = first, .input = @enumFromInt(3) } } },
+        .{ .source = source, .ty = null, .content = .{ .function_call = .{ .callee = second, .input = @enumFromInt(3) } } },
+        .{ .source = source, .ty = null, .content = .{ .if_statement = .{ .condition = @enumFromInt(0), .then_block = @enumFromInt(1), .else_block = null } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(8), @enumFromInt(4), @enumFromInt(7), @enumFromInt(6), @enumFromInt(5) });
+    try semantic.blocks.appendSlice(a, &.{
+        .{ .nodes = .{ .start = 0, .len = 1 } },
+        .{ .nodes = .{ .start = 1, .len = 2 } },
+        .{ .nodes = .{ .start = 3, .len = 2 } },
+    });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var results: [2]decision.Relation = undefined;
+    try inferGroup(&semantic, &.{ flag, output }, &.{
+        .{ .function = first, .body = @enumFromInt(0) },
+        .{ .function = second, .body = @enumFromInt(2) },
+    }, &results, &context, .{});
+    const Valuation = struct {
+        entry: u2,
+        exit: u2,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const index = @intFromEnum(slot);
+            const bits = if (index % 3 == 0) self.entry else self.exit;
+            return bits & (@as(u2, 1) << @as(u1, @intCast(index / 3))) != 0;
+        }
+    };
+    for (0..4) |raw| {
+        const entry: u2 = @intCast(raw);
+        for (0..4) |raw_exit| {
+            const exit: u2 = @intCast(raw_exit);
+            const input: Valuation = .{ .entry = entry, .exit = exit };
+            try std.testing.expectEqual(exit == (if (entry & 1 != 0) @as(u2, 2) else entry), context.evaluate(results[0].returns, input));
+            try std.testing.expectEqual(exit == 2, context.evaluate(results[1].returns, input));
+            for (results) |result| try std.testing.expect(!context.evaluate(result.violates, input));
         }
     }
 }
