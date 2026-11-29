@@ -4,7 +4,7 @@ const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply };
+const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
@@ -26,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
         .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
         .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local, &roots),
         .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product, &roots),
+        .retention_batched, .retention_serial => try retentionRelations(&context, width, mode == .retention_batched, &roots),
         .deferred_apply => unreachable,
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
@@ -51,6 +52,36 @@ pub fn main(init: std.process.Init) !void {
     });
     if (mode == .decision_relation or mode == .correlated_full)
         try measureReuse(init.io, mode, width, &published, roots.items);
+}
+
+fn retentionRelations(
+    context: *decision.Context,
+    width: u16,
+    batched: bool,
+    roots: *std.ArrayList(decision.Formula),
+) !usize {
+    const allocator = context.allocator;
+    const footprint = try allocator.alloc(guarded.Slot, @as(usize, width) * 2);
+    defer allocator.free(footprint);
+    const dependencies = try allocator.alloc(decision.Relation.Dependency, width);
+    defer allocator.free(dependencies);
+    for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    for (dependencies, 0..) |*dependency, index| {
+        dependency.* = .{ .value = footprint[index * 2], .domain = footprint[index * 2 + 1] };
+    }
+    const relation = if (batched)
+        try decision.Relation.retainDependencies(dependencies, footprint, context)
+    else blk: {
+        if (dependencies.len == 0) break :blk try decision.Relation.fromTransformer(.{}, footprint, context);
+        var result = try decision.Relation.retainDependencies(dependencies[0..1], footprint, context);
+        for (1..dependencies.len) |index| {
+            const next = try decision.Relation.retainDependencies(dependencies[index..][0..1], footprint, context);
+            result = try result.then(next, context);
+        }
+        break :blk result;
+    };
+    try roots.appendSlice(std.heap.page_allocator, &.{ relation.returns, relation.violates });
+    return dependencies.len;
 }
 
 fn measureDeferredApplication(io: std.Io, width: usize) !void {

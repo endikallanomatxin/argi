@@ -2615,3 +2615,22 @@ matches the batched relation against serial accumulation, including
 two contributions to one domain coordinate and a third contribution
 to a different coordinate. This reduces the number of compositions;
 runtime and memory savings on real collection code remain unmeasured.
+
+The standalone transformer benchmark now compares
+`retention_batched` and `retention_serial` in ReleaseFast.
+Each synthetic pair is adjacent in the frame and contributes to a
+different domain coordinate. One run per mode yielded:
+
+| Dependency pairs | Batched time | Serial time | Batched arena | Serial arena | Reachable nodes, both |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 0.095 ms | 0.305 ms | 46,464 B | 102,042 B | 48 |
+| 32 | 0.296 ms | 3.309 ms | 108,450 B | 1,633,842 B | 192 |
+| 64 | 0.568 ms | 13.355 ms | 224,278 B | 6,159,270 B | 384 |
+
+These timings cover construction, including scratch allocation.
+The arena column is capacity, not peak RSS. Publication occupies
+the same arena capacity for both modes at each width. At 64 pairs
+the two modes interned 1,447 and 25,450 nodes respectively. The
+measurement isolates avoided intermediate relational products with
+a favorable coordinate order. It does not establish collection
+compile time or the behavior of a strongly connected footprint.
