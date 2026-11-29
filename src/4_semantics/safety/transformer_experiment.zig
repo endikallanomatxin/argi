@@ -555,3 +555,49 @@ fn decisionRelationIdentity(context: *decisions.Context) !decisions.Relation {
     };
     return decisions.Relation.fromTransformer(.{}, &footprint, context);
 }
+
+test "safety transformer caller instantiation substitutes aliased entry coordinates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const capture = try fromDisjointGuards(try symbolic(.capture, allocator), &context, allocator);
+    const alias = try capture.instantiate(&.{ Coordinates.reference.slot(), Coordinates.reference.slot() }, &.{}, &context, allocator);
+    try std.testing.expectEqual(@as(usize, 0), alias.writes.len);
+    const swapped = try capture.instantiate(&.{ Coordinates.saved.slot(), Coordinates.reference.slot() }, &.{}, &context, allocator);
+    for (0..32) |raw| {
+        const entry: Machine.Index = @intCast(raw);
+        var expected: Machine.State = @bitCast(entry);
+        expected.reference = expected.saved;
+        try std.testing.expectEqual(Machine.Summary.bit(@bitCast(expected)), applyDecision(swapped, &context, entry).exits);
+    }
+    try std.testing.expectError(error.MissingCoordinate, capture.instantiate(&.{Coordinates.reference.slot()}, &.{}, &context, allocator));
+}
+
+test "safety transformer caller instantiation checks conflicting aliased writes on returning paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const dst = Coordinates.first.slot();
+    const aliases = [_]guarded.Slot{ dst, dst };
+    const first = try context.variable(Coordinates.reference.slot());
+    const writes = [_]decisions.Write{
+        .{ .slot = Coordinates.reference.slot(), .value = first },
+        .{ .slot = Coordinates.saved.slot(), .value = .yes },
+    };
+    var summary: decisions.Transformer = .{ .writes = &writes };
+    try std.testing.expectError(error.ConflictingAliasedWrites, summary.instantiate(&aliases, &.{}, &context, allocator));
+    summary.returns = first;
+    const distinct = [_][2]guarded.Slot{.{ Coordinates.reference.slot(), Coordinates.saved.slot() }};
+    try std.testing.expectError(error.UnprovedSeparation, summary.instantiate(&aliases, &distinct, &context, allocator));
+    const instantiated = try summary.instantiate(&aliases, &.{}, &context, allocator);
+    try std.testing.expectEqual(try context.variable(dst), instantiated.returns);
+    for (0..32) |raw| {
+        const entry: Machine.Index = @intCast(raw);
+        const expected = if (entryBit(entry, dst)) Machine.Summary.bit(entry) else 0;
+        try std.testing.expectEqual(expected, applyDecision(instantiated, &context, entry).exits);
+    }
+}

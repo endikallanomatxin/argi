@@ -71,6 +71,52 @@ pub const Transformer = struct {
     /// Sorted unique slots. All write formulas refer to the same entry.
     writes: []const Write = &.{},
 
+    /// Rebind an already normalized transformer. The producer must retain
+    /// all separation assumptions used to construct it, including those
+    /// arising from ordered intermediate reads. Caller coordinates denote
+    /// exact cells that are either identical or disjoint.
+    pub fn instantiate(self: Transformer, mapping: []const Slot, distinct: []const [2]Slot, context: *Context, allocator: std.mem.Allocator) !Transformer {
+        var renaming: Renaming = .{ .context = context, .mapping = mapping };
+        defer renaming.memo.deinit(context.allocator);
+        for (distinct) |pair| {
+            if (try renaming.resolve(pair[0]) == try renaming.resolve(pair[1])) return error.UnprovedSeparation;
+        }
+        const returns = try renaming.apply(self.returns);
+        const violates = try renaming.apply(self.violates);
+        if (returns == .no) return .{ .returns = returns, .violates = violates };
+
+        var writes: std.ArrayList(Write) = .empty;
+        defer writes.deinit(allocator);
+        for (self.writes) |write| {
+            const slot = try renaming.resolve(write.slot);
+            const value = try renaming.apply(write.value);
+            try writes.append(allocator, .{ .slot = slot, .value = value });
+        }
+        std.mem.sortUnstable(Write, writes.items, {}, struct {
+            fn lessThan(_: void, left: Write, right: Write) bool {
+                return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+            }
+        }.lessThan);
+        var kept: usize = 0;
+        var start: usize = 0;
+        while (start < writes.items.len) {
+            const current = writes.items[start];
+            var end = start + 1;
+            while (end < writes.items.len and writes.items[end].slot == current.slot) : (end += 1) {
+                const other = writes.items[end].value;
+                const disagreement = try context.select(current.value, try context.select(other, .no, .yes), other);
+                if (try context.select(returns, disagreement, .no) != .no) return error.ConflictingAliasedWrites;
+            }
+            if (current.value != try context.variable(current.slot)) {
+                writes.items[kept] = current;
+                kept += 1;
+            }
+            start = end;
+        }
+        writes.shrinkRetainingCapacity(kept);
+        return .{ .returns = returns, .violates = violates, .writes = try writes.toOwnedSlice(allocator) };
+    }
+
     pub fn branch(condition: Formula, yes: Transformer, no: Transformer, context: *Context, allocator: std.mem.Allocator) !Transformer {
         const returns = try context.select(condition, yes.returns, no.returns);
         const violates = try context.select(condition, yes.violates, no.violates);
@@ -130,6 +176,27 @@ pub const Transformer = struct {
                 try writes.append(allocator, .{ .slot = write.slot, .value = value });
         }
         return .{ .returns = returns, .violates = violates, .writes = try writes.toOwnedSlice(allocator) };
+    }
+};
+
+const Renaming = struct {
+    context: *Context,
+    mapping: []const Slot,
+    memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty,
+
+    fn resolve(self: *const Renaming, slot: Slot) error{MissingCoordinate}!Slot {
+        const index = @intFromEnum(slot);
+        if (index >= self.mapping.len) return error.MissingCoordinate;
+        return self.mapping[index];
+    }
+
+    fn apply(self: *Renaming, formula: Formula) error{ OutOfMemory, MissingCoordinate }!Formula {
+        const node = self.context.node(formula) orelse return formula;
+        if (self.memo.get(formula)) |cached| return cached;
+        const variable = try self.context.variable(try self.resolve(node.slot));
+        const result = try self.context.select(variable, try self.apply(node.high), try self.apply(node.low));
+        try self.memo.put(self.context.allocator, formula, result);
+        return result;
     }
 };
 
