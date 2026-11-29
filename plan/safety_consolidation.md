@@ -1690,3 +1690,30 @@ accepted `28_dynamic_array_owning_growth`, and rejected
 `29X_dynamic_array_growth_invalidates_old_alias` for an ended root.
 The new application path is experimental and was not used in those
 builds.
+
+#### Access shapes in specialized library code
+
+Run `zig build -Doptimize=ReleaseSafe benchmark-frontend -- <module-directory> --safety-footprint 1`
+to inventory unguarded access rows in reachable nonprimitive bodies.
+This is a static inventory after interprocedural inference and before
+temporal body feedback. Rows shared by multiple summaries are counted
+in each summary. The mode also reports whether the baseline checker
+accepted the program. Counts are neither call frequencies nor counts
+of fully validated bindings.
+
+| Fixture | Summaries | Unknown footprints | Explicit terminal dereference | Direct input | Structural projection | Named domain | Dispatch or backing | Post-state rows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DynamicArray loop parameter | 64 | 15 | 10 | 23 | 32 | 0 | 4 | 31 |
+| Owning DynamicArray growth | 64 | 17 | 9 | 27 | 32 | 0 | 3 | 29 |
+| String append and deferred cleanup | 72 | 11 | 0 | 33 | 22 | 0 | 12 | 24 |
+| Stale nested Virtual domain | 9 | 2 | 0 | 4 | 1 | 1 | 0 | 1 |
+
+The baseline accepts the owning array and String fixtures and rejects
+the array loop and stale Virtual fixtures. The current explicit
+dereference prototype reaches only a minority of observed access
+shapes, and none in the String fixture. Root inputs and structural
+projections are the most frequent missing shapes. Resolving them
+requires the graph's distinction between copied argument slots and
+referent storage. Counts also expose a separate integration dependency:
+a post-state transfer and unresolved effects cannot be inferred from
+an access footprint alone.
