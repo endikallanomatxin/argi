@@ -570,6 +570,14 @@ const GuardedTransfer = struct {
         if (definitely) self.values[live] = .{};
     }
 
+    fn moveCustody(self: *GuardedTransfer, source: Bit, destination: Bit) void {
+        std.debug.assert(source != destination);
+        self.positive |= mask(source);
+        self.negative |= mask(destination);
+        self.values[source] = .{};
+        self.values[destination] = .{ .set = true };
+    }
+
     fn requireCurrent(self: *GuardedTransfer, base: Bit) void {
         self.positive |= mask(base + @bitOffsetOf(Observation, "current_live"));
         self.negative |= mask(base + @bitOffsetOf(Observation, "current_ended")) |
@@ -606,10 +614,7 @@ const GuardedTransfer = struct {
                 result.values[prepared] = .{ .set = true };
             },
             .commit => {
-                result.positive |= mask(prepared);
-                result.negative |= mask(destination);
-                result.values[prepared] = .{};
-                result.values[destination] = .{ .set = true };
+                result.moveCustody(prepared, destination);
                 result.renew(selected);
             },
             .read => |of_selected| result.requireCurrent(if (of_selected) selected else saved),
@@ -949,12 +954,13 @@ const ResidentFrame = packed struct(u9) {
     saved: Observation = .{},
     fresh: Observation = .{},
     slot_owned: bool = false,
-    incoming_owned: bool = false,
+    local_owned: bool = false,
     write_allowed: bool = false,
 };
 
 const ResidentOperation = enum {
     insert,
+    extract,
     relocate,
     observe,
     read_saved,
@@ -964,21 +970,19 @@ const ResidentOperation = enum {
         const saved = @bitOffsetOf(ResidentFrame, "saved");
         const fresh = @bitOffsetOf(ResidentFrame, "fresh");
         const slot = @bitOffsetOf(ResidentFrame, "slot_owned");
-        const incoming = @bitOffsetOf(ResidentFrame, "incoming_owned");
+        const local = @bitOffsetOf(ResidentFrame, "local_owned");
         const write = @bitOffsetOf(ResidentFrame, "write_allowed");
         const mask = GuardedTransfer.mask;
         var result: GuardedTransfer = .{};
         switch (self) {
-            .insert => {
-                result.positive = mask(write) | mask(incoming);
-                result.negative = mask(slot);
-                result.values[incoming] = .{};
-                result.values[slot] = .{ .set = true };
-            },
-            .relocate => {
+            .insert, .extract, .relocate => {
                 result.positive = mask(write);
-                result.retire(saved, true);
-                result.retire(fresh, true);
+                if (self == .insert) result.moveCustody(local, slot);
+                if (self == .extract) result.moveCustody(slot, local);
+                if (self != .insert) {
+                    result.retire(saved, true);
+                    result.retire(fresh, true);
+                }
             },
             .observe => {
                 result.positive = mask(slot);
@@ -994,9 +998,16 @@ const ResidentOperation = enum {
         var post = entry;
         switch (self) {
             .insert => {
-                if (!entry.write_allowed or entry.slot_owned or !entry.incoming_owned) return null;
-                post.incoming_owned = false;
+                if (!entry.write_allowed or entry.slot_owned or !entry.local_owned) return null;
+                post.local_owned = false;
                 post.slot_owned = true;
+            },
+            .extract => {
+                if (!entry.write_allowed or !entry.slot_owned or entry.local_owned) return null;
+                post.slot_owned = false;
+                post.local_owned = true;
+                post.saved = entry.saved.retireCurrent();
+                post.fresh = entry.fresh.retireCurrent();
             },
             .relocate => {
                 if (!entry.write_allowed) return null;
@@ -1036,7 +1047,7 @@ test "safety a resident owner survives arbitrary relocations while old observati
     const saved = repeated.then(saved_read).rows[index];
     try std.testing.expectEqual(Frame.Row{ .returns = Frame.bit(index), .violation = true }, saved);
 
-    const ready: ResidentFrame = .{ .incoming_owned = true, .write_allowed = true };
+    const ready: ResidentFrame = .{ .local_owned = true, .write_allowed = true };
     const ready_index: u9 = @bitCast(ready);
     try std.testing.expect(observe.rows[ready_index].violation);
     try std.testing.expect(!insert.then(repeated).then(observe).then(fresh_read).rows[ready_index].violation);
@@ -1056,4 +1067,24 @@ test "safety symbolic resident relocation agrees with the dense closure" {
             try std.testing.expectEqual(operation.evaluate(state), operation.transfer().evaluate(state));
         }
     }
+}
+
+test "safety extracting and reinserting a resident never revives its old observation" {
+    const extract = (ResidentOperation.extract).transfer();
+    const insert = (ResidentOperation.insert).transfer();
+    const observe = (ResidentOperation.observe).transfer();
+    const active: ResidentFrame = .{
+        .slot_owned = true,
+        .write_allowed = true,
+        .saved = .{ .current_live = true },
+        .fresh = .{ .current_live = true },
+    };
+    const extracted = extract.evaluate(active).?;
+    try std.testing.expect(!extracted.slot_owned and extracted.local_owned);
+    try std.testing.expect(extract.evaluate(extracted) == null);
+    try std.testing.expect(observe.evaluate(extracted) == null);
+    const round_trip = extract.then(insert).then(observe).evaluate(active).?;
+    try std.testing.expect(round_trip.slot_owned and !round_trip.local_owned);
+    try std.testing.expect(round_trip.fresh.provesCurrent());
+    try std.testing.expect(!round_trip.saved.provesCurrent());
 }

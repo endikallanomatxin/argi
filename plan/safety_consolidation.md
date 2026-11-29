@@ -2194,3 +2194,12 @@ checked against the independent resident model, including the
 symbolic relocation fixed point. This establishes reuse of the
 transfer algebra on a second frame. Collection graph lowering and
 the proof of its checked slot contracts remain open.
+
+Replacement commit, opaque insertion and opaque extraction now encode
+custody transfer through the same guarded move between distinct
+coordinates. The move requires a full source and an empty destination.
+Extraction additionally retires views of the selected slot. In the
+round-trip test, reinserting the extracted owner allows a new
+observation while the original snapshot stays invalid. These are
+slot-level transitions. An opaque library implementation must still
+establish the live-slot and disjointness premises at its boundary.
