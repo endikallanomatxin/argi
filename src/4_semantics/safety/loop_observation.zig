@@ -93,15 +93,29 @@ fn Relation(comptime coordinates: usize) type {
         }
 
         fn liftAt(operation: Operation, comptime slot: usize) Self {
-            const shift = slot * 3;
-            const field_mask: Index = @as(Index, 7) << shift;
+            const Primitive = struct {
+                operation: Operation,
+
+                fn evaluate(self: @This(), index: Index) ?Index {
+                    const shift = slot * 3;
+                    const field_mask: Index = @as(Index, 7) << shift;
+                    const outcome = self.operation.evaluate(@bitCast(@as(u3, @truncate(index >> shift))));
+                    if (outcome.violation) return null;
+                    const updated: u3 = @bitCast(outcome.observation);
+                    return (index & ~field_mask) | (@as(Index, updated) << shift);
+                }
+            };
+            return liftState(Index, Primitive{ .operation = operation });
+        }
+
+        fn liftState(comptime State: type, operation: anytype) Self {
             var result: Self = .{};
-            for (&result.rows, 0..) |*row, raw| {
-                const index: Index = @intCast(raw);
-                const outcome = operation.evaluate(@bitCast(@as(u3, @truncate(index >> shift))));
-                const updated: u3 = @bitCast(outcome.observation);
-                const target = (index & ~field_mask) | (@as(Index, updated) << shift);
-                row.* = if (outcome.violation) .{ .violation = true } else .{ .returns = bit(target) };
+            for (&result.rows, 0..) |*row, index| {
+                const entry: State = @bitCast(@as(Index, @intCast(index)));
+                row.* = if (operation.evaluate(entry)) |exit|
+                    .{ .returns = bit(@bitCast(exit)) }
+                else
+                    .{ .violation = true };
             }
             return result;
         }
@@ -329,4 +343,63 @@ test "safety composed replacement renews only the selected observation" {
     const use_saved = replacement.then(Frame.liftAt(.use_current, 1));
     try std.testing.expectEqual(Frame.Row{ .returns = Frame.bit(exit) }, use_selected.rows[entry]);
     try std.testing.expectEqual(Frame.Row{ .violation = true }, use_saved.rows[entry]);
+}
+
+/// Exact two-slot custody fragment for the replacement oracle. Entry
+/// authority and initialized owning values are supplied by its caller.
+const ReplacementState = packed struct(u6) {
+    selected: Observation,
+    destination_owns: bool,
+    prepared_owns: bool,
+    write_allowed: bool,
+};
+
+const Lifecycle = enum {
+    destroy,
+    commit,
+
+    fn evaluate(self: Lifecycle, entry: ReplacementState) ?ReplacementState {
+        if (!entry.write_allowed) return null;
+        var result = entry;
+        switch (self) {
+            .destroy => {
+                if (!entry.destination_owns or Operation.use_current.evaluate(entry.selected).violation) return null;
+                result.selected = Operation.retire.evaluate(entry.selected).observation;
+                result.destination_owns = false;
+            },
+            .commit => {
+                if (entry.destination_owns or !entry.prepared_owns) return null;
+                result.prepared_owns = false;
+                result.destination_owns = true;
+                result.selected = Operation.observe_new.evaluate(entry.selected).observation;
+            },
+        }
+        return result;
+    }
+};
+
+test "safety replacement composition preserves custody and intermediate obligations" {
+    const Frame = Relation(2);
+    const destroy = Frame.liftState(ReplacementState, Lifecycle.destroy);
+    const commit = Frame.liftState(ReplacementState, Lifecycle.commit);
+    const replacement = destroy.then(commit);
+    for (replacement.rows, 0..) |row, index| {
+        const entry: ReplacementState = @bitCast(@as(u6, @intCast(index)));
+        const valid = entry.write_allowed and entry.destination_owns and entry.prepared_owns and entry.selected.provesCurrent();
+        var expected = entry;
+        expected.prepared_owns = false;
+        try std.testing.expectEqualDeep(if (valid)
+            Frame.Row{ .returns = Frame.bit(@bitCast(expected)) }
+        else
+            Frame.Row{ .violation = true }, row);
+    }
+    const entry: ReplacementState = .{
+        .selected = .{ .current_live = true },
+        .destination_owns = true,
+        .prepared_owns = true,
+        .write_allowed = true,
+    };
+    const index: u6 = @bitCast(entry);
+    try std.testing.expect(commit.then(destroy).rows[index].violation);
+    try std.testing.expect(replacement.then(commit).rows[index].violation);
 }
