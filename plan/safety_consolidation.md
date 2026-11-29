@@ -1717,3 +1717,20 @@ requires the graph's distinction between copied argument slots and
 referent storage. Counts also expose a separate integration dependency:
 a post-state transfer and unresolved effects cannot be inferred from
 an access footprint alone.
+
+The binder now reads argument types from the specialized graph. An
+implicit reference root begins in referent storage. A copied aggregate
+follows represented value facts until the first explicit dereference;
+its copied field slots do not name caller storage. Both forms provide a
+reference observation and a borrowed structural suffix for resolution
+in the caller frame. The baseline checker shares the copied-value
+traversal. A Zig graph test uses identical provenance on a pointer and a
+record envelope to check that only the pointer or an explicit traversal
+of the record's reference leaf reaches caller storage.
+
+This boundary represents a route independently of the operation that
+uses it. A direct graph analysis can resolve the same route for a read,
+a mutation or a custody transfer. Finite lowering still needs typed
+slot lookup for the remaining suffix. Multiple indirect traversals,
+variant-dependent storage, and domain validation require entry-state
+information beyond this binding step.

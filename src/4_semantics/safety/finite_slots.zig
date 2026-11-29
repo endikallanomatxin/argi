@@ -176,11 +176,12 @@ pub const Slots = struct {
         defer operations.deinit(allocator);
         for (0..call.summary.input_accesses.len) |index| {
             const row = call.access(index);
-            const value = switch (row.target) {
+            const bound = switch (row.target) {
                 .reference => |reference| reference,
                 // The mapping still needs entry-state traversal validation.
                 .unresolved, .domain => return error.UnresolvedFiniteAccess,
             };
+            const value = bound.value;
             const exact_symbolic = value.referenced_place == null and
                 value.mutation_places.len == 0 and value.symbolic_pointees.len == 1 and
                 value.opaque_provenance.len == 0;
@@ -191,14 +192,14 @@ pub const Slots = struct {
                 return error.UnresolvedFiniteAccess;
 
             if (value.referenced_place) |place|
-                try appendAccess(allocator, &operations, resolver, .{ .place = place }, row.effect.mode);
+                try appendAccess(allocator, &operations, resolver, .{ .place = place }, bound.projections, row.effect.mode);
             for (value.mutation_places) |place|
-                try appendAccess(allocator, &operations, resolver, .{ .place = place }, row.effect.mode);
+                try appendAccess(allocator, &operations, resolver, .{ .place = place }, bound.projections, row.effect.mode);
             for (value.symbolic_pointees) |identity|
-                try appendAccess(allocator, &operations, resolver, .{ .symbolic = identity }, row.effect.mode);
+                try appendAccess(allocator, &operations, resolver, .{ .symbolic = identity }, bound.projections, row.effect.mode);
         }
         for (call.summary.global_accesses) |access| {
-            try appendAccess(allocator, &operations, resolver, .{ .place = .{ .root = @enumFromInt(access.binding) } }, access.mode);
+            try appendAccess(allocator, &operations, resolver, .{ .place = .{ .root = @enumFromInt(access.binding) } }, &.{}, access.mode);
         }
         return operations.toOwnedSlice(allocator);
     }
@@ -208,9 +209,10 @@ pub const Slots = struct {
         operations: *std.ArrayList(Transfer),
         resolver: anytype,
         storage: @import("facts.zig").StorageIdentity,
+        projections: []const @import("facts.zig").Projection,
         mode: Access,
     ) !void {
-        const slot = resolver.storageSlot(storage) orelse return error.UnresolvedFiniteAccess;
+        const slot = resolver.storageSlot(storage, projections) orelse return error.UnresolvedFiniteAccess;
         try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = mode } });
     }
 
@@ -1168,7 +1170,8 @@ test "safety finite summary accesses check all bound entry candidates before com
     const Resolver = struct {
         storage: []const facts.StorageIdentity,
 
-        fn storageSlot(self: @This(), identity: facts.StorageIdentity) ?usize {
+        fn storageSlot(self: @This(), identity: facts.StorageIdentity, projections: []const facts.Projection) ?usize {
+            if (projections.len != 0) return null;
             for (self.storage, 0..) |candidate, index| {
                 if (candidate.eql(identity)) return index;
             }

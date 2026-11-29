@@ -1,6 +1,8 @@
 //! An experimental call view over a shared summary in callee coordinates.
 const std = @import("std");
 const facts = @import("facts.zig");
+const graph = @import("../global/graph.zig");
+const input_route = @import("input_route.zig");
 const decision = @import("decision_transformer.zig");
 const Slot = @import("guarded_transformer.zig").Slot;
 
@@ -26,6 +28,7 @@ pub const EntryChoices = struct {
 pub const Call = struct {
     summary: *const facts.SafetySummary,
     arguments: []const facts.ValueFacts,
+    types: ?input_route.ArgumentTypes = null,
 
     pub const Access = struct {
         effect: facts.InputAccess,
@@ -34,10 +37,16 @@ pub const Call = struct {
 
     pub const Target = union(enum) {
         unresolved,
-        reference: facts.ValueFacts,
+        reference: Reference,
+
         /// A captured mapping, pending validation of the handle, traversal,
         /// and the type of each mapped slot in the entry state.
         domain: CapturedDomain,
+    };
+
+    pub const Reference = struct {
+        value: facts.ValueFacts,
+        projections: []const facts.Projection,
     };
 
     pub const CapturedDomain = struct {
@@ -61,21 +70,20 @@ pub const Call = struct {
 
     fn resolve(self: Call, path: facts.InputPath) Target {
         if (path.input_index >= self.arguments.len) return .unresolved;
-        var value = self.arguments[path.input_index];
-        for (path.projections, 0..) |projection, index| {
-            switch (projection) {
-                .dereference => {
-                    if (path.storage_domain != null or index + 1 != path.projections.len) return .unresolved;
-                    if (value.referenced_place == null and value.symbolic_pointees.len == 0 and value.mutation_places.len == 0) return .unresolved;
-                    return .{ .reference = value };
-                },
-                .field, .static_index => value = facts.representedProjection(value, projection) orelse return .unresolved,
-                .variant => |tag| {
-                    if (value.known_choice_variant != tag) return .unresolved;
-                    value = facts.representedProjection(value, projection) orelse return .unresolved;
-                },
-                .dynamic_index => return .unresolved,
+        const argument = self.arguments[path.input_index];
+        if (self.types) |types| {
+            const reference = types.isReference(path.input_index) orelse return .unresolved;
+            if (reference) {
+                if (path.storage_domain != null) return .unresolved;
+                return bindReference(argument, path.projections);
             }
+        }
+        const selected = input_route.snapshotRoute(argument, path.projections) orelse return .unresolved;
+        if (selected.conditional) return .unresolved;
+        const value = selected.value;
+        if (selected.dereferenced) {
+            if (path.storage_domain != null) return .unresolved;
+            return bindReference(value, selected.remaining);
         }
         if (path.storage_domain) |domain_index| {
             if (value.reference_target_incomplete) return .unresolved;
@@ -86,6 +94,13 @@ pub const Call = struct {
             }
         }
         return .unresolved;
+    }
+    fn bindReference(value: facts.ValueFacts, projections: []const facts.Projection) Target {
+        if (value.referenced_place == null and value.symbolic_pointees.len == 0 and value.mutation_places.len == 0)
+            return .unresolved;
+        for (projections) |projection| if (projection == .dereference or projection == .variant)
+            return .unresolved;
+        return .{ .reference = .{ .value = value, .projections = projections } };
     }
 };
 
@@ -102,7 +117,7 @@ test "shared summary resolves caller places without changing row coordinates" {
         const row = call.access(0);
         try std.testing.expect(row.effect.target.eql(target));
         try std.testing.expectEqual(.write, row.effect.mode);
-        try std.testing.expect(expected.referenced_place.?.eql(row.target.reference.referenced_place.?));
+        try std.testing.expect(expected.referenced_place.?.eql(row.target.reference.value.referenced_place.?));
     }
 }
 
@@ -114,7 +129,7 @@ test "unresolved access remains an obligation and symbolic targets remain symbol
     } };
     const identity: facts.SymbolicPointeeId = @enumFromInt(2);
     const call: Call = .{ .summary = &summary, .arguments = &.{.{ .symbolic_pointees = &.{identity} }} };
-    try std.testing.expectEqualSlices(facts.SymbolicPointeeId, &.{identity}, call.access(0).target.reference.symbolic_pointees);
+    try std.testing.expectEqualSlices(facts.SymbolicPointeeId, &.{identity}, call.access(0).target.reference.value.symbolic_pointees);
     try std.testing.expect(call.access(1).target == .unresolved);
     try std.testing.expect(call.access(2).target == .unresolved);
 }
@@ -131,8 +146,8 @@ test "coincident caller places retain distinct reference observations" {
         .{ .referenced_place = slot, .owned_backing = old, .reference_target_incomplete = true },
         .{ .referenced_place = slot, .owned_backing = current },
     } };
-    const read = call.access(0).target.reference;
-    const write = call.access(1).target.reference;
+    const read = call.access(0).target.reference.value;
+    const write = call.access(1).target.reference.value;
     try std.testing.expect(read.referenced_place.?.eql(write.referenced_place.?));
     try std.testing.expectEqual(old, read.owned_backing.?);
     try std.testing.expectEqual(current, write.owned_backing.?);
@@ -149,7 +164,7 @@ test "a may-write footprint does not become an exact target during substitution"
         .mutation_places = &candidates,
         .reference_target_incomplete = true,
     }} };
-    const value = call.access(0).target.reference;
+    const value = call.access(0).target.reference.value;
     try std.testing.expectEqualSlices(facts.Place, &candidates, value.mutation_places);
     try std.testing.expect(value.referenced_place == null);
     try std.testing.expect(value.reference_target_incomplete);
@@ -213,4 +228,47 @@ test "deferred domain selection retains handle observation and traversal require
     try std.testing.expect(captured.mapping.traversals[0].eql(.{ .slot = slot, .target = payload }));
     try std.testing.expect(captured.mapping.required_reads[0].place.eql(slot));
     try std.testing.expect(call.access(1).target == .unresolved);
+}
+
+test "typed routes distinguish implicit reference roots from copied fields" {
+    const allocator = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(allocator);
+    const copy_type: graph.GlobalTypeId = @enumFromInt(0);
+    const pointer_type: graph.GlobalTypeId = @enumFromInt(1);
+    try semantic.types.appendSlice(allocator, &.{
+        .{ .structural = .{ .fields = .{ .start = 0, .len = 0 } } },
+        .{ .pointer = .{ .child = copy_type, .mutability = .read_write } },
+    });
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    for ([_]graph.GlobalTypeId{ pointer_type, copy_type }, 0..) |ty, index| {
+        try semantic.nodes.append(allocator, .{ .source = source, .ty = ty, .content = .{ .binding_use = @enumFromInt(index) } });
+        try semantic.value_fields.append(allocator, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(index) });
+    }
+
+    const place: facts.Place = .{ .root = @enumFromInt(9) };
+    const reference: facts.ValueFacts = .{ .referenced_place = place };
+    const field: facts.Projection = .{ .field = 0 };
+    const summary: facts.SafetySummary = .{ .input_accesses = &.{
+        .{ .target = .{ .input_index = 0 }, .mode = .read },
+        .{ .target = .{ .input_index = 0, .projections = &.{field} }, .mode = .write },
+        .{ .target = .{ .input_index = 1, .projections = &.{field} }, .mode = .write },
+        .{ .target = .{ .input_index = 1, .projections = &.{ field, .dereference, field } }, .mode = .write },
+    } };
+    const call: Call = .{
+        .summary = &summary,
+        .arguments = &.{ reference, .{
+            .referenced_place = place,
+            .fields = &.{.{ .index = 0, .value = &reference }},
+        } },
+        .types = .{ .semantic = &semantic, .fields = &.{ @enumFromInt(0), @enumFromInt(1) } },
+    };
+    try std.testing.expectEqual(@as(usize, 0), call.access(0).target.reference.projections.len);
+    for ([_]usize{ 1, 3 }) |row| {
+        const bound = call.access(row).target.reference;
+        try std.testing.expect(bound.value.referenced_place.?.eql(place));
+        try std.testing.expectEqual(@as(usize, 1), bound.projections.len);
+        try std.testing.expect(bound.projections[0].eql(field));
+    }
+    try std.testing.expect(call.access(2).target == .unresolved);
 }

@@ -5998,16 +5998,11 @@ pub const SafetyChecker = struct {
             // Copied records own their field slots, but explicit dereferences
             // still reach caller storage. Output instantiation has facts alone;
             // it does not need the argument syntax to follow those references.
-            var value = arguments[index];
-            for (projections, 0..) |projection, projection_index| {
-                if (projection == .dereference) {
-                    const referent = exactObservedPlace(value) orelse return null;
-                    projections = projections[projection_index + 1 ..];
-                    break :blk referent;
-                }
-                value = facts.representedProjection(value, projection) orelse return null;
-            }
-            return null;
+            const selected = @import("input_route.zig").snapshotRoute(evaluated, projections) orelse return null;
+            if (!selected.dereferenced) return null;
+            const referent = exactObservedPlace(selected.value) orelse return null;
+            projections = selected.remaining;
+            break :blk referent;
         };
         for (projections) |projection| {
             if (projection == .dereference) {
