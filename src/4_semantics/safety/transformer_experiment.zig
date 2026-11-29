@@ -180,3 +180,126 @@ test "safety transformer composition is monotone across joined alternatives" {
         }
     };
 }
+
+const guarded = @import("guarded_transformer.zig");
+const Coordinates = enum(u32) {
+    reference,
+    saved,
+    first,
+    second,
+    pending,
+
+    fn slot(self: Coordinates) guarded.Slot {
+        return @enumFromInt(@intFromEnum(self));
+    }
+
+    fn read(self: Coordinates) guarded.Expression {
+        return .{ .entry = .{ .slot = self.slot(), .value = true } };
+    }
+};
+
+fn symbolic(operation: Machine.Operation, allocator: std.mem.Allocator) !guarded.Transformer {
+    return switch (operation) {
+        .capture => comptime .{ .alternatives = &.{.{ .result = .{ .returns = &.{.{
+            .slot = Coordinates.saved.slot(),
+            .value = Coordinates.reference.read(),
+        }} } }} },
+        .retarget => comptime .{ .alternatives = &.{.{ .result = .{ .returns = &.{.{
+            .slot = Coordinates.reference.slot(),
+            .value = .{ .entry = .{ .slot = Coordinates.reference.slot(), .value = false } },
+        }} } }} },
+        .complete => comptime .{ .alternatives = &.{.{ .result = .{ .returns = &.{.{
+            .slot = Coordinates.pending.slot(),
+            .value = .{ .constant = false },
+        }} } }} },
+        .diverge => .{},
+        .copy_indirect => blk: {
+            var alternatives = try allocator.alloc(guarded.Alternative, 5);
+            alternatives[0] = comptime .{ .guard = &.{
+                .{ .slot = Coordinates.reference.slot(), .value = false },
+                .{ .slot = Coordinates.pending.slot(), .value = true },
+            }, .result = .violation };
+            var index: usize = 1;
+            for ([_]bool{ false, true }) |destination| for ([_]bool{ false, true }) |source| {
+                const guard = try allocator.alloc(guarded.Literal, if (destination) 2 else 3);
+                guard[0] = .{ .slot = Coordinates.reference.slot(), .value = destination };
+                guard[1] = .{ .slot = Coordinates.saved.slot(), .value = source };
+                if (!destination) guard[2] = .{ .slot = Coordinates.pending.slot(), .value = false };
+                const writes = try allocator.alloc(guarded.Write, 1);
+                writes[0] = .{
+                    .slot = (if (destination) Coordinates.second else Coordinates.first).slot(),
+                    .value = (if (source) Coordinates.second else Coordinates.first).read(),
+                };
+                alternatives[index] = .{ .guard = guard, .result = .{ .returns = writes } };
+                index += 1;
+            };
+            break :blk .{ .alternatives = alternatives };
+        },
+    };
+}
+
+fn entryBit(state: Machine.Index, slot: guarded.Slot) bool {
+    return state & (@as(Machine.Index, 1) << @as(u3, @intCast(@intFromEnum(slot)))) != 0;
+}
+
+fn applySymbolic(summary: guarded.Transformer, input: Machine.Index) Machine.Summary.Row {
+    var result: Machine.Summary.Row = .{};
+    for (summary.alternatives) |alternative| {
+        for (alternative.guard) |term| {
+            if (entryBit(input, term.slot) != term.value) break;
+        } else switch (alternative.result) {
+            .violation => result.violation = true,
+            .returns => |writes| {
+                var output = input;
+                for (writes) |write| {
+                    const value = switch (write.value) {
+                        .constant => |value| value,
+                        .entry => |term| entryBit(input, term.slot) == term.value,
+                    };
+                    const mask = @as(Machine.Index, 1) << @as(u3, @intCast(@intFromEnum(write.slot)));
+                    output = if (value) output | mask else output & ~mask;
+                }
+                result.exits |= Machine.Summary.bit(output);
+            },
+        }
+    }
+    return result;
+}
+
+test "safety transformer guarded normal form matches the concrete oracle" {
+    const operations = std.enums.values(Machine.Operation);
+    for (operations) |a| for (operations) |b| for (operations) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const first = try symbolic(a, allocator);
+        const second = try symbolic(b, allocator);
+        const third = try symbolic(c, allocator);
+        const sequential = try (try first.then(second, allocator)).then(third, allocator);
+        const associated = try first.then(try second.then(third, allocator), allocator);
+        const branch = try (try first.join(second, allocator)).then(third, allocator);
+        for (0..32) |index| {
+            const entry: Machine.Index = @intCast(index);
+            const expected = Machine.interpret(entry, &.{ a, b, c });
+            try std.testing.expectEqualDeep(expected, applySymbolic(sequential, entry));
+            try std.testing.expectEqualDeep(expected, applySymbolic(associated, entry));
+            try std.testing.expectEqualDeep(
+                Machine.interpret(entry, &.{ a, c }).join(Machine.interpret(entry, &.{ b, c })),
+                applySymbolic(branch, entry),
+            );
+        }
+    };
+}
+
+test "safety transformer repeated call composition keeps a single overwrite row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const complete = try symbolic(.complete, allocator);
+    var summary = guarded.Transformer.identity;
+    for (0..4096) |_| summary = try summary.then(complete, allocator);
+    try std.testing.expectEqual(@as(usize, 1), summary.alternatives.len);
+    try std.testing.expectEqual(@as(usize, 1), summary.alternatives[0].result.returns.len);
+    for (0..32) |entry|
+        try std.testing.expectEqualDeep(Machine.interpret(@intCast(entry), &.{.complete}), applySymbolic(summary, @intCast(entry)));
+}
