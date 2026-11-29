@@ -30,6 +30,24 @@ pub const Summary = struct {
         return .{ .reads = reads, .retires = retires, .conflicts = try conflicts.toOwnedSlice(allocator) };
     }
 
+    /// Rebase a callee summary for composition in the caller's formal
+    /// frame. Non-injective substitutions preserve ordered conflicts.
+    pub fn substitute(self: Summary, mapping: []const Coordinate, allocator: std.mem.Allocator) !Summary {
+        const reads = try substituteSet(self.reads, mapping, allocator);
+        errdefer allocator.free(reads);
+        const retires = try substituteSet(self.retires, mapping, allocator);
+        errdefer allocator.free(retires);
+        var conflicts: std.ArrayList(Conflict) = .empty;
+        defer conflicts.deinit(allocator);
+        for (self.conflicts) |pair| {
+            try add(Conflict, &conflicts, allocator, .{
+                .retired = try substituteCoordinate(mapping, pair.retired),
+                .read = try substituteCoordinate(mapping, pair.read),
+            });
+        }
+        return .{ .reads = reads, .retires = retires, .conflicts = try conflicts.toOwnedSlice(allocator) };
+    }
+
     /// Storage and observation are independent: two snapshots may name
     /// the same resource and carry different entry evidence.
     pub const Input = struct { storage: facts.Place, observation: model.Observation };
@@ -82,6 +100,18 @@ pub fn lowerDestruction(
     const coordinate = try allocator.dupe(Coordinate, &.{@intCast(index)});
     defer allocator.free(coordinate);
     return try (Summary{ .reads = coordinate }).then(.{ .retires = coordinate }, allocator);
+}
+
+fn substituteCoordinate(mapping: []const Coordinate, coordinate: Coordinate) !Coordinate {
+    if (coordinate >= mapping.len) return error.MissingObservationCoordinate;
+    return mapping[coordinate];
+}
+
+fn substituteSet(set: []const Coordinate, mapping: []const Coordinate, allocator: std.mem.Allocator) ![]Coordinate {
+    var result: std.ArrayList(Coordinate) = .empty;
+    defer result.deinit(allocator);
+    for (set) |coordinate| try add(Coordinate, &result, allocator, try substituteCoordinate(mapping, coordinate));
+    return result.toOwnedSlice(allocator);
 }
 
 fn invalidation(graph: *const Graph, target: facts.Place, observed: facts.Place) ?model.Operation {
@@ -161,4 +191,28 @@ test "safety ordered summaries invalidate owner fields only after replacement" {
         try std.testing.expectEqual(!same_owner, output[1].provesCurrent());
         try std.testing.expectEqual(!same_owner, late.apply(&graph, inputs, &output));
     }
+}
+
+test "safety substitution commutes with composition even when formals share a destination" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const retire: Summary = .{ .retires = &.{0} };
+    const read: Summary = .{ .reads = &.{1} };
+    const graph: Graph = .{};
+    const inputs: []const Summary.Input = &.{.{
+        .storage = .{ .root = @enumFromInt(0) },
+        .observation = .{ .current_live = true },
+    }};
+    var output: [1]model.Observation = undefined;
+    const mapping: []const Coordinate = &.{ 0, 0 };
+    const later = try retire.then(read, a);
+    const substituted = try later.substitute(mapping, a);
+    const from_elements = try (try retire.substitute(mapping, a)).then(try read.substitute(mapping, a), a);
+    try std.testing.expectEqualDeep(from_elements, substituted);
+    try std.testing.expect(!substituted.apply(&graph, inputs, &output));
+    try std.testing.expectError(error.MissingObservationCoordinate, later.substitute(&.{0}, a));
+    const earlier = try read.then(retire, a);
+    try std.testing.expect((try earlier.substitute(mapping, a)).apply(&graph, inputs, &output));
+    try std.testing.expectEqual(model.Observation{ .current_ended = true }, output[0]);
 }
