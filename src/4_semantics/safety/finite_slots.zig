@@ -296,6 +296,7 @@ pub const Slots = struct {
         reference_post_states: []const ReferenceWrite,
         select: Selection,
         require_observation: Selection,
+        require_initialized: usize,
         extract_opaque_element: struct { selection: Selection, domain: OpaqueRows, result_producer: usize },
         require_access: struct { slot: usize, mode: Access, concurrent: bool = false },
         suspend_access: struct { slot: usize, receipt_site: usize, exclusive: bool, concurrent: bool = false },
@@ -336,6 +337,7 @@ pub const Slots = struct {
                     op.selection.mode == .write and op.selection.region == op.domain.current and
                     op.result_producer < layout.producers and op.result_producer != op.domain.producer,
                 .require_access => |access| access.slot < layout.slots,
+                .require_initialized => |slot| slot < layout.slots,
                 .suspend_access => |loan| loan.slot < layout.slots and loan.receipt_site < layout.receipt_sites,
                 .start_execution, .complete_execution => |site| site < layout.receipt_sites,
             };
@@ -384,10 +386,14 @@ pub const Slots = struct {
         }
 
         fn requiresCheck(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
+            if (self == .require_initialized) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                if (!state.initialization[self.require_initialized].definitelyInitialized()) return error.UnprovedObservation;
+            }
             if (self == .require_access) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const access = self.require_access;
@@ -484,7 +490,7 @@ pub const Slots = struct {
                     for (write.destinations) |destination| state.writeReferenceValue(destination, value, false);
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
-                .require_access, .require_observation => {},
+                .require_access, .require_observation, .require_initialized => {},
                 .suspend_access => |loan| state.suspendLoan(loan.slot, loan.receipt_site, if (loan.exclusive) .write else .read, loan.concurrent),
                 .start_execution => |site| state.ageExecution(site),
                 .complete_execution => |site| state.completeCurrent(site),

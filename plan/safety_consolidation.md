@@ -1749,3 +1749,16 @@ referent. It covers direct reads and conservatively treats both edges
 of a supported condition as possible. Other expressions and
 state-changing graph operations still need direct lowering before
 the experiment can analyze collection growth.
+
+Direct graph lowering now composes a reference-slot assignment with a
+later dereference. The assignment checks initializedness and authority
+on the slots, then copies the source observation into the destination.
+Dereferencing the result checks the referent's authority and the
+selected observation at that point. Neither operation confers custody.
+A test starts with a historical destination and sibling, overwrites the
+destination, and verifies that the sibling remains historical. It also
+covers copying a historical snapshot, an uninitialized source, and a
+suspended destination. The exact frame currently requires source and
+destination to select the same region. Dynamic target sets and
+interprocedural graph lowering are still needed for general replacement
+and collection growth.
