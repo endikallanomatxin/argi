@@ -299,16 +299,51 @@ pub const Relation = struct {
     }
 
     pub fn then(first: Relation, second: Relation, context: *Context) !Relation {
-        const prefix = try rewrite(context, first.returns, .output_to_middle);
-        const suffix = try rewrite(context, second.returns, .input_to_middle);
-        const failure = try rewrite(context, second.violates, .input_to_middle);
-        const returns = try context.select(prefix, suffix, .no);
-        const violates = try context.select(prefix, failure, .no);
+        var product: RelationalProduct = .{ .context = context };
+        defer product.memo.deinit(context.allocator);
         return .{
-            .returns = try rewrite(context, returns, .exists_middle),
-            .violates = try context.select(first.violates, .yes, try rewrite(context, violates, .exists_middle)),
+            .returns = try product.apply(first.returns, second.returns),
+            .violates = try context.select(first.violates, .yes, try product.apply(first.returns, second.violates)),
         };
     }
+
+    const RelationalProduct = struct {
+        const Pair = struct { first: Formula, second: Formula };
+        context: *Context,
+        memo: std.AutoHashMapUnmanaged(Pair, Formula) = .empty,
+
+        fn renamed(node: ?Node, from: Phase) ?Node {
+            var value = node orelse return null;
+            const index = @intFromEnum(value.slot);
+            if (index % 3 == @intFromEnum(from))
+                value.slot = coordinate(@enumFromInt(index / 3), .intermediate);
+            return value;
+        }
+
+        // Conjoin while renaming and quantifying shared intermediate
+        // coordinates. Avoid interning either renamed input or the product
+        // before elimination.
+        fn apply(self: *RelationalProduct, first: Formula, second: Formula) error{OutOfMemory}!Formula {
+            if (first == .no or second == .no) return .no;
+            if (first == .yes and second == .yes) return .yes;
+            const key: Pair = .{ .first = first, .second = second };
+            if (self.memo.get(key)) |existing| return existing;
+
+            const left = renamed(self.context.node(first), .output);
+            const right = renamed(self.context.node(second), .input);
+            const slot = if (left == null) right.?.slot else if (right == null) left.?.slot else @as(Slot, @enumFromInt(@min(@intFromEnum(left.?.slot), @intFromEnum(right.?.slot))));
+            const split_left = left != null and left.?.slot == slot;
+            const split_right = right != null and right.?.slot == slot;
+            const low = try self.apply(if (split_left) left.?.low else first, if (split_right) right.?.low else second);
+            const high = try self.apply(if (split_left) left.?.high else first, if (split_right) right.?.high else second);
+            const result = if (@intFromEnum(slot) % 3 == @intFromEnum(Phase.intermediate))
+                try self.context.select(low, .yes, high)
+            else
+                try self.context.intern(.{ .slot = slot, .low = low, .high = high });
+            try self.memo.put(self.context.allocator, key, result);
+            return result;
+        }
+    };
 
     /// Add identity constraints for additional, disjoint coordinates.
     pub fn frame(self: Relation, slots: []const Slot, context: *Context) !Relation {
@@ -320,7 +355,7 @@ pub const Relation = struct {
         return rewrite(context, self.returns, .exists_output);
     }
 
-    const Rewrite = enum { lift_input, output_to_middle, input_to_middle, exists_middle, exists_output };
+    const Rewrite = enum { lift_input, exists_output };
 
     fn rewrite(context: *Context, formula: Formula, action: Rewrite) !Formula {
         var memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty;
@@ -334,14 +369,12 @@ pub const Relation = struct {
         const low = try rewriteCached(context, node.low, action, memo);
         const high = try rewriteCached(context, node.high, action, memo);
         const index = @intFromEnum(node.slot);
-        const result = if ((action == .exists_middle and index % 3 == 1) or (action == .exists_output and index % 3 == 2))
+        const result = if (action == .exists_output and index % 3 == 2)
             try context.select(low, .yes, high)
         else blk: {
             const mapped: Slot = switch (action) {
                 .lift_input => coordinate(node.slot, .input),
-                .output_to_middle => @enumFromInt(if (index % 3 == 2) index - 1 else index),
-                .input_to_middle => @enumFromInt(if (index % 3 == 0) index + 1 else index),
-                .exists_middle, .exists_output => node.slot,
+                .exists_output => node.slot,
             };
             break :blk try context.select(try context.variable(mapped), high, low);
         };

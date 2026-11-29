@@ -1455,3 +1455,17 @@ The existing violation predicate is retained independently of the return
 domains. This preserves failure order even across disjoint footprints.
 The rule relies on exact footprint separation and does not distribute
 a nondeterministic join across factors.
+
+Fusing relational composition into a single renaming, conjunction, and
+existential projection pass reduced the number of interned nodes. At
+width 64, five serial runs with the earlier benchmark protocol gave:
+
+| Encoding | Interned nodes | Arena bytes | Median ms | Peak RSS KiB (median) |
+| --- | ---: | ---: | ---: | ---: |
+| Decision relation | 559,437 | 186,790,722 | 89.924 | 78,992 |
+| Full correlated relation | 1,103,650 | 363,241,386 | 191.102 | 160,784 |
+| Factored correlated relation | 448 | 86,220 | 0.082 | 912 |
+
+Both whole-frame modes retained the same arena capacity as before. The
+fused pass removes the explicit intermediate join, while construction
+and retention of whole-frame predicates remain significant.
