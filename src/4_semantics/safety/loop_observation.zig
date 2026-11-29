@@ -668,6 +668,23 @@ test "safety symbolic replacement agrees with every dense relation row" {
 /// the frame grows. This computes only finite outcomes.
 const ReplacementClosure = struct {
     prefixes: std.ArrayList(ReplacementTransfer) = .empty,
+    // Every choice is feasible in this experiment. The union of failure
+    // sets is the complement of the intersection of success guards.
+    all_safe: struct {
+        positive: u9 = 0,
+        negative: u9 = 0,
+        impossible: bool = false,
+
+        fn intersect(self: *@This(), transfer: ReplacementTransfer) void {
+            self.positive |= transfer.positive;
+            self.negative |= transfer.negative;
+            self.impossible = self.impossible or transfer.impossible or self.positive & self.negative != 0;
+        }
+
+        fn accepts(self: @This(), bits: u9) bool {
+            return !self.impossible and bits & self.positive == self.positive and bits & self.negative == 0;
+        }
+    } = .{},
 
     fn init(allocator: std.mem.Allocator, branches: []const ReplacementTransfer) !ReplacementClosure {
         var seen: std.AutoHashMapUnmanaged(ReplacementTransfer, void) = .empty;
@@ -680,9 +697,10 @@ const ReplacementClosure = struct {
         var next: usize = 0;
         while (next < result.prefixes.items.len) : (next += 1) {
             const prefix = result.prefixes.items[next];
-            if (prefix.impossible) continue;
             for (branches) |branch| {
                 const extended = prefix.then(branch);
+                if (!result.all_safe.impossible) result.all_safe.intersect(extended);
+                if (extended.impossible) continue;
                 const entry = try seen.getOrPut(allocator, extended);
                 if (!entry.found_existing) try result.prefixes.append(allocator, extended);
             }
@@ -691,13 +709,9 @@ const ReplacementClosure = struct {
     }
 
     fn evaluate(self: ReplacementClosure, entry: ReplacementState) Relation(3).Row {
-        var outcome: Relation(3).Row = .{};
+        var outcome: Relation(3).Row = .{ .violation = !self.all_safe.accepts(@bitCast(entry)) };
         for (self.prefixes.items) |prefix| {
-            if (prefix.evaluate(entry)) |exit| {
-                outcome.returns |= Relation(3).bit(@bitCast(exit));
-            } else {
-                outcome.violation = true;
-            }
+            if (prefix.evaluate(entry)) |exit| outcome.returns |= Relation(3).bit(@bitCast(exit));
         }
         return outcome;
     }
@@ -743,6 +757,8 @@ test "safety symbolic closure preserves mixed branch returns and violations" {
     defer closure.prefixes.deinit(std.testing.allocator);
     const dense_init = Dense.liftState(ReplacementState, prepare).then(Dense.liftState(ReplacementState, commit));
     const reference = Dense.liftState(ReplacementState, destroy).join(dense_init).repeat();
+    try std.testing.expect(closure.all_safe.impossible);
+    for (closure.prefixes.items) |prefix| try std.testing.expect(!prefix.impossible);
     for (reference.rows, 0..) |expected, index| {
         const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
         try std.testing.expectEqualDeep(expected, closure.evaluate(entry));

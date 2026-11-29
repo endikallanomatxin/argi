@@ -2041,3 +2041,13 @@ deduplicates updates reached by multiple traces, but the number of
 distinct updates can still grow exponentially. The closure is a
 reference for evaluating further reductions. It does not explicitly
 represent infinite executions or conditional branch feasibility.
+
+For unconditionally feasible choices, the failure projection has a
+smaller exact representation than the normal returns. An input
+avoids every possible failure precisely when it satisfies the
+intersection of all reachable prefixes' success guards. That
+intersection is a single cube or false. The closure accumulates it
+incrementally and retains only prefixes capable of a normal return,
+still preserving their correlated post-states. This reduction does
+not apply unchanged once branch guards can make a path infeasible:
+skipping an infeasible branch must not be counted as a violation.
