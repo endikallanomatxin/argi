@@ -55,29 +55,77 @@ pub const Operation = enum {
     }
 };
 
-/// Reference representation for one observation coordinate. Store the
-/// image of each of its eight abstract values, plus prefix violations.
-/// Composition eliminates the intermediate value.
+/// Reference relation over eight abstract observation values. A row can
+/// contain normal returns and a violation on different paths.
 pub const Transformer = struct {
-    rows: [8]Operation.Result,
+    rows: [8]Row = @splat(.{}),
 
-    pub fn lift(operation: Operation) Transformer {
-        var result: Transformer = undefined;
-        for (&result.rows, 0..) |*row, index|
-            row.* = operation.evaluate(@bitCast(@as(u3, @intCast(index))));
+    pub const Row = struct {
+        returns: u8 = 0,
+        violation: bool = false,
+
+        fn join(left: Row, right: Row) Row {
+            return .{ .returns = left.returns | right.returns, .violation = left.violation or right.violation };
+        }
+    };
+
+    fn bit(index: u3) u8 {
+        return @as(u8, 1) << index;
+    }
+
+    fn identity() Transformer {
+        var result: Transformer = .{};
+        for (&result.rows, 0..) |*row, index| row.returns = bit(@intCast(index));
         return result;
     }
 
-    pub fn apply(self: Transformer, entry: Observation) Operation.Result {
+    pub fn lift(operation: Operation) Transformer {
+        var result: Transformer = .{};
+        for (&result.rows, 0..) |*row, index| {
+            const outcome = operation.evaluate(@bitCast(@as(u3, @intCast(index))));
+            row.* = fromResult(outcome);
+        }
+        return result;
+    }
+
+    fn fromResult(outcome: Operation.Result) Row {
+        return if (outcome.violation) .{ .violation = true } else .{ .returns = bit(@bitCast(outcome.observation)) };
+    }
+
+    pub fn apply(self: Transformer, entry: Observation) Row {
         return self.rows[@as(u3, @bitCast(entry))];
     }
 
     pub fn then(first: Transformer, second: Transformer) Transformer {
-        var result: Transformer = undefined;
+        var result: Transformer = .{};
         for (&result.rows, first.rows) |*row, prefix| {
-            row.* = if (prefix.violation) prefix else second.apply(prefix.observation);
+            row.violation = prefix.violation;
+            var returns = prefix.returns;
+            while (returns != 0) {
+                const index = @ctz(returns);
+                returns &= returns - 1;
+                row.* = row.join(second.rows[index]);
+            }
         }
         return result;
+    }
+
+    pub fn join(left: Transformer, right: Transformer) Transformer {
+        var result: Transformer = .{};
+        for (&result.rows, left.rows, right.rows) |*row, a, b| row.* = a.join(b);
+        return result;
+    }
+
+    /// Least fixed point of X = identity ∪ body ; X. Each strict
+    /// iteration adds a return or violation bit to the finite relation.
+    pub fn repeat(body: Transformer) Transformer {
+        const zero_iterations = identity();
+        var result = zero_iterations;
+        while (true) {
+            const next = zero_iterations.join(body.then(result));
+            if (std.meta.eql(result, next)) return result;
+            result = next;
+        }
     }
 };
 
@@ -95,7 +143,7 @@ test "observation transformers preserve ordered violations and compose associati
                 if (direct.violation) break;
                 direct = operation.evaluate(direct.observation);
             }
-            try std.testing.expectEqualDeep(direct, left.rows[index]);
+            try std.testing.expectEqualDeep(Transformer.fromResult(direct), left.rows[index]);
         }
     };
     const current: Observation = .{ .current_live = true };
@@ -103,6 +151,29 @@ test "observation transformers preserve ordered violations and compose associati
     const retire = Transformer.lift(.retire);
     try std.testing.expect(!use.then(retire).apply(current).violation);
     try std.testing.expect(retire.then(use).apply(current).violation);
+}
+
+test "observation transformer loop closure retains returns and prefix violations" {
+    const use = Transformer.lift(.use_current);
+    const retire = Transformer.lift(.retire);
+    const body = use.join(retire);
+    const closure = body.repeat();
+    const identity = Transformer.identity();
+    try std.testing.expectEqualDeep(closure, identity.join(body.then(closure)));
+    var enumerated = identity;
+    var power = identity;
+    // A shortest path to a return visits at most eight values. A
+    // violation can add one final transition to that path.
+    for (0..8) |_| {
+        power = power.then(body);
+        enumerated = enumerated.join(power);
+    }
+    try std.testing.expectEqualDeep(enumerated, closure);
+    const current: Observation = .{ .current_live = true };
+    const ended = current.retireCurrent();
+    const row = closure.apply(current);
+    try std.testing.expectEqual(identity.apply(current).returns | identity.apply(ended).returns, row.returns);
+    try std.testing.expect(row.violation);
 }
 
 test "loop observation transfers distribute over the finite join" {
