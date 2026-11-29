@@ -92,7 +92,7 @@ pub const Flow = struct {
                 return adapter.semantics.transfer(adapter.flow.blocks[block].action, edge, state);
             }
 
-            pub fn covers(adapter: Self, left: State, right: State) bool {
+            pub fn covers(adapter: Self, left: State, right: State) !bool {
                 return adapter.semantics.covers(left, right);
             }
 
@@ -501,7 +501,7 @@ test "safety structured flow solves only feasible branch edges" {
             return state | 2;
         }
 
-        fn covers(_: @This(), left: State, right: State) bool {
+        fn covers(_: @This(), left: State, right: State) error{}!bool {
             return left & right == right;
         }
 

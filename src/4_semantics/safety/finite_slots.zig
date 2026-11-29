@@ -1118,7 +1118,7 @@ pub const Program = struct {
         left.include(right);
     }
 
-    pub fn covers(_: Program, left: State, right: State) bool {
+    pub fn covers(_: Program, left: State, right: State) error{}!bool {
         return left.covers(right);
     }
 };

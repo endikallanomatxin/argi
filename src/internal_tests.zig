@@ -225,6 +225,7 @@ comptime {
     _ = @import("4_semantics/safety/finite_slots.zig");
     _ = @import("4_semantics/safety/transformer_experiment.zig");
     _ = @import("4_semantics/safety/transformer_ownership_experiment.zig");
+    _ = @import("4_semantics/safety/transformer_graph.zig");
     _ = @import("4_semantics/safety/access_bounds.zig");
     _ = @import("4_semantics/safety/domains.zig");
     _ = global_lsp_index;

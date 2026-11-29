@@ -120,7 +120,7 @@ pub fn solve(
             var next_owned = true;
             defer if (next_owned) domain.release(next);
             if (headers[successor]) |*previous| {
-                if (domain.covers(previous.*, next)) continue;
+                if (try domain.covers(previous.*, next)) continue;
                 if (successor == block and !replaced_input) {
                     // Other edges still read the original header. Reuse
                     // the incoming allocation as its replacement.
@@ -176,7 +176,7 @@ test "finite safety worklist covers a backedge and preserves its stale observati
             };
         }
 
-        fn covers(_: @This(), left: State, right: State) bool {
+        fn covers(_: @This(), left: State, right: State) error{}!bool {
             return left.saved.covers(right.saved) and left.current.covers(right.current) and left.slot.covers(right.slot);
         }
 
@@ -194,7 +194,7 @@ test "finite safety worklist covers a backedge and preserves its stale observati
     try solve(Domain, std.testing.allocator, &headers, 0, .{}, domain, .{});
     const header = headers[1].?;
     const after = headers[2].?;
-    try std.testing.expect(domain.covers(header, (try domain.transfer(1, 1, header)).?));
+    try std.testing.expect(try domain.covers(header, (try domain.transfer(1, 1, header)).?));
     try std.testing.expectEqual(header, after);
     try std.testing.expect(after.saved.historical);
     try std.testing.expect(!after.saved.provesCurrent());
