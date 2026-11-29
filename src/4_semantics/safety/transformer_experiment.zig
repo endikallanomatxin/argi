@@ -461,3 +461,97 @@ test "safety transformer decision formulas retain one row per independent condit
         try std.testing.expectEqual(try context.variable(test_slot), summary.writes[index].value);
     }
 }
+
+fn decisionRelation(operation: Machine.Operation, context: *decisions.Context, allocator: std.mem.Allocator) !decisions.Relation {
+    const transformer = try fromDisjointGuards(try symbolic(operation, allocator), context, allocator);
+    const footprint = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(),   Coordinates.first.slot(),
+        Coordinates.second.slot(),    Coordinates.pending.slot(),
+    };
+    return decisions.Relation.fromTransformer(transformer, &footprint, context);
+}
+
+const RelationInput = struct {
+    entry: Machine.Index,
+    exit: Machine.Index,
+
+    pub fn read(self: @This(), slot: guarded.Slot) bool {
+        const index = @intFromEnum(slot);
+        std.debug.assert(index % 3 != 1);
+        return entryBit(if (index % 3 == 0) self.entry else self.exit, @enumFromInt(index / 3));
+    }
+};
+
+fn evaluateRelation(relation: decisions.Relation, context: *const decisions.Context, entry: Machine.Index) Machine.Summary.Row {
+    var result: Machine.Summary.Row = .{
+        .violation = context.evaluate(relation.violates, RelationInput{ .entry = entry, .exit = 0 }),
+    };
+    for (0..32) |exit| {
+        const index: Machine.Index = @intCast(exit);
+        if (context.evaluate(relation.returns, RelationInput{ .entry = entry, .exit = index }))
+            result.exits |= Machine.Summary.bit(index);
+    }
+    return result;
+}
+
+test "safety transformer decision relations preserve correlated nondeterministic outcomes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const operations = std.enums.values(Machine.Operation);
+    var relations: [operations.len]decisions.Relation = undefined;
+    for (operations, &relations) |op, *relation| relation.* = try decisionRelation(op, &context, allocator);
+    for (operations, relations) |a, first| for (operations, relations) |b, second| {
+        const choice = try first.join(second, &context);
+        for (operations, relations) |c, third| {
+            const composed = try choice.then(third, &context);
+            for (0..32) |index| {
+                const entry: Machine.Index = @intCast(index);
+                try std.testing.expectEqualDeep(
+                    Machine.interpret(entry, &.{ a, c }).join(Machine.interpret(entry, &.{ b, c })),
+                    evaluateRelation(composed, &context, entry),
+                );
+            }
+        }
+    };
+}
+
+test "safety transformer decision relations converge by canonical fixed point" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const identity = try decisionRelationIdentity(&context);
+    const capture = try decisionRelation(.capture, &context, allocator);
+    const retarget = try decisionRelation(.retarget, &context, allocator);
+    const copy = try decisionRelation(.copy_indirect, &context, allocator);
+    const body = try (try capture.then(retarget, &context)).then(copy, &context);
+    var closure = identity;
+    while (true) {
+        const next = try closure.join(try closure.then(body, &context), &context);
+        if (std.meta.eql(next, closure)) break;
+        closure = next;
+    }
+    const exact_body = Machine.summarize(.capture).then(Machine.summarize(.retarget)).then(Machine.summarize(.copy_indirect));
+    for (0..32) |index| {
+        const entry: Machine.Index = @intCast(index);
+        var reach: Machine.Summary.Row = .{ .exits = Machine.Summary.bit(entry) };
+        while (true) {
+            const next = reach.join(exact_body.apply(reach));
+            if (std.meta.eql(next, reach)) break;
+            reach = next;
+        }
+        try std.testing.expectEqualDeep(reach, evaluateRelation(closure, &context, entry));
+    }
+}
+
+fn decisionRelationIdentity(context: *decisions.Context) !decisions.Relation {
+    const footprint = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(),   Coordinates.first.slot(),
+        Coordinates.second.slot(),    Coordinates.pending.slot(),
+    };
+    return decisions.Relation.fromTransformer(.{}, &footprint, context);
+}

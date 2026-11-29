@@ -150,3 +150,87 @@ const Substitution = struct {
         return result;
     }
 };
+
+/// A finite relation over an explicit footprint. Each coordinate has an
+/// input, intermediate and output variable in a shared decision context.
+/// Returned states and violations are independent, including across join.
+/// Operands must share the same footprint and decision context. The
+/// footprint is sorted, unique and includes every read and write coordinate.
+pub const Relation = struct {
+    returns: Formula = .no,
+    violates: Formula = .no,
+
+    const Phase = enum(u2) { input, intermediate, output };
+
+    pub fn coordinate(slot: Slot, phase: Phase) Slot {
+        const index = @intFromEnum(slot);
+        return @enumFromInt(index * 3 + @intFromEnum(phase));
+    }
+
+    pub fn fromTransformer(transformer: Transformer, footprint: []const Slot, context: *Context) !Relation {
+        var relation: Relation = .{
+            .returns = try rewrite(context, transformer.returns, .lift_input),
+            .violates = try rewrite(context, transformer.violates, .lift_input),
+        };
+        var index: usize = 0;
+        for (footprint) |slot| {
+            const value = if (index < transformer.writes.len and transformer.writes[index].slot == slot) blk: {
+                defer index += 1;
+                break :blk try rewrite(context, transformer.writes[index].value, .lift_input);
+            } else try context.variable(coordinate(slot, .input));
+            const output = try context.variable(coordinate(slot, .output));
+            const matches = try context.select(output, value, try context.select(value, .no, .yes));
+            relation.returns = try context.select(relation.returns, matches, .no);
+        }
+        if (index != transformer.writes.len) return error.MissingWriteCoordinate;
+        return relation;
+    }
+
+    pub fn join(a: Relation, b: Relation, context: *Context) !Relation {
+        return .{
+            .returns = try context.select(a.returns, .yes, b.returns),
+            .violates = try context.select(a.violates, .yes, b.violates),
+        };
+    }
+
+    pub fn then(first: Relation, second: Relation, context: *Context) !Relation {
+        const prefix = try rewrite(context, first.returns, .output_to_middle);
+        const suffix = try rewrite(context, second.returns, .input_to_middle);
+        const failure = try rewrite(context, second.violates, .input_to_middle);
+        const returns = try context.select(prefix, suffix, .no);
+        const violates = try context.select(prefix, failure, .no);
+        return .{
+            .returns = try rewrite(context, returns, .exists_middle),
+            .violates = try context.select(first.violates, .yes, try rewrite(context, violates, .exists_middle)),
+        };
+    }
+
+    const Rewrite = enum { lift_input, output_to_middle, input_to_middle, exists_middle };
+
+    fn rewrite(context: *Context, formula: Formula, action: Rewrite) !Formula {
+        var memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty;
+        defer memo.deinit(context.allocator);
+        return rewriteCached(context, formula, action, &memo);
+    }
+
+    fn rewriteCached(context: *Context, formula: Formula, action: Rewrite, memo: *std.AutoHashMapUnmanaged(Formula, Formula)) error{OutOfMemory}!Formula {
+        const node = context.node(formula) orelse return formula;
+        if (memo.get(formula)) |cached| return cached;
+        const low = try rewriteCached(context, node.low, action, memo);
+        const high = try rewriteCached(context, node.high, action, memo);
+        const index = @intFromEnum(node.slot);
+        const result = if (action == .exists_middle and index % 3 == 1)
+            try context.select(low, .yes, high)
+        else blk: {
+            const mapped: Slot = switch (action) {
+                .lift_input => coordinate(node.slot, .input),
+                .output_to_middle => @enumFromInt(if (index % 3 == 2) index - 1 else index),
+                .input_to_middle => @enumFromInt(if (index % 3 == 0) index + 1 else index),
+                .exists_middle => node.slot,
+            };
+            break :blk try context.select(try context.variable(mapped), high, low);
+        };
+        try memo.put(context.allocator, formula, result);
+        return result;
+    }
+};
