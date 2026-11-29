@@ -1799,3 +1799,13 @@ authority over the destination slot before publishing the observation.
 A new borrow of a current region leaves old snapshots historical.
 Graph tests cover successful construction, an uninitialized referent,
 and an outstanding shared loan that blocks acquiring mutable access.
+
+The graph experiment can derive a finite frame for lexical Bool and
+reference locals. Each supported declaration receives one slot and
+one static generation producer. Declaration and scope-exit actions
+establish and retire those generations through the ordinary transfer
+semantics. An identical borrow is accepted inside a nested scope and
+rejected after exit. This uses the structured semantic graph and starts
+with no prebuilt observations. The frame builder currently handles
+direct declarations with simple initializers. Owning cleanup,
+parameters, and more general expressions still need lowering.

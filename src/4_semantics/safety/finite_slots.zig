@@ -292,6 +292,7 @@ pub const Slots = struct {
 
     pub const Transfer = union(enum) {
         produce: usize,
+        initialize_plain: usize,
         set_choice: ChoiceFact,
         forget_choice: usize,
         /// Explicit cleanup or a move has discharged the slot's custody.
@@ -329,6 +330,7 @@ pub const Slots = struct {
         fn valid(self: Transfer, layout: Layout) bool {
             return switch (self) {
                 .produce => |producer| producer < layout.producers,
+                .initialize_plain => |slot| slot < layout.slots,
                 .set_choice => |fact| fact.test_index < layout.choice_tests,
                 .forget_choice => |test_index| test_index < layout.choice_tests,
                 .end_lexical_slot => |end| end.slot < layout.slots and end.producer < layout.producers,
@@ -492,6 +494,7 @@ pub const Slots = struct {
         fn propagate(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
             switch (self) {
                 .produce => |producer| state.age(producer),
+                .initialize_plain => |slot| state.clearValue(slot, .{ .initialized = true }),
                 .set_choice => |fact| state.choices[fact.test_index] = choiceMask(fact.matches),
                 .forget_choice => |test_index| state.choices[test_index] = 3,
                 .end_lexical_slot => |end| {

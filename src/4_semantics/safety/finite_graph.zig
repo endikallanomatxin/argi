@@ -16,6 +16,52 @@ pub const StorageSlot = struct {
     producer: usize,
 };
 
+/// Assign one slot and one storage producer per supported lexical binding.
+/// The caller owns the arena that retains the frame and lowered edges.
+pub const LexicalFrame = struct {
+    resolver: Resolver,
+    layout: slots.Slots.Layout,
+
+    pub fn build(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow) !LexicalFrame {
+        var storage: std.ArrayList(StorageSlot) = .empty;
+        var references: std.ArrayList(ReferenceSlot) = .empty;
+        var regions: std.ArrayList(usize) = .empty;
+        var seen: std.AutoHashMapUnmanaged(graph.GlobalBindingId, void) = .empty;
+        defer seen.deinit(allocator);
+        var scopes: std.AutoHashMapUnmanaged(graph.GlobalBlockId, void) = .empty;
+        defer scopes.deinit(allocator);
+        for (flow.blocks) |block| {
+            if (block.action != .leave_scope) continue;
+            const scope = block.action.leave_scope;
+            if ((try scopes.getOrPut(allocator, scope)).found_existing) continue;
+            for (scopeNodes(semantic, scope)) |id| {
+                const content = semantic.node(id).content;
+                if (content != .binding_declaration) continue;
+                const binding = content.binding_declaration;
+                if ((try seen.getOrPut(allocator, binding)).found_existing) return error.UnsupportedFiniteGraphAction;
+                const ty = semantic.semanticType(semantic.binding(binding).ty);
+                const index = storage.items.len;
+                try storage.append(allocator, .{ .binding = binding, .region = index, .producer = index });
+                try regions.append(allocator, index);
+                switch (ty) {
+                    .pointer => try references.append(allocator, .{ .binding = binding, .receiver = index }),
+                    .builtin => |builtin| if (builtin != .Bool) return error.UnsupportedFiniteGraphAction,
+                    else => return error.UnsupportedFiniteGraphAction,
+                }
+            }
+        }
+        return .{
+            .resolver = .{ .semantic = semantic, .allocator = allocator, .references = references.items, .storage = storage.items },
+            .layout = .{ .slots = storage.items.len, .producers = storage.items.len, .reference_regions = regions.items },
+        };
+    }
+};
+
+fn scopeNodes(semantic: *const graph.GlobalSemanticGraph, block: graph.GlobalBlockId) []const graph.GlobalNodeId {
+    const nodes = semantic.blocks.items[@intFromEnum(block)].nodes;
+    return semantic.node_refs.items[nodes.start..][0..nodes.len];
+}
+
 /// The frame builder assigns slots and certifies entry referents.
 /// The solver tracks subsequent reference values and checks their use.
 pub const Resolver = struct {
@@ -27,16 +73,16 @@ pub const Resolver = struct {
     pub fn resolve(self: Resolver, _: usize, action: Flow.Block.Action, _: Flow.Edge) !Flow.ResolvedEdge {
         const expression = switch (action) {
             .none => return .{},
-            .leave_scope => |block| {
-                const scope = self.semantic.blocks.items[@intFromEnum(block)];
-                if (scope.ret_val != null) return error.UnsupportedFiniteGraphAction;
-                return .{};
-            },
+            .leave_scope => |block| return self.leaveScope(block),
             .statement => |statement| statement,
             .condition => |condition| condition.expression,
             else => return error.UnsupportedFiniteGraphAction,
         };
         return switch (self.semantic.node(expression).content) {
+            .binding_declaration => |binding| if (action == .statement)
+                self.declare(binding)
+            else
+                error.UnsupportedFiniteGraphAction,
             .dereference => |dereference| self.read(dereference.pointer),
             .pointer_assignment => |assignment| if (action == .statement and assignment.cleanup_target == null)
                 self.store(assignment.pointer, assignment.value)
@@ -46,6 +92,52 @@ pub const Resolver = struct {
                 self.copy(assignment.binding, assignment.value)
             else
                 error.UnsupportedFiniteGraphAction,
+            else => error.UnsupportedFiniteGraphAction,
+        };
+    }
+
+    fn leaveScope(self: Resolver, block: graph.GlobalBlockId) !Flow.ResolvedEdge {
+        if (self.semantic.blocks.items[@intFromEnum(block)].ret_val != null)
+            return error.UnsupportedFiniteGraphAction;
+        var sequence: std.ArrayList(slots.Slots.Transfer) = .empty;
+        errdefer sequence.deinit(self.allocator);
+        const nodes = scopeNodes(self.semantic, block);
+        var index = nodes.len;
+        while (index != 0) {
+            index -= 1;
+            const content = self.semantic.node(nodes[index]).content;
+            if (content != .binding_declaration) continue;
+            const storage = try self.storageSlot(content.binding_declaration);
+            try sequence.append(self.allocator, .{ .end_lexical_slot = .{ .slot = storage.region, .producer = storage.producer } });
+        }
+        return .{ .operations = try sequence.toOwnedSlice(self.allocator) };
+    }
+
+    fn storageSlot(self: Resolver, binding: graph.GlobalBindingId) !StorageSlot {
+        for (self.storage) |storage| if (storage.binding == binding) return storage;
+        return error.UnresolvedFiniteGraphReference;
+    }
+
+    fn declare(self: Resolver, id: graph.GlobalBindingId) !Flow.ResolvedEdge {
+        const binding = self.semantic.binding(id);
+        if (binding.deferred_initialization or binding.reinitialize_cleanup != null or binding.cleanup_arguments != null)
+            return error.UnsupportedFiniteGraphAction;
+        const storage = try self.storageSlot(id);
+        const initializer = binding.initialization orelse return error.UnsupportedFiniteGraphAction;
+        const rhs = self.semantic.node(initializer).content;
+        return switch (self.semantic.semanticType(binding.ty)) {
+            .builtin => |builtin| if (builtin == .Bool and rhs == .bool_literal)
+                self.operations(&.{ .{ .produce = storage.producer }, .{ .initialize_plain = storage.region } })
+            else
+                error.UnsupportedFiniteGraphAction,
+            .pointer => blk: {
+                if (rhs != .address_of) return error.UnsupportedFiniteGraphAction;
+                const borrow_ops = try self.borrow(try self.referenceSlot(id), rhs.address_of);
+                break :blk .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
+                    &.{.{ .produce = storage.producer }},
+                    borrow_ops.operations,
+                }) };
+            },
             else => error.UnsupportedFiniteGraphAction,
         };
     }
@@ -315,6 +407,62 @@ test "safety graph constructs a current reference from an initialized lexical re
             },
             .uninitialized => try std.testing.expectError(error.UnprovedObservation, result),
             .shared_loan => try std.testing.expectError(error.UnprovedAuthority, result),
+        }
+    }
+}
+
+test "safety lexical graph frame retires a borrowed local on scope exit" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const boolean: graph.GlobalTypeId = @enumFromInt(0);
+    const pointer: graph.GlobalTypeId = @enumFromInt(1);
+    const outer: graph.GlobalBindingId = @enumFromInt(0);
+    const inner: graph.GlobalBindingId = @enumFromInt(1);
+    const reference: graph.GlobalBindingId = @enumFromInt(2);
+    try semantic.types.appendSlice(a, &.{ .{ .builtin = .Bool }, .{ .pointer = .{ .child = boolean, .mutability = .read_write } } });
+    for ([_]graph.GlobalTypeId{ boolean, boolean, pointer }, [_]graph.GlobalNodeId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(3) }) |ty, initializer| {
+        try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = ty, .mutability = .variable, .initialization = initializer });
+    }
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = boolean, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = outer } },
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = inner } },
+        .{ .source = source, .ty = pointer, .content = .{ .address_of = @enumFromInt(1) } },
+        .{ .source = source, .ty = pointer, .content = .{ .address_of = @enumFromInt(2) } },
+        .{ .source = source, .ty = null, .content = .{ .binding_declaration = outer } },
+        .{ .source = source, .ty = null, .content = .{ .binding_declaration = inner } },
+        .{ .source = source, .ty = null, .content = .{ .binding_declaration = reference } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = reference, .value = @enumFromInt(4) } } },
+        .{ .source = source, .ty = null, .content = .{ .code_block = @enumFromInt(0) } },
+        .{ .source = source, .ty = pointer, .content = .{ .binding_use = reference } },
+        .{ .source = source, .ty = boolean, .content = .{ .dereference = .{ .pointer = @enumFromInt(10), .ty = boolean, .pointer_type = pointer } } },
+    });
+    for ([_]u32{ 6, 8, 11, 5, 7, 9, 11 }) |id| try semantic.node_refs.append(a, @enumFromInt(id));
+    try semantic.blocks.appendSlice(a, &.{
+        .{ .nodes = .{ .start = 0, .len = 3 } },
+        .{ .nodes = .{ .start = 3, .len = 3 } },
+    });
+    for ([_]bool{ false, true }) |read_after_scope| {
+        semantic.blocks.items[1].nodes.len = if (read_after_scope) 4 else 3;
+        const flow = try Flow.lower(a, &semantic, @enumFromInt(1));
+        defer flow.deinit(a);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const frame = try LexicalFrame.build(arena.allocator(), &semantic, flow);
+        try std.testing.expectEqual(@as(usize, 3), frame.layout.slots);
+        const initial = try slots.Slots.initEntry(a, frame.layout);
+        const headers = try a.alloc(?slots.Slots, flow.blocks.len);
+        defer a.free(headers);
+        @memset(headers, null);
+        defer for (headers) |header| if (header) |state| state.deinit(a);
+        const result = flow.solveSlots(a, headers, initial, frame.resolver, null, .{});
+        if (read_after_scope) {
+            try std.testing.expectError(error.UnprovedObservation, result);
+        } else {
+            try result;
+            try std.testing.expect(headers[flow.normal_exit] != null);
         }
     }
 }
