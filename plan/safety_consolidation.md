@@ -2453,3 +2453,12 @@ out and back and verifies that the next movement can use the new
 observation independently of the old observation on entry. The
 same movement through the old observation still fails. The frame
 still supplies the exact target of each tracked reference.
+
+The graph experiment now allocates an observation coordinate for a
+tracked constant local initialized from the fresh mutable address of
+a whole custody cell. Its declaration establishes validity during
+execution. The coexistence regression supplies explicit evidence
+only for the incoming snapshot and checks that the inferred local
+observation is renewed independently. The local must already be in
+the selected frame. The inferred coordinate is local to this
+experiment and still needs projection when publishing a call summary.

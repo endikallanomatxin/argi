@@ -118,7 +118,30 @@ pub fn inferWithEvidence(
     const headers = try allocator.alloc(?decision.Relation, flow.blocks.len);
     defer allocator.free(headers);
     @memset(headers, null);
-    const footprint = try allocator.alloc(Slot, try std.math.add(usize, bindings.len, evidence.extra_slots));
+    var observations: std.ArrayList(Evidence.CustodyObservation) = .empty;
+    defer observations.deinit(allocator);
+    try observations.appendSlice(allocator, evidence.custody_observations);
+    var width = try std.math.add(usize, bindings.len, evidence.extra_slots);
+    if (evidence.custody.len != 0) {
+        for (flow.blocks) |block| {
+            if (block.action != .statement) continue;
+            const node = semantic.node(block.action.statement).content;
+            if (node != .binding_declaration) continue;
+            const binding = node.binding_declaration;
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, binding) == null) continue;
+            for (observations.items) |existing| {
+                if (existing.binding == binding) break;
+            } else {
+                const local = semantic.binding(binding);
+                if (local.mutability != .constant or local.deferred_initialization) continue;
+                const initializer = local.initialization orelse continue;
+                const target = freshCustodyTarget(semantic, evidence.custody, initializer) orelse continue;
+                try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
+                width = try std.math.add(usize, width, 1);
+            }
+        }
+    }
+    const footprint = try allocator.alloc(Slot, width);
     defer allocator.free(footprint);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const domain: Domain = .{
@@ -130,7 +153,7 @@ pub fn inferWithEvidence(
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
         .custody = evidence.custody,
-        .custody_observations = evidence.custody_observations,
+        .custody_observations = observations.items,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
         .virtual_methods = evidence.virtual_methods,
@@ -265,6 +288,21 @@ pub fn inferGroup(
         .decision_context = context,
         .token = cancellation,
     });
+}
+
+/// A fresh address has no saved observation to revalidate. Stored
+/// reference values need separate temporal evidence before use here.
+fn freshCustodyTarget(semantic: *const graph.GlobalSemanticGraph, custody: []const graph.GlobalBindingId, pointer: graph.GlobalNodeId) ?graph.GlobalBindingId {
+    const node = semantic.node(pointer);
+    const ty = semantic.semanticType(node.ty orelse return null);
+    if (ty != .pointer or ty.pointer.mutability != .read_write or node.content != .address_of) return null;
+    const addressed = semantic.node(node.content.address_of).content;
+    if (addressed != .binding_use) return null;
+    const binding = addressed.binding_use;
+    if (semantic.binding(binding).mutability == .constant or
+        std.mem.indexOfScalar(graph.GlobalBindingId, custody, binding) == null or
+        !types.equal(semantic, semantic.binding(binding).ty, ty.pointer.child)) return null;
+    return binding;
 }
 
 const Domain = struct {
@@ -428,25 +466,10 @@ const Domain = struct {
         return error.UnresolvedReferenceTarget;
     }
 
-    /// A fresh address has no saved observation to revalidate. Stored
-    /// reference values need separate temporal evidence before use here.
-    fn freshCustodyTarget(self: Domain, pointer: graph.GlobalNodeId) ?graph.GlobalBindingId {
-        const node = self.semantic.node(pointer);
-        const ty = self.semantic.semanticType(node.ty orelse return null);
-        if (ty != .pointer or ty.pointer.mutability != .read_write or node.content != .address_of) return null;
-        const addressed = self.semantic.node(node.content.address_of).content;
-        if (addressed != .binding_use) return null;
-        const binding = addressed.binding_use;
-        if (self.semantic.binding(binding).mutability == .constant or
-            std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null or
-            !types.equal(self.semantic, self.semantic.binding(binding).ty, ty.pointer.child)) return null;
-        return binding;
-    }
-
     const CustodyTarget = struct { binding: graph.GlobalBindingId, ready: decision.Formula = .yes };
 
     fn indirectCustodyTarget(self: Domain, pointer: graph.GlobalNodeId) !?CustodyTarget {
-        if (self.freshCustodyTarget(pointer)) |binding| return .{ .binding = binding };
+        if (freshCustodyTarget(self.semantic, self.custody, pointer)) |binding| return .{ .binding = binding };
         const node = self.semantic.node(pointer).content;
         if (node != .binding_use) return null;
         for (self.custody_observations) |observation| {
@@ -1452,12 +1475,9 @@ test "safety graph moves consume custody through the decision relation" {
     try semantic.nodes.append(a, .{ .source = location, .ty = reference_type, .content = .{ .binding_use = fresh } });
     semantic.node_refs.items[2] = declare;
     const both: Evidence = .{
-        .extra_slots = 2,
+        .extra_slots = 1,
         .custody = &.{ source, target },
-        .custody_observations = &.{
-            .{ .binding = saved, .target = source, .live = @enumFromInt(4) },
-            .{ .binding = fresh, .target = source, .live = @enumFromInt(5) },
-        },
+        .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(4) }},
     };
     const bindings = &.{ source, target, saved, fresh };
     const rebound = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
