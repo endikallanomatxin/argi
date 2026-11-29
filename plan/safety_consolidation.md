@@ -2274,3 +2274,14 @@ normal result of the body must be included in the declaration and
 no body path may violate safety. The resident test composes insertion
 and observation. A body that bypasses insertion on one branch, or
 observes before insertion, fails the same declared contract.
+
+Contract admission is now separate from return alternatives. The
+enumerable verifier compares each body outcome with its corresponding
+declared relation. It also rejects a safety violation reachable before
+producing any return tag. A fallible insertion experiment declares
+transferred custody on success and unchanged custody on failure.
+Swapping the outcomes or allowing insertion on the error path fails
+the check, even when the union of outcomes would admit the change.
+Only the success relation supports a subsequent observation.
+This is an algebra test for checked contracts, without new language
+syntax or graph lowering for a library-specific representation.

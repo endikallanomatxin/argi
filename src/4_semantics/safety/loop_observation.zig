@@ -148,16 +148,37 @@ fn Relation(comptime coordinates: usize) type {
             return result;
         }
 
-        /// A contract row with a violation excludes that entry. On
-        /// admitted entries every finite normal outcome must be allowed
-        /// by the contract, and no execution may violate safety.
-        fn implementsContract(body: Self, contract: Self) bool {
-            for (body.rows, contract.rows) |actual, declared| {
-                if (declared.violation) {
-                    if (declared.returns != 0) return false;
-                    continue;
+        /// Collect the entries of a declaration on which obligations
+        /// are met, independently of the selected return outcome.
+        fn admittedEntries(requirements: Self) Mask {
+            var admitted: Mask = 0;
+            for (requirements.rows, 0..) |row, index| {
+                if (!row.violation and row.returns != 0) admitted |= bit(@intCast(index));
+            }
+            return admitted;
+        }
+
+        fn violatingEntries(body: Self) Mask {
+            var violations: Mask = 0;
+            for (body.rows, 0..) |row, index| {
+                if (row.violation) violations |= bit(@intCast(index));
+            }
+            return violations;
+        }
+
+        /// Each index identifies the same return alternative in both
+        /// arrays. Checking the union would permit swapping their facts.
+        fn implementsContract(admitted: Mask, violations: Mask, body: []const Self, contract: []const Self) bool {
+            if (admitted & violations != 0 or body.len != contract.len or body.len == 0) return false;
+            for (body, contract) |*actual, *declared| {
+                var entries = admitted;
+                while (entries != 0) {
+                    const index = @ctz(entries);
+                    entries &= entries - 1;
+                    const result = actual.rows[index];
+                    const allowed = declared.rows[index];
+                    if (result.violation or allowed.violation or result.returns & ~allowed.returns != 0) return false;
                 }
-                if (actual.violation or actual.returns & ~declared.returns != 0) return false;
             }
             return true;
         }
@@ -1227,8 +1248,29 @@ test "safety a region contract checks custody on every normal return" {
     const observe = Frame.liftState(ResidentFrame, @as(ResidentOperation, .observe));
     const declared = insert.then(observe);
     const no_effect = Frame.identity();
-    try std.testing.expect(declared.implementsContract(declared));
-    try std.testing.expect(!no_effect.implementsContract(declared));
-    try std.testing.expect(!declared.join(no_effect).implementsContract(declared));
-    try std.testing.expect(!observe.then(insert).implementsContract(declared));
+    const admitted = insert.admittedEntries();
+    try std.testing.expect(Frame.implementsContract(admitted, 0, &.{declared}, &.{declared}));
+    try std.testing.expect(!Frame.implementsContract(admitted, 0, &.{no_effect}, &.{declared}));
+    try std.testing.expect(!Frame.implementsContract(admitted, 0, &.{declared.join(no_effect)}, &.{declared}));
+    try std.testing.expect(!Frame.implementsContract(admitted, 0, &.{observe.then(insert)}, &.{declared}));
+}
+
+test "safety outcome contracts preserve distinct custody on success and failure" {
+    const Frame = Relation(3);
+    const insert = Frame.liftState(ResidentFrame, @as(ResidentOperation, .insert));
+    const observe = Frame.liftState(ResidentFrame, @as(ResidentOperation, .observe));
+    const unchanged = Frame.identity();
+    const admitted = insert.admittedEntries();
+    const declared = [_]Frame{ insert, unchanged };
+    try std.testing.expect(Frame.implementsContract(admitted, 0, &declared, &declared));
+    try std.testing.expect(!Frame.implementsContract(admitted, 0, &.{ unchanged, insert }, &declared));
+    try std.testing.expect(!Frame.implementsContract(admitted, 0, &.{ insert, unchanged.join(insert) }, &declared));
+    // A violation can happen before returning any language outcome.
+    const no_return_violation = observe.then(Frame{});
+    try std.testing.expect(!Frame.implementsContract(admitted, no_return_violation.violatingEntries(), &declared, &declared));
+
+    const entry: ResidentFrame = .{ .local_owned = true, .write_allowed = true };
+    const index: u9 = @bitCast(entry);
+    try std.testing.expect(!declared[0].then(observe).rows[index].violation);
+    try std.testing.expect(declared[1].then(observe).rows[index].violation);
 }
