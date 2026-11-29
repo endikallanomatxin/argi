@@ -163,8 +163,13 @@ fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
 
 fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const shape = semantic.semanticType(ty);
-    if (shape != .structural or shape.structural.layout != .regular) return false;
-    const fields = shape.structural.fields;
+    const layout = switch (shape) {
+        .structural => |record| record.layout,
+        .nominal => |declaration| semantic.typeDefinition(declaration).struct_layout,
+        else => return false,
+    };
+    if (layout != .regular or types.hasDestructor(semantic, ty)) return false;
+    const fields = types.fields(semantic, ty) orelse return false;
     for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
         if (!isPlainScalar(semantic, field.ty) and !isPlainRecord(semantic, field.ty)) return false;
     }
