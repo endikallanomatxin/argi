@@ -6,6 +6,7 @@ const Slot = @import("guarded_transformer.zig").Slot;
 
 pub const Formula = enum(u32) { no, yes, _ };
 const Node = struct { slot: Slot, low: Formula, high: Formula };
+const RelationPair = struct { first: Formula, second: Formula };
 const Key = struct { condition: Formula, yes: Formula, no: Formula };
 pub const Write = struct { slot: Slot, value: Formula };
 
@@ -14,7 +15,10 @@ pub const Context = struct {
     nodes: std.AutoArrayHashMapUnmanaged(Node, void) = .empty,
     decisions: std.AutoHashMapUnmanaged(Key, Formula) = .empty,
 
+    relation_scratch: std.AutoHashMapUnmanaged(RelationPair, Formula) = .empty,
+
     pub fn deinit(self: *Context) void {
+        self.relation_scratch.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.decisions.deinit(self.allocator);
     }
@@ -340,7 +344,8 @@ pub const Relation = struct {
 
     pub fn then(first: Relation, second: Relation, context: *Context) !Relation {
         var product: RelationalProduct = .{ .context = context };
-        defer product.memo.deinit(context.allocator);
+        context.relation_scratch.clearRetainingCapacity();
+        defer context.relation_scratch.clearRetainingCapacity();
         return .{
             .returns = try product.apply(first.returns, second.returns),
             .violates = try context.select(first.violates, .yes, try product.apply(first.returns, second.violates)),
@@ -348,9 +353,7 @@ pub const Relation = struct {
     }
 
     const RelationalProduct = struct {
-        const Pair = struct { first: Formula, second: Formula };
         context: *Context,
-        memo: std.AutoHashMapUnmanaged(Pair, Formula) = .empty,
 
         fn renamed(node: ?Node, from: Phase) ?Node {
             var value = node orelse return null;
@@ -366,8 +369,8 @@ pub const Relation = struct {
         fn apply(self: *RelationalProduct, first: Formula, second: Formula) error{OutOfMemory}!Formula {
             if (first == .no or second == .no) return .no;
             if (first == .yes and second == .yes) return .yes;
-            const key: Pair = .{ .first = first, .second = second };
-            if (self.memo.get(key)) |existing| return existing;
+            const key: RelationPair = .{ .first = first, .second = second };
+            if (self.context.relation_scratch.get(key)) |existing| return existing;
 
             const left = renamed(self.context.node(first), .output);
             const right = renamed(self.context.node(second), .input);
@@ -380,7 +383,7 @@ pub const Relation = struct {
                 try self.context.select(low, .yes, high)
             else
                 try self.context.intern(.{ .slot = slot, .low = low, .high = high });
-            try self.memo.put(self.context.allocator, key, result);
+            try self.context.relation_scratch.put(self.context.allocator, key, result);
             return result;
         }
     };

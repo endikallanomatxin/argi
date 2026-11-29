@@ -1525,3 +1525,12 @@ No extra decision nodes survive in the intern table for these repeated
 compositions. The arena still retains capacity from composition scratch
 allocations. This is a same-frame reuse measurement and excludes argument
 remapping, alias resolution, and graph traversal.
+
+Reusing a composition memo per decision context reduced the arena
+capacity after 128 compositions from 2,016,708 to 122,172 bytes for
+the deterministic relation and from 1,899,882 to 113,096 bytes for
+the correlated relation. The memo is cleared between compositions.
+Both final roots and the interned node counts remained equal to their
+imported counterparts. Five serial ReleaseFast runs gave medians of
+36.3 and 24.9 microseconds per composition, respectively, so these
+runs show a memory benefit and no latency improvement.
