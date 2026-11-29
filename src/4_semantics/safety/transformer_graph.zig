@@ -833,6 +833,23 @@ const Domain = struct {
         return error.MissingCallTransformer;
     }
 
+    fn destructorReceiver(self: Domain, input_id: graph.GlobalNodeId) !CustodyTarget {
+        const input = self.semantic.node(input_id).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
+            input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+        const receiver = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+        return (try self.indirectCustodyTarget(receiver)) orelse error.UnsupportedTransformerNode;
+    }
+
+    fn destroyCustody(self: Domain, state: State, target: CustodyTarget, conditional: bool) !State {
+        const slot = try self.coordinate(target.binding);
+        const occupied = try self.context.variable(slot);
+        const permission = try self.context.select(target.ready, try self.access(slot, true), .no);
+        const safe = try self.context.select(occupied, permission, if (conditional) .yes else .no);
+        const retired = try self.retireCustodyObservations(state, target.binding, target.binding, occupied);
+        return self.apply(retired, safe, &.{.{ .slot = slot, .value = .no }});
+    }
+
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {
         switch (action) {
             .none => return state,
@@ -923,22 +940,20 @@ const Domain = struct {
                     if (cleanup.fields.len == 0 and cleanup.self_field_index == 0) {
                         if (cleanup.deinit_fn) |destructor| {
                             if (@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor)) {
-                                const input = self.semantic.node(cleanup.input orelse return error.UnsupportedTransformerNode).content;
-                                if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
-                                    input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
-                                const receiver = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
-                                if (freshCustodyTarget(self.semantic, self.custody, receiver) != binding)
-                                    return error.UnsupportedTransformerNode;
-                                const permission = try self.access(slot, true);
-                                const safe = try self.context.select(occupied, permission, .yes);
-                                const retired = try self.retireCustodyObservations(state, binding, binding, occupied);
-                                return try self.apply(retired, safe, &.{.{ .slot = slot, .value = .no }});
+                                const receiver = try self.destructorReceiver(cleanup.input orelse return error.UnsupportedTransformerNode);
+                                if (receiver.binding != binding) return error.UnsupportedTransformerNode;
+                                return try self.destroyCustody(state, receiver, true);
                             }
                         }
                     }
                     return try self.apply(state, empty, &.{});
                 },
-                .function_call => |call| return try self.directCall(state, call, null),
+                .function_call => |call| {
+                    if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len and
+                        @import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))
+                        return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
+                    return try self.directCall(state, call, null);
+                },
                 .virtual_call => |call| return try self.dispatch(call, state),
                 .return_statement => |ret| {
                     if (ret.expression != null or ret.cleanup.len != 0) return error.UnsupportedTransformerNode;

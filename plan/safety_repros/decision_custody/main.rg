@@ -15,10 +15,17 @@ dispose_owner := (.value: Owner) -> () {
     local ::= ~value
 }
 
+dispose_explicitly := (.value: Owner) -> () {
+    local ::= ~value
+    deinit(.self = $&local)
+}
+
 main := () -> () {
     source ::= Owner(.number = 7)
     initial ::= forward_owner(.value = ~source).result
     received ::= forward_borrowed(.value = ~initial).result
     if received.number != 7 { abort }
     dispose_owner(.value = ~received)
+    explicit ::= Owner(.number = 8)
+    dispose_explicitly(.value = ~explicit)
 }

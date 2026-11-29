@@ -2501,3 +2501,11 @@ experiments share the proof of an empty destructor. The compiled
 cleanup consume it. Its inferred public relation requires the input
 owner and returns with that custody cleared. A nonempty destructor
 still requires a separately inferred effect.
+
+An explicit call to the same selected destructor now composes the
+whole-cell destruction effect as well. Unlike automatic cleanup, an
+explicit call requires occupancy even when the destructor body is
+empty. In the compiled custody control both paths infer the same
+consumption relation from an owning input. Duplicating the explicit
+call makes the reference checker reject it and the experimental
+relation ceases to match successful consumption.
