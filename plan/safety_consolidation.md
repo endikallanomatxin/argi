@@ -1790,3 +1790,12 @@ the may-write state with both concrete destination choices. The graph
 test writes through a pointer to a reference slot before dereferencing
 the updated value. First initialization and owning replacement still
 require generation and cleanup transitions beyond this slice.
+
+Direct graph flow can construct an observation from the address of a
+lexical binding when assigning to a reference slot. The frame supplies
+the binding's region and generation producer. Lowering checks source
+initializedness, the authority requested by the pointer type, and
+authority over the destination slot before publishing the observation.
+A new borrow of a current region leaves old snapshots historical.
+Graph tests cover successful construction, an uninitialized referent,
+and an outstanding shared loan that blocks acquiring mutable access.

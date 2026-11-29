@@ -9,12 +9,20 @@ pub const ReferenceSlot = struct {
     receiver: usize,
 };
 
+pub const StorageSlot = struct {
+    binding: graph.GlobalBindingId,
+    region: usize,
+    /// Generation producer for the binding's current storage.
+    producer: usize,
+};
+
 /// The frame builder assigns slots and certifies entry referents.
 /// The solver tracks subsequent reference values and checks their use.
 pub const Resolver = struct {
     semantic: *const graph.GlobalSemanticGraph,
     allocator: std.mem.Allocator,
     references: []const ReferenceSlot,
+    storage: []const StorageSlot = &.{},
 
     pub fn resolve(self: Resolver, _: usize, action: Flow.Block.Action, _: Flow.Edge) !Flow.ResolvedEdge {
         const expression = switch (action) {
@@ -64,14 +72,35 @@ pub const Resolver = struct {
 
     fn copy(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         if (self.semantic.binding(binding).mutability == .constant) return error.UnsupportedFiniteGraphAction;
-        const source = try self.referenceExpression(expression);
         const destination = try self.referenceSlot(binding);
+        const rhs = self.semantic.node(expression).content;
+        if (rhs == .address_of) return self.borrow(destination, rhs.address_of);
+        const source = try self.referenceExpression(expression);
         return self.operations(&.{
             .{ .require_access = .{ .slot = source.receiver, .mode = .read } },
             .{ .require_initialized = source.receiver },
             .{ .require_access = .{ .slot = destination.receiver, .mode = .write } },
             .{ .copy_reference = .{ .destination = destination.receiver, .source = source.receiver, .definite = true } },
         });
+    }
+
+    fn borrow(self: Resolver, destination: ReferenceSlot, child: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const node = self.semantic.node(child).content;
+        if (node != .binding_use) return error.UnsupportedFiniteGraphAction;
+        const binding = self.semantic.binding(node.binding_use);
+        const pointer = self.semantic.semanticType(self.semantic.binding(destination.binding).ty).pointer;
+        if (binding.ty != pointer.child or (pointer.mutability == .read_write and binding.mutability == .constant))
+            return error.UnsupportedFiniteGraphAction;
+        for (self.storage) |storage| {
+            if (storage.binding != node.binding_use) continue;
+            return self.operations(&.{
+                .{ .require_access = .{ .slot = storage.region, .mode = if (pointer.mutability == .read_write) .write else .read } },
+                .{ .require_initialized = storage.region },
+                .{ .require_access = .{ .slot = destination.receiver, .mode = .write } },
+                .{ .observe = .{ .slot = destination.receiver, .producer = storage.producer, .region = storage.region } },
+            });
+        }
+        return error.UnresolvedFiniteGraphReference;
     }
 
     fn store(self: Resolver, address_node: graph.GlobalNodeId, value_node: graph.GlobalNodeId) !Flow.ResolvedEdge {
@@ -233,4 +262,59 @@ test "safety finite graph validates reference copies and subsequent reads in ord
         },
     }, null, .{});
     try std.testing.expect(headers[store_flow.normal_exit].?.observation(1, 0).provesCurrent());
+}
+
+test "safety graph constructs a current reference from an initialized lexical region" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const boolean: graph.GlobalTypeId = @enumFromInt(0);
+    const pointer: graph.GlobalTypeId = @enumFromInt(1);
+    const referent: graph.GlobalBindingId = @enumFromInt(0);
+    const destination: graph.GlobalBindingId = @enumFromInt(1);
+    try semantic.types.appendSlice(a, &.{ .{ .builtin = .Bool }, .{ .pointer = .{ .child = boolean, .mutability = .read_write } } });
+    for ([_]graph.GlobalTypeId{ boolean, pointer }) |ty| {
+        try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = ty, .mutability = .variable });
+    }
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = referent } },
+        .{ .source = source, .ty = pointer, .content = .{ .address_of = @enumFromInt(0) } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = destination, .value = @enumFromInt(1) } } },
+    });
+    try semantic.node_refs.append(a, @enumFromInt(2));
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    const flow = try Flow.lower(a, &semantic, @enumFromInt(0));
+    defer flow.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const resolver: Resolver = .{
+        .semantic = &semantic,
+        .allocator = arena.allocator(),
+        .references = &.{.{ .binding = destination, .receiver = 0 }},
+        .storage = &.{.{ .binding = referent, .region = 1, .producer = 0 }},
+    };
+    for ([_]enum { initialized, uninitialized, shared_loan }{ .initialized, .uninitialized, .shared_loan }) |entry| {
+        const initial = try slots.Slots.initEntry(a, .{ .slots = 3, .producers = 1, .receipt_sites = 1, .reference_regions = &.{1} });
+        try initial.observeReference(2, 0, 1);
+        initial.age(0);
+        if (entry != .uninitialized) initial.initialization[1] = .{ .initialized = true };
+        if (entry == .shared_loan) initial.suspendAccess(1, 0, false);
+        const headers = try a.alloc(?slots.Slots, flow.blocks.len);
+        defer a.free(headers);
+        @memset(headers, null);
+        defer for (headers) |header| if (header) |state| state.deinit(a);
+        const result = flow.solveSlots(a, headers, initial, resolver, null, .{});
+        switch (entry) {
+            .initialized => {
+                try result;
+                const exit = headers[flow.normal_exit].?;
+                const read: slots.Slots.Transfer = .{ .require_reference_read = 0 };
+                try read.apply(exit, a);
+                try std.testing.expect(exit.observation(2, 0).historical);
+            },
+            .uninitialized => try std.testing.expectError(error.UnprovedObservation, result),
+            .shared_loan => try std.testing.expectError(error.UnprovedAuthority, result),
+        }
+    }
 }

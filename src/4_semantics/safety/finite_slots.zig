@@ -119,6 +119,14 @@ pub const Slots = struct {
         /// Regions that may alias every slot, in ascending slot order.
         unknown_overlaps: []const usize = &.{},
 
+        fn regionIndex(self: Layout, region: usize) ?usize {
+            return std.sort.binarySearch(usize, self.reference_regions, region, struct {
+                fn compare(wanted: usize, candidate: usize) std.math.Order {
+                    return std.math.order(wanted, candidate);
+                }
+            }.compare);
+        }
+
         fn targetWords(self: Layout) usize {
             if (self.reference_regions.len == 0) return 0;
             // Bit zero represents an untracked target.
@@ -303,7 +311,7 @@ pub const Slots = struct {
         // The lowering certifies a whole owning source slot and the checked
         // insertion of its value into the destination region.
         move_owner_to_opaque: struct { source: usize, receiver: usize, domain: OpaqueRows },
-        observe: struct { slot: usize, producer: usize },
+        observe: struct { slot: usize, producer: usize, region: ?usize = null },
         copy_reference: ReferenceWrite,
         copy_reference_to_candidates: struct { source: usize, destinations: []const usize },
         reference_post_states: []const ReferenceWrite,
@@ -337,7 +345,8 @@ pub const Slots = struct {
                         .region = move.domain.current,
                         .mode = .write,
                     }),
-                .observe => |reference| reference.slot < layout.slots and reference.producer < layout.producers,
+                .observe => |reference| reference.slot < layout.slots and reference.producer < layout.producers and
+                    (reference.region == null or layout.regionIndex(reference.region.?) != null),
                 .copy_reference => |write| validWrite(layout, write),
                 .copy_reference_to_candidates => |write| blk: {
                     if (write.source >= layout.slots or write.destinations.len == 0) break :blk false;
@@ -510,7 +519,10 @@ pub const Slots = struct {
                     state.transferContents(move.source, move.domain.current);
                     state.clearValue(move.source, .{ .moved = true });
                 },
-                .observe => |reference| state.observeCurrent(reference.slot, reference.producer),
+                .observe => |reference| if (reference.region) |region|
+                    try state.observeReference(reference.slot, reference.producer, region)
+                else
+                    state.observeCurrent(reference.slot, reference.producer),
                 .copy_reference => |write| state.writeReference(write.destination, write.source, write.definite),
                 .copy_reference_to_candidates => |write| {
                     // A weak self-write is idempotent, so evaluating the
@@ -638,12 +650,7 @@ pub const Slots = struct {
 
     /// Publish an observation and its independently certified referent.
     pub fn observeReference(self: Slots, slot: usize, producer: usize, region: usize) !void {
-        const regions = self.layout.reference_regions;
-        const index = std.sort.binarySearch(usize, regions, region, struct {
-            fn compare(wanted: usize, candidate: usize) std.math.Order {
-                return std.math.order(wanted, candidate);
-            }
-        }.compare) orelse return error.InvalidReferenceRegion;
+        const index = self.layout.regionIndex(region) orelse return error.InvalidReferenceRegion;
         self.observeCurrent(slot, producer);
         const bits = self.targetRow(slot);
         bits[0] = 0;
