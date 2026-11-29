@@ -2236,3 +2236,22 @@ length, index and iteration combinations. This relation assumes
 the effect is an initialized append. It supplies no proof for a
 bare length assignment, and the graph still needs to establish
 the link between the write and publication.
+
+A graph trace of the specialized owning-array append resolves the
+successful path into the capacity check, a saved length, a slot
+construction call, an initialization call, a shape invalidation call,
+and a pointer assignment publishing length. The initializer lowers
+separately to optional index construction, allocation-slot acquisition,
+and the opaque move-in primitive. The final pointer assignment has a
+cleanup target, but that target identifies the length field. It does
+not by itself associate the publication with the transferred owner.
+The required association crosses the slot construction and initializer
+calls through their shared allocation and index.
+
+The experimental publication evidence carries the domain and the
+snapshot of the old boundary. A publication consumes matching evidence
+once. Join keeps it only when both paths have the same witness.
+Changing the backing or invalidating the boundary association must
+discard the witness. This rule assumes the analysis has proved exact
+end initialization and the increment expression. It does not yet
+derive those premises from the traced graph.
