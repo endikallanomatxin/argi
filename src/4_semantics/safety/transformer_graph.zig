@@ -808,6 +808,19 @@ const Domain = struct {
                         self.semantic.node_refs.items[scope.nodes.start + scope.nodes.len - 1] != value)
                         return error.UnsupportedTransformerNode;
                 }
+                const allocator = self.context.allocator;
+                var retired: std.ArrayList(decision.Write) = .empty;
+                defer retired.deinit(allocator);
+                const statements = self.semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len];
+                for (self.custody_observations[self.explicit_custody_observations..]) |local| {
+                    for (statements) |id| {
+                        const node = self.semantic.node(id).content;
+                        if (node != .binding_declaration or node.binding_declaration != local.binding) continue;
+                        try retired.append(allocator, .{ .slot = local.live, .value = .no });
+                        break;
+                    }
+                }
+                if (retired.items.len != 0) return try self.apply(state, .yes, retired.items);
                 return state;
             },
             .condition => |condition| {
@@ -1500,7 +1513,7 @@ test "safety graph moves consume custody through the decision relation" {
     const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .output));
     const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .output));
     try std.testing.expectEqual(.no, try context.select(old_live, rebound.returns, .no));
-    try std.testing.expectEqual(rebound.returns, try context.select(new_live, rebound.returns, .no));
+    try std.testing.expectEqual(.no, try context.select(new_live, rebound.returns, .no));
 
     const published = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     const published_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
@@ -1518,4 +1531,15 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(owned_and_vacant, try refreshed.returnDomain(&context));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(4), &context, a));
+
+    const inner: graph.GlobalBlockId = @enumFromInt(semantic.blocks.items.len);
+    const inner_start: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.append(a, declare);
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = inner_start, .len = 1 } });
+    const nested: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .code_block = inner } });
+    semantic.node_refs.items[2] = nested;
+    const after_scope = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    try std.testing.expectEqual(.no, after_scope.returns);
+    try std.testing.expectEqual(.yes, after_scope.violates);
 }

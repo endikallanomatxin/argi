@@ -2477,3 +2477,9 @@ coordinate, and its statically known target needs no handle-value bit.
 The coexistence regression now supplies only the two custody cells
 and the incoming observation. It checks renewal, stale-use rejection,
 and instantiation with that same public frame.
+
+Structured scope exit now clears inferred local observation bits.
+The graph regression checks that a fresh observation can authorize
+a move inside its scope and that moving the declaration into a nested
+block makes the same use fail after that block exits. This uses the
+same scope edges as loop backedges and early exits.
