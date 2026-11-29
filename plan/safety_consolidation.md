@@ -2003,15 +2003,17 @@ updates one at a time or composing them first gives the same result for
 all 512 inputs in the two-observation fragment. The dense relation with
 direct lifecycle rules supplies an independent reference for the test.
 
-The replacement shape selects one reusable transformer with three
-guarded alternatives for the framed snapshot: disjoint, possibly
-overlapping, and definitely covered. Destruction and commit are reduced
-in each alternative before looking at actual arguments. Instantiation
-selects the applicable alternative using the existing typed overlap
-query. This small case split is specific to one varying storage
-relation. Independently enumerating combinations for multiple
-relations may grow exponentially, so it does not establish a scalable
-representation for general aliasing.
+The replacement projection stores one reduced core update and a
+deferred retirement of the framed snapshot. The typed overlap query
+selects how to apply that retirement at instantiation, changing only
+the affected observation bits. Factoring is valid here because the
+callee's core neither reads nor changes the caller snapshot, and
+retirement of that snapshot has no separate precondition. A read in
+the caller is composed before or after the instantiated update in
+source order. The enumerable test compares both orders with eager
+specialization. This factoring applies to independent framed
+observations, while callee reads or writes through multiple possibly
+aliasing arguments still need a representation of their dependencies.
 
 The projection still assumes entry authority and custody, including
 the prepared replacement, until those facts can be derived from the

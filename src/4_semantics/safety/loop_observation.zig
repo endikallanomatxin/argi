@@ -319,15 +319,20 @@ test "safety distinct-frame normalization cannot recover ordered alias effects" 
 pub const ReplacementSummary = struct {
     pub const Overlap = enum { disjoint, possible, covered };
 
-    alternatives: [3]ReplacementTransfer,
+    core: ReplacementTransfer,
+    saved_effect: DeferredRetirement,
 
     pub fn infer() ReplacementSummary {
-        var result: ReplacementSummary = undefined;
-        for ([_]?Operation{ null, .may_retire, .retire }, &result.alternatives) |invalidation, *alternative| {
-            alternative.* = ReplacementTransfer.lower(.{ .destroy = invalidation })
-                .then(ReplacementTransfer.lower(.commit));
-        }
-        return result;
+        return .{
+            .core = ReplacementTransfer.lower(.{ .destroy = null }).then(ReplacementTransfer.lower(.commit)),
+            .saved_effect = .{ .observation = ReplacementTransfer.field("saved") },
+        };
+    }
+
+    fn instantiate(self: *const ReplacementSummary, overlap: Overlap) ReplacementTransfer {
+        var replacement = self.core;
+        self.saved_effect.apply(overlap, &replacement);
+        return replacement;
     }
 
     pub fn allowsRead(
@@ -337,10 +342,23 @@ pub const ReplacementSummary = struct {
         read_after_call: bool,
         entry: ReplacementState,
     ) bool {
-        const replacement = self.alternatives[@intFromEnum(overlap)];
+        const replacement = self.instantiate(overlap);
         const read = ReplacementTransfer.lower(.{ .read = selected });
         const composed = if (read_after_call) replacement.then(read) else read.then(replacement);
         return composed.evaluate(entry) != null;
+    }
+};
+
+/// A framed observation is independent of the core update. Specialize
+/// only its post-values when the caller resolves the storage relation.
+const DeferredRetirement = struct {
+    observation: ReplacementTransfer.Bit,
+
+    fn apply(self: DeferredRetirement, overlap: ReplacementSummary.Overlap, transfer: *ReplacementTransfer) void {
+        switch (overlap) {
+            .disjoint => {},
+            .possible, .covered => transfer.retire(self.observation, overlap == .covered),
+        }
     }
 };
 
@@ -518,6 +536,15 @@ const ReplacementTransfer = struct {
         return result;
     }
 
+    fn retire(self: *ReplacementTransfer, base: Bit, definitely: bool) void {
+        const live = base + @bitOffsetOf(Observation, "current_live");
+        const ended = base + @bitOffsetOf(Observation, "current_ended");
+        const live_value = self.values[live];
+        self.values[ended].inputs |= live_value.inputs;
+        self.values[ended].set = self.values[ended].set or live_value.set;
+        if (definitely) self.values[live] = .{};
+    }
+
     fn lower(operation: Lifecycle) ReplacementTransfer {
         var result: ReplacementTransfer = .{};
         const live = @bitOffsetOf(Observation, "current_live");
@@ -533,13 +560,9 @@ const ReplacementTransfer = struct {
                 result.positive |= mask(destination) | mask(selected + live);
                 result.negative |= mask(selected + ended) | mask(selected + historical);
                 result.values[destination] = .{};
-                result.values[selected + ended].inputs |= mask(selected + live);
-                result.values[selected + live] = .{};
+                result.retire(selected, true);
                 switch (effect orelse return result) {
-                    .retire, .may_retire => {
-                        result.values[saved + ended].inputs |= mask(saved + live);
-                        if (effect == .retire) result.values[saved + live] = .{};
-                    },
+                    .retire, .may_retire => result.retire(saved, effect == .retire),
                     .observe_new => {
                         result.values[saved + live] = .{ .set = true };
                         result.values[saved + ended] = .{};
@@ -578,6 +601,7 @@ const ReplacementTransfer = struct {
 };
 
 test "safety symbolic replacement agrees with every dense relation row" {
+    const summary = ReplacementSummary.infer();
     const Dense = Relation(3);
     for ([_]?Operation{ null, .retire, .may_retire, .observe_new, .use_current }) |invalidation| {
         const destroy: Lifecycle = .{ .destroy = invalidation };
@@ -588,6 +612,11 @@ test "safety symbolic replacement agrees with every dense relation row" {
             const c = ReplacementTransfer.lower(commit);
             const r = ReplacementTransfer.lower(read);
             const symbolic = d.then(c).then(r);
+            const overlap: ?ReplacementSummary.Overlap = if (invalidation) |effect| switch (effect) {
+                .retire => .covered,
+                .may_retire => .possible,
+                else => null,
+            } else .disjoint;
             const regrouped = d.then(c.then(r));
             const dense = Dense.liftState(ReplacementState, destroy)
                 .then(Dense.liftState(ReplacementState, commit))
@@ -599,6 +628,11 @@ test "safety symbolic replacement agrees with every dense relation row" {
                     if (c.evaluate(after_destroy)) |after_commit| r.evaluate(after_commit) else null
                 else
                     null;
+                if (overlap) |known| {
+                    const instantiated = summary.instantiate(known);
+                    try std.testing.expectEqual(result, instantiated.then(r).evaluate(state));
+                    try std.testing.expectEqual(r.then(d).then(c).evaluate(state), r.then(instantiated).evaluate(state));
+                }
                 try std.testing.expectEqual(result, stepped);
                 try std.testing.expectEqual(result, regrouped.evaluate(state));
                 try std.testing.expectEqual(row.violation, result == null);
