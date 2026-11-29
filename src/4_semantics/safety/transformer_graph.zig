@@ -15,6 +15,24 @@ pub fn infer(
     context: *decision.Context,
     cancellation: Cancellation,
 ) !?decision.Relation {
+    return inferWithCalls(semantic, body, bindings, &.{}, context, cancellation);
+}
+
+/// Effects are already instantiated over the exact ordered caller footprint.
+/// At present only direct, argument-free statement calls are interpreted.
+pub const ResolvedCall = struct {
+    callee: graph.GlobalFunctionId,
+    effect: decision.Relation,
+};
+
+pub fn inferWithCalls(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !?decision.Relation {
     const allocator = context.allocator;
     const flow = try flow_mod.Flow.lower(allocator, semantic, body);
     defer flow.deinit(allocator);
@@ -29,10 +47,18 @@ pub fn infer(
         .context = context,
         .bindings = bindings,
         .footprint = footprint,
+        .calls = calls,
     };
     const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
-    return headers[flow.normal_exit];
+    var result = headers[flow.normal_exit] orelse decision.Relation{};
+    // Violations are observable on every reachable prefix, including
+    // calls from which control never reaches the normal exit.
+    for (headers) |header| {
+        if (header) |reached| result.violates = try context.select(result.violates, .yes, reached.violates);
+    }
+    if (headers[flow.normal_exit] == null and result.violates == .no) return null;
+    return result;
 }
 
 const Domain = struct {
@@ -41,6 +67,7 @@ const Domain = struct {
     context: *decision.Context,
     bindings: []const graph.GlobalBindingId,
     footprint: []const Slot,
+    calls: []const ResolvedCall,
 
     fn bindingSlot(self: Domain, binding: graph.GlobalBindingId) !Slot {
         const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
@@ -83,6 +110,17 @@ const Domain = struct {
                     const write: decision.Write = .{ .slot = try self.bindingSlot(assign.binding), .value = try self.expression(assign.value) };
                     const effect = try decision.Relation.fromTransformer(.{ .writes = &.{write} }, self.footprint, self.context);
                     return try state.then(effect, self.context);
+                },
+                .function_call => |call| {
+                    if (call.callee_value != null) return error.UnsupportedTransformerNode;
+                    const arguments = self.semantic.node(call.input).content;
+                    if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 0 or
+                        arguments.struct_value_literal.assumed_fields.len != 0)
+                        return error.UnsupportedTransformerNode;
+                    for (self.calls) |resolved| {
+                        if (resolved.callee == call.callee) return try state.then(resolved.effect, self.context);
+                    }
+                    return error.MissingCallTransformer;
                 },
                 .abort_statement => return null,
                 else => return error.UnsupportedTransformerNode,
@@ -151,6 +189,22 @@ test "safety transformer computes a fixed point directly over the semantic graph
         try std.testing.expectEqual(concrete == values.exit, context.evaluate(result.returns, values));
         try std.testing.expect(!context.evaluate(result.violates, values));
     };
+    // Resolve the same update through a real direct call node.
+    try semantic.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 0 } } } });
+    const callee: graph.GlobalFunctionId = @enumFromInt(0);
+    semantic.nodes.items[3].content = .{ .function_call = .{ .callee = callee, .input = @enumFromInt(5) } };
+    try std.testing.expectError(error.MissingCallTransformer, infer(&semantic, @enumFromInt(0), &.{ flag, output }, &context, .{}));
+    const flag_slot: Slot = @enumFromInt(0);
+    const call_effect = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = flag_slot, .value = .no }} }, &.{ flag_slot, @enumFromInt(1) }, &context);
+    const called = try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = call_effect }}, &context, .{});
+    try std.testing.expectEqualDeep(result, called.?);
+
+    semantic.nodes.items[4].content.while_statement.condition = @enumFromInt(6);
+    try semantic.nodes.append(a, .{ .source = source, .ty = bool_type, .content = .{ .bool_literal = true } });
+    const fault = decision.Relation{ .violates = .yes };
+    const failing = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = fault }}, &context, .{})).?;
+    try std.testing.expectEqualDeep(fault, failing);
+
     semantic.nodes.items[3].content = .{ .binding_use = flag };
     try std.testing.expectError(error.UnsupportedTransformerNode, infer(&semantic, @enumFromInt(0), &.{ flag, output }, &context, .{}));
 }
