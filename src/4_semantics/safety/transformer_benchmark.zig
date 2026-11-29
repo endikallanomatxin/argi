@@ -4,7 +4,7 @@ const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial };
+const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
         .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
         .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local, &roots),
         .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product, &roots),
-        .retention_batched, .retention_serial => try retentionRelations(&context, width, mode == .retention_batched, &roots),
+        .retention_batched, .retention_serial, .retention_split_order => try retentionRelations(&context, width, mode, &roots),
         .deferred_apply => unreachable,
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
 fn retentionRelations(
     context: *decision.Context,
     width: u16,
-    batched: bool,
+    mode: Mode,
     roots: *std.ArrayList(decision.Formula),
 ) !usize {
     const allocator = context.allocator;
@@ -67,9 +67,12 @@ fn retentionRelations(
     defer allocator.free(dependencies);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     for (dependencies, 0..) |*dependency, index| {
-        dependency.* = .{ .value = footprint[index * 2], .domain = footprint[index * 2 + 1] };
+        dependency.* = if (mode == .retention_split_order)
+            .{ .value = footprint[index], .domain = footprint[@as(usize, width) + index] }
+        else
+            .{ .value = footprint[index * 2], .domain = footprint[index * 2 + 1] };
     }
-    const relation = if (batched)
+    const relation = if (mode != .retention_serial)
         try decision.Relation.retainDependencies(dependencies, footprint, context)
     else blk: {
         if (dependencies.len == 0) break :blk try decision.Relation.fromTransformer(.{}, footprint, context);

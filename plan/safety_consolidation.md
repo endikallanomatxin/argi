@@ -2634,3 +2634,22 @@ the two modes interned 1,447 and 25,450 nodes respectively. The
 measurement isolates avoided intermediate relational products with
 a favorable coordinate order. It does not establish collection
 compile time or the behavior of a strongly connected footprint.
+
+`retention_split_order` performs the same batched updates with all
+value coordinates preceding all domain coordinates. The following
+ReleaseFast runs use identical dependency pairs up to renaming:
+
+| Pairs | Adjacent retained nodes | Split retained nodes | Adjacent construction | Split construction |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 24 | 90 | 0.062 ms | 0.133 ms |
+| 8 | 48 | 1,530 | 0.085 ms | 1.546 ms |
+| 10 | 60 | 6,138 | 0.107 ms | 6.067 ms |
+| 12 | 72 | 24,570 | 0.126 ms | 23.230 ms |
+
+Split order reached about 20.5 MB of working arena capacity at 12
+pairs. Batching limits redundant relational products, while the
+published monolithic relation can still be exponentially sensitive
+to ordering. This comparison supports preserving independent
+components through composition or selecting order by dependency
+structure. The experiment does not measure connected components
+of a real collection.
