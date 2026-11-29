@@ -2443,3 +2443,13 @@ by a use of the old reference. Restoring custody in the original
 cell does not restore the old observation. This fragment has no
 support for assigning new targets to these saved references, and
 the observation bindings are still explicit analysis evidence.
+
+A whole-cell observation can now be bound by a graph declaration or
+assignment. Taking a fresh address requires occupancy and read
+authority; copying a stored reference also requires live access
+through that reference. Only the receiving observation coordinate
+is set. The graph regression reborrows the owner after moving it
+out and back and verifies that the next movement can use the new
+observation independently of the old observation on entry. The
+same movement through the old observation still fails. The frame
+still supplies the exact target of each tracked reference.

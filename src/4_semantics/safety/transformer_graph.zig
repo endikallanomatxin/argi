@@ -498,6 +498,23 @@ const Domain = struct {
         return self.apply(moved, .yes, retired.items);
     }
 
+    fn bindCustodyObservation(
+        self: Domain,
+        state: State,
+        observation: Evidence.CustodyObservation,
+        rhs: graph.GlobalNodeId,
+        permission: decision.Formula,
+    ) !State {
+        const target = try self.indirectCustodyTarget(rhs) orelse return error.UnsupportedTransformerNode;
+        if (target.binding != observation.target) return error.UnsupportedTransformerNode;
+        const owner = try self.coordinate(target.binding);
+        const occupied = try self.context.variable(owner);
+        const accessible = try self.context.select(try self.access(owner, false), occupied, .no);
+        const ready = try self.context.select(target.ready, accessible, .no);
+        const safe = try self.context.select(permission, ready, .no);
+        return self.apply(state, safe, &.{.{ .slot = observation.live, .value = .yes }});
+    }
+
     fn assignment(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !State {
         const target = self.semantic.binding(binding);
         if (target.mutability == .constant) return error.UnsupportedTransformerNode;
@@ -506,6 +523,10 @@ const Domain = struct {
         const ty = self.semantic.semanticType(target.ty);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
             return self.custodyMove(state, .{ .binding = binding }, rhs);
+        for (self.custody_observations) |observation| {
+            if (observation.binding == binding)
+                return self.bindCustodyObservation(state, observation, rhs, permission);
+        }
         if (types.variants(self.semantic, target.ty) != null) {
             if (resultCall(self.semantic, rhs)) |call| {
                 const ty_result = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
@@ -763,6 +784,16 @@ const Domain = struct {
                 return if (next.returns == .no and next.violates == .no) null else next;
             },
             .statement => |id| switch (self.semantic.node(id).content) {
+                .binding_declaration => |binding| {
+                    const declaration = self.semantic.binding(binding);
+                    if (declaration.deferred_initialization) return error.UnsupportedTransformerNode;
+                    const initializer = declaration.initialization orelse return error.UnsupportedTransformerNode;
+                    for (self.custody_observations) |observation| {
+                        if (observation.binding == binding)
+                            return try self.bindCustodyObservation(state, observation, initializer, .yes);
+                    }
+                    return error.UnsupportedTransformerNode;
+                },
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
                     if (try self.indirectCustodyTarget(assign.pointer)) |target|
@@ -1404,4 +1435,17 @@ test "safety graph moves consume custody through the decision relation" {
     const stale = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
     try std.testing.expectEqual(.no, stale.returns);
     try std.testing.expectEqual(.yes, stale.violates);
+
+    // Observing the freshly restored owner permits the next movement
+    // without requiring any validity of the entry snapshot.
+    semantic.bindings.items[@intFromEnum(saved)].initialization = @enumFromInt(5);
+    const declare: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .binding_declaration = saved } });
+    semantic.node_refs.items[2] = declare;
+    try semantic.node_refs.append(a, @enumFromInt(8));
+    semantic.blocks.items[0].nodes.len = 4;
+    const refreshed = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
+    const owned_and_vacant = try context.select(owned, vacant, .no);
+    try std.testing.expectEqual(owned_and_vacant, try refreshed.returnDomain(&context));
+    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
 }
