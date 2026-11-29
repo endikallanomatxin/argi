@@ -253,6 +253,44 @@ pub const Relation = struct {
         return relation;
     }
 
+    /// Bind exact, disjoint formal cells to caller coordinates and include
+    /// identity on the rest of the caller frame. A relation constructed
+    /// over distinct formal cells cannot be rebound to overlapping cells:
+    /// even a formal frame row can otherwise constrain a callee write.
+    pub fn instantiate(self: Relation, formal_to_caller: []const Slot, caller_footprint: []const Slot, context: *Context) !Relation {
+        const allocator = context.allocator;
+        var bound: std.AutoHashMapUnmanaged(Slot, void) = .empty;
+        defer bound.deinit(allocator);
+        for (formal_to_caller) |slot| {
+            if ((try bound.getOrPut(allocator, slot)).found_existing) return error.UnprovedSeparation;
+        }
+        var untouched: std.ArrayList(Slot) = .empty;
+        defer untouched.deinit(allocator);
+        var matched: usize = 0;
+        for (caller_footprint, 0..) |slot, index| {
+            if (index != 0 and @intFromEnum(caller_footprint[index - 1]) >= @intFromEnum(slot))
+                return error.InvalidFootprint;
+            if (@intFromEnum(slot) > (std.math.maxInt(u32) - 2) / 3) return error.InvalidFootprint;
+            if (bound.contains(slot)) matched += 1 else try untouched.append(allocator, slot);
+        }
+        if (matched != formal_to_caller.len) return error.MissingCoordinate;
+
+        const mapping = try allocator.alloc(Slot, try std.math.mul(usize, formal_to_caller.len, 3));
+        defer allocator.free(mapping);
+        for (formal_to_caller, 0..) |slot, index| {
+            mapping[index * 3] = coordinate(slot, .input);
+            mapping[index * 3 + 1] = coordinate(slot, .intermediate);
+            mapping[index * 3 + 2] = coordinate(slot, .output);
+        }
+        var renaming: Renaming = .{ .context = context, .mapping = mapping };
+        defer renaming.memo.deinit(allocator);
+        const bound_relation: Relation = .{
+            .returns = try renaming.apply(self.returns),
+            .violates = try renaming.apply(self.violates),
+        };
+        return bound_relation.frame(untouched.items, context);
+    }
+
     pub fn join(a: Relation, b: Relation, context: *Context) !Relation {
         return .{
             .returns = try context.select(a.returns, .yes, b.returns),

@@ -806,3 +806,31 @@ test "safety transformer least fixed point for mutual recursion matches concrete
         try std.testing.expectEqualDeep(row, evaluateRelation(actual, &context, @intCast(index)));
     };
 }
+
+test "safety transformer relational instantiation permutes formal cells and frames untouched cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const footprint = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(),   Coordinates.first.slot(),
+        Coordinates.second.slot(),    Coordinates.pending.slot(),
+    };
+    const formals = footprint[0..2];
+    const capture = try fromDisjointGuards(try symbolic(.capture, allocator), &context, allocator);
+    const relation = try decisions.Relation.fromTransformer(capture, formals, &context);
+    const a = Coordinates.second.slot();
+    const b = Coordinates.first.slot();
+    const instantiated = try relation.instantiate(&.{ a, b }, &footprint, &context);
+    try std.testing.expectError(error.UnprovedSeparation, relation.instantiate(&.{ a, a }, &footprint, &context));
+    try std.testing.expectError(error.MissingCoordinate, relation.instantiate(&.{ a, b }, formals, &context));
+    for (0..32) |raw| {
+        const entry: Machine.Index = @intCast(raw);
+        var expected: Machine.State = @bitCast(entry);
+        expected.first = expected.second;
+        const outcome = evaluateRelation(instantiated, &context, entry);
+        try std.testing.expect(!outcome.violation);
+        try std.testing.expectEqual(Machine.Summary.bit(@bitCast(expected)), outcome.exits);
+    }
+}

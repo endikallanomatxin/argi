@@ -18,11 +18,12 @@ pub fn infer(
     return inferWithCalls(semantic, body, bindings, &.{}, context, cancellation);
 }
 
-/// Effects are already instantiated over the exact ordered caller footprint.
-/// At present only direct, argument-free statement calls are interpreted.
+/// A null arity selects an already instantiated caller-frame effect.
+/// Otherwise the effect uses densely indexed formal Boolean cells.
 pub const ResolvedCall = struct {
     callee: graph.GlobalFunctionId,
     effect: decision.Relation,
+    formal_count: ?usize = null,
 };
 
 pub fn inferWithCalls(
@@ -114,11 +115,29 @@ const Domain = struct {
                 .function_call => |call| {
                     if (call.callee_value != null) return error.UnsupportedTransformerNode;
                     const arguments = self.semantic.node(call.input).content;
-                    if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 0 or
-                        arguments.struct_value_literal.assumed_fields.len != 0)
+                    if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
                         return error.UnsupportedTransformerNode;
+                    const fields = arguments.struct_value_literal.fields;
                     for (self.calls) |resolved| {
-                        if (resolved.callee == call.callee) return try state.then(resolved.effect, self.context);
+                        if (resolved.callee != call.callee) continue;
+                        if (resolved.formal_count) |count| {
+                            if (fields.len != count) return error.UnsupportedTransformerNode;
+                            const allocator = self.context.allocator;
+                            const mapping = try allocator.alloc(Slot, fields.len);
+                            defer allocator.free(mapping);
+                            for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping) |field, *out| {
+                                const argument = self.semantic.node(field.value).content;
+                                if (argument != .address_of) return error.UnsupportedTransformerNode;
+                                const referent = self.semantic.node(argument.address_of).content;
+                                if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
+                                    return error.UnsupportedTransformerNode;
+                                out.* = try self.bindingSlot(referent.binding_use);
+                            }
+                            const effect = try resolved.effect.instantiate(mapping, self.footprint, self.context);
+                            return try state.then(effect, self.context);
+                        }
+                        if (fields.len != 0) return error.UnsupportedTransformerNode;
+                        return try state.then(resolved.effect, self.context);
                     }
                     return error.MissingCallTransformer;
                 },
@@ -204,6 +223,20 @@ test "safety transformer computes a fixed point directly over the semantic graph
     const fault = decision.Relation{ .violates = .yes };
     const failing = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = fault }}, &context, .{})).?;
     try std.testing.expectEqualDeep(fault, failing);
+
+    // A formal cell is now bound to the exact lexical argument from the
+    // graph, while the output cell remains framed in the caller.
+    try semantic.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .address_of = @enumFromInt(0) } });
+    try semantic.value_fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(7) });
+    semantic.nodes.items[5].content.struct_value_literal.fields.len = 1;
+    semantic.nodes.items[4].content.while_statement.condition = @enumFromInt(0);
+    const formal = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = flag_slot, .value = .no }} }, &.{flag_slot}, &context);
+    const instantiated = try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{
+        .callee = callee,
+        .effect = formal,
+        .formal_count = 1,
+    }}, &context, .{});
+    try std.testing.expectEqualDeep(result, instantiated.?);
 
     semantic.nodes.items[3].content = .{ .binding_use = flag };
     try std.testing.expectError(error.UnsupportedTransformerNode, infer(&semantic, @enumFromInt(0), &.{ flag, output }, &context, .{}));
