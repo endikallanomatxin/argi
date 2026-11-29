@@ -304,6 +304,7 @@ fn measureObservationCalls(
     body: @import("4_semantics/global/graph.zig").GlobalBlockId,
     allocator: std.mem.Allocator,
 ) !void {
+    const observations = @import("4_semantics/safety/loop_observation.zig");
     const ordered = @import("4_semantics/safety/ordered_observation.zig");
     const graph = @import("4_semantics/global/graph.zig");
     const statements = semantic.blocks.items[@intFromEnum(body)].nodes;
@@ -324,6 +325,7 @@ fn measureObservationCalls(
         if (write != .pointer_assignment) continue;
         const destination = semantic.node(write.pointer_assignment.pointer).content;
         if (destination != .binding_use or destination.binding_use != formal[destruction.retires[0]]) continue;
+        const replacement_summary = comptime observations.ReplacementSummary.infer();
         const arguments = semantic.node(invocation.input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
         const actual = semantic.value_fields.items[arguments.struct_value_literal.fields.start].value;
@@ -346,21 +348,23 @@ fn measureObservationCalls(
                     .{ .storage = owner, .observation = .{ .current_live = true } },
                     .{ .storage = saved, .observation = .{ .current_live = true } },
                 }, &result);
-                if (call_index < read_index) {
-                    const actual_node = semantic.node(actual).content;
-                    const read_pointer = semantic.node(pointer).content;
-                    const selected = actual_node == .binding_use and read_pointer == .binding_use and
-                        actual_node.binding_use == read_pointer.binding_use;
-                    const observations = @import("4_semantics/safety/loop_observation.zig");
-                    const live: observations.Observation = .{ .current_live = true };
-                    const accepts_after_commit = observations.replacementAllowsRead(
-                        ordered.invalidation(semantic, owner, saved),
-                        selected,
-                        live,
-                        live,
-                    );
-                    std.debug.print("replacement_projection selected_access={} accepted={}\n", .{ selected, accepts_after_commit });
-                }
+                const actual_node = semantic.node(actual).content;
+                const read_pointer = semantic.node(pointer).content;
+                const selected = actual_node == .binding_use and read_pointer == .binding_use and
+                    actual_node.binding_use == read_pointer.binding_use;
+                const overlap: observations.ReplacementSummary.Overlap = if (ordered.invalidation(semantic, owner, saved)) |effect| switch (effect) {
+                    .may_retire => .possible,
+                    .retire => .covered,
+                    else => unreachable,
+                } else .disjoint;
+                const accepts_with_commit = replacement_summary.allowsRead(overlap, selected, call_index < read_index, .{
+                    .selected = .{ .current_live = true },
+                    .saved = .{ .current_live = true },
+                    .destination_owns = true,
+                    .prepared_owns = true,
+                    .write_allowed = true,
+                });
+                std.debug.print("replacement_projection selected_access={} accepted={}\n", .{ selected, accepts_with_commit });
                 std.debug.print("observation_projection callee={d} read_after_call={} accepted={}\n", .{
                     @intFromEnum(invocation.callee), call_index < read_index, accepted,
                 });

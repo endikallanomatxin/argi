@@ -314,28 +314,54 @@ test "safety distinct-frame normalization cannot recover ordered alias effects" 
     try std.testing.expect(after.violation and after.returns == 0);
 }
 
-/// Compose a replacement followed by a read through either the
-/// selected access or an independent snapshot of a possibly overlapping place.
-pub fn replacementAllowsRead(invalidation: ?Operation, selected: bool, entry: Observation, saved: Observation) bool {
-    const summary = ReplacementTransfer.lower(.{ .destroy = invalidation })
-        .then(ReplacementTransfer.lower(.commit))
-        .then(ReplacementTransfer.lower(.{ .read = selected }));
+/// Normal-return projection in callee coordinates. The second observation
+/// represents a caller snapshot, framed by a deferred storage relation.
+pub const ReplacementSummary = struct {
+    pub const Overlap = enum { disjoint, possible, covered };
+
+    alternatives: [3]ReplacementTransfer,
+
+    pub fn infer() ReplacementSummary {
+        var result: ReplacementSummary = undefined;
+        for ([_]?Operation{ null, .may_retire, .retire }, &result.alternatives) |invalidation, *alternative| {
+            alternative.* = ReplacementTransfer.lower(.{ .destroy = invalidation })
+                .then(ReplacementTransfer.lower(.commit));
+        }
+        return result;
+    }
+
+    pub fn allowsRead(
+        self: *const ReplacementSummary,
+        overlap: Overlap,
+        selected: bool,
+        read_after_call: bool,
+        entry: ReplacementState,
+    ) bool {
+        const replacement = self.alternatives[@intFromEnum(overlap)];
+        const read = ReplacementTransfer.lower(.{ .read = selected });
+        const composed = if (read_after_call) replacement.then(read) else read.then(replacement);
+        return composed.evaluate(entry) != null;
+    }
+};
+
+test "safety composed replacement renews only the selected observation" {
+    const live: Observation = .{ .current_live = true };
+    const summary = ReplacementSummary.infer();
     const state: ReplacementState = .{
-        .selected = entry,
-        .saved = saved,
+        .selected = live,
+        .saved = live,
         .destination_owns = true,
         .prepared_owns = true,
         .write_allowed = true,
     };
-    return summary.evaluate(state) != null;
-}
-
-test "safety composed replacement renews only the selected observation" {
-    const live: Observation = .{ .current_live = true };
-    try std.testing.expect(replacementAllowsRead(.retire, true, live, live));
-    try std.testing.expect(!replacementAllowsRead(.retire, false, live, live));
-    try std.testing.expect(!replacementAllowsRead(.may_retire, false, live, live));
-    try std.testing.expect(replacementAllowsRead(null, false, live, live));
+    try std.testing.expect(summary.allowsRead(.covered, true, true, state));
+    try std.testing.expect(!summary.allowsRead(.covered, false, true, state));
+    try std.testing.expect(!summary.allowsRead(.possible, false, true, state));
+    try std.testing.expect(summary.allowsRead(.disjoint, false, true, state));
+    try std.testing.expect(summary.allowsRead(.covered, false, false, state));
+    var denied = state;
+    denied.write_allowed = false;
+    try std.testing.expect(!summary.allowsRead(.disjoint, false, false, denied));
     const Frame = Relation(2);
     const replacement = Frame.liftAt(.retire, 0).then(Frame.liftAt(.retire, 1)).then(Frame.liftAt(.observe_new, 0));
     const active: u3 = @bitCast(Observation{ .current_live = true });
@@ -351,7 +377,7 @@ test "safety composed replacement renews only the selected observation" {
 
 /// Exact two-slot custody fragment for the replacement oracle. Entry
 /// authority and initialized owning values are supplied by its caller.
-const ReplacementState = packed struct(u9) {
+pub const ReplacementState = packed struct(u9) {
     selected: Observation,
     saved: Observation,
     destination_owns: bool,

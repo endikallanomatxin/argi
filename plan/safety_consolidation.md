@@ -2003,10 +2003,17 @@ updates one at a time or composing them first gives the same result for
 all 512 inputs in the two-observation fragment. The dense relation with
 direct lifecycle rules supplies an independent reference for the test.
 
-This representation currently specializes invalidation to the overlap
-of the caller's places before composition. The projection also assumes
-entry authority and custody, including the prepared replacement, until
-those facts can be derived from the graph. A caller-independent summary
-needs guards for the alias alternatives before reduction. Conditional
-normal returns and recursive fixed points require additional closure
-properties beyond this deterministic fragment.
+The replacement shape selects one reusable transformer with three
+guarded alternatives for the framed snapshot: disjoint, possibly
+overlapping, and definitely covered. Destruction and commit are reduced
+in each alternative before looking at actual arguments. Instantiation
+selects the applicable alternative using the existing typed overlap
+query. This small case split is specific to one varying storage
+relation. Independently enumerating combinations for multiple
+relations may grow exponentially, so it does not establish a scalable
+representation for general aliasing.
+
+The projection still assumes entry authority and custody, including
+the prepared replacement, until those facts can be derived from the
+graph. Conditional normal returns and recursive fixed points require
+additional closure properties beyond this deterministic fragment.
