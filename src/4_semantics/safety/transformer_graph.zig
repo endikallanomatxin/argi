@@ -1436,16 +1436,46 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(.no, stale.returns);
     try std.testing.expectEqual(.yes, stale.violates);
 
-    // Observing the freshly restored owner permits the next movement
-    // without requiring any validity of the entry snapshot.
-    semantic.bindings.items[@intFromEnum(saved)].initialization = @enumFromInt(5);
+    // A fresh observation and a stale snapshot coexist at the same
+    // address. Renewing one must leave the other unusable.
+    const fresh: graph.GlobalBindingId = @enumFromInt(3);
+    try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = location,
+        .ty = reference_type,
+        .mutability = .constant,
+        .initialization = @enumFromInt(5),
+    });
     const declare: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
-    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .binding_declaration = saved } });
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .binding_declaration = fresh } });
+    const fresh_use: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = reference_type, .content = .{ .binding_use = fresh } });
     semantic.node_refs.items[2] = declare;
+    const both: Evidence = .{
+        .extra_slots = 2,
+        .custody = &.{ source, target },
+        .custody_observations = &.{
+            .{ .binding = saved, .target = source, .live = @enumFromInt(4) },
+            .{ .binding = fresh, .target = source, .live = @enumFromInt(5) },
+        },
+    };
+    const bindings = &.{ source, target, saved, fresh };
+    const rebound = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .output));
+    const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .output));
+    try std.testing.expectEqual(.no, try context.select(old_live, rebound.returns, .no));
+    try std.testing.expectEqual(rebound.returns, try context.select(new_live, rebound.returns, .no));
+
     try semantic.node_refs.append(a, @enumFromInt(8));
     semantic.blocks.items[0].nodes.len = 4;
-    const refreshed = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
+    const old_after_reborrow = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    try std.testing.expectEqual(.no, old_after_reborrow.returns);
+    try std.testing.expectEqual(.yes, old_after_reborrow.violates);
+
+    semantic.nodes.items[6].content.dereference.pointer = fresh_use;
+    const refreshed = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     const owned_and_vacant = try context.select(owned, vacant, .no);
     try std.testing.expectEqual(owned_and_vacant, try refreshed.returnDomain(&context));
-    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
+    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(4), &context, a));
+    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(5), &context, a));
 }
