@@ -511,7 +511,11 @@ const Domain = struct {
         return error.UnresolvedReferenceTarget;
     }
 
-    const CustodyTarget = struct { binding: graph.GlobalBindingId, ready: decision.Formula = .yes };
+    const CustodyTarget = struct {
+        binding: graph.GlobalBindingId,
+        ready: decision.Formula = .yes,
+        observation: ?Slot = null,
+    };
 
     fn indirectCustodyTarget(self: Domain, pointer: graph.GlobalNodeId) !?CustodyTarget {
         if (freshCustodyTarget(self.semantic, self.custody, pointer)) |binding| return .{ .binding = binding };
@@ -525,6 +529,7 @@ const Domain = struct {
                 decision.Formula.yes;
             return .{
                 .binding = observation.target,
+                .observation = observation.live,
                 .ready = try self.context.select(
                     handle_access,
                     try self.evidenceBit(observation.live),
@@ -905,7 +910,9 @@ const Domain = struct {
             // evaluated before the RHS. Do not re-read its observation.
             break :blk try self.destroyCustody(prepared, .{ .binding = destination.binding }, true);
         };
-        return self.custodyMove(cleaned, .{ .binding = destination.binding }, plan.result);
+        const committed = try self.custodyMove(cleaned, .{ .binding = destination.binding }, plan.result);
+        const selected = destination.observation orelse return committed;
+        return self.apply(committed, .yes, &.{.{ .slot = selected, .value = .yes }});
     }
 
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {

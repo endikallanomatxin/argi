@@ -2527,3 +2527,10 @@ same custody rows as the direct replacement. This fragment retires
 affected observations and does not yet renew the selected handle after
 the commit. Projected destinations and effectful destructors remain
 outside this experiment.
+
+Pointer replacement now renews the selected observation only after
+commit. The compiled indirect control moves the new owner through
+that renewed handle. Adding a second borrow before the replacement
+and moving through it instead makes the experimental relation have
+no normal return on the valid owning inputs. The reference checker
+reports that the second borrow depends on a root that has ended.

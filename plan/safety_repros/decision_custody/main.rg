@@ -30,7 +30,7 @@ replace_indirectly := (.old: Owner, .new: Owner) -> (.result: Owner) {
     local ::= ~old
     target := $&local
     target&= ~new
-    result = ~local
+    result = ~target&
 }
 
 main := () -> () {
