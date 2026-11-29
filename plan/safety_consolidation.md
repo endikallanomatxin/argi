@@ -2248,21 +2248,29 @@ not by itself associate the publication with the transferred owner.
 The required association crosses the slot construction and initializer
 calls through their shared allocation and index.
 
-The experimental publication evidence carries the domain and the
-snapshot of the old boundary. A publication consumes matching evidence
-once. Join keeps it only when both paths have the same witness.
-Changing the backing or invalidating the boundary association must
-discard the witness. This rule assumes the analysis has proved exact
-end initialization and the increment expression. It does not yet
-derive those premises from the traced graph.
+The scalar graph matcher and pending publication prototype were
+retired. Matching a length increment neither establishes the
+collection invariant nor provides a reusable safety boundary.
 
-The graph benchmark now reports scalar publication candidates using
-receiver, field index and the boundary binding from the store's
-right-hand side. It finds field 1 and the saved `offset` in the
-specialized `push_assume_capacity` body without testing any of those
-names in the matcher. The graph marks the saved binding as a variable.
-Its initializer alone therefore cannot prove that this value reaches
-the store unchanged. The candidate is diagnostic evidence for the
-scalar relationship. Reaching definitions, overflow and the matching
-opaque move still need to be established before using it to publish
-a prefix fact.
+A checked contract should instead describe a logical region in
+callee coordinates and which definite facts it provides on each
+return. Initialization establishes custody for one empty slot.
+Movement transfers custody with the required authority and
+disjointness. Observation of a live slot retains its backing and
+other temporal dependencies. Contract application substitutes the
+region and slot coordinates and composes these same operations.
+A normal-return fact must be proved on every path that returns
+that outcome. An error path cannot inherit the successful fact.
+
+The library proof must relate its representation to the region it
+publishes. For DynamicArray that proof relates length to the occupied
+prefix. Other representations can use different invariants without
+adding checker rules. The bounded prefix relation above remains a
+reference for testing the contract at its boundary.
+
+The dense oracle includes a contract-refinement check over the
+existing operational relations. For each admitted input, every
+normal result of the body must be included in the declaration and
+no body path may violate safety. The resident test composes insertion
+and observation. A body that bypasses insertion on one branch, or
+observes before insertion, fails the same declared contract.

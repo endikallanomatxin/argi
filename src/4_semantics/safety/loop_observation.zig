@@ -148,6 +148,20 @@ fn Relation(comptime coordinates: usize) type {
             return result;
         }
 
+        /// A contract row with a violation excludes that entry. On
+        /// admitted entries every finite normal outcome must be allowed
+        /// by the contract, and no execution may violate safety.
+        fn implementsContract(body: Self, contract: Self) bool {
+            for (body.rows, contract.rows) |actual, declared| {
+                if (declared.violation) {
+                    if (declared.returns != 0) return false;
+                    continue;
+                }
+                if (actual.violation or actual.returns & ~declared.returns != 0) return false;
+            }
+            return true;
+        }
+
         /// Least fixed point of X = identity ∪ body ; X. Each strict
         /// iteration adds a return or violation bit to the finite relation.
         pub fn repeat(body: Self) Self {
@@ -1205,4 +1219,16 @@ test "safety initialized-prefix append derives residency at the old boundary" {
     const required_first_append = append.then(repeats).then(read);
     try std.testing.expectEqual(Relation(1).Row{ .returns = PrefixPosition.occupied.bit() }, required_first_append.rows[boundary]);
     try std.testing.expect(required_first_append.rows[@intFromEnum(PrefixPosition.beyond)].violation);
+}
+
+test "safety a region contract checks custody on every normal return" {
+    const Frame = Relation(3);
+    const insert = Frame.liftState(ResidentFrame, @as(ResidentOperation, .insert));
+    const observe = Frame.liftState(ResidentFrame, @as(ResidentOperation, .observe));
+    const declared = insert.then(observe);
+    const no_effect = Frame.identity();
+    try std.testing.expect(declared.implementsContract(declared));
+    try std.testing.expect(!no_effect.implementsContract(declared));
+    try std.testing.expect(!declared.join(no_effect).implementsContract(declared));
+    try std.testing.expect(!observe.then(insert).implementsContract(declared));
 }

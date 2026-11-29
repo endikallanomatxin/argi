@@ -220,7 +220,6 @@ comptime {
     _ = @import("4_semantics/safety/contracts.zig");
     _ = @import("4_semantics/safety/reference_observation_model.zig");
     _ = @import("4_semantics/safety/loop_observation.zig");
-    _ = @import("4_semantics/safety/prefix_publication.zig");
     _ = @import("4_semantics/safety/finite_dataflow.zig");
     _ = @import("4_semantics/safety/structured_flow.zig");
     _ = @import("4_semantics/safety/finite_graph.zig");
