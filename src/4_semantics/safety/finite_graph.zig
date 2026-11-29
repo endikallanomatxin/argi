@@ -21,13 +21,65 @@ pub const StorageSlot = struct {
 pub const LexicalFrame = struct {
     resolver: Resolver,
     layout: slots.Slots.Layout,
+    inputs: usize,
+    outputs: usize,
+
+    pub fn buildFunction(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow, function: graph.Function) !LexicalFrame {
+        const inputs = semantic.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+        const outputs = semantic.binding_refs.items[function.output_bindings.start..][0..function.output_bindings.len];
+        return buildFrame(allocator, semantic, flow, inputs, outputs);
+    }
+
+    pub fn entry(self: LexicalFrame, allocator: std.mem.Allocator) !slots.Slots {
+        const state = try slots.Slots.initEntry(allocator, self.layout);
+        for (0..self.inputs) |slot| state.initialization[slot] = .{ .initialized = true };
+        for (self.resolver.storage[self.inputs..][0..self.outputs]) |output| {
+            if (self.resolver.semantic.binding(output.binding).initialization != null)
+                state.initialization[output.region] = .{ .initialized = true };
+        }
+        return state;
+    }
+
+    pub fn checkOutputs(self: LexicalFrame, flow: Flow, headers: []const ?slots.Slots) !void {
+        for ([_]?usize{ flow.normal_exit, flow.return_exit }) |exit| {
+            const state = headers[exit orelse continue] orelse continue;
+            for (state.initialization[self.inputs..][0..self.outputs]) |output| {
+                if (!output.definitelyInitialized()) return error.UnprovedObservation;
+            }
+        }
+    }
 
     pub fn build(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow) !LexicalFrame {
+        return buildFrame(allocator, semantic, flow, &.{}, &.{});
+    }
+
+    fn buildFrame(
+        allocator: std.mem.Allocator,
+        semantic: *const graph.GlobalSemanticGraph,
+        flow: Flow,
+        inputs: []const graph.GlobalBindingId,
+        outputs: []const graph.GlobalBindingId,
+    ) !LexicalFrame {
         var storage: std.ArrayList(StorageSlot) = .empty;
         var references: std.ArrayList(ReferenceSlot) = .empty;
         var regions: std.ArrayList(usize) = .empty;
         var seen: std.AutoHashMapUnmanaged(graph.GlobalBindingId, void) = .empty;
         defer seen.deinit(allocator);
+        for ([_][]const graph.GlobalBindingId{ inputs, outputs }, 0..) |bindings, kind| {
+            for (bindings) |id| {
+                const binding = semantic.binding(id);
+                if (!isBool(semantic, binding.ty)) return error.UnsupportedFiniteSignature;
+                if (kind == 1) {
+                    if (binding.initialization) |initializer| {
+                        if (semantic.node(initializer).content != .bool_literal) return error.UnsupportedFiniteSignature;
+                    }
+                }
+                if ((try seen.getOrPut(allocator, id)).found_existing) return error.UnsupportedFiniteSignature;
+                const index = storage.items.len;
+                try storage.append(allocator, .{ .binding = id, .region = index, .producer = index });
+                try regions.append(allocator, index);
+            }
+        }
         var scopes: std.AutoHashMapUnmanaged(graph.GlobalBlockId, void) = .empty;
         defer scopes.deinit(allocator);
         for (flow.blocks) |block| {
@@ -53,9 +105,16 @@ pub const LexicalFrame = struct {
         return .{
             .resolver = .{ .semantic = semantic, .allocator = allocator, .references = references.items, .storage = storage.items },
             .layout = .{ .slots = storage.items.len, .producers = storage.items.len, .reference_regions = regions.items },
+            .inputs = inputs.len,
+            .outputs = outputs.len,
         };
     }
 };
+
+fn isBool(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    const shape = semantic.semanticType(ty);
+    return shape == .builtin and shape.builtin == .Bool;
+}
 
 fn scopeNodes(semantic: *const graph.GlobalSemanticGraph, block: graph.GlobalBlockId) []const graph.GlobalNodeId {
     const nodes = semantic.blocks.items[@intFromEnum(block)].nodes;
@@ -79,6 +138,15 @@ pub const Resolver = struct {
             else => return error.UnsupportedFiniteGraphAction,
         };
         return switch (self.semantic.node(expression).content) {
+            .binding_use => if (action == .condition)
+                self.readBool(expression)
+            else
+                error.UnsupportedFiniteGraphAction,
+            .return_statement => |ret| if (ret.expression == null and ret.cleanup.len == 0)
+                .{}
+            else
+                error.UnsupportedFiniteGraphAction,
+            .abort_statement => .{},
             .binding_declaration => |binding| if (action == .statement)
                 self.declare(binding)
             else
@@ -89,7 +157,7 @@ pub const Resolver = struct {
             else
                 error.UnsupportedFiniteGraphAction,
             .assignment => |assignment| if (action == .statement)
-                self.copy(assignment.binding, assignment.value)
+                self.assign(assignment.binding, assignment.value)
             else
                 error.UnsupportedFiniteGraphAction,
             else => error.UnsupportedFiniteGraphAction,
@@ -163,6 +231,33 @@ pub const Resolver = struct {
     fn read(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         const reference = try self.referenceExpression(expression);
         return self.operations(&.{.{ .require_reference_read = reference.receiver }});
+    }
+
+    fn readBool(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const node = self.semantic.node(expression);
+        if (node.content == .bool_literal) return .{};
+        if (node.content != .binding_use or !isBool(self.semantic, self.semantic.binding(node.content.binding_use).ty))
+            return error.UnsupportedFiniteGraphAction;
+        const storage = try self.storageSlot(node.content.binding_use);
+        return self.operations(&.{
+            .{ .require_access = .{ .slot = storage.region, .mode = .read } },
+            .{ .require_initialized = storage.region },
+        });
+    }
+
+    fn assign(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const destination = self.semantic.binding(binding);
+        if (!isBool(self.semantic, destination.ty)) return self.copy(binding, expression);
+        if (destination.mutability == .constant) return error.UnsupportedFiniteGraphAction;
+        const storage = try self.storageSlot(binding);
+        const rhs = try self.readBool(expression);
+        return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
+            rhs.operations,
+            &.{
+                .{ .require_access = .{ .slot = storage.region, .mode = .write } },
+                .{ .initialize_plain = storage.region },
+            },
+        }) };
     }
 
     fn copy(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
@@ -467,6 +562,57 @@ test "safety lexical graph frame retires a borrowed local on scope exit" {
         } else {
             try result;
             try std.testing.expect(headers[flow.normal_exit] != null);
+        }
+    }
+}
+
+test "safety finite function frames require initialized outputs on every returning path" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const boolean: graph.GlobalTypeId = @enumFromInt(0);
+    const input: graph.GlobalBindingId = @enumFromInt(0);
+    const output: graph.GlobalBindingId = @enumFromInt(1);
+    try semantic.types.append(a, .{ .builtin = .Bool });
+    for ([_]bool{ false, true }) |mutable| {
+        try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = boolean, .mutability = if (mutable) .variable else .constant });
+    }
+    try semantic.binding_refs.appendSlice(a, &.{ input, output });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = input } },
+        .{ .source = source, .ty = boolean, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = output, .value = @enumFromInt(1) } } },
+        .{ .source = source, .ty = null, .content = .{ .if_statement = .{ .condition = @enumFromInt(0), .then_block = @enumFromInt(0), .else_block = null } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(2), @enumFromInt(3) });
+    try semantic.blocks.appendSlice(a, &.{
+        .{ .nodes = .{ .start = 0, .len = 1 } },
+        .{ .nodes = .{ .start = 1, .len = 1 } },
+    });
+    const function: graph.Function = .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 1 },
+        .output = .{ .start = 1, .len = 1 },
+        .input_bindings = .{ .start = 0, .len = 1 },
+        .output_bindings = .{ .start = 1, .len = 1 },
+    };
+    const flow = try Flow.lower(a, &semantic, @enumFromInt(1));
+    defer flow.deinit(a);
+    for ([_]bool{ false, true }) |defaulted| {
+        semantic.bindings.items[1].initialization = if (defaulted) @enumFromInt(1) else null;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const frame = try LexicalFrame.buildFunction(arena.allocator(), &semantic, flow, function);
+        const headers = try a.alloc(?slots.Slots, flow.blocks.len);
+        defer a.free(headers);
+        @memset(headers, null);
+        defer for (headers) |header| if (header) |state| state.deinit(a);
+        try flow.solveSlots(a, headers, try frame.entry(a), frame.resolver, null, .{});
+        if (defaulted) {
+            try frame.checkOutputs(flow, headers);
+        } else {
+            try std.testing.expectError(error.UnprovedObservation, frame.checkOutputs(flow, headers));
         }
     }
 }

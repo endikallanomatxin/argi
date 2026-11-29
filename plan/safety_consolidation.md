@@ -1839,3 +1839,15 @@ graph detail absent from the earlier hand-built test. A block may name
 its final statement as its result. The structured flow already executes
 that statement, so the finite solver goes directly to scope retirement.
 Distinct result expressions still require lowering before retirement.
+
+The finite graph frame now admits Bool input and output bindings. An
+input starts initialized with unknown truth. Output slots start
+uninitialized unless they have a literal default, and the solver
+requires definite initialization on all returning edges. Assignments
+and conditions check their storage accesses in program order. The
+specialized graph of an Argi helper that assigns a Bool output in
+both branches was accepted by the baseline and finite solver. Its
+caller still reaches an unsupported call. A unit test removes an
+assignment and verifies that an uninitialized output is detected.
+The three collection workloads still have no supported signatures;
+reference and structured value boundaries remain the limiting step.

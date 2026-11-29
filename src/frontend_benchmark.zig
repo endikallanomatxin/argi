@@ -169,7 +169,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
     const semantic = &pipeline.global_graph.?;
     var counts: struct {
         bodies: usize = 0,
-        requires_parameters: usize = 0,
+        unsupported_signature: usize = 0,
         unsupported_frame: usize = 0,
         unsupported_action: usize = 0,
         unresolved_storage: usize = 0,
@@ -183,15 +183,15 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         if (function.safety_primitive != .none) continue;
         const body = function.body orelse continue;
         counts.bodies += 1;
-        if (function.input_bindings.len != 0 or function.output_bindings.len != 0) {
-            counts.requires_parameters += 1;
-            continue;
-        }
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const transient = arena.allocator();
         const flow = try Flow.lower(transient, semantic, body);
-        const frame = finite.LexicalFrame.build(transient, semantic, flow) catch |err| switch (err) {
+        const frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
+            error.UnsupportedFiniteSignature => {
+                counts.unsupported_signature += 1;
+                continue;
+            },
             error.UnsupportedFiniteGraphAction => {
                 counts.unsupported_frame += 1;
                 continue;
@@ -200,7 +200,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         };
         const headers = try transient.alloc(?Slots, flow.blocks.len);
         @memset(headers, null);
-        const initial = try Slots.initEntry(transient, frame.layout);
+        const initial = try frame.entry(transient);
         var unsupported: ?Flow.Block.Action = null;
         const resolver: TracedResolver = .{ .inner = frame.resolver, .unsupported = &unsupported };
         flow.solveSlots(transient, headers, initial, resolver, null, .{}) catch |err| {
@@ -219,6 +219,10 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                 error.UnprovedObservation, error.UnprovedAuthority => counts.rejected += 1,
                 else => return err,
             }
+            continue;
+        };
+        frame.checkOutputs(flow, headers) catch {
+            counts.rejected += 1;
             continue;
         };
         counts.accepted += 1;
