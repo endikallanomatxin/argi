@@ -1851,3 +1851,18 @@ caller still reaches an unsupported call. A unit test removes an
 assignment and verifies that an uninitialized output is detected.
 The three collection workloads still have no supported signatures;
 reference and structured value boundaries remain the limiting step.
+
+Reference inputs to Bool now receive distinct symbolic regions and
+entry observations. The overlap relation treats each symbolic region
+as potentially aliasing every region. A body can read such an input
+or overwrite its initialized Bool referent. The safety state omits
+the Bool value, so the overwrite has a write obligation but no
+additional post-value information. A unit test loans the second input
+and verifies that the possible alias blocks a write through the first.
+
+The specialized body of an Argi helper with a mutable Bool reference
+and a shared Bool reference passes under initialized, live entry
+assumptions. Its caller still reaches an unsupported call. Distinct
+entry observations do not yet support invalidation of possibly
+aliased inputs. Combining those operations requires alias-aware
+generation changes and caller-side contract substitution.

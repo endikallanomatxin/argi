@@ -23,6 +23,9 @@ pub const LexicalFrame = struct {
     layout: slots.Slots.Layout,
     inputs: usize,
     outputs: usize,
+    external: []const ExternalReference,
+
+    const ExternalReference = struct { receiver: usize, region: usize };
 
     pub fn buildFunction(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow, function: graph.Function) !LexicalFrame {
         const inputs = semantic.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
@@ -32,10 +35,15 @@ pub const LexicalFrame = struct {
 
     pub fn entry(self: LexicalFrame, allocator: std.mem.Allocator) !slots.Slots {
         const state = try slots.Slots.initEntry(allocator, self.layout);
+        errdefer state.deinit(allocator);
         for (0..self.inputs) |slot| state.initialization[slot] = .{ .initialized = true };
         for (self.resolver.storage[self.inputs..][0..self.outputs]) |output| {
             if (self.resolver.semantic.binding(output.binding).initialization != null)
                 state.initialization[output.region] = .{ .initialized = true };
+        }
+        for (self.external) |reference| {
+            state.initialization[reference.region] = .{ .initialized = true };
+            try state.observeReference(reference.receiver, reference.region, reference.region);
         }
         return state;
     }
@@ -68,7 +76,10 @@ pub const LexicalFrame = struct {
         for ([_][]const graph.GlobalBindingId{ inputs, outputs }, 0..) |bindings, kind| {
             for (bindings) |id| {
                 const binding = semantic.binding(id);
-                if (!isBool(semantic, binding.ty)) return error.UnsupportedFiniteSignature;
+                const ty = semantic.semanticType(binding.ty);
+                if (!isBool(semantic, binding.ty) and
+                    !(kind == 0 and ty == .pointer and isBool(semantic, ty.pointer.child)))
+                    return error.UnsupportedFiniteSignature;
                 if (kind == 1) {
                     if (binding.initialization) |initializer| {
                         if (semantic.node(initializer).content != .bool_literal) return error.UnsupportedFiniteSignature;
@@ -78,6 +89,7 @@ pub const LexicalFrame = struct {
                 const index = storage.items.len;
                 try storage.append(allocator, .{ .binding = id, .region = index, .producer = index });
                 try regions.append(allocator, index);
+                if (ty == .pointer) try references.append(allocator, .{ .binding = id, .receiver = index });
             }
         }
         var scopes: std.AutoHashMapUnmanaged(graph.GlobalBlockId, void) = .empty;
@@ -102,11 +114,26 @@ pub const LexicalFrame = struct {
                 }
             }
         }
+        var external: std.ArrayList(ExternalReference) = .empty;
+        var unknown_overlaps: std.ArrayList(usize) = .empty;
+        for (references.items) |reference| {
+            if (reference.receiver >= inputs.len) continue;
+            const region = regions.items.len;
+            try external.append(allocator, .{ .receiver = reference.receiver, .region = region });
+            try regions.append(allocator, region);
+            try unknown_overlaps.append(allocator, region);
+        }
         return .{
             .resolver = .{ .semantic = semantic, .allocator = allocator, .references = references.items, .storage = storage.items },
-            .layout = .{ .slots = storage.items.len, .producers = storage.items.len, .reference_regions = regions.items },
+            .layout = .{
+                .slots = regions.items.len,
+                .producers = regions.items.len,
+                .reference_regions = regions.items,
+                .unknown_overlaps = unknown_overlaps.items,
+            },
             .inputs = inputs.len,
             .outputs = outputs.len,
+            .external = external.items,
         };
     }
 };
@@ -152,8 +179,8 @@ pub const Resolver = struct {
             else
                 error.UnsupportedFiniteGraphAction,
             .dereference => |dereference| self.read(dereference.pointer),
-            .pointer_assignment => |assignment| if (action == .statement and assignment.cleanup_target == null)
-                self.store(assignment.pointer, assignment.value)
+            .pointer_assignment => |assignment| if (action == .statement)
+                self.store(assignment.pointer, assignment.value, assignment.cleanup_target != null)
             else
                 error.UnsupportedFiniteGraphAction,
             .assignment => |assignment| if (action == .statement)
@@ -230,7 +257,7 @@ pub const Resolver = struct {
 
     fn read(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         const reference = try self.referenceExpression(expression);
-        return self.operations(&.{.{ .require_reference_read = reference.receiver }});
+        return self.operations(&.{.{ .require_reference_access = .{ .slot = reference.receiver } }});
     }
 
     fn readBool(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
@@ -293,11 +320,22 @@ pub const Resolver = struct {
         return error.UnresolvedFiniteGraphReference;
     }
 
-    fn store(self: Resolver, address_node: graph.GlobalNodeId, value_node: graph.GlobalNodeId) !Flow.ResolvedEdge {
+    fn store(self: Resolver, address_node: graph.GlobalNodeId, value_node: graph.GlobalNodeId, has_cleanup_target: bool) !Flow.ResolvedEdge {
         const address = try self.referenceExpression(address_node);
-        const source = try self.referenceExpression(value_node);
         const address_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
-        if (address_type.mutability != .read_write or address_type.child != self.semantic.binding(source.binding).ty)
+        if (address_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
+        if (isBool(self.semantic, address_type.child)) {
+            // Plain Boolean contents carry no safety facts. This slice
+            // only supports writes into already initialized referents.
+            const rhs = try self.readBool(value_node);
+            return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
+                rhs.operations,
+                &.{.{ .require_reference_access = .{ .slot = address.receiver, .mode = .write } }},
+            }) };
+        }
+        if (has_cleanup_target) return error.UnsupportedFiniteGraphAction;
+        const source = try self.referenceExpression(value_node);
+        if (address_type.child != self.semantic.binding(source.binding).ty)
             return error.UnsupportedFiniteGraphAction;
         return self.operations(&.{.{ .store_reference = .{ .address = address.receiver, .source = source.receiver } }});
     }
@@ -499,7 +537,7 @@ test "safety graph constructs a current reference from an initialized lexical re
             .initialized => {
                 try result;
                 const exit = headers[flow.normal_exit].?;
-                const read: slots.Slots.Transfer = .{ .require_reference_read = 0 };
+                const read: slots.Slots.Transfer = .{ .require_reference_access = .{ .slot = 0 } };
                 try read.apply(exit, a);
                 try std.testing.expect(exit.observation(2, 0).historical);
             },
@@ -614,5 +652,50 @@ test "safety finite function frames require initialized outputs on every returni
         } else {
             try std.testing.expectError(error.UnprovedObservation, frame.checkOutputs(flow, headers));
         }
+    }
+}
+
+test "safety symbolic reference parameters do not prove separate authority" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const boolean: graph.GlobalTypeId = @enumFromInt(0);
+    const pointer: graph.GlobalTypeId = @enumFromInt(1);
+    const first: graph.GlobalBindingId = @enumFromInt(0);
+    const second: graph.GlobalBindingId = @enumFromInt(1);
+    try semantic.types.appendSlice(a, &.{ .{ .builtin = .Bool }, .{ .pointer = .{ .child = boolean, .mutability = .read_write } } });
+    for (0..2) |_| try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = pointer, .mutability = .constant });
+    try semantic.binding_refs.appendSlice(a, &.{ first, second });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = pointer, .content = .{ .binding_use = first } },
+        .{ .source = source, .ty = boolean, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = null, .content = .{ .pointer_assignment = .{ .pointer = @enumFromInt(0), .value = @enumFromInt(1) } } },
+    });
+    try semantic.node_refs.append(a, @enumFromInt(2));
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    const flow = try Flow.lower(a, &semantic, @enumFromInt(0));
+    defer flow.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var frame = try LexicalFrame.buildFunction(arena.allocator(), &semantic, flow, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 2 },
+        .output = .{ .start = 0, .len = 0 },
+        .input_bindings = .{ .start = 0, .len = 2 },
+    });
+    frame.layout.receipt_sites = 1;
+    try std.testing.expectEqual(@as(usize, 2), frame.external.len);
+    for ([_]bool{ false, true }) |loaned| {
+        const headers = try a.alloc(?slots.Slots, flow.blocks.len);
+        defer a.free(headers);
+        @memset(headers, null);
+        defer for (headers) |header| if (header) |state| state.deinit(a);
+        const initial = try frame.entry(a);
+        if (loaned) initial.suspendAccess(frame.external[1].region, 0, false);
+        const result = flow.solveSlots(a, headers, initial, frame.resolver, null, .{});
+        if (loaned) {
+            try std.testing.expectError(error.UnprovedObservation, result);
+        } else try result;
     }
 }

@@ -317,7 +317,7 @@ pub const Slots = struct {
         copy_reference_to_candidates: struct { source: usize, destinations: []const usize },
         reference_post_states: []const ReferenceWrite,
         select: Selection,
-        require_reference_read: usize,
+        require_reference_access: struct { slot: usize, mode: Access = .read },
         /// Store into initialized reference slots selected by a tracked address.
         store_reference: struct { address: usize, source: usize },
         require_initialized: usize,
@@ -359,7 +359,7 @@ pub const Slots = struct {
                     if (!validWrite(layout, write)) break false;
                 } else true,
                 .select => |selection| validSelection(layout, selection),
-                .require_reference_read => |slot| slot < layout.slots and layout.reference_regions.len != 0,
+                .require_reference_access => |access| access.slot < layout.slots and layout.reference_regions.len != 0,
                 .store_reference => |store| store.address < layout.slots and store.source < layout.slots and layout.reference_regions.len != 0,
                 .extract_opaque_element => |op| hasDomain(layout, op.domain) and validSelection(layout, op.selection) and
                     op.selection.mode == .write and op.selection.region == op.domain.current and
@@ -414,7 +414,7 @@ pub const Slots = struct {
         }
 
         fn requiresCheck(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized or self == .require_reference_read or self == .store_reference;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized or self == .require_reference_access or self == .store_reference;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
@@ -426,9 +426,10 @@ pub const Slots = struct {
                     !state.canAccessReference(store.address, .write))
                     return error.UnprovedObservation;
             }
-            if (self == .require_reference_read) {
+            if (self == .require_reference_access) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
-                if (!state.canAccessReference(self.require_reference_read, .read)) return error.UnprovedObservation;
+                const access = self.require_reference_access;
+                if (!state.canAccessReference(access.slot, access.mode)) return error.UnprovedObservation;
             }
             if (self == .require_initialized) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
@@ -534,7 +535,7 @@ pub const Slots = struct {
                     for (write.destinations) |destination| state.writeReferenceValue(destination, value, false);
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
-                .require_access, .require_reference_read, .require_initialized => {},
+                .require_access, .require_reference_access, .require_initialized => {},
                 .store_reference => |store| try state.storeReference(allocator, store.address, store.source),
                 .suspend_access => |loan| state.suspendLoan(loan.slot, loan.receipt_site, if (loan.exclusive) .write else .read, loan.concurrent),
                 .start_execution => |site| state.ageExecution(site),
@@ -1916,7 +1917,7 @@ test "safety finite reference targets cover both branch outcomes independently o
     try first.observeReference(1, 0, 2);
     try second.observeReference(1, 0, 2);
 
-    const read: Slots.Transfer = .{ .require_reference_read = 0 };
+    const read: Slots.Transfer = .{ .require_reference_access = .{ .slot = 0 } };
     const replace: Slots.Transfer = .{ .copy_reference = .{ .destination = 0, .source = 1, .definite = true } };
     for ([_]?usize{ null, 2, 3 }) |loan| {
         const joined = try first.clone(a);
