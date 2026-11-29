@@ -1587,3 +1587,15 @@ unknown predicates independently, which can retain infeasible effects
 when several tests concern one unknown choice. The result can establish
 that a guarded effect is impossible, but cannot establish guard coverage
 from incomplete information.
+
+The deferred view can also select a named domain on an explicitly
+represented handle. It returns the captured mapping together with the
+handle's entry observation. The physical or symbolic payload identity,
+the reference traversal, and the reads needed to locate the payload
+remain separate. The consumer must check the retained traversal against
+entry storage and interpret each mapped slot using its type. In
+particular, a mapping to a reference slot can denote the referent, and
+validating the handle alone cannot authorize access through that slot.
+The nested stale-domain and invalidated-region fixtures both reject the
+historical reference under the existing checker and serve as baseline
+controls for this boundary.

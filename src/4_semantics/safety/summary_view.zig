@@ -35,6 +35,14 @@ pub const Call = struct {
     pub const Target = union(enum) {
         unresolved,
         reference: facts.ValueFacts,
+        /// A captured mapping, pending validation of the handle, traversal,
+        /// and the type of each mapped slot in the entry state.
+        domain: CapturedDomain,
+    };
+
+    pub const CapturedDomain = struct {
+        handle: facts.ValueFacts,
+        mapping: facts.DomainFacts,
     };
 
     /// Resolve only the requested row against evaluated argument snapshots.
@@ -52,12 +60,12 @@ pub const Call = struct {
     }
 
     fn resolve(self: Call, path: facts.InputPath) Target {
-        if (path.storage_domain != null or path.input_index >= self.arguments.len) return .unresolved;
+        if (path.input_index >= self.arguments.len) return .unresolved;
         var value = self.arguments[path.input_index];
         for (path.projections, 0..) |projection, index| {
             switch (projection) {
                 .dereference => {
-                    if (index + 1 != path.projections.len) return .unresolved;
+                    if (path.storage_domain != null or index + 1 != path.projections.len) return .unresolved;
                     if (value.referenced_place == null and value.symbolic_pointees.len == 0 and value.mutation_places.len == 0) return .unresolved;
                     return .{ .reference = value };
                 },
@@ -67,6 +75,14 @@ pub const Call = struct {
                     value = facts.representedProjection(value, projection) orelse return .unresolved;
                 },
                 .dynamic_index => return .unresolved,
+            }
+        }
+        if (path.storage_domain) |domain_index| {
+            if (value.reference_target_incomplete) return .unresolved;
+            for (value.domains) |mapping| {
+                if (mapping.domain_index == domain_index and
+                    (mapping.storages.len != 0 or mapping.symbolic_pointees.len != 0))
+                    return .{ .domain = .{ .handle = value, .mapping = mapping } };
             }
         }
         return .unresolved;
@@ -171,4 +187,30 @@ test "callee-local condition agrees with enumerated compatible argument choices"
         }
     }
     try std.testing.expectEqual(nodes, context.nodes.count());
+}
+
+test "deferred domain selection retains handle observation and traversal requirements" {
+    const slot: facts.Place = .{ .root = @enumFromInt(3) };
+    const payload: facts.Place = .{ .root = @enumFromInt(1) };
+    const historical: facts.ValidityRootId = @enumFromInt(7);
+    const handle: facts.ValueFacts = .{
+        .dependencies = &.{.{ .root = historical }},
+        .domains = &.{.{
+            .domain_index = 2,
+            .storages = &.{payload},
+            .traversals = &.{.{ .slot = slot, .target = payload }},
+            .required_reads = &.{.{ .place = slot }},
+        }},
+    };
+    const summary: facts.SafetySummary = .{ .input_accesses = &.{
+        .{ .target = .{ .input_index = 0, .projections = &.{.{ .field = 4 }}, .storage_domain = 2 }, .mode = .write },
+        .{ .target = .{ .input_index = 0, .projections = &.{.{ .field = 4 }}, .storage_domain = 3 }, .mode = .read },
+    } };
+    const call: Call = .{ .summary = &summary, .arguments = &.{.{ .fields = &.{.{ .index = 4, .value = &handle }} }} };
+    const captured = call.access(0).target.domain;
+    try std.testing.expectEqual(historical, captured.handle.dependencies[0].root);
+    try std.testing.expect(captured.mapping.storages[0].eql(payload));
+    try std.testing.expect(captured.mapping.traversals[0].eql(.{ .slot = slot, .target = payload }));
+    try std.testing.expect(captured.mapping.required_reads[0].place.eql(slot));
+    try std.testing.expect(call.access(1).target == .unresolved);
 }
