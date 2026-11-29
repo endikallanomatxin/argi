@@ -150,6 +150,28 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
     }
 }
 
+const SignatureShape = enum { builtin, scalar_reference, aggregate_reference, concurrent_reference, record, choice, virtual, other };
+
+fn signatureShape(semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph, id: @import("4_semantics/global/graph.zig").GlobalTypeId) SignatureShape {
+    const types = @import("4_semantics/global/types.zig");
+    return switch (semantic.semanticType(id)) {
+        .builtin => .builtin,
+        .virtual => .virtual,
+        .pointer => |pointer| if (pointer.mutability == .concurrent)
+            .concurrent_reference
+        else if (semantic.semanticType(pointer.child) == .builtin)
+            .scalar_reference
+        else
+            .aggregate_reference,
+        else => if (types.variants(semantic, id) != null)
+            .choice
+        else if (types.fields(semantic, id) != null)
+            .record
+        else
+            .other,
+    };
+}
+
 fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
     const graph_mod = @import("4_semantics/global/graph.zig");
     const Flow = @import("4_semantics/safety/structured_flow.zig").Flow;
@@ -177,6 +199,8 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         accepted: usize = 0,
         rejected: usize = 0,
     } = .{};
+    const shape_count = std.meta.fields(SignatureShape).len;
+    var unsupported_shapes: [2][shape_count]usize = @splat(@splat(0));
     const start = std.Io.Clock.awake.now(io);
     var pending = try std.DynamicBitSetUnmanaged.initEmpty(allocator, semantic.functions.items.len);
     defer pending.deinit(allocator);
@@ -202,6 +226,12 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             const flow = try Flow.lower(transient, semantic, body);
             var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
                 error.UnsupportedFiniteSignature => {
+                    for ([_]@TypeOf(function.input_bindings){ function.input_bindings, function.output_bindings }, &unsupported_shapes) |range, *shapes| {
+                        for (semantic.binding_refs.items[range.start..][0..range.len]) |binding| {
+                            const shape = signatureShape(semantic, semantic.binding(binding).ty);
+                            shapes[@intFromEnum(shape)] += 1;
+                        }
+                    }
                     counts.unsupported_signature += 1;
                     continue;
                 },
@@ -251,6 +281,11 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
     counts.unproved_callee = pending.count();
     inline for (std.meta.fields(@TypeOf(counts))) |field| {
         std.debug.print("{s}={d}\n", .{ field.name, @field(counts, field.name) });
+    }
+    for ([_][]const u8{ "input", "output" }, unsupported_shapes) |direction, shapes| {
+        for (std.enums.values(SignatureShape), shapes) |shape, count| {
+            if (count != 0) std.debug.print("bindings_in_unsupported_signatures_{s}_{s}={d}\n", .{ direction, @tagName(shape), count });
+        }
     }
     std.debug.print("finite_graph_us={d}\n", .{@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000)});
 }

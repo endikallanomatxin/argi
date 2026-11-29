@@ -1901,3 +1901,13 @@ DynamicArray loop fixture, five of 64 reachable bodies verified,
 six reached unsupported assignments, one reached an unsupported
 frame, and 52 still had unsupported signatures. The checker still
 reports nonconvergence in the loop under the production baseline.
+
+The finite graph report now inventories all input and output bindings in
+unsupported signatures, including otherwise supported bindings. Across the
+array loop, owning array growth, and String cleanup workloads, references
+to aggregate inputs account for 38, 42, and 47 bindings respectively.
+Choice outputs account for 14, 14, and 13, while Virtual inputs account
+for 6, 5, and 6. These counts can include several shapes from one body.
+They point to testing typed referent projections together with
+outcome-dependent post-states on growth, where success can change
+backing while an allocation failure preserves it.
