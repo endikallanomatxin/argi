@@ -345,6 +345,14 @@ pub const ReplacementSummary = struct {
         return replacement;
     }
 
+    pub fn apply(self: ReplacementSummary, overlap: Overlap, entry: ReplacementState) ?ReplacementState {
+        return self.instantiate(overlap).evaluate(entry);
+    }
+
+    pub fn read(selected: bool, entry: ReplacementState) bool {
+        return ReplacementTransfer.lower(.{ .read = selected }).evaluate(entry) != null;
+    }
+
     pub fn allowsRead(
         self: *const ReplacementSummary,
         overlap: Overlap,
@@ -353,8 +361,8 @@ pub const ReplacementSummary = struct {
         entry: ReplacementState,
     ) bool {
         const replacement = self.instantiate(overlap);
-        const read = ReplacementTransfer.lower(.{ .read = selected });
-        const composed = if (read_after_call) replacement.then(read) else read.then(replacement);
+        const check = ReplacementTransfer.lower(.{ .read = selected });
+        const composed = if (read_after_call) replacement.then(check) else check.then(replacement);
         return composed.evaluate(entry) != null;
     }
 };

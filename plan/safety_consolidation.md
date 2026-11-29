@@ -2070,3 +2070,13 @@ framed retirement flag. The fold currently supports a single formal
 and declines cycles or unmodeled graph operations. Initialization
 requires an empty destination in this fragment. Implicit cleanup of
 an occupied destination remains outside its model.
+
+The same graph walk now also interprets the fragment directly. Direct
+interpretation applies each lowered operation as it visits it and
+revisits called bodies. Summary inference instead composes those
+operations and caches the result in callee coordinates for the
+duration of the walk. Both modes use the same elementary update
+rules. The benchmark compares the complete resulting state and the
+observed read verdict. This is a differential check of composition
+and graph traversal, while the dense oracle remains independent
+of the elementary update encoding.

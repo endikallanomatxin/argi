@@ -346,13 +346,26 @@ fn measureObservationCalls(
                     .retire => .covered,
                     else => unreachable,
                 } else .disjoint;
-                const accepts_with_commit = replacement.transfer.allowsRead(overlap, selected, call_index < read_index, .{
+                const entry: observations.ReplacementState = .{
                     .selected = .{ .current_live = true },
                     .saved = .{ .current_live = true },
                     .destination_owns = true,
                     .write_allowed = true,
-                });
-                std.debug.print("replacement_projection selected_access={} accepted={}\n", .{ selected, accepts_with_commit });
+                };
+                const read_after = call_index < read_index;
+                const accepts_with_commit = replacement.transfer.allowsRead(overlap, selected, read_after, entry);
+                var interpreted: ordered.Interpretation = .{ .entry = entry, .overlap = overlap };
+                if (!read_after and !observations.ReplacementSummary.read(selected, entry)) interpreted.entry = null;
+                const expected_exit = if (interpreted.entry) |input| replacement.transfer.apply(overlap, input) else null;
+                if (!try ordered.interpretReplacement(semantic, invocation.callee, allocator, &interpreted))
+                    return error.ReplacementInterpretationUnsupported;
+                const accepts_direct = if (interpreted.entry) |exit|
+                    !read_after or observations.ReplacementSummary.read(selected, exit)
+                else
+                    false;
+                if (!std.meta.eql(expected_exit, interpreted.entry) or accepts_direct != accepts_with_commit)
+                    return error.ReplacementInterpretationMismatch;
+                std.debug.print("replacement_projection selected_access={} accepted={} direct={}\n", .{ selected, accepts_with_commit, accepts_direct });
                 std.debug.print("observation_projection callee={d} read_after_call={} accepted={}\n", .{
                     @intFromEnum(invocation.callee), call_index < read_index, accepted,
                 });

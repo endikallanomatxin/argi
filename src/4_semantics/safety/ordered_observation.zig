@@ -83,20 +83,51 @@ pub const LoweredReplacement = struct {
 pub fn lowerReplacement(graph: *const Graph, id: graph_mod.GlobalFunctionId, allocator: std.mem.Allocator) !?LoweredReplacement {
     var cache: ReplacementCache = .empty;
     defer cache.deinit(allocator);
-    const transfer = try lowerBlock(graph, id, allocator, &cache) orelse return null;
+    const transfer = try walkBlock(graph, id, allocator, &cache, null) orelse return null;
     return .{
         .lifetime = if (transfer.retires) .{ .reads = &.{0}, .retires = &.{0} } else .{},
         .transfer = transfer,
     };
 }
 
+pub const Interpretation = struct {
+    entry: ?model.ReplacementState,
+    overlap: model.ReplacementSummary.Overlap,
+
+    fn apply(self: *Interpretation, step: model.ReplacementSummary) void {
+        if (self.entry) |entry| self.entry = step.apply(self.overlap, entry);
+    }
+};
+
+/// A false result means the fragment is unsupported. A supported
+/// fragment reports its normal result or violation through state.entry.
+pub fn interpretReplacement(
+    graph: *const Graph,
+    id: graph_mod.GlobalFunctionId,
+    allocator: std.mem.Allocator,
+    state: *Interpretation,
+) !bool {
+    var active: ReplacementCache = .empty;
+    defer active.deinit(allocator);
+    return (try walkBlock(graph, id, allocator, &active, state)) != null;
+}
+
 // A null entry represents an active visit or an unsupported summary.
 const ReplacementCache = std.AutoHashMapUnmanaged(graph_mod.GlobalFunctionId, ?model.ReplacementSummary);
 
-fn lowerBlock(graph: *const Graph, id: graph_mod.GlobalFunctionId, allocator: std.mem.Allocator, cache: *ReplacementCache) !?model.ReplacementSummary {
+fn walkBlock(
+    graph: *const Graph,
+    id: graph_mod.GlobalFunctionId,
+    allocator: std.mem.Allocator,
+    cache: *ReplacementCache,
+    direct: ?*Interpretation,
+) !?model.ReplacementSummary {
     const entry = try cache.getOrPut(allocator, id);
     if (entry.found_existing) return entry.value_ptr.*;
     entry.value_ptr.* = null;
+    defer if (direct != null) {
+        _ = cache.remove(id);
+    };
 
     const function = graph.function(id);
     if (function.flags.is_deinit or function.flags.is_once or function.output.len != 0 or
@@ -117,10 +148,10 @@ fn lowerBlock(graph: *const Graph, id: graph_mod.GlobalFunctionId, allocator: st
             .function_call => if (isEmptyDestruction(graph, node, formal))
                 model.ReplacementSummary.lift(.destroy)
             else
-                (try lowerBlock(graph, directReceiverCall(graph, node, formal) orelse return null, allocator, cache)) orelse return null,
+                (try walkBlock(graph, directReceiverCall(graph, node, formal) orelse return null, allocator, cache, direct)) orelse return null,
             else => return null,
         };
-        result = result.then(step);
+        if (direct) |state| state.apply(step) else result = result.then(step);
     }
     cache.getPtr(id).?.* = result;
     return result;
