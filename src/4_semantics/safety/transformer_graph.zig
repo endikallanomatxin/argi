@@ -128,7 +128,9 @@ pub fn inferWithEvidence(
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer custody.deinit(allocator);
     try custody.appendSlice(allocator, evidence.custody);
-    if (evidence.custody.len != 0) {
+    var scalar_locals: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer scalar_locals.deinit(allocator);
+    {
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
             const node = semantic.node(block.action.statement).content;
@@ -141,6 +143,12 @@ pub fn inferWithEvidence(
                 std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, id) != null) continue;
             const local = semantic.binding(id);
             if (local.deferred_initialization) continue;
+            if (semantic.semanticType(local.ty) == .builtin and semantic.semanticType(local.ty).builtin == .Bool) {
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
+                    try scalar_locals.append(allocator, id);
+                continue;
+            }
+            if (evidence.custody.len == 0) continue;
             const initializer = semantic.node(local.initialization orelse continue).content;
             if (initializer != .move_value) continue;
             for (evidence.custody) |owner| {
@@ -151,7 +159,8 @@ pub fn inferWithEvidence(
         }
     }
     const local_owners = custody.items[evidence.custody.len..];
-    var width = try std.math.add(usize, published_width, local_owners.len);
+    const scalar_start = try std.math.add(usize, published_width, local_owners.len);
+    var width = try std.math.add(usize, scalar_start, scalar_locals.items.len);
     if (evidence.custody.len != 0) {
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
@@ -184,6 +193,8 @@ pub fn inferWithEvidence(
         .custody = custody.items,
         .local_owners = local_owners,
         .local_start = published_width,
+        .scalar_start = scalar_start,
+        .scalar_locals = scalar_locals.items,
         .custody_observations = observations.items,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
@@ -355,6 +366,8 @@ const Domain = struct {
     custody: []const graph.GlobalBindingId,
     local_owners: []const graph.GlobalBindingId,
     local_start: usize,
+    scalar_start: usize,
+    scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
     explicit_custody_observations: usize,
 
@@ -470,6 +483,8 @@ const Domain = struct {
             return self.footprint[index];
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding)) |index|
             return self.footprint[self.local_start + index];
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding)) |index|
+            return self.footprint[self.scalar_start + index];
         return error.MissingCoordinate;
     }
 
@@ -969,6 +984,10 @@ const Domain = struct {
                     const initializer = declaration.initialization orelse return error.UnsupportedTransformerNode;
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) != null)
                         return try self.custodyMove(state, .{ .binding = binding }, initializer);
+                    if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
+                        const value = try self.expression(initializer);
+                        return try self.apply(state, value.safe, &.{.{ .slot = try self.coordinate(binding), .value = value.value }});
+                    }
                     for (self.custody_observations) |observation| {
                         if (observation.binding == binding)
                             return try self.bindCustodyObservation(state, observation, initializer, .yes);

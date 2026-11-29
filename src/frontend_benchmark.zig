@@ -372,11 +372,22 @@ fn measureDecisionCustody(
     const inputs = semantic.binding_refs.items[function.input_bindings.start..][0..function.input.len];
     const outputs = semantic.binding_refs.items[function.output_bindings.start..][0..function.output.len];
     const source_type = semantic.binding(inputs[0]).ty;
+    var custody = [3]@TypeOf(inputs[0]){ inputs[0], undefined, undefined };
+    var owners: usize = 1;
     for (inputs[1..]) |binding| {
-        if (!types.equal(semantic, source_type, semantic.binding(binding).ty)) return;
+        const input_type = semantic.binding(binding).ty;
+        if (!types.equal(semantic, source_type, input_type)) {
+            const shape = semantic.semanticType(input_type);
+            if (shape == .builtin and shape.builtin == .Bool) continue;
+            return;
+        }
+        custody[owners] = binding;
+        owners += 1;
     }
     for (outputs) |binding| {
         if (!types.equal(semantic, source_type, semantic.binding(binding).ty)) return;
+        custody[owners] = binding;
+        owners += 1;
     }
     for (owned_types) |ty| {
         if (types.equal(semantic, source_type, ty)) break;
@@ -386,7 +397,7 @@ fn measureDecisionCustody(
     var context: decision.Context = .{ .allocator = allocator };
     defer context.deinit();
     const inferred = inference.inferWithEvidence(semantic, function.body.?, bindings, &.{}, .{
-        .custody = bindings,
+        .custody = custody[0..owners],
     }, &context, .{}) catch |err| switch (err) {
         error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver, error.MissingCoordinate, error.InvalidEvidenceCoordinate, error.UnprovedSeparation => return,
         else => return err,
@@ -394,6 +405,7 @@ fn measureDecisionCustody(
     const relation = inferred orelse return;
     const name = semantic.text(semantic.declaration(function.declaration).name);
     if (inputs.len == 2) {
+        std.debug.print("decision_custody function={s} allocated_decision_nodes={d}\n", .{ name, context.nodes.count() });
         printDecisionRows(relation, &context, name, bindings.len);
         return;
     }

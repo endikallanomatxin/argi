@@ -33,6 +33,17 @@ replace_indirectly := (.old: Owner, .new: Owner) -> (.result: Owner) {
     result = ~target&
 }
 
+loop_owner := (.value: Owner, .enabled: Bool) -> (.result: Owner) {
+    local ::= ~value
+    running :: Bool = enabled
+    while running {
+        temporary ::= ~[$&local]&
+        [$&local]&= ~temporary
+        running = false
+    }
+    result = ~local
+}
+
 main := () -> () {
     source ::= Owner(.number = 7)
     initial ::= forward_owner(.value = ~source).result
@@ -48,4 +59,8 @@ main := () -> () {
     second ::= Owner(.number = 11)
     indirect ::= replace_indirectly(.old = ~first, .new = ~second).result
     if indirect.number != 11 { abort }
+    looped ::= loop_owner(.value = ~indirect, .enabled = true).result
+    if looped.number != 11 { abort }
+    skipped ::= loop_owner(.value = ~looped, .enabled = false).result
+    if skipped.number != 11 { abort }
 }

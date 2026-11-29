@@ -2542,3 +2542,13 @@ For the two-owned entry, the selected-reference case reports
 `returns=10 violates=false` and the stale-reference case reports
 `returns=0 violates=true`. The violation column distinguishes an
 invalid execution from a path with no normal return for other reasons.
+
+The compiled `loop_owner` control exercises a real graph backedge.
+A private Boolean guard allows zero or one iteration. The body moves
+an owner out through a fresh address and writes it back before
+clearing the guard. The published relation preserves the input
+guard and consumes the input owner into the empty output for both
+guard valuations. The benchmark allocated 324 decision nodes while
+inferring the relation, including transient nodes. This shows
+convergence on one compiled custody loop; its guard bounds the
+concrete iteration count and does not represent collection growth.
