@@ -1469,3 +1469,15 @@ width 64, five serial runs with the earlier benchmark protocol gave:
 Both whole-frame modes retained the same arena capacity as before. The
 fused pass removes the explicit intermediate join, while construction
 and retention of whole-frame predicates remain significant.
+
+Building identity frames in descending coordinate order reuses the
+already constructed suffix. Five ReleaseFast runs at width 64 gave:
+
+| Encoding | Interned nodes | Arena bytes | Median ms | Peak RSS KiB (median) |
+| --- | ---: | ---: | ---: | ---: |
+| Decision relation | 23,434 | 4,648,142 | 6.070 | 4,880 |
+| Full correlated relation | 47,200 | 11,565,224 | 13.940 | 7,824 |
+
+These measurements show that frame construction accounted for much of
+the previous whole-frame cost. The full relation still pays for explicit
+identity across unrelated coordinates in this workload.

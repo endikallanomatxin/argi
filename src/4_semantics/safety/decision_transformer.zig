@@ -239,17 +239,28 @@ pub const Relation = struct {
             .returns = try rewrite(context, transformer.returns, .lift_input),
             .violates = try rewrite(context, transformer.violates, .lift_input),
         };
-        var index: usize = 0;
-        for (footprint) |slot| {
-            const value = if (index < transformer.writes.len and transformer.writes[index].slot == slot) blk: {
-                defer index += 1;
-                break :blk try rewrite(context, transformer.writes[index].value, .lift_input);
-            } else try context.variable(coordinate(slot, .input));
-            const output = try context.variable(coordinate(slot, .output));
-            const matches = try context.select(output, value, try context.select(value, .no, .yes));
-            relation.returns = try context.select(relation.returns, matches, .no);
+        // Build the frame from higher to lower coordinates. Prepending
+        // an identity pair shares the suffix instead of rebuilding a prefix.
+        var remaining = footprint.len;
+        var writes = transformer.writes.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            const slot = footprint[remaining];
+            if (writes != 0 and transformer.writes[writes - 1].slot == slot) {
+                writes -= 1;
+                const value = try rewrite(context, transformer.writes[writes].value, .lift_input);
+                const output = try context.variable(coordinate(slot, .output));
+                const matches = try context.select(output, value, try context.select(value, .no, .yes));
+                relation.returns = try context.select(matches, relation.returns, .no);
+            } else {
+                const output = coordinate(slot, .output);
+                const input = try context.variable(coordinate(slot, .input));
+                const low = try context.select(try context.variable(output), .no, relation.returns);
+                const high = try context.select(try context.variable(output), relation.returns, .no);
+                relation.returns = try context.select(input, high, low);
+            }
         }
-        if (index != transformer.writes.len) return error.MissingWriteCoordinate;
+        if (writes != 0) return error.MissingWriteCoordinate;
         return relation;
     }
 
