@@ -1368,3 +1368,43 @@ out in whole-phase timings. Both patterns retain execution identities,
 so the comparison does not isolate scans of completed executions from
 other safety work. Measure the individual authority queries before
 using this benchmark to justify a region index.
+
+### Conditional-write transformer benchmark
+
+The Zig prototype composes a chain of branches. Each branch copies one
+independent input bit to a distinct output slot through two guarded
+writes. All three representations start with the identity transformer.
+The relation uses the full input/output footprint at each call. The
+decision-write representation leaves untouched slots implicit.
+
+Five serial Linux runs per case used Zig 0.16.0 with ReleaseFast on an
+Intel Core Ultra X7 358H. The timer covers composition, excluding process
+startup and destruction of the arena. Arena bytes include retained
+intermediate allocations and cache storage. Interned node counts include
+temporary nodes still held by the context. Peak RSS includes process
+overhead. These measurements do not characterize compilation of Argi
+programs or the cost of preserving genuinely nondeterministic correlations.
+
+| Encoding | Writes | Final rows or roots | Interned nodes | Arena bytes | Median ms | Peak RSS KiB (median) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Guarded rows | 8 | 256 | 0 | 282,008 | 0.272 | 1,032 |
+| Decision writes | 8 | 8 | 16 | 10,092 | 0.009 | 776 |
+| Decision relation | 8 | 1 | 2,423 | 532,840 | 0.634 | 1,160 |
+| Guarded rows | 12 | 4,096 | 0 | 5,284,094 | 54.575 | 5,256 |
+| Decision writes | 12 | 12 | 24 | 10,092 | 0.012 | 776 |
+| Decision relation | 12 | 1 | 6,449 | 1,269,012 | 1.324 | 1,544 |
+| Decision writes | 32 | 32 | 64 | 21,516 | 0.020 | 776 |
+| Decision relation | 32 | 1 | 85,379 | 18,358,250 | 20.735 | 13,960 |
+| Decision writes | 64 | 64 | 128 | 42,246 | 0.037 | 904 |
+| Decision relation | 64 | 1 | 601,875 | 186,790,722 | 110.399 | 88,712 |
+
+Reproduce with
+`zig run -O ReleaseFast src/4_semantics/safety/transformer_benchmark.zig -- decision_relation 64`.
+The other modes are `decision_writes` and `guarded_rows`.
+
+Use sparse deterministic substitution as the baseline for ordinary
+writes. A whole-footprint relation with retained intermediate nodes is
+expensive even when the final effect is deterministic. Measure exact
+relations over genuinely interacting coordinates, including the cost of
+projecting and joining those components, before deciding whether they
+belong in a production representation.
