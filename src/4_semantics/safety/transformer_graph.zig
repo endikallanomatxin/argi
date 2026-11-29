@@ -34,6 +34,25 @@ pub fn inferWithCalls(
     context: *decision.Context,
     cancellation: Cancellation,
 ) !?decision.Relation {
+    return inferWithStorage(semantic, body, bindings, calls, &.{}, context, cancellation);
+}
+
+/// Exact targets supplied for an initialized reference input. Its coordinate
+/// is a selector bit, independent of its target cells and their contents.
+pub const ReferenceInput = struct {
+    binding: graph.GlobalBindingId,
+    targets: [2]graph.GlobalBindingId,
+};
+
+pub fn inferWithStorage(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    references: []const ReferenceInput,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !?decision.Relation {
     const allocator = context.allocator;
     const flow = try flow_mod.Flow.lower(allocator, semantic, body);
     defer flow.deinit(allocator);
@@ -49,6 +68,7 @@ pub fn inferWithCalls(
         .bindings = bindings,
         .footprint = footprint,
         .calls = calls,
+        .references = references,
     };
     const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
@@ -69,19 +89,60 @@ const Domain = struct {
     bindings: []const graph.GlobalBindingId,
     footprint: []const Slot,
     calls: []const ResolvedCall,
+    references: []const ReferenceInput,
 
     fn bindingSlot(self: Domain, binding: graph.GlobalBindingId) !Slot {
         const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
         if (ty != .builtin or ty.builtin != .Bool) return error.UnsupportedTransformerNode;
+        return self.coordinate(binding);
+    }
+
+    fn coordinate(self: Domain, binding: graph.GlobalBindingId) !Slot {
         const index = std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding) orelse
             return error.MissingCoordinate;
         return self.footprint[index];
+    }
+
+    const Target = struct { when_false: Slot, when_true: Slot, selector: decision.Formula = .no };
+
+    fn pointerTarget(self: Domain, id: graph.GlobalNodeId, write: bool) !Target {
+        const node = self.semantic.node(id);
+        const ty = self.semantic.semanticType(node.ty orelse return error.UnsupportedTransformerNode);
+        if (ty != .pointer or (write and ty.pointer.mutability != .read_write))
+            return error.UnsupportedTransformerNode;
+        const pointee = self.semantic.semanticType(ty.pointer.child);
+        if (pointee != .builtin or pointee.builtin != .Bool) return error.UnsupportedTransformerNode;
+        if (node.content == .address_of) {
+            const child = self.semantic.node(node.content.address_of).content;
+            if (child != .binding_use) return error.UnsupportedTransformerNode;
+            if (write and self.semantic.binding(child.binding_use).mutability == .constant)
+                return error.UnsupportedTransformerNode;
+            const slot = try self.bindingSlot(child.binding_use);
+            return .{ .when_false = slot, .when_true = slot };
+        }
+        if (node.content != .binding_use) return error.UnsupportedTransformerNode;
+        for (self.references) |reference| {
+            if (reference.binding != node.content.binding_use) continue;
+            if (write) for (reference.targets) |binding| {
+                if (self.semantic.binding(binding).mutability == .constant) return error.UnsupportedTransformerNode;
+            };
+            return .{
+                .when_false = try self.bindingSlot(reference.targets[0]),
+                .when_true = try self.bindingSlot(reference.targets[1]),
+                .selector = try self.context.variable(try self.coordinate(reference.binding)),
+            };
+        }
+        return error.UnresolvedReferenceTarget;
     }
 
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!decision.Formula {
         return switch (self.semantic.node(id).content) {
             .bool_literal => |literal| if (literal) .yes else .no,
             .binding_use => |binding| self.context.variable(try self.bindingSlot(binding)),
+            .dereference => |read| blk: {
+                const target = try self.pointerTarget(read.pointer, false);
+                break :blk self.context.select(target.selector, try self.context.variable(target.when_true), try self.context.variable(target.when_false));
+            },
             .logical_operation => |op| switch (op.operator) {
                 .and_ => self.context.select(try self.expression(op.left), try self.expression(op.right), .no),
                 .or_ => self.context.select(try self.expression(op.left), .yes, try self.expression(op.right)),
@@ -111,6 +172,19 @@ const Domain = struct {
                     const write: decision.Write = .{ .slot = try self.bindingSlot(assign.binding), .value = try self.expression(assign.value) };
                     const effect = try decision.Relation.fromTransformer(.{ .writes = &.{write} }, self.footprint, self.context);
                     return try state.then(effect, self.context);
+                },
+                .pointer_assignment => |assign| {
+                    if (assign.cleanup_target != null) return error.UnsupportedTransformerNode;
+                    const target = try self.pointerTarget(assign.pointer, true);
+                    const value = try self.expression(assign.value);
+                    const yes = [_]decision.Write{.{ .slot = target.when_true, .value = value }};
+                    const no = [_]decision.Write{.{ .slot = target.when_false, .value = value }};
+                    const allocator = self.context.allocator;
+                    if (target.selector == .no or target.when_false == target.when_true)
+                        return try state.then(try decision.Relation.fromTransformer(.{ .writes = &no }, self.footprint, self.context), self.context);
+                    const effect = try decision.Transformer.branch(target.selector, .{ .writes = &yes }, .{ .writes = &no }, self.context, allocator);
+                    defer allocator.free(effect.writes);
+                    return try state.then(try decision.Relation.fromTransformer(effect, self.footprint, self.context), self.context);
                 },
                 .function_call => |call| {
                     if (call.callee_value != null) return error.UnsupportedTransformerNode;
@@ -240,4 +314,56 @@ test "safety transformer computes a fixed point directly over the semantic graph
 
     semantic.nodes.items[3].content = .{ .binding_use = flag };
     try std.testing.expectError(error.UnsupportedTransformerNode, infer(&semantic, @enumFromInt(0), &.{ flag, output }, &context, .{}));
+}
+
+test "safety transformer semantic graph indirect writes select the exact target per entry" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const bool_type: graph.GlobalTypeId = @enumFromInt(0);
+    const pointer_type: graph.GlobalTypeId = @enumFromInt(1);
+    const first: graph.GlobalBindingId = @enumFromInt(0);
+    const second: graph.GlobalBindingId = @enumFromInt(1);
+    const ptr: graph.GlobalBindingId = @enumFromInt(2);
+    try semantic.types.appendSlice(a, &.{ .{ .builtin = .Bool }, .{ .pointer = .{ .child = bool_type, .mutability = .read_write } } });
+    for ([_]graph.GlobalTypeId{ bool_type, bool_type, pointer_type }) |ty| try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = source,
+        .ty = ty,
+        .mutability = .variable,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = pointer_type, .content = .{ .binding_use = ptr } },
+        .{ .source = source, .ty = bool_type, .content = .{ .binding_use = first } },
+        .{ .source = source, .ty = pointer_type, .content = .{ .address_of = @enumFromInt(1) } },
+        .{ .source = source, .ty = bool_type, .content = .{ .dereference = .{ .pointer = @enumFromInt(2), .ty = bool_type, .pointer_type = pointer_type } } },
+        .{ .source = source, .ty = null, .content = .{ .pointer_assignment = .{ .pointer = @enumFromInt(0), .value = @enumFromInt(3) } } },
+    });
+    try semantic.node_refs.append(a, @enumFromInt(4));
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    const bindings = [_]graph.GlobalBindingId{ first, second, ptr };
+    try std.testing.expectError(error.UnresolvedReferenceTarget, infer(&semantic, @enumFromInt(0), &bindings, &context, .{}));
+    const actual = (try inferWithStorage(&semantic, @enumFromInt(0), &bindings, &.{}, &.{.{
+        .binding = ptr,
+        .targets = .{ first, second },
+    }}, &context, .{})).?;
+    const Valuation = struct {
+        entry: u3,
+        exit: u3,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const index = @intFromEnum(slot);
+            const value = if (index % 3 == 0) self.entry else self.exit;
+            return value & (@as(u3, 1) << @as(u2, @intCast(index / 3))) != 0;
+        }
+    };
+    for (0..8) |raw| {
+        const entry: u3 = @intCast(raw);
+        const expected = if (entry & 4 == 0) entry else (entry & ~@as(u3, 2)) | ((entry & 1) << 1);
+        for (0..8) |result| {
+            try std.testing.expectEqual(expected == result, context.evaluate(actual.returns, Valuation{ .entry = entry, .exit = @intCast(result) }));
+        }
+    }
 }
