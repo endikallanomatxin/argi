@@ -2653,3 +2653,15 @@ to ordering. This comparison supports preserving independent
 components through composition or selecting order by dependency
 structure. The experiment does not measure connected components
 of a real collection.
+
+`retention_factored` keeps the same split coordinate order but
+publishes each independent pair in a two-coordinate product factor.
+A small regression materializes the product and checks exact
+equality with the monolithic relation. In ReleaseFast the product
+retained 72 decision nodes at 12 pairs, against 24,570 for the
+split monolithic relation, and took 0.118 ms to build. At 64 pairs
+the product retained 384 nodes and took 0.492 ms with 171,644 B
+working arena capacity. These runs establish that the representation
+can avoid the ordering penalty for proved-disjoint pairs. The
+benchmark supplies independence explicitly; graph lowering has
+yet to derive or preserve these factors through collection calls.

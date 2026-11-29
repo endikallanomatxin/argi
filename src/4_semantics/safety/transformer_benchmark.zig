@@ -4,7 +4,7 @@ const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order };
+const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order, retention_factored };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
         .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
         .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local, &roots),
         .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product, &roots),
-        .retention_batched, .retention_serial, .retention_split_order => try retentionRelations(&context, width, mode, &roots),
+        .retention_batched, .retention_serial, .retention_split_order, .retention_factored => try retentionRelations(&context, width, mode, &roots),
         .deferred_apply => unreachable,
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
@@ -67,10 +67,24 @@ fn retentionRelations(
     defer allocator.free(dependencies);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     for (dependencies, 0..) |*dependency, index| {
-        dependency.* = if (mode == .retention_split_order)
+        dependency.* = if (mode == .retention_split_order or mode == .retention_factored)
             .{ .value = footprint[index], .domain = footprint[@as(usize, width) + index] }
         else
             .{ .value = footprint[index * 2], .domain = footprint[index * 2 + 1] };
+    }
+    if (mode == .retention_factored) {
+        var product: Product = .{};
+        defer product.factors.deinit(allocator);
+        const scopes = try allocator.alloc([2]guarded.Slot, dependencies.len);
+        defer allocator.free(scopes);
+        for (dependencies, scopes) |dependency, *scope| {
+            scope.* = .{ dependency.value, dependency.domain };
+            const effect = try decision.Relation.retainDependencies(&.{dependency}, scope, context);
+            try product.append(.{ .footprint = scope, .relation = effect }, context, allocator);
+        }
+        try roots.append(std.heap.page_allocator, product.violates);
+        for (product.factors.items) |factor| try roots.append(std.heap.page_allocator, factor.relation.returns);
+        return product.factors.items.len;
     }
     const relation = if (mode != .retention_serial)
         try decision.Relation.retainDependencies(dependencies, footprint, context)

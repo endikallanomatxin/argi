@@ -288,3 +288,25 @@ fn merge(allocator: std.mem.Allocator, a: []const Slot, b: []const Slot, mode: e
     }
     return result.toOwnedSlice(allocator);
 }
+
+test "safety factored retention preserves a split-order dependency relation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const dependencies: []const decision.Relation.Dependency = &.{
+        .{ .value = cells[0], .domain = cells[2] },
+        .{ .value = cells[1], .domain = cells[3] },
+    };
+    var product: Product = .{};
+    for (dependencies) |dependency| {
+        const scope = try allocator.dupe(Slot, &.{ dependency.value, dependency.domain });
+        const effect = try decision.Relation.retainDependencies(&.{dependency}, scope, &context);
+        try product.append(.{ .footprint = scope, .relation = effect }, &context, allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 2), product.factors.items.len);
+    const direct = try decision.Relation.retainDependencies(dependencies, cells, &context);
+    try std.testing.expectEqualDeep(direct, try product.materialize(cells, &context, allocator));
+}
