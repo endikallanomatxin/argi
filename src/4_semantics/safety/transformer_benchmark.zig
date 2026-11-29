@@ -72,6 +72,41 @@ fn measureReuse(io: std.Io, mode: Mode, width: usize, published: *const decision
     std.debug.print("reuse {s} {d} {d} {d} {d} {d} {d}\n", .{
         @tagName(mode), width, repetitions, import_ns, compose_ns, work.nodes.count(), arena.queryCapacity(),
     });
+    try measureRemapping(io, mode, width, published, roots);
+}
+
+fn measureRemapping(io: std.Io, mode: Mode, width: usize, published: *const decision.Context, roots: []const decision.Formula) !void {
+    const repetitions = 128;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var work: decision.Context = .{ .allocator = allocator };
+    defer work.deinit();
+    var imported: [2]decision.Formula = roots[0..2].*;
+    try published.copyRoots(&work, &imported);
+    const effect: decision.Relation = .{ .returns = imported[0], .violates = imported[1] };
+    const footprint = try allocator.alloc(guarded.Slot, width * 2);
+    const mapping = try allocator.alloc(guarded.Slot, footprint.len);
+    const inverse = try allocator.alloc(guarded.Slot, footprint.len);
+    for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    var renamed = effect;
+    const start = std.Io.Clock.awake.now(io);
+    for (0..repetitions) |iteration| {
+        for (mapping, 0..) |*slot, index| {
+            const caller = ((index / 2 + iteration) % width) * 2 + (index % 2);
+            slot.* = footprint[caller];
+            inverse[caller] = footprint[index];
+        }
+        renamed = try effect.instantiate(mapping, footprint, &work);
+    }
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    if (width != 0) {
+        const restored = try renamed.instantiate(inverse, footprint, &work);
+        if (!std.meta.eql(effect, restored)) return error.UnexpectedBenchmarkResult;
+    }
+    std.debug.print("remap {s} {d} {d} {d} {d} {d}\n", .{
+        @tagName(mode), width, repetitions, elapsed, work.nodes.count(), arena.queryCapacity(),
+    });
 }
 
 fn guardedRows(allocator: std.mem.Allocator, width: usize) !usize {

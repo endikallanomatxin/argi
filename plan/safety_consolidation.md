@@ -1534,3 +1534,14 @@ Both final roots and the interned node counts remained equal to their
 imported counterparts. Five serial ReleaseFast runs gave medians of
 36.3 and 24.9 microseconds per composition, respectively, so these
 runs show a memory benefit and no latency improvement.
+
+A remapping benchmark rotates the 64 pairs through caller coordinates.
+It imports one published relation into a fresh context, instantiates it
+128 times with 64 distinct permutations, and checks that reversing the
+last mapping restores both original roots. Five serial ReleaseFast runs
+gave median totals of 186.798 ms and 62.073 ms for the deterministic and
+correlated full relations. The corresponding contexts interned 1,092,448
+and 393,376 nodes, with arena capacities of 349,108,232 and 88,743,380
+bytes. Pair rotation preserves separation and changes decision order.
+The measurements include permutation construction and instantiation. They
+exclude import, inverse checking, and alias analysis.
