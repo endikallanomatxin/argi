@@ -1884,3 +1884,11 @@ ended, while the finite solver still verified the helper in isolation.
 This validates an interprocedural boundary for the scalar fragment.
 Calls that change generations, custody, or receipts require summaries
 that carry those state changes.
+
+Finite call proofs now retain whether any normal exit was reachable.
+A nonreturning edge validates its entry obligations at the fixed point
+and publishes no successor state. In an Argi control, a helper always
+aborts before the caller would dereference an expired reference. The
+finite solver accepts both bodies, while the baseline reports the
+expired reference. This difference concerns reachability of the access;
+a stale argument evaluated before the call still fails validation.

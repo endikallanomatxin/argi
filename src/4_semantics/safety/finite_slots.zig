@@ -1219,6 +1219,8 @@ pub const Program = struct {
     pub const State = Slots;
     pub const Edge = struct {
         destination: usize,
+        /// Obligations still execute on an edge that cannot continue.
+        may_return: bool = true,
         operations: []const Slots.Transfer,
         guards: []const Slots.ChoiceFact = &.{},
     };
@@ -1295,6 +1297,7 @@ pub const Program = struct {
     }
 
     pub fn transfer(self: Program, _: usize, edge: Edge, state: State) !?State {
+        if (!edge.may_return) return null;
         const next = try state.clone(self.allocator);
         errdefer next.deinit(self.allocator);
         if (!next.refineChoices(edge.guards)) {
@@ -1977,4 +1980,29 @@ test "safety finite indirect reference stores update every possible destination 
 
     joined.suspendAccess(3, 0, false);
     try std.testing.expectError(error.UnprovedObservation, store.apply(joined, a));
+}
+
+test "safety nonreturning edges still validate obligations before terminating" {
+    const a = std.testing.allocator;
+    const program: Program = .{ .allocator = a, .edges_by_block = &.{
+        &.{.{
+            .destination = 1,
+            .may_return = false,
+            .operations = &.{.{ .require_initialized = 0 }},
+        }},
+        &.{},
+    } };
+    for ([_]bool{ false, true }) |initialized| {
+        const entry = try Slots.initEntry(a, .{ .slots = 1, .producers = 0 });
+        if (initialized) entry.initialization[0] = .{ .initialized = true };
+        var headers: [2]?Slots = @splat(null);
+        defer for (headers) |header| if (header) |state| state.deinit(a);
+        const result = program.solve(&headers, 0, entry);
+        if (initialized) {
+            try result;
+        } else {
+            try std.testing.expectError(error.UnprovedObservation, result);
+        }
+        try std.testing.expect(headers[1] == null);
+    }
 }

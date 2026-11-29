@@ -150,7 +150,17 @@ fn scopeNodes(semantic: *const graph.GlobalSemanticGraph, block: graph.GlobalBlo
 
 /// The frame builder assigns slots and certifies entry referents.
 /// The solver tracks subsequent reference values and checks their use.
-pub const VerifiedCalls = std.AutoHashMapUnmanaged(graph.GlobalFunctionId, void);
+pub const CallProof = struct {
+    may_return: bool,
+
+    /// Publish only after the body and its normal outputs pass validation.
+    pub fn fromHeaders(flow: Flow, headers: []const ?slots.Slots) CallProof {
+        const explicit = if (flow.return_exit) |exit| headers[exit] != null else false;
+        return .{ .may_return = explicit or headers[flow.normal_exit] != null };
+    }
+};
+
+pub const VerifiedCalls = std.AutoHashMapUnmanaged(graph.GlobalFunctionId, CallProof);
 
 pub const Resolver = struct {
     semantic: *const graph.GlobalSemanticGraph,
@@ -211,7 +221,7 @@ pub const Resolver = struct {
         const formals = function.input_bindings;
         if (fields.len != formals.len) return error.UnsupportedFiniteGraphAction;
         const proofs = self.verified orelse return error.UnsupportedFiniteGraphAction;
-        if (!proofs.contains(callee)) return error.UnprovedFiniteCallee;
+        const proof = proofs.get(callee) orelse return error.UnprovedFiniteCallee;
 
         var operations_list: std.ArrayList(slots.Slots.Transfer) = .empty;
         errdefer operations_list.deinit(self.allocator);
@@ -248,7 +258,7 @@ pub const Resolver = struct {
                 try operations_list.appendSlice(self.allocator, argument_read.operations);
             }
         }
-        return .{ .operations = try operations_list.toOwnedSlice(self.allocator) };
+        return .{ .operations = try operations_list.toOwnedSlice(self.allocator), .may_return = proof.may_return };
     }
 
     fn leaveScope(self: Resolver, block: graph.GlobalBlockId) !Flow.ResolvedEdge {
@@ -793,7 +803,7 @@ test "safety finite calls distinguish borrowing from forwarding a reference" {
 
     var proofs: VerifiedCalls = .empty;
     defer proofs.deinit(a);
-    try proofs.put(a, @enumFromInt(0), {});
+    try proofs.put(a, @enumFromInt(0), .{ .may_return = false });
     const resolver: Resolver = .{
         .semantic = &semantic,
         .allocator = a,
@@ -809,6 +819,7 @@ test "safety finite calls distinguish borrowing from forwarding a reference" {
 
     const forwarded = try resolver.call(@enumFromInt(0), @enumFromInt(3));
     defer a.free(forwarded.operations);
+    try std.testing.expect(!forwarded.may_return);
     for (forwarded.operations) |op| try op.apply(state, a);
 
     semantic.value_fields.items[0].value = @enumFromInt(2);

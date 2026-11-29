@@ -118,6 +118,7 @@ pub const Flow = struct {
     }
 
     pub const ResolvedEdge = struct {
+        may_return: bool = true,
         operations: []const @import("finite_slots.zig").Slots.Transfer = &.{},
         guards: []const @import("finite_slots.zig").Slots.ChoiceFact = &.{},
     };
@@ -152,6 +153,7 @@ pub const Flow = struct {
                 entry.* = .{
                     .destination = edge.destination,
                     .operations = resolved_edge.operations,
+                    .may_return = resolved_edge.may_return,
                     .guards = resolved_edge.guards,
                 };
             }
