@@ -210,10 +210,16 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         while (values.next()) |proof| allocator.free(proof.outcome_masks);
         proofs.deinit(allocator);
     }
+    const Primitive = @TypeOf(semantic.functions.items[0].safety_primitive);
+    var reachable_primitives: std.EnumArray(Primitive, usize) = .initFill(0);
     for (semantic.functions.items, 0..) |function, index| {
         const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
         if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
-        if (function.safety_primitive != .none or function.body == null) continue;
+        if (function.safety_primitive != .none) {
+            reachable_primitives.getPtr(function.safety_primitive).* += 1;
+            continue;
+        }
+        if (function.body == null) continue;
         pending.set(index);
         counts.bodies += 1;
     }
@@ -293,6 +299,10 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         for (std.enums.values(SignatureShape), shapes) |shape, count| {
             if (count != 0) std.debug.print("bindings_in_unsupported_signatures_{s}_{s}={d}\n", .{ direction, @tagName(shape), count });
         }
+    }
+    for (std.enums.values(Primitive)) |primitive| {
+        const count = reachable_primitives.get(primitive);
+        if (count != 0) std.debug.print("reachable_primitive_{s}={d}\n", .{ @tagName(primitive), count });
     }
     std.debug.print("finite_graph_us={d}\n", .{@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000)});
 }

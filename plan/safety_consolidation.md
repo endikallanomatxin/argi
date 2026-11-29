@@ -2143,3 +2143,32 @@ before reusing the update. All three overlap controls give the same
 results through this wrapper. Mapping a callee coordinate to a
 different caller coordinate or to a computed projection is outside
 this graph fragment.
+
+#### Owning collection audit
+
+Run the frontend benchmark with `--finite-graph 1` on the five
+`plan/safety_repros/array_owned_strings*` modules. In the November 29
+Debug run the checker accepted straight-line growth, diagnosed an
+ended root in its stale-view companion, and reported nonconvergence
+in all three loop variants. The refreshed-view loop also failed, so
+the saved-view loop's failure does not establish that the checker
+distinguishes the views in loops.
+
+All five runs reached 88 nonprimitive bodies. The exploratory finite
+graph accepted 12 bodies and skipped 51 for signature shape alone.
+These counts do not establish a proof of any complete program.
+Wall time was 0.97–1.04 seconds and peak RSS 129–135 MiB, including
+the reference frontend and experimental pass. A separate footprint
+run reported three opaque effects per program.
+
+The reachable specialized primitive inventory exposes the relevant
+boundary without recognizing DynamicArray by name. It includes
+insertion into opaque storage, extraction, relocation, emptying the
+domain, allocation-slot acquisition and inherited reference creation.
+The inventory counts specialized definitions, not execution frequency.
+Insertion transfers cleanup custody to a domain. Relocation must
+preserve that custody while retiring observations of the old backing.
+A new read of a checked live slot needs evidence from the domain's
+current contents and must retain the backing and shape dependencies.
+In particular, collapsing all values created at one site into one
+ended generation would conflate live resident elements with stale views.
