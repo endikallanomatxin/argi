@@ -55,79 +55,96 @@ pub const Operation = enum {
     }
 };
 
-/// Reference relation over eight abstract observation values. A row can
+/// Reference relation over a small, fixed observation frame. A row can
 /// contain normal returns and a violation on different paths.
-pub const Transformer = struct {
-    rows: [8]Row = @splat(.{}),
+pub const Transformer = Relation(1);
 
-    pub const Row = struct {
-        returns: u8 = 0,
-        violation: bool = false,
+fn Relation(comptime coordinates: usize) type {
+    const Index = std.meta.Int(.unsigned, coordinates * 3);
+    const count = @as(usize, 1) << @bitSizeOf(Index);
+    const Mask = std.meta.Int(.unsigned, count);
+    return struct {
+        const Self = @This();
+        rows: [count]Row = @splat(.{}),
 
-        fn join(left: Row, right: Row) Row {
-            return .{ .returns = left.returns | right.returns, .violation = left.violation or right.violation };
+        pub const Row = struct {
+            returns: Mask = 0,
+            violation: bool = false,
+
+            fn join(left: Row, right: Row) Row {
+                return .{ .returns = left.returns | right.returns, .violation = left.violation or right.violation };
+            }
+        };
+
+        fn bit(index: Index) Mask {
+            return @as(Mask, 1) << index;
         }
-    };
 
-    fn bit(index: u3) u8 {
-        return @as(u8, 1) << index;
-    }
-
-    fn identity() Transformer {
-        var result: Transformer = .{};
-        for (&result.rows, 0..) |*row, index| row.returns = bit(@intCast(index));
-        return result;
-    }
-
-    pub fn lift(operation: Operation) Transformer {
-        var result: Transformer = .{};
-        for (&result.rows, 0..) |*row, index| {
-            const outcome = operation.evaluate(@bitCast(@as(u3, @intCast(index))));
-            row.* = fromResult(outcome);
+        fn identity() Self {
+            var result: Self = .{};
+            for (&result.rows, 0..) |*row, index| row.returns = bit(@intCast(index));
+            return result;
         }
-        return result;
-    }
 
-    fn fromResult(outcome: Operation.Result) Row {
-        return if (outcome.violation) .{ .violation = true } else .{ .returns = bit(@bitCast(outcome.observation)) };
-    }
+        pub fn lift(operation: Operation) Self {
+            return liftAt(operation, 0);
+        }
 
-    pub fn apply(self: Transformer, entry: Observation) Row {
-        return self.rows[@as(u3, @bitCast(entry))];
-    }
+        fn liftAt(operation: Operation, comptime slot: usize) Self {
+            const shift = slot * 3;
+            const field_mask: Index = @as(Index, 7) << shift;
+            var result: Self = .{};
+            for (&result.rows, 0..) |*row, raw| {
+                const index: Index = @intCast(raw);
+                const outcome = operation.evaluate(@bitCast(@as(u3, @truncate(index >> shift))));
+                const updated: u3 = @bitCast(outcome.observation);
+                const target = (index & ~field_mask) | (@as(Index, updated) << shift);
+                row.* = if (outcome.violation) .{ .violation = true } else .{ .returns = bit(target) };
+            }
+            return result;
+        }
 
-    pub fn then(first: Transformer, second: Transformer) Transformer {
-        var result: Transformer = .{};
-        for (&result.rows, first.rows) |*row, prefix| {
-            row.violation = prefix.violation;
-            var returns = prefix.returns;
-            while (returns != 0) {
-                const index = @ctz(returns);
-                returns &= returns - 1;
-                row.* = row.join(second.rows[index]);
+        fn fromResult(outcome: Operation.Result) Row {
+            return if (outcome.violation) .{ .violation = true } else .{ .returns = bit(@as(u3, @bitCast(outcome.observation))) };
+        }
+
+        pub fn apply(self: Self, entry: Observation) Row {
+            return self.rows[@as(u3, @bitCast(entry))];
+        }
+
+        pub fn then(first: Self, second: Self) Self {
+            var result: Self = .{};
+            for (&result.rows, first.rows) |*row, prefix| {
+                row.violation = prefix.violation;
+                var returns = prefix.returns;
+                while (returns != 0) {
+                    const index = @ctz(returns);
+                    returns &= returns - 1;
+                    row.* = row.join(second.rows[index]);
+                }
+            }
+            return result;
+        }
+
+        pub fn join(left: Self, right: Self) Self {
+            var result: Self = .{};
+            for (&result.rows, left.rows, right.rows) |*row, a, b| row.* = a.join(b);
+            return result;
+        }
+
+        /// Least fixed point of X = identity ∪ body ; X. Each strict
+        /// iteration adds a return or violation bit to the finite relation.
+        pub fn repeat(body: Self) Self {
+            const zero_iterations = identity();
+            var result = zero_iterations;
+            while (true) {
+                const next = zero_iterations.join(body.then(result));
+                if (std.meta.eql(result, next)) return result;
+                result = next;
             }
         }
-        return result;
-    }
-
-    pub fn join(left: Transformer, right: Transformer) Transformer {
-        var result: Transformer = .{};
-        for (&result.rows, left.rows, right.rows) |*row, a, b| row.* = a.join(b);
-        return result;
-    }
-
-    /// Least fixed point of X = identity ∪ body ; X. Each strict
-    /// iteration adds a return or violation bit to the finite relation.
-    pub fn repeat(body: Transformer) Transformer {
-        const zero_iterations = identity();
-        var result = zero_iterations;
-        while (true) {
-            const next = zero_iterations.join(body.then(result));
-            if (std.meta.eql(result, next)) return result;
-            result = next;
-        }
-    }
-};
+    };
+}
 
 test "observation transformers preserve ordered violations and compose associatively" {
     const operations = std.enums.values(Operation);
@@ -240,5 +257,26 @@ test "safety observation summaries converge for mutually recursive memory effect
             .returns = if (entry.provesCurrent()) Transformer.bit(@intCast(index)) else 0,
             .violation = true,
         }, result[1].apply(entry));
+    }
+}
+
+test "safety observation relations preserve order under distinct and aliased formal bindings" {
+    const Distinct = Relation(2);
+    const distinct = Distinct.liftAt(.retire, 0).then(Distinct.liftAt(.use_current, 1));
+    const aliased = Transformer.lift(.retire).then(Transformer.lift(.use_current));
+    for (0..8) |first| {
+        const input: Observation = @bitCast(@as(u3, @intCast(first)));
+        const retired = Operation.retire.evaluate(input).observation;
+        try std.testing.expectEqual(Transformer.Row{ .violation = true }, aliased.apply(input));
+        for (0..8) |second| {
+            const target: Observation = @bitCast(@as(u3, @intCast(second)));
+            const entry = first | (second << 3);
+            const exit = @as(usize, @as(u3, @bitCast(retired))) | (second << 3);
+            const expected: Distinct.Row = if (target.provesCurrent())
+                .{ .returns = Distinct.bit(@intCast(exit)) }
+            else
+                .{ .violation = true };
+            try std.testing.expectEqualDeep(expected, distinct.rows[entry]);
+        }
     }
 }
