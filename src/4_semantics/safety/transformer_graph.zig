@@ -332,13 +332,10 @@ const Domain = struct {
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
-        const value_node = self.semantic.node(rhs).content;
-        if (value_node == .choice_literal) {
-            const literal = value_node.choice_literal;
-            if (literal.payload != null or !types.equal(self.semantic, target.ty, literal.choice_type))
-                return error.UnsupportedTransformerNode;
-            const tag = try self.variantBit(target.ty, literal.variant);
-            return self.apply(state, permission, &.{.{ .slot = destination, .value = tag }});
+        if (types.variants(self.semantic, target.ty) != null) {
+            const value = try self.choiceValue(rhs, target.ty);
+            const safe = try self.context.select(value.safe, permission, .no);
+            return self.apply(state, safe, &.{.{ .slot = destination, .value = value.value }});
         }
         if (ty != .pointer) {
             _ = try self.bindingSlot(binding);
@@ -385,32 +382,49 @@ const Domain = struct {
 
     const Expression = struct { value: decision.Formula, safe: decision.Formula = .yes };
 
-    fn variantBit(self: Domain, ty: graph.GlobalTypeId, variant: graph.GlobalVariantId) !decision.Formula {
+    fn binaryChoice(self: Domain, ty: graph.GlobalTypeId) !graph.VariantRange {
         const variants = types.variants(self.semantic, ty) orelse return error.UnsupportedTransformerNode;
         if (variants.len != 2) return error.UnsupportedTransformerNode;
         for (self.semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
             if (alternative.payload_type != null) return error.UnsupportedTransformerNode;
         }
+        return variants;
+    }
+
+    fn variantBit(variants: graph.VariantRange, variant: graph.GlobalVariantId) !decision.Formula {
         const index = @intFromEnum(variant);
         if (index == variants.start) return .no;
         if (index == variants.start + 1) return .yes;
         return error.UnsupportedTransformerNode;
     }
 
+    fn choiceValue(self: Domain, id: graph.GlobalNodeId, ty: graph.GlobalTypeId) !Expression {
+        const variants = try self.binaryChoice(ty);
+        switch (self.semantic.node(id).content) {
+            .choice_literal => |literal| {
+                if (literal.payload != null or !types.equal(self.semantic, ty, literal.choice_type))
+                    return error.UnsupportedTransformerNode;
+                return .{ .value = try variantBit(variants, literal.variant) };
+            },
+            .binding_use => |binding| {
+                if (!types.equal(self.semantic, ty, self.semantic.binding(binding).ty))
+                    return error.UnsupportedTransformerNode;
+                const slot = try self.coordinate(binding);
+                return .{ .value = try self.context.variable(slot), .safe = try self.access(slot, false) };
+            },
+            else => return error.UnsupportedTransformerNode,
+        }
+    }
+
     fn choicePredicate(self: Domain, test_node: @FieldType(flow_mod.Flow.Block.Action, "condition")) !Expression {
         const test_info = test_node.choice_test orelse return self.expression(test_node.expression);
-        const subject = self.semantic.node(test_info.choice_value).content;
-        if (subject != .binding_use) return error.UnsupportedTransformerNode;
-        const ty = self.semantic.binding(subject.binding_use).ty;
-        if (!types.equal(self.semantic, ty, test_info.choice_type)) return error.UnsupportedTransformerNode;
-        const slot = try self.coordinate(subject.binding_use);
-        const tag = try self.context.variable(slot);
-        const variant = try self.variantBit(ty, test_info.variant);
+        const value = try self.choiceValue(test_info.choice_value, test_info.choice_type);
+        const variant = try variantBit(try self.binaryChoice(test_info.choice_type), test_info.variant);
         const predicate = if ((variant == .yes) == test_info.then_has_variant)
-            tag
+            value.value
         else
-            try self.context.select(tag, .no, .yes);
-        return .{ .value = predicate, .safe = try self.access(slot, false) };
+            try self.context.select(value.value, .no, .yes);
+        return .{ .value = predicate, .safe = value.safe };
     }
 
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!Expression {
@@ -932,6 +946,7 @@ test "safety graph choice assignments correlate canonical results with state cha
     const flag: graph.GlobalBindingId = @enumFromInt(0);
     const result: graph.GlobalBindingId = @enumFromInt(1);
     const resident: graph.GlobalBindingId = @enumFromInt(2);
+    const saved: graph.GlobalBindingId = @enumFromInt(3);
     const bool_type: graph.GlobalTypeId = @enumFromInt(0);
     const choice: graph.GlobalTypeId = @enumFromInt(1);
     const name: graph.StringRange = .{ .start = 0, .len = 0 };
@@ -943,7 +958,7 @@ test "safety graph choice assignments correlate canonical results with state cha
         .{ .name = name, .source = source, .value = 10 },
         .{ .name = name, .source = source, .value = 42 },
     });
-    for ([_]graph.GlobalTypeId{ bool_type, choice, bool_type }) |ty| {
+    for ([_]graph.GlobalTypeId{ bool_type, choice, bool_type, choice }) |ty| {
         try semantic.bindings.append(a, .{ .name = name, .source = source, .ty = ty, .mutability = .variable });
     }
     try semantic.nodes.appendSlice(a, &.{
@@ -957,36 +972,39 @@ test "safety graph choice assignments correlate canonical results with state cha
         .{ .source = source, .ty = bool_type, .content = .{ .bool_literal = true } },
         .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = resident, .value = @enumFromInt(7) } } },
         .{ .source = source, .ty = null, .content = .{ .if_statement = .{
-            .condition = @enumFromInt(6),
+            .condition = @enumFromInt(12),
             .then_block = @enumFromInt(3),
             .else_block = null,
-            .choice_test = .{ .choice_value = @enumFromInt(6), .choice_type = choice, .variant = @enumFromInt(1), .then_has_variant = true },
+            .choice_test = .{ .choice_value = @enumFromInt(12), .choice_type = choice, .variant = @enumFromInt(1), .then_has_variant = true },
         } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = saved, .value = @enumFromInt(6) } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = result, .value = @enumFromInt(1) } } },
+        .{ .source = source, .ty = choice, .content = .{ .binding_use = saved } },
     });
-    for ([_]u32{ 5, 9, 4, 3, 8 }) |id| try semantic.node_refs.append(a, @enumFromInt(id));
+    for ([_]u32{ 5, 10, 11, 9, 4, 3, 8 }) |id| try semantic.node_refs.append(a, @enumFromInt(id));
     try semantic.blocks.appendSlice(a, &.{
-        .{ .nodes = .{ .start = 0, .len = 2 } },
-        .{ .nodes = .{ .start = 2, .len = 1 } },
-        .{ .nodes = .{ .start = 3, .len = 1 } },
+        .{ .nodes = .{ .start = 0, .len = 4 } },
         .{ .nodes = .{ .start = 4, .len = 1 } },
+        .{ .nodes = .{ .start = 5, .len = 1 } },
+        .{ .nodes = .{ .start = 6, .len = 1 } },
     });
     var context: decision.Context = .{ .allocator = a };
     defer context.deinit();
-    const body = (try infer(&semantic, @enumFromInt(0), &.{ flag, result, resident }, &context, .{})).?;
+    const body = (try infer(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &context, .{})).?;
     const Valuation = struct {
-        entry: u3,
-        exit: u3,
+        entry: u4,
+        exit: u4,
         pub fn read(self: @This(), slot: Slot) bool {
             const coordinate = decision.Relation.decodeCoordinate(slot);
             const bits = if (coordinate.phase == .input) self.entry else self.exit;
-            return bits & (@as(u3, 1) << @as(u2, @intCast(@intFromEnum(coordinate.slot)))) != 0;
+            return bits & (@as(u4, 1) << @as(u2, @intCast(@intFromEnum(coordinate.slot)))) != 0;
         }
     };
     try std.testing.expectEqual(.no, body.violates);
-    for (0..8) |raw_entry| {
-        const entry: u3 = @intCast(raw_entry);
-        const expected = if (entry & 1 != 0) @as(u3, 7) else entry & 4;
-        for (0..8) |exit| {
+    for (0..16) |raw_entry| {
+        const entry: u4 = @intCast(raw_entry);
+        const expected = if (entry & 1 != 0) @as(u4, 13) else entry & 4;
+        for (0..16) |exit| {
             try std.testing.expectEqual(expected == exit, context.evaluate(body.returns, Valuation{ .entry = entry, .exit = @intCast(exit) }));
         }
     }

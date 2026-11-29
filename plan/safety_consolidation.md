@@ -2311,3 +2311,11 @@ state update remains correlated with the chosen tag. This is the
 first graph bridge for outcome contracts. Payload handling,
 forwarded choice results and collection effects remain outside
 this fragment.
+
+Assignment and branching now share the tag expression evaluator.
+Copying a payloadless result captures its tag at that point rather
+than retaining a dependency on the source binding's subsequent tag.
+The graph test copies the outcome, overwrites the original and
+checks the continuation on the saved outcome over all entry and
+exit states. Result payloads and direct call-result transport still
+need separate lowering.
