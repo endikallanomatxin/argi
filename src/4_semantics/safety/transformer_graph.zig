@@ -61,6 +61,24 @@ pub const Evidence = struct {
     extra_slots: usize = 0,
     references: []const ReferenceInput = &.{},
     authority: []const Authority = &.{},
+    virtual_handles: []const VirtualHandle = &.{},
+    virtual_methods: []const VirtualMethod = &.{},
+
+    pub const VirtualHandle = struct {
+        binding: graph.GlobalBindingId,
+        /// Ordered exact receiver-region coordinates, separate from the handle.
+        regions: []const graph.GlobalBindingId,
+        live: ?Slot = null,
+    };
+
+    pub const VirtualMethod = struct {
+        registry: graph.GlobalVirtualRegistryId,
+        method: u32,
+        /// Checked externally for every permitted implementation. Formal
+        /// coordinates are receiver regions followed by explicit arguments.
+        contract: decision.Contract,
+        arity: usize,
+    };
 
     pub const Authority = struct {
         binding: graph.GlobalBindingId,
@@ -95,6 +113,8 @@ pub fn inferWithEvidence(
         .calls = calls,
         .references = evidence.references,
         .authority = evidence.authority,
+        .virtual_handles = evidence.virtual_handles,
+        .virtual_methods = evidence.virtual_methods,
     };
     try domain.validateEvidence();
     const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
@@ -119,6 +139,8 @@ const Domain = struct {
     references: []const ReferenceInput,
 
     authority: []const Evidence.Authority,
+    virtual_handles: []const Evidence.VirtualHandle,
+    virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
         for (self.references, 0..) |reference, index| {
@@ -130,6 +152,9 @@ const Domain = struct {
                 try self.validateEvidenceSlot(live);
                 for (self.authority) |permission| {
                     if (permission.read == live or permission.write == live) return error.InvalidEvidenceCoordinate;
+                }
+                for (self.virtual_handles) |handle| {
+                    if (handle.live == live) return error.InvalidEvidenceCoordinate;
                 }
             }
         }
@@ -290,6 +315,53 @@ const Domain = struct {
         };
     }
 
+    fn dispatch(self: Domain, id: graph.GlobalVirtualCallId, state: State) !State {
+        const call = self.semantic.virtual_calls.items[@intFromEnum(id)];
+        const handle = self.semantic.node(call.handle).content;
+        if (handle != .binding_use) return error.UnsupportedTransformerNode;
+        if (self.semantic.semanticType(self.semantic.binding(handle.binding_use).ty) != .virtual)
+            return error.UnsupportedTransformerNode;
+        const receiver = for (self.virtual_handles) |candidate| {
+            if (candidate.binding == handle.binding_use) break candidate;
+        } else return error.MissingVirtualReceiver;
+        const method = for (self.virtual_methods) |candidate| {
+            if (candidate.registry == call.safety_methods and candidate.method == call.method_index) break candidate;
+        } else return error.MissingCallTransformer;
+        const arguments = self.semantic.node(call.input).content;
+        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
+            return error.UnsupportedTransformerNode;
+        const fields = arguments.struct_value_literal.fields;
+        if (call.self_input_index >= fields.len or method.arity != receiver.regions.len + fields.len - 1)
+            return error.UnsupportedTransformerNode;
+
+        const allocator = self.context.allocator;
+        const mapping = try allocator.alloc(Slot, method.arity);
+        defer allocator.free(mapping);
+        for (receiver.regions, mapping[0..receiver.regions.len]) |region, *cell| cell.* = try self.bindingSlot(region);
+        var next = receiver.regions.len;
+        for (self.semantic.value_fields.items[fields.start..][0..fields.len], 0..) |field, index| {
+            const arg = self.semantic.node(field.value).content;
+            if (arg != .address_of) return error.UnsupportedTransformerNode;
+            const addressed = self.semantic.node(arg.address_of).content;
+            if (addressed != .binding_use) return error.UnsupportedTransformerNode;
+            if (index == call.self_input_index) {
+                if (addressed.binding_use != receiver.binding) return error.MissingVirtualReceiver;
+                continue;
+            }
+            mapping[next] = try self.bindingSlot(addressed.binding_use);
+            next += 1;
+        }
+
+        const ready = try self.context.select(
+            try self.evidenceBit(receiver.live),
+            try self.access(try self.coordinate(receiver.binding), false),
+            .no,
+        );
+        const with_receiver = try self.apply(state, ready, &.{});
+        const promised = try method.contract.call(self.context);
+        return with_receiver.then(try promised.instantiate(mapping, self.footprint, self.context), self.context);
+    }
+
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {
         switch (action) {
             .none => return state,
@@ -353,6 +425,7 @@ const Domain = struct {
                     }
                     return error.MissingCallTransformer;
                 },
+                .virtual_call => |call| return try self.dispatch(call, state),
                 .abort_statement => return null,
                 else => return error.UnsupportedTransformerNode,
             },
@@ -565,6 +638,79 @@ test "safety transformer semantic graph indirect writes select the exact target 
         try std.testing.expectEqual(!allowed, context.evaluate(checked.violates, Checked{ .entry = entry, .exit = 0 }));
         for (0..128) |result| {
             try std.testing.expectEqual(allowed and expected == result, context.evaluate(checked.returns, Checked{ .entry = entry, .exit = @intCast(result) }));
+        }
+    }
+}
+
+test "safety transformer semantic graph virtual dispatch keeps handle and receiver evidence separate" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const scalar: graph.GlobalTypeId = @enumFromInt(0);
+    const erased: graph.GlobalTypeId = @enumFromInt(1);
+    const handle: graph.GlobalBindingId = @enumFromInt(0);
+    const region: graph.GlobalBindingId = @enumFromInt(1);
+    try semantic.types.appendSlice(a, &.{ .{ .builtin = .Bool }, .{ .virtual = scalar } });
+    for ([_]graph.GlobalTypeId{ erased, scalar }) |ty| try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = source,
+        .ty = ty,
+        .mutability = .variable,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = erased, .content = .{ .binding_use = handle } },
+        .{ .source = source, .ty = null, .content = .{ .address_of = @enumFromInt(0) } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 1 } } } },
+        .{ .source = source, .ty = null, .content = .{ .virtual_call = @enumFromInt(0) } },
+    });
+    try semantic.value_fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(1) });
+    try semantic.node_refs.append(a, @enumFromInt(3));
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    const registry: graph.GlobalVirtualRegistryId = @enumFromInt(2);
+    try semantic.virtual_calls.append(a, .{
+        .handle = @enumFromInt(0),
+        .input = @enumFromInt(2),
+        .self_input_index = 0,
+        .method_index = 1,
+        .method_count = 2,
+        .method_name = .{ .start = 0, .len = 0 },
+        .input_type = erased,
+        .output_type = scalar,
+        .self_permission = .read_write,
+        .safety_methods = registry,
+    });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    const slot: Slot = @enumFromInt(0);
+    const keep = try decision.Relation.fromTransformer(.{}, &.{slot}, &context);
+    const clear = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = slot, .value = .no }} }, &.{slot}, &context);
+    const contract: decision.Contract = .{ .outcomes = (try keep.join(clear, &context)).returns };
+    try std.testing.expectEqual(null, try contract.check(clear, &context));
+    var evidence: Evidence = .{
+        .extra_slots = 2,
+        .virtual_handles = &.{.{ .binding = handle, .regions = &.{region}, .live = @enumFromInt(2) }},
+        .authority = &.{.{ .binding = handle, .read = @enumFromInt(3) }},
+    };
+    try std.testing.expectError(error.MissingCallTransformer, inferWithEvidence(&semantic, @enumFromInt(0), &.{ handle, region }, &.{}, evidence, &context, .{}));
+    evidence.virtual_methods = &.{.{ .registry = registry, .method = 1, .contract = contract, .arity = 1 }};
+    const relation = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ handle, region }, &.{}, evidence, &context, .{})).?;
+    const Valuation = struct {
+        entry: u4,
+        exit: u4,
+        pub fn read(self: @This(), coordinate: Slot) bool {
+            const index = @intFromEnum(coordinate);
+            const bits = if (index % 3 == 0) self.entry else self.exit;
+            return bits & (@as(u4, 1) << @as(u2, @intCast(index / 3))) != 0;
+        }
+    };
+    for (0..16) |index| {
+        const entry: u4 = @intCast(index);
+        const ready = entry & 12 == 12;
+        try std.testing.expectEqual(!ready, context.evaluate(relation.violates, Valuation{ .entry = entry, .exit = 0 }));
+        for (0..16) |raw| {
+            const exit: u4 = @intCast(raw);
+            try std.testing.expectEqual(ready and (exit == entry or exit == entry & ~@as(u4, 2)), context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }));
         }
     }
 }
