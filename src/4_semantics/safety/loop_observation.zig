@@ -669,18 +669,25 @@ test "safety symbolic replacement agrees with every dense relation row" {
 const ReplacementClosure = struct {
     prefixes: std.ArrayList(ReplacementTransfer) = .empty,
 
-    fn init(allocator: std.mem.Allocator, body: ReplacementTransfer) !ReplacementClosure {
+    fn init(allocator: std.mem.Allocator, branches: []const ReplacementTransfer) !ReplacementClosure {
+        var seen: std.AutoHashMapUnmanaged(ReplacementTransfer, void) = .empty;
+        defer seen.deinit(allocator);
         var result: ReplacementClosure = .{};
         errdefer result.prefixes.deinit(allocator);
-        var prefix: ReplacementTransfer = .{};
-        while (true) {
-            for (result.prefixes.items) |seen| {
-                if (std.meta.eql(seen, prefix)) return result;
+        const identity: ReplacementTransfer = .{};
+        try seen.put(allocator, identity, {});
+        try result.prefixes.append(allocator, identity);
+        var next: usize = 0;
+        while (next < result.prefixes.items.len) : (next += 1) {
+            const prefix = result.prefixes.items[next];
+            if (prefix.impossible) continue;
+            for (branches) |branch| {
+                const extended = prefix.then(branch);
+                const entry = try seen.getOrPut(allocator, extended);
+                if (!entry.found_existing) try result.prefixes.append(allocator, extended);
             }
-            try result.prefixes.append(allocator, prefix);
-            if (prefix.impossible) return result;
-            prefix = body.then(prefix);
         }
+        return result;
     }
 
     fn evaluate(self: ReplacementClosure, entry: ReplacementState) Relation(3).Row {
@@ -715,7 +722,7 @@ test "safety symbolic closure matches dense fixed point including later violatio
         dense_read.then(dense_destroy).then(dense_prepare).then(dense_commit),
         dense_destroy,
     }) |body, dense_body| {
-        var closure = try ReplacementClosure.init(std.testing.allocator, body);
+        var closure = try ReplacementClosure.init(std.testing.allocator, &.{body});
         defer closure.prefixes.deinit(std.testing.allocator);
         const reference = dense_body.repeat();
         for (reference.rows, 0..) |expected, index| {
@@ -723,4 +730,32 @@ test "safety symbolic closure matches dense fixed point including later violatio
             try std.testing.expectEqualDeep(expected, closure.evaluate(entry));
         }
     }
+}
+
+test "safety symbolic closure preserves mixed branch returns and violations" {
+    const Dense = Relation(3);
+    const destroy: Lifecycle = .{ .destroy = .retire };
+    const prepare: Lifecycle = .prepare;
+    const commit: Lifecycle = .commit;
+    const d = ReplacementTransfer.lower(destroy);
+    const initialize = ReplacementTransfer.lower(prepare).then(ReplacementTransfer.lower(commit));
+    var closure = try ReplacementClosure.init(std.testing.allocator, &.{ d, initialize, d });
+    defer closure.prefixes.deinit(std.testing.allocator);
+    const dense_init = Dense.liftState(ReplacementState, prepare).then(Dense.liftState(ReplacementState, commit));
+    const reference = Dense.liftState(ReplacementState, destroy).join(dense_init).repeat();
+    for (reference.rows, 0..) |expected, index| {
+        const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
+        try std.testing.expectEqualDeep(expected, closure.evaluate(entry));
+    }
+
+    const entry: ReplacementState = .{
+        .selected = .{ .current_live = true },
+        .saved = .{ .current_live = true },
+        .destination_owns = true,
+        .write_allowed = true,
+    };
+    const after_both = d.then(initialize).evaluate(entry).?;
+    const outcome = closure.evaluate(entry);
+    try std.testing.expect(outcome.violation);
+    try std.testing.expect(outcome.returns & Dense.bit(@bitCast(after_both)) != 0);
 }
