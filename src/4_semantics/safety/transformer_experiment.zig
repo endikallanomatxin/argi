@@ -936,3 +936,49 @@ test "safety product composition preserves both returning and violating outcomes
     try std.testing.expectEqual(decisions.Formula.no, late.violates);
     try std.testing.expectEqual(try context.variable(decisions.Relation.coordinate(pending, .input)), early.violates);
 }
+
+test "safety bound product matches eager instantiation without rebuilding local decisions" {
+    const Product = @import("relation_product.zig").Product;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const scope = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
+    };
+    var product: Product = .{};
+    try product.append(.{ .footprint = scope[0..2], .relation = try decisions.Relation.fromTransformer(.{
+        .writes = &.{.{ .slot = scope[0], .value = try context.variable(scope[1]) }},
+    }, scope[0..2], &context) }, &context, allocator);
+    const flag = try context.variable(scope[2]);
+    try product.append(.{ .footprint = scope[2..3], .relation = try decisions.Relation.fromTransformer(.{
+        .returns = flag,
+        .violates = flag,
+    }, scope[2..3], &context) }, &context, allocator);
+    const eager = try product.materialize(scope[0..4], &context, allocator);
+    var mapped: [scope.len]bool = undefined;
+    for ([_][4]guarded.Slot{
+        .{ scope[0], scope[1], scope[2], scope[3] },
+        .{ scope[4], scope[2], scope[0], scope[1] },
+    }) |mapping| {
+        const expected = try eager.instantiate(&mapping, &scope, &context);
+        const before = context.nodes.count();
+        const bound = try product.bind(&context, &mapping, &mapped);
+        for (0..32) |raw_entry| {
+            const entry: Machine.Index = @intCast(raw_entry);
+            const result = evaluateRelation(expected, &context, entry);
+            try std.testing.expectEqual(result.violation, bound.violates(DecisionInput{ .bits = entry }));
+            for (0..32) |raw_exit| {
+                const exit: Machine.Index = @intCast(raw_exit);
+                try std.testing.expectEqual(
+                    result.exits & Machine.Summary.bit(exit) != 0,
+                    bound.returns(DecisionInput{ .bits = entry }, DecisionInput{ .bits = exit }),
+                );
+            }
+        }
+        try std.testing.expectEqual(before, context.nodes.count());
+    }
+    try std.testing.expectError(error.UnprovedSeparation, product.bind(&context, &.{ scope[0], scope[0], scope[2] }, &mapped));
+    try std.testing.expectError(error.MissingCoordinate, product.bind(&context, &.{ scope[0], scope[1] }, &mapped));
+}

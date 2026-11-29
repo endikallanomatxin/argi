@@ -1630,3 +1630,19 @@ This experiment still uses a decision formula for the combined entry
 violation predicate. Its support can connect many independent factors,
 and both operands currently require one logical frame. Measurements
 on representative calls and deferred coordinate binding remain open.
+
+A bound product now borrows its local decision context and a
+formal-to-caller coordinate map. Binding validates injectivity and
+records which caller cells must remain unchanged in caller-supplied
+scratch. A membership query translates each decision read through the
+map and evaluates factors independently. It handles normal returns and
+entry violations without publishing any caller-specific decision nodes.
+Exhaustive comparison against eager instantiation covers all entry and
+exit pairs for identity and reordered bindings, including frame cells
+outside the factors and an entry with both a return and a violation.
+
+This is a membership operation over exact cells. Aliased bindings need
+separate alias-aware semantics, and computing a caller post-state
+without enumerating candidate outputs remains an open part of the
+architecture. A timing comparison should measure that operation
+separately from membership.

@@ -109,6 +109,78 @@ pub const Product = struct {
         return result;
     }
 
+    /// Borrow an immutable product and a remapping of full logical frames.
+    /// A relation over distinct cells requires an injective mapping.
+    /// Scratch records which caller cells require an unchanged frame.
+    pub fn bind(
+        self: Product,
+        context: *const decision.Context,
+        formal_to_caller: []const Slot,
+        mapped: []bool,
+    ) !Bound {
+        @memset(mapped, false);
+        for (formal_to_caller) |slot| {
+            const index = @intFromEnum(slot);
+            if (index >= mapped.len) return error.MissingCoordinate;
+            if (mapped[index]) return error.UnprovedSeparation;
+            mapped[index] = true;
+        }
+        for (self.factors.items) |factor| {
+            if (factor.footprint.len != 0 and @intFromEnum(factor.footprint[factor.footprint.len - 1]) >= formal_to_caller.len)
+                return error.MissingCoordinate;
+            // A formal cell outside the factors is also preserved. Leave
+            // it unset so the same frame check covers both kinds of cells.
+        }
+        @memset(mapped, false);
+        for (self.factors.items) |factor| for (factor.footprint) |slot| {
+            mapped[@intFromEnum(formal_to_caller[@intFromEnum(slot)])] = true;
+        };
+        return .{ .product = self, .context = context, .mapping = formal_to_caller, .written_frame = mapped };
+    }
+
+    pub const Bound = struct {
+        product: Product,
+        context: *const decision.Context,
+        mapping: []const Slot,
+        written_frame: []const bool,
+
+        fn Environment(comptime Input: type, comptime Output: type) type {
+            return struct {
+                mapping: []const Slot,
+                entry: Input,
+                exit: Output,
+
+                pub fn read(self: @This(), encoded: Slot) bool {
+                    const coordinate = decision.Relation.decodeCoordinate(encoded);
+                    const caller = self.mapping[@intFromEnum(coordinate.slot)];
+                    return switch (coordinate.phase) {
+                        .input => self.entry.read(caller),
+                        .output => if (Output == void) unreachable else self.exit.read(caller),
+                        .intermediate => unreachable,
+                    };
+                }
+            };
+        }
+
+        pub fn violates(self: Bound, entry: anytype) bool {
+            const input: Environment(@TypeOf(entry), void) = .{ .mapping = self.mapping, .entry = entry, .exit = {} };
+            // Entry predicates contain no output coordinates.
+            return self.context.evaluate(self.product.violates, input);
+        }
+
+        pub fn returns(self: Bound, entry: anytype, exit: anytype) bool {
+            for (self.written_frame, 0..) |covered, index| {
+                const slot: Slot = @enumFromInt(index);
+                if (!covered and entry.read(slot) != exit.read(slot)) return false;
+            }
+            const input: Environment(@TypeOf(entry), @TypeOf(exit)) = .{ .mapping = self.mapping, .entry = entry, .exit = exit };
+            for (self.product.factors.items) |factor| {
+                if (!self.context.evaluate(factor.relation.returns, input)) return false;
+            }
+            return true;
+        }
+    };
+
     /// Include identity for untouched coordinates in the requested footprint.
     pub fn materialize(self: Product, footprint: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !decision.Relation {
         var result: decision.Relation = .{ .returns = .yes, .violates = self.violates };

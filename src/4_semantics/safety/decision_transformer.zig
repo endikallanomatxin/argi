@@ -309,7 +309,12 @@ pub const Relation = struct {
     returns: Formula = .no,
     violates: Formula = .no,
 
-    const Phase = enum(u2) { input, intermediate, output };
+    pub const Phase = enum(u2) { input, intermediate, output };
+
+    pub fn decodeCoordinate(encoded: Slot) struct { slot: Slot, phase: Phase } {
+        const index = @intFromEnum(encoded);
+        return .{ .slot = @enumFromInt(index / 3), .phase = @enumFromInt(index % 3) };
+    }
 
     pub fn coordinate(slot: Slot, phase: Phase) Slot {
         const index = @intFromEnum(slot);
