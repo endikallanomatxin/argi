@@ -391,6 +391,15 @@ pub const DomainFacts = struct {
     /// without inventing a concrete Place. Named lifetime domains still use
     /// materialized storage until symbolic domain projections are represented.
     symbolic_pointees: []const SymbolicPointeeId = &.{},
+
+    /// The reader returns the exact live reference observed in each slot.
+    pub fn traversalsMatch(self: DomainFacts, reader: anytype) bool {
+        for (self.traversals) |traversal| {
+            const target = reader.observedTarget(traversal.slot) orelse return false;
+            if (!target.eql(traversal.target)) return false;
+        }
+        return true;
+    }
 };
 
 /// Only a wholly empty value may omit its element records. In a mixed

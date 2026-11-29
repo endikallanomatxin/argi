@@ -244,6 +244,58 @@ pub const Slots = struct {
         storage: @import("facts.zig").StorageIdentity,
     };
 
+    pub const DomainFrame = struct {
+        const facts = @import("facts.zig");
+        const Call = @import("summary_view.zig").Call;
+
+        state: Slots,
+        /// The index is the finite slot. Missing entries have no concrete
+        /// place and cannot validate a captured traversal.
+        places: []const ?facts.Place,
+        /// Slot of the evaluated handle whose mapping was captured.
+        handle_slot: usize,
+
+        fn findSlot(self: DomainFrame, place: facts.Place) ?usize {
+            for (self.places, 0..) |entry, slot| {
+                if (entry) |candidate| if (candidate.eql(place)) return slot;
+            }
+            return null;
+        }
+
+        pub fn observedTarget(self: DomainFrame, place: facts.Place) ?facts.Place {
+            const slot = self.findSlot(place) orelse return null;
+            if (!self.state.canAccessReference(slot, .read, false)) return null;
+            var targets = self.state.knownTargets(slot) orelse return null;
+            const region = targets.next() orelse return null;
+            if (targets.next() != null) return null;
+            return self.places[region];
+        }
+
+        pub fn checkedInvalidatedPlaces(self: DomainFrame, captured: Call.CapturedDomain) error{}!?[]const facts.Place {
+            if (self.places.len != self.state.layout.slots or self.handle_slot >= self.places.len or
+                captured.mapping.symbolic_pointees.len != 0)
+                return null;
+            if (!self.state.initialization[self.handle_slot].definitelyInitialized() or
+                self.state.accessSuspended(self.handle_slot, .read) or self.state.unobserved[self.handle_slot])
+                return null;
+            for (self.state.observationRow(self.handle_slot)) |witness| {
+                if (witness.current_ended or witness.historical) return null;
+            }
+            if (!captured.mapping.traversalsMatch(self)) return null;
+            for (captured.mapping.required_reads) |identity| {
+                if (identity != .place) return null;
+                const slot = self.findSlot(identity.place) orelse return null;
+                if (!self.state.initialization[slot].definitelyInitialized() or self.state.accessSuspended(slot, .read))
+                    return null;
+            }
+            for (captured.mapping.storages) |place| {
+                const slot = self.findSlot(place) orelse return null;
+                if (self.state.accessSuspended(slot, .write)) return null;
+            }
+            return captured.mapping.storages;
+        }
+    };
+
     /// Lower the observation component of a selected outcome. The resolver
     /// certifies the mapping and its traversal and authority in the entry
     /// state. The frame supplies one storage identity per tracked producer.
@@ -2174,4 +2226,33 @@ test "safety finite invalidation binds the selected outcome to caller producers"
         .summary = &success,
         .arguments = &.{.{}},
     }, producers, resolver));
+}
+
+test "safety finite domain traversal rejects a retargeted or expired intermediate" {
+    const facts = @import("facts.zig");
+    const a = std.testing.allocator;
+    const state = try Slots.initEntry(a, .{ .slots = 4, .producers = 2, .receipt_sites = 1, .reference_regions = &.{ 2, 3 } });
+    defer state.deinit(a);
+    const field: facts.Place = .{ .root = @enumFromInt(1) };
+    const selected: facts.Place = .{ .root = @enumFromInt(2) };
+    const other: facts.Place = .{ .root = @enumFromInt(3) };
+    const frame: Slots.DomainFrame = .{ .state = state, .places = &.{ null, field, selected, other }, .handle_slot = 0 };
+    const captured: @import("summary_view.zig").Call.CapturedDomain = .{
+        .handle = .{},
+        .mapping = .{
+            .domain_index = 0,
+            .storages = &.{selected},
+            .traversals = &.{.{ .slot = field, .target = selected }},
+        },
+    };
+    state.initialization[0] = .{ .initialized = true };
+    try state.observeReference(1, 0, 2);
+    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) != null);
+    state.suspendAccess(2, 0, false);
+    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) == null);
+    state.completeCurrent(0);
+    state.age(0);
+    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) == null);
+    try state.observeReference(1, 1, 3);
+    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) == null);
 }

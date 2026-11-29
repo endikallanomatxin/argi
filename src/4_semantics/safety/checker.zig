@@ -9880,13 +9880,18 @@ pub const SafetyChecker = struct {
     }
 
     fn checkedDomainStorage(self: *SafetyChecker, domain: facts.DomainFacts, state: *FunctionState) ![]const facts.Place {
-        for (domain.traversals) |traversal| {
-            if (state.initializednessAtPlace(traversal.slot) != .initialized) return error.MissingVirtualStorageDomain;
-            const stored = self.valueAtPlace(state, traversal.slot) orelse return error.MissingVirtualStorageDomain;
-            if (!state.tracker.dependenciesAreAlive(stored)) return error.MissingVirtualStorageDomain;
-            const target = exactObservedPlace(stored) orelse return error.MissingVirtualStorageDomain;
-            if (!target.eql(traversal.target)) return error.MissingVirtualStorageDomain;
-        }
+        const Reader = struct {
+            checker: *SafetyChecker,
+            state: *FunctionState,
+
+            pub fn observedTarget(reader: @This(), slot: facts.Place) ?facts.Place {
+                if (reader.state.initializednessAtPlace(slot) != .initialized) return null;
+                const stored = reader.checker.valueAtPlace(reader.state, slot) orelse return null;
+                if (!reader.state.tracker.dependenciesAreAlive(stored)) return null;
+                return exactObservedPlace(stored);
+            }
+        };
+        if (!domain.traversalsMatch(Reader{ .checker = self, .state = state })) return error.MissingVirtualStorageDomain;
         return domain.storages;
     }
 
