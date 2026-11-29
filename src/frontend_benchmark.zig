@@ -346,6 +346,21 @@ fn measureObservationCalls(
                     .{ .storage = owner, .observation = .{ .current_live = true } },
                     .{ .storage = saved, .observation = .{ .current_live = true } },
                 }, &result);
+                if (call_index < read_index) {
+                    const actual_node = semantic.node(actual).content;
+                    const read_pointer = semantic.node(pointer).content;
+                    const selected = actual_node == .binding_use and read_pointer == .binding_use and
+                        actual_node.binding_use == read_pointer.binding_use;
+                    const observations = @import("4_semantics/safety/loop_observation.zig");
+                    const live: observations.Observation = .{ .current_live = true };
+                    const accepts_after_commit = observations.replacementAllowsRead(
+                        ordered.invalidation(semantic, owner, saved),
+                        selected,
+                        live,
+                        live,
+                    );
+                    std.debug.print("replacement_projection selected_access={} accepted={}\n", .{ selected, accepts_after_commit });
+                }
                 std.debug.print("observation_projection callee={d} read_after_call={} accepted={}\n", .{
                     @intFromEnum(invocation.callee), call_index < read_index, accepted,
                 });
@@ -360,6 +375,7 @@ fn observationComparisonPointer(
 ) ?@import("4_semantics/global/graph.zig").GlobalNodeId {
     return switch (semantic.node(node).content) {
         .dereference => |read| read.pointer,
+        .struct_field_access => |field| observationComparisonPointer(semantic, field.value),
         .comparison => |comparison| observationComparisonPointer(semantic, comparison.left) orelse
             observationComparisonPointer(semantic, comparison.right),
         else => null,

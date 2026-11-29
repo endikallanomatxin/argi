@@ -300,7 +300,24 @@ test "safety distinct-frame normalization cannot recover ordered alias effects" 
     try std.testing.expect(after.violation and after.returns == 0);
 }
 
+/// Oracle for a replacement followed by a read through either the
+/// selected access or an independent snapshot of a possibly overlapping place.
+pub fn replacementAllowsRead(invalidation: ?Operation, selected: bool, entry: Observation, saved: Observation) bool {
+    const Frame = Relation(2);
+    var summary = Frame.liftAt(.use_current, 0).then(Frame.liftAt(.retire, 0));
+    if (invalidation) |effect| summary = summary.then(Frame.liftAt(effect, 1));
+    summary = summary.then(Frame.liftAt(.observe_new, 0));
+    const read = if (selected) Frame.liftAt(.use_current, 0) else Frame.liftAt(.use_current, 1);
+    const index = @as(u6, @as(u3, @bitCast(entry))) | (@as(u6, @as(u3, @bitCast(saved))) << 3);
+    return !summary.then(read).rows[index].violation;
+}
+
 test "safety composed replacement renews only the selected observation" {
+    const live: Observation = .{ .current_live = true };
+    try std.testing.expect(replacementAllowsRead(.retire, true, live, live));
+    try std.testing.expect(!replacementAllowsRead(.retire, false, live, live));
+    try std.testing.expect(!replacementAllowsRead(.may_retire, false, live, live));
+    try std.testing.expect(replacementAllowsRead(null, false, live, live));
     const Frame = Relation(2);
     const replacement = Frame.liftAt(.retire, 0).then(Frame.liftAt(.retire, 1)).then(Frame.liftAt(.observe_new, 0));
     const active: u3 = @bitCast(Observation{ .current_live = true });

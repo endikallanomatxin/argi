@@ -133,7 +133,7 @@ fn substituteSet(set: []const Coordinate, mapping: []const Coordinate, allocator
     return result.toOwnedSlice(allocator);
 }
 
-fn invalidation(graph: *const Graph, target: facts.Place, observed: facts.Place) ?model.Operation {
+pub fn invalidation(graph: *const Graph, target: facts.Place, observed: facts.Place) ?model.Operation {
     if (!access_bounds.storageMayOverlap(graph, target, observed)) return null;
     if (!target.isPrefixOf(observed)) return .may_retire;
     for (target.projections) |projection| {
