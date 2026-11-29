@@ -314,9 +314,16 @@ fn measureObservationCalls(
         const invocation = node.function_call;
         const callee = semantic.function(invocation.callee);
         const callee_body = semantic.blocks.items[@intFromEnum(callee.body orelse continue)];
-        if (callee.input_bindings.len != 1 or callee_body.nodes.len == 0) continue;
+        if (callee.input_bindings.len != 1 or callee_body.nodes.len != 2) continue;
         const formal = semantic.binding_refs.items[callee.input_bindings.start..][0..1];
-        const destruction = try ordered.lowerDestruction(semantic, semantic.node_refs.items[callee_body.nodes.start], formal, allocator) orelse continue;
+        const callee_nodes = semantic.node_refs.items[callee_body.nodes.start..][0..2];
+        const destruction = try ordered.lowerDestruction(semantic, callee_nodes[0], formal, allocator) orelse continue;
+        if (semantic.node(callee_nodes[1]).content != .replacement) continue;
+        const replacement = try @import("4_semantics/global/replacement.zig").plan(semantic, callee_nodes[1]);
+        const write = semantic.node(replacement.write).content;
+        if (write != .pointer_assignment) continue;
+        const destination = semantic.node(write.pointer_assignment.pointer).content;
+        if (destination != .binding_use or destination.binding_use != formal[destruction.retires[0]]) continue;
         const arguments = semantic.node(invocation.input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
         const actual = semantic.value_fields.items[arguments.struct_value_literal.fields.start].value;
