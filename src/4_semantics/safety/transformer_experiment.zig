@@ -763,3 +763,46 @@ test "safety transformer product keeps failure order across independent partial 
         try std.testing.expectEqual(entryBit(entry, b), evaluateRelation(right, &context, entry).violation);
     }
 }
+
+test "safety transformer least fixed point for mutual recursion matches concrete summaries" {
+    const recursion = @import("recursive_transformer.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const identity = try decisionRelationIdentity(&context);
+    const toggle = try decisionRelation(.retarget, &context, allocator);
+    const write = try decisionRelation(.copy_indirect, &context, allocator);
+    const complete = try decisionRelation(.complete, &context, allocator);
+    const equations = [_]recursion.Equation{
+        .{ .direct = identity, .alternatives = &.{.{
+            .calls = &.{ .{ .callee = 1, .prefix = toggle }, .{ .callee = 1, .prefix = complete } },
+            .suffix = identity,
+        }} },
+        .{ .alternatives = &.{.{ .calls = &.{.{ .callee = 0, .prefix = write }}, .suffix = identity }} },
+        .{ .alternatives = &.{.{ .calls = &.{.{ .callee = 2, .prefix = write }}, .suffix = identity }} },
+    };
+    var results: [equations.len]decisions.Relation = undefined;
+    try recursion.solve(&equations, &results, &context, .{});
+
+    const exact_identity = Machine.Summary.identity();
+    const exact_write = Machine.summarize(.copy_indirect);
+    const exact_toggle = Machine.summarize(.retarget);
+    const exact_complete = Machine.summarize(.complete);
+    var exact: [3]Machine.Summary = @splat(.{});
+    while (true) {
+        const next = [3]Machine.Summary{
+            exact_identity.join(exact_toggle.then(exact[1]).then(exact_complete).then(exact[1])),
+            exact_write.then(exact[0]),
+            exact_write.then(exact[2]),
+        };
+        if (std.meta.eql(next, exact)) break;
+        exact = next;
+    }
+    try std.testing.expectEqual(decisions.Formula.no, results[2].returns);
+    try std.testing.expect(results[2].violates != .no);
+    for (results, exact) |actual, oracle| for (oracle.rows, 0..) |row, index| {
+        try std.testing.expectEqualDeep(row, evaluateRelation(actual, &context, @intCast(index)));
+    };
+}
