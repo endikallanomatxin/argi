@@ -42,6 +42,7 @@ pub fn inferWithCalls(
 pub const ReferenceInput = struct {
     binding: graph.GlobalBindingId,
     targets: [2]graph.GlobalBindingId,
+    live: ?Slot = null,
 };
 
 pub fn inferWithStorage(
@@ -53,13 +54,37 @@ pub fn inferWithStorage(
     context: *decision.Context,
     cancellation: Cancellation,
 ) !?decision.Relation {
+    return inferWithEvidence(semantic, body, bindings, calls, .{ .references = references }, context, cancellation);
+}
+
+pub const Evidence = struct {
+    extra_slots: usize = 0,
+    references: []const ReferenceInput = &.{},
+    authority: []const Authority = &.{},
+
+    pub const Authority = struct {
+        binding: graph.GlobalBindingId,
+        read: ?Slot = null,
+        write: ?Slot = null,
+    };
+};
+
+pub fn inferWithEvidence(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !?decision.Relation {
     const allocator = context.allocator;
     const flow = try flow_mod.Flow.lower(allocator, semantic, body);
     defer flow.deinit(allocator);
     const headers = try allocator.alloc(?decision.Relation, flow.blocks.len);
     defer allocator.free(headers);
     @memset(headers, null);
-    const footprint = try allocator.alloc(Slot, bindings.len);
+    const footprint = try allocator.alloc(Slot, try std.math.add(usize, bindings.len, evidence.extra_slots));
     defer allocator.free(footprint);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const domain: Domain = .{
@@ -68,8 +93,10 @@ pub fn inferWithStorage(
         .bindings = bindings,
         .footprint = footprint,
         .calls = calls,
-        .references = references,
+        .references = evidence.references,
+        .authority = evidence.authority,
     };
+    try domain.validateEvidence();
     const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     var result = headers[flow.normal_exit] orelse decision.Relation{};
@@ -91,6 +118,55 @@ const Domain = struct {
     calls: []const ResolvedCall,
     references: []const ReferenceInput,
 
+    authority: []const Evidence.Authority,
+
+    fn validateEvidence(self: Domain) !void {
+        for (self.references, 0..) |reference, index| {
+            for (self.references[0..index]) |previous| {
+                if (reference.binding == previous.binding) return error.InvalidEvidenceCoordinate;
+                if (reference.live != null and reference.live == previous.live) return error.InvalidEvidenceCoordinate;
+            }
+            if (reference.live) |live| {
+                try self.validateEvidenceSlot(live);
+                for (self.authority) |permission| {
+                    if (permission.read == live or permission.write == live) return error.InvalidEvidenceCoordinate;
+                }
+            }
+        }
+        for (self.authority, 0..) |permission, index| {
+            for (self.authority[0..index]) |previous| {
+                if (previous.binding == permission.binding) return error.InvalidEvidenceCoordinate;
+            }
+            if (permission.read) |slot| try self.validateEvidenceSlot(slot);
+            if (permission.write) |slot| try self.validateEvidenceSlot(slot);
+        }
+    }
+
+    fn validateEvidenceSlot(self: Domain, slot: Slot) !void {
+        const index = @intFromEnum(slot);
+        if (index < self.bindings.len or index >= self.footprint.len) return error.InvalidEvidenceCoordinate;
+    }
+
+    fn evidenceBit(self: Domain, slot: ?Slot) !decision.Formula {
+        const id = slot orelse return .yes;
+        try self.validateEvidenceSlot(id);
+        return self.context.variable(id);
+    }
+
+    fn access(self: Domain, slot: Slot, write: bool) !decision.Formula {
+        const binding = self.bindings[@intFromEnum(slot)];
+        for (self.authority) |permission| {
+            if (permission.binding == binding)
+                return self.evidenceBit(if (write) permission.write else permission.read);
+        }
+        return .yes;
+    }
+
+    fn authorized(self: Domain, target: Target, write: bool) !decision.Formula {
+        const selected = try self.context.select(target.selector, try self.access(target.when_true, write), try self.access(target.when_false, write));
+        return self.context.select(target.ready, try self.context.select(target.live, selected, .no), .no);
+    }
+
     fn bindingSlot(self: Domain, binding: graph.GlobalBindingId) !Slot {
         const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
         if (ty != .builtin or ty.builtin != .Bool) return error.UnsupportedTransformerNode;
@@ -103,7 +179,7 @@ const Domain = struct {
         return self.footprint[index];
     }
 
-    const Target = struct { when_false: Slot, when_true: Slot, selector: decision.Formula = .no };
+    const Target = struct { when_false: Slot, when_true: Slot, selector: decision.Formula = .no, live: decision.Formula = .yes, ready: decision.Formula = .yes };
 
     fn pointerTarget(self: Domain, id: graph.GlobalNodeId, write: bool) !Target {
         const node = self.semantic.node(id);
@@ -130,31 +206,54 @@ const Domain = struct {
                 .when_false = try self.bindingSlot(reference.targets[0]),
                 .when_true = try self.bindingSlot(reference.targets[1]),
                 .selector = try self.context.variable(try self.coordinate(reference.binding)),
+                .live = try self.evidenceBit(reference.live),
+                .ready = try self.access(try self.coordinate(reference.binding), false),
             };
         }
         return error.UnresolvedReferenceTarget;
     }
 
-    fn bindingWrite(self: Domain, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !decision.Write {
+    fn assignment(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !State {
         const target = self.semantic.binding(binding);
         if (target.mutability == .constant) return error.UnsupportedTransformerNode;
+        const destination = try self.coordinate(binding);
+        const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
-        if (ty != .pointer)
-            return .{ .slot = try self.bindingSlot(binding), .value = try self.expression(rhs) };
+        if (ty != .pointer) {
+            _ = try self.bindingSlot(binding);
+            const value = try self.expression(rhs);
+            const safe = try self.context.select(value.safe, permission, .no);
+            return self.apply(state, safe, &.{.{ .slot = destination, .value = value.value }});
+        }
 
         const source = try self.pointerTarget(rhs, ty.pointer.mutability == .read_write);
+        const safe_copy = try self.context.select(source.ready, permission, .no);
         for (self.references) |reference| {
             if (reference.binding != binding) continue;
             const first = try self.bindingSlot(reference.targets[0]);
             const second = try self.bindingSlot(reference.targets[1]);
             const no = try encodeTarget(first, second, source.when_false);
             const yes = try encodeTarget(first, second, source.when_true);
-            return .{
-                .slot = try self.coordinate(binding),
-                .value = try self.context.select(source.selector, yes, no),
-            };
+            var writes: [2]decision.Write = undefined;
+            writes[0] = .{ .slot = destination, .value = try self.context.select(source.selector, yes, no) };
+            if (reference.live) |live| {
+                _ = try self.evidenceBit(live);
+                writes[1] = .{ .slot = live, .value = source.live };
+                return self.apply(state, safe_copy, &writes);
+            }
+            if (source.live != .yes) return error.UnrepresentedObservation;
+            return self.apply(state, safe_copy, writes[0..1]);
         }
         return error.UnresolvedReferenceTarget;
+    }
+
+    fn apply(self: Domain, state: State, safety: decision.Formula, writes: []const decision.Write) !State {
+        const effect = try decision.Relation.fromTransformer(.{
+            .returns = safety,
+            .violates = try self.context.select(safety, .no, .yes),
+            .writes = writes,
+        }, self.footprint, self.context);
+        return state.then(effect, self.context);
     }
 
     fn encodeTarget(first: Slot, second: Slot, selected: Slot) !decision.Formula {
@@ -163,17 +262,29 @@ const Domain = struct {
         return error.UnresolvedReferenceTarget;
     }
 
-    fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!decision.Formula {
+    const Expression = struct { value: decision.Formula, safe: decision.Formula = .yes };
+
+    fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!Expression {
         return switch (self.semantic.node(id).content) {
-            .bool_literal => |literal| if (literal) .yes else .no,
-            .binding_use => |binding| self.context.variable(try self.bindingSlot(binding)),
+            .bool_literal => |literal| .{ .value = if (literal) .yes else .no },
+            .binding_use => |binding| blk: {
+                const slot = try self.bindingSlot(binding);
+                break :blk .{ .value = try self.context.variable(slot), .safe = try self.access(slot, false) };
+            },
             .dereference => |read| blk: {
                 const target = try self.pointerTarget(read.pointer, false);
-                break :blk self.context.select(target.selector, try self.context.variable(target.when_true), try self.context.variable(target.when_false));
+                break :blk .{
+                    .value = try self.context.select(target.selector, try self.context.variable(target.when_true), try self.context.variable(target.when_false)),
+                    .safe = try self.authorized(target, false),
+                };
             },
-            .logical_operation => |op| switch (op.operator) {
-                .and_ => self.context.select(try self.expression(op.left), try self.expression(op.right), .no),
-                .or_ => self.context.select(try self.expression(op.left), .yes, try self.expression(op.right)),
+            .logical_operation => |op| blk: {
+                const left = try self.expression(op.left);
+                const right = try self.expression(op.right);
+                const and_op = op.operator == .and_;
+                const value = if (and_op) try self.context.select(left.value, right.value, .no) else try self.context.select(left.value, .yes, right.value);
+                const right_safe = if (and_op) try self.context.select(left.value, right.safe, .yes) else try self.context.select(left.value, .yes, right.safe);
+                break :blk .{ .value = value, .safe = try self.context.select(left.safe, right_safe, .no) };
             },
             else => error.UnsupportedTransformerNode,
         };
@@ -189,29 +300,29 @@ const Domain = struct {
             },
             .condition => |condition| {
                 const predicate = try self.expression(condition.expression);
-                const passes = if (edge.outcome == .matched) predicate else try self.context.select(predicate, .no, .yes);
-                const filter = try decision.Relation.fromTransformer(.{ .returns = passes }, self.footprint, self.context);
+                const passes = if (edge.outcome == .matched) predicate.value else try self.context.select(predicate.value, .no, .yes);
+                const filter = try decision.Relation.fromTransformer(.{
+                    .returns = try self.context.select(predicate.safe, passes, .no),
+                    .violates = try self.context.select(predicate.safe, .no, .yes),
+                }, self.footprint, self.context);
                 const next = try state.then(filter, self.context);
                 return if (next.returns == .no and next.violates == .no) null else next;
             },
             .statement => |id| switch (self.semantic.node(id).content) {
-                .assignment => |assign| {
-                    const write = try self.bindingWrite(assign.binding, assign.value);
-                    const effect = try decision.Relation.fromTransformer(.{ .writes = &.{write} }, self.footprint, self.context);
-                    return try state.then(effect, self.context);
-                },
+                .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
                     if (assign.cleanup_target != null) return error.UnsupportedTransformerNode;
                     const target = try self.pointerTarget(assign.pointer, true);
                     const value = try self.expression(assign.value);
-                    const yes = [_]decision.Write{.{ .slot = target.when_true, .value = value }};
-                    const no = [_]decision.Write{.{ .slot = target.when_false, .value = value }};
+                    const safe = try self.context.select(value.safe, try self.authorized(target, true), .no);
+                    const yes = [_]decision.Write{.{ .slot = target.when_true, .value = value.value }};
+                    const no = [_]decision.Write{.{ .slot = target.when_false, .value = value.value }};
                     const allocator = self.context.allocator;
                     if (target.selector == .no or target.when_false == target.when_true)
-                        return try state.then(try decision.Relation.fromTransformer(.{ .writes = &no }, self.footprint, self.context), self.context);
+                        return try self.apply(state, safe, &no);
                     const effect = try decision.Transformer.branch(target.selector, .{ .writes = &yes }, .{ .writes = &no }, self.context, allocator);
                     defer allocator.free(effect.writes);
-                    return try state.then(try decision.Relation.fromTransformer(effect, self.footprint, self.context), self.context);
+                    return try self.apply(state, safe, effect.writes);
                 },
                 .function_call => |call| {
                     if (call.callee_value != null) return error.UnsupportedTransformerNode;
@@ -424,5 +535,36 @@ test "safety transformer semantic graph indirect writes select the exact target 
         const expected = if (entry & 4 == 0) cells | 8 else (cells & 1) | ((cells & 1) << 1);
         for (0..16) |result|
             try std.testing.expectEqual(expected == result, context.evaluate(updated.returns, Snapshot{ .entry = entry, .exit = @intCast(result) }));
+    }
+
+    const checked = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ first, second, ptr, saved }, &.{}, .{
+        .extra_slots = 3,
+        .references = &.{
+            .{ .binding = ptr, .targets = .{ first, second }, .live = @enumFromInt(4) },
+            .{ .binding = saved, .targets = .{ second, first }, .live = @enumFromInt(5) },
+        },
+        .authority = &.{.{ .binding = second, .write = @enumFromInt(6) }},
+    }, &context, .{})).?;
+    const Checked = struct {
+        entry: u7,
+        exit: u7,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const index = @intFromEnum(slot);
+            std.debug.assert(index % 3 != 1);
+            const bits = if (index % 3 == 0) self.entry else self.exit;
+            return bits & (@as(u7, 1) << @as(u3, @intCast(index / 3))) != 0;
+        }
+    };
+    for (0..128) |raw| {
+        const entry: u7 = @intCast(raw);
+        const goes_to_second = entry & 4 != 0;
+        const live = entry & 16 != 0;
+        const allowed = live and (!goes_to_second or entry & 64 != 0);
+        const cells = entry & 3;
+        const expected = (if (goes_to_second) (cells & 1) | ((cells & 1) << 1) else cells | 8) | 48 | (entry & 64);
+        try std.testing.expectEqual(!allowed, context.evaluate(checked.violates, Checked{ .entry = entry, .exit = 0 }));
+        for (0..128) |result| {
+            try std.testing.expectEqual(allowed and expected == result, context.evaluate(checked.returns, Checked{ .entry = entry, .exit = @intCast(result) }));
+        }
     }
 }
