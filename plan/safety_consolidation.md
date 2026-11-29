@@ -2462,3 +2462,11 @@ only for the incoming snapshot and checks that the inferred local
 observation is renewed independently. The local must already be in
 the selected frame. The inferred coordinate is local to this
 experiment and still needs projection when publishing a call summary.
+
+Inferred local observation coordinates start invalid. Publication
+existentially hides that suffix from both outcome and violation
+formulas. The graph regression inspects the local state internally
+and verifies that the published relation can be instantiated with
+only the public coordinates. Caller-supplied observation coordinates
+are preserved. This projection hides inferred validity bits; the
+caller of the experiment still selects the binding frame.

@@ -69,6 +69,8 @@ pub const Evidence = struct {
     /// Whole lexical storage cells whose bits denote cleanup custody.
     custody: []const graph.GlobalBindingId = &.{},
     custody_observations: []const CustodyObservation = &.{},
+    // Tests can inspect the inferred local observation bits on return.
+    retain_local_observations: bool = false,
 
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
@@ -121,7 +123,8 @@ pub fn inferWithEvidence(
     var observations: std.ArrayList(Evidence.CustodyObservation) = .empty;
     defer observations.deinit(allocator);
     try observations.appendSlice(allocator, evidence.custody_observations);
-    var width = try std.math.add(usize, bindings.len, evidence.extra_slots);
+    const published_width = try std.math.add(usize, bindings.len, evidence.extra_slots);
+    var width = published_width;
     if (evidence.custody.len != 0) {
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
@@ -159,7 +162,10 @@ pub fn inferWithEvidence(
         .virtual_methods = evidence.virtual_methods,
     };
     try domain.validateEvidence();
-    const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
+    const locals = try allocator.alloc(decision.Write, width - published_width);
+    defer allocator.free(locals);
+    for (locals, footprint[published_width..]) |*local, slot| local.* = .{ .slot = slot, .value = .no };
+    const entry = try decision.Relation.fromTransformer(.{ .writes = locals }, footprint, context);
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     const normal = headers[flow.normal_exit];
     const explicit = if (flow.return_exit) |exit| headers[exit] else null;
@@ -170,7 +176,10 @@ pub fn inferWithEvidence(
         if (header) |reached| result.violates = try context.select(result.violates, .yes, reached.violates);
     }
     if (normal == null and explicit == null and result.violates == .no) return null;
-    return result;
+    return if (width == published_width or evidence.retain_local_observations)
+        result
+    else
+        try result.hideLocals(published_width, context);
 }
 
 pub const GroupMember = struct {
@@ -1480,11 +1489,17 @@ test "safety graph moves consume custody through the decision relation" {
         .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(4) }},
     };
     const bindings = &.{ source, target, saved, fresh };
-    const rebound = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    var inspect = both;
+    inspect.retain_local_observations = true;
+    const rebound = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, inspect, &context, .{})).?;
     const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .output));
     const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .output));
     try std.testing.expectEqual(.no, try context.select(old_live, rebound.returns, .no));
     try std.testing.expectEqual(rebound.returns, try context.select(new_live, rebound.returns, .no));
+
+    const published = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    const published_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4) };
+    try std.testing.expectEqualDeep(published, try published.instantiate(published_cells, published_cells, &context));
 
     try semantic.node_refs.append(a, @enumFromInt(8));
     semantic.blocks.items[0].nodes.len = 4;

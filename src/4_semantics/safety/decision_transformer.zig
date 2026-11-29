@@ -519,7 +519,17 @@ pub const Relation = struct {
         return rewrite(context, self.returns, .exists_output);
     }
 
-    const Rewrite = enum { lift_input, exists_output };
+    /// Hide a callee-local suffix of the frame. Existential projection
+    /// preserves both possible returns and possible violations.
+    pub fn hideLocals(self: Relation, first_local: usize, context: *Context) !Relation {
+        const action: Rewrite = .{ .hide_locals = first_local };
+        return .{
+            .returns = try rewrite(context, self.returns, action),
+            .violates = try rewrite(context, self.violates, action),
+        };
+    }
+
+    const Rewrite = union(enum) { lift_input, exists_output, hide_locals: usize };
 
     fn rewrite(context: *Context, formula: Formula, action: Rewrite) !Formula {
         var memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty;
@@ -533,12 +543,17 @@ pub const Relation = struct {
         const low = try rewriteCached(context, node.low, action, memo);
         const high = try rewriteCached(context, node.high, action, memo);
         const index = @intFromEnum(node.slot);
-        const result = if (action == .exists_output and index % 3 == 2)
+        const hidden = switch (action) {
+            .lift_input => false,
+            .exists_output => index % 3 == 2,
+            .hide_locals => |boundary| index / 3 >= boundary,
+        };
+        const result = if (hidden)
             try context.select(low, .yes, high)
         else blk: {
             const mapped: Slot = switch (action) {
                 .lift_input => coordinate(node.slot, .input),
-                .exists_output => node.slot,
+                .exists_output, .hide_locals => node.slot,
             };
             break :blk try context.select(try context.variable(mapped), high, low);
         };
