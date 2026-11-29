@@ -227,6 +227,10 @@ pub const Resolver = struct {
                 self.read(dereference.pointer)
             else
                 error.UnsupportedFiniteGraphAction,
+            .struct_field_store => |store_node| if (action == .statement)
+                self.storeField(store_node.struct_ptr, store_node.field_index, store_node.value)
+            else
+                error.UnsupportedFiniteGraphAction,
             .pointer_assignment => |assignment| if (action == .statement)
                 self.store(assignment.pointer, assignment.value, assignment.cleanup_target != null)
             else
@@ -506,24 +510,49 @@ pub const Resolver = struct {
     }
 
     fn store(self: Resolver, address_node: graph.GlobalNodeId, value_node: graph.GlobalNodeId, has_cleanup_target: bool) !Flow.ResolvedEdge {
+        const node = self.semantic.node(address_node);
+        if (node.content == .address_of) {
+            const address_type = self.semantic.semanticType(node.ty orelse return error.UnsupportedFiniteGraphAction);
+            if (address_type != .pointer or address_type.pointer.mutability != .read_write or
+                !isPlainScalar(self.semantic, address_type.pointer.child))
+                return error.UnsupportedFiniteGraphAction;
+            const target = node.content.address_of;
+            if (self.semantic.node(target).content != .struct_field_access) return error.UnsupportedFiniteGraphAction;
+            const reference = (try self.projectedReference(target)) orelse return error.UnsupportedFiniteGraphAction;
+            const base_type = self.semantic.semanticType(self.semantic.binding(reference.binding).ty).pointer;
+            if (base_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
+            return self.storeScalar(reference.receiver, value_node);
+        }
         const address = try self.referenceExpression(address_node);
         const address_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
         if (address_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
-        if (isPlainScalar(self.semantic, address_type.child)) {
-            // Plain scalar contents carry no safety facts. This slice
-            // only supports writes into already initialized referents.
-            const rhs = try self.readScalar(value_node);
-            if (!rhs.may_return) return rhs;
-            return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
-                rhs.operations,
-                &.{.{ .require_reference_access = .{ .slot = address.receiver, .mode = .write } }},
-            }) };
-        }
+        if (isPlainScalar(self.semantic, address_type.child)) return self.storeScalar(address.receiver, value_node);
         if (has_cleanup_target) return error.UnsupportedFiniteGraphAction;
         const source = try self.referenceExpression(value_node);
         if (address_type.child != self.semantic.binding(source.binding).ty)
             return error.UnsupportedFiniteGraphAction;
         return self.operations(&.{.{ .store_reference = .{ .address = address.receiver, .source = source.receiver } }});
+    }
+
+    fn storeField(self: Resolver, pointer: graph.GlobalNodeId, field_index: u32, value: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const address = try self.referenceExpression(pointer);
+        const pointer_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
+        if (pointer_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
+        const fields = types.fields(self.semantic, pointer_type.child) orelse return error.UnsupportedFiniteGraphAction;
+        if (field_index >= fields.len or !isPlainScalar(self.semantic, self.semantic.fields.items[fields.start + field_index].ty))
+            return error.UnsupportedFiniteGraphAction;
+        return self.storeScalar(address.receiver, value);
+    }
+
+    fn storeScalar(self: Resolver, receiver: usize, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const rhs = try self.readScalar(expression);
+        if (!rhs.may_return) return rhs;
+        // An initialized scalar overwrite preserves all tracked safety facts.
+        // The whole-region check conservatively includes inline fields.
+        return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
+            rhs.operations,
+            &.{.{ .require_reference_access = .{ .slot = receiver, .mode = .write } }},
+        }) };
     }
 
     fn operations(self: Resolver, sequence: []const slots.Slots.Transfer) !Flow.ResolvedEdge {
