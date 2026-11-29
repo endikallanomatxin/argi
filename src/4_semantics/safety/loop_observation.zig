@@ -34,6 +34,77 @@ pub const Observation = packed struct(u3) {
     }
 };
 
+/// Shared semantics for an operation on one observation. Both direct
+/// interpretation and symbolic lowering evaluate this same rule.
+pub const Operation = enum {
+    use_current,
+    retire,
+    may_retire,
+
+    pub const Result = struct {
+        observation: Observation,
+        violation: bool = false,
+    };
+
+    pub fn evaluate(self: Operation, entry: Observation) Result {
+        return switch (self) {
+            .use_current => .{ .observation = entry, .violation = !entry.provesCurrent() },
+            .retire => .{ .observation = entry.retireCurrent() },
+            .may_retire => .{ .observation = entry.join(entry.retireCurrent()) },
+        };
+    }
+};
+
+/// Reference representation for one observation coordinate. Store the
+/// image of each of its eight abstract values, plus prefix violations.
+/// Composition eliminates the intermediate value.
+pub const Transformer = struct {
+    rows: [8]Operation.Result,
+
+    pub fn lift(operation: Operation) Transformer {
+        var result: Transformer = undefined;
+        for (&result.rows, 0..) |*row, index|
+            row.* = operation.evaluate(@bitCast(@as(u3, @intCast(index))));
+        return result;
+    }
+
+    pub fn apply(self: Transformer, entry: Observation) Operation.Result {
+        return self.rows[@as(u3, @bitCast(entry))];
+    }
+
+    pub fn then(first: Transformer, second: Transformer) Transformer {
+        var result: Transformer = undefined;
+        for (&result.rows, first.rows) |*row, prefix| {
+            row.* = if (prefix.violation) prefix else second.apply(prefix.observation);
+        }
+        return result;
+    }
+};
+
+test "observation transformers preserve ordered violations and compose associatively" {
+    const operations = std.enums.values(Operation);
+    for (operations) |first| for (operations) |second| for (operations) |third| {
+        const a = Transformer.lift(first);
+        const b = Transformer.lift(second);
+        const c = Transformer.lift(third);
+        const left = a.then(b).then(c);
+        try std.testing.expectEqualDeep(left, a.then(b.then(c)));
+        for (0..8) |index| {
+            var direct: Operation.Result = .{ .observation = @bitCast(@as(u3, @intCast(index))) };
+            for ([_]Operation{ first, second, third }) |operation| {
+                if (direct.violation) break;
+                direct = operation.evaluate(direct.observation);
+            }
+            try std.testing.expectEqualDeep(direct, left.rows[index]);
+        }
+    };
+    const current: Observation = .{ .current_live = true };
+    const use = Transformer.lift(.use_current);
+    const retire = Transformer.lift(.retire);
+    try std.testing.expect(!use.then(retire).apply(current).violation);
+    try std.testing.expect(retire.then(use).apply(current).violation);
+}
+
 test "loop observation transfers distribute over the finite join" {
     for (0..8) |a| for (0..8) |b| {
         const left: Observation = @bitCast(@as(u3, @intCast(a)));

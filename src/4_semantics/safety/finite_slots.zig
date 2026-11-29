@@ -1,7 +1,8 @@
 //! Mutable transfer scratch over a fixed layout. Published dataflow states
 //! must own their snapshots. Rows name storage; columns name producers.
 const std = @import("std");
-const Observation = @import("loop_observation.zig").Observation;
+const observation_model = @import("loop_observation.zig");
+const Observation = observation_model.Observation;
 const Initialization = @import("value_state.zig").Initialization;
 const AccessRestriction = @import("facts.zig").AccessRestriction;
 
@@ -1091,8 +1092,8 @@ pub const Slots = struct {
     fn retireObservations(self: Slots, producer: usize, definite: bool) void {
         for (0..self.layout.slots) |index| {
             const row = self.observationRow(index);
-            const retired = row[producer].retireCurrent();
-            row[producer] = if (definite) retired else row[producer].join(retired);
+            const operation: observation_model.Operation = if (definite) .retire else .may_retire;
+            row[producer] = operation.evaluate(row[producer]).observation;
         }
     }
 
@@ -2312,6 +2313,37 @@ test "safety symbolic domain invalidation preserves possible aliases and checks 
     state.suspendAccess(2, 0, false);
     try std.testing.expectError(error.UnresolvedFiniteInvalidation, Slots.lowerInvalidations(a, &graph, call, producers, frame));
     state.completeCurrent(0);
+    const alternatives: @import("summary_view.zig").Call = .{
+        .summary = &summary,
+        .arguments = &.{.{ .domains = &.{.{
+            .domain_index = 1,
+            .storages = &.{},
+            .symbolic_pointees = &.{ identity, other },
+        }} }},
+    };
+    const joined = try state.clone(a);
+    defer joined.deinit(a);
+    const alternative_effects = try Slots.lowerInvalidations(a, &graph, alternatives, producers, frame);
+    defer a.free(alternative_effects);
+    for (alternative_effects) |effect| try effect.apply(joined, a);
+
+    // Enumerate which input is selected and whether the two inputs alias.
+    for (0..2) |selected| {
+        for ([_]bool{ false, true }) |alias| {
+            const concrete = try state.clone(a);
+            defer concrete.deinit(a);
+            for (0..2) |producer| {
+                if (alias or selected == producer) concrete.retireObservations(producer, true);
+            }
+            try std.testing.expect(joined.covers(concrete));
+        }
+    }
+    for (0..2) |producer| {
+        try std.testing.expectEqual(
+            Observation{ .current_live = true, .current_ended = true },
+            joined.observation(producer + 1, producer),
+        );
+    }
     const effects = try Slots.lowerInvalidations(a, &graph, call, producers, frame);
     defer a.free(effects);
     for (effects) |effect| try effect.apply(state, a);
