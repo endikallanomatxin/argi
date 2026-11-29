@@ -70,6 +70,45 @@ pub const Product = struct {
         self.violates = violations;
     }
 
+    /// Compose two reduced summaries without materializing their return
+    /// products. The second violation observes the first return state even
+    /// if the second summary also has safe outcomes on that same entry.
+    /// Both operands use the same frame and decision context. The result
+    /// borrows their footprint slices and owns its factor list in arena.
+    pub fn then(first: Product, second: Product, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        var result: Product = .{ .violates = first.violates };
+        try result.factors.appendSlice(arena, first.factors.items);
+        if (second.violates != .no) {
+            const scratch = context.allocator;
+            const support = try decision.Relation.entrySupport(second.violates, context, scratch);
+            defer scratch.free(support);
+            var selected_scope: []const Slot = &.{};
+            defer scratch.free(selected_scope);
+            var prefix: decision.Relation = .{ .returns = .yes };
+            var unrelated_domain: decision.Formula = .yes;
+            for (first.factors.items) |factor| {
+                if (overlap(support, factor.footprint)) {
+                    const expanded = try merge(scratch, selected_scope, factor.footprint, .union_set);
+                    scratch.free(selected_scope);
+                    selected_scope = expanded;
+                    prefix.returns = try context.select(prefix.returns, factor.relation.returns, .no);
+                } else {
+                    unrelated_domain = try context.select(unrelated_domain, factor.return_domain, .no);
+                }
+            }
+            const untouched = try merge(scratch, support, selected_scope, .difference);
+            defer scratch.free(untouched);
+            prefix = try prefix.frame(untouched, context);
+            const pulled = try prefix.then(.{ .violates = second.violates }, context);
+            const reachable = try context.select(unrelated_domain, pulled.violates, .no);
+            result.violates = try context.select(result.violates, .yes, reachable);
+        }
+        for (second.factors.items) |factor| {
+            try result.append(.{ .footprint = factor.footprint, .relation = factor.relation }, context, arena);
+        }
+        return result;
+    }
+
     /// Include identity for untouched coordinates in the requested footprint.
     pub fn materialize(self: Product, footprint: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !decision.Relation {
         var result: decision.Relation = .{ .returns = .yes, .violates = self.violates };

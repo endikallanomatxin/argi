@@ -864,3 +864,75 @@ test "safety transformer published roots survive discarding the work context" {
         );
     }
 }
+
+test "safety reduced products compose associatively against all concrete operation triples" {
+    const Product = @import("relation_product.zig").Product;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+
+    const scope = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
+    };
+    const operations = std.enums.values(Machine.Operation);
+    var products: [operations.len]Product = undefined;
+    for (operations, &products) |operation, *product| {
+        product.* = .{};
+        const footprint: []const guarded.Slot = switch (operation) {
+            .capture => scope[0..2],
+            .retarget => scope[0..1],
+            .copy_indirect => &scope,
+            .complete => scope[4..5],
+            .diverge => &.{},
+        };
+        const transformer = try fromDisjointGuards(try symbolic(operation, allocator), &context, allocator);
+        try product.append(.{
+            .footprint = footprint,
+            .relation = try decisions.Relation.fromTransformer(transformer, footprint, &context),
+        }, &context, allocator);
+    }
+
+    for (operations, products) |a, first| {
+        for (operations, products) |b, second| {
+            for (operations, products) |c, third| {
+                const left = try (try first.then(second, &context, allocator)).then(third, &context, allocator);
+                const right = try first.then(try second.then(third, &context, allocator), &context, allocator);
+                const relation = try left.materialize(&scope, &context, allocator);
+                try std.testing.expectEqualDeep(relation, try right.materialize(&scope, &context, allocator));
+                for (0..32) |raw| {
+                    const entry: Machine.Index = @intCast(raw);
+                    try std.testing.expectEqualDeep(
+                        Machine.interpret(entry, &.{ a, b, c }),
+                        evaluateRelation(relation, &context, entry),
+                    );
+                }
+            }
+        }
+    }
+}
+
+test "safety product composition preserves both returning and violating outcomes" {
+    const Product = @import("relation_product.zig").Product;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const pending = Coordinates.pending.slot();
+    const scope = [_]guarded.Slot{pending};
+    var access: Product = .{};
+    try access.append(.{ .footprint = &scope, .relation = try decisions.Relation.fromTransformer(.{
+        .violates = try context.variable(pending),
+    }, &scope, &context) }, &context, allocator);
+    var completion: Product = .{};
+    try completion.append(.{ .footprint = &scope, .relation = try decisions.Relation.fromTransformer(.{
+        .writes = &.{.{ .slot = pending, .value = .no }},
+    }, &scope, &context) }, &context, allocator);
+    const early = try (try access.then(completion, &context, allocator)).materialize(&scope, &context, allocator);
+    const late = try (try completion.then(access, &context, allocator)).materialize(&scope, &context, allocator);
+    try std.testing.expectEqual(early.returns, late.returns);
+    try std.testing.expectEqual(decisions.Formula.no, late.violates);
+    try std.testing.expectEqual(try context.variable(decisions.Relation.coordinate(pending, .input)), early.violates);
+}

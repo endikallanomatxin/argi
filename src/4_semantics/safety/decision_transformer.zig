@@ -443,6 +443,34 @@ pub const Relation = struct {
         return .{ .returns = try context.select(self.returns, identity.returns, .no), .violates = self.violates };
     }
 
+    /// Collect the logical coordinates used by an entry predicate.
+    pub fn entrySupport(root: Formula, context: *const Context, allocator: std.mem.Allocator) ![]Slot {
+        var seen: std.AutoHashMapUnmanaged(Formula, void) = .empty;
+        defer seen.deinit(allocator);
+        var coordinates: std.AutoHashMapUnmanaged(Slot, void) = .empty;
+        defer coordinates.deinit(allocator);
+        var pending: std.ArrayList(Formula) = .empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, root);
+        while (pending.pop()) |formula| {
+            const node = context.node(formula) orelse continue;
+            if ((try seen.getOrPut(allocator, formula)).found_existing) continue;
+            const index = @intFromEnum(node.slot);
+            if (index % 3 != @intFromEnum(Phase.input)) return error.InvalidEntryPredicate;
+            try coordinates.put(allocator, @enumFromInt(index / 3), {});
+            try pending.appendSlice(allocator, &.{ node.low, node.high });
+        }
+        const slots = try allocator.alloc(Slot, coordinates.count());
+        var keys = coordinates.keyIterator();
+        for (slots) |*slot| slot.* = keys.next().?.*;
+        std.mem.sortUnstable(Slot, slots, {}, struct {
+            fn lessThan(_: void, a: Slot, b: Slot) bool {
+                return @intFromEnum(a) < @intFromEnum(b);
+            }
+        }.lessThan);
+        return slots;
+    }
+
     pub fn returnDomain(self: Relation, context: *Context) !Formula {
         return rewrite(context, self.returns, .exists_output);
     }

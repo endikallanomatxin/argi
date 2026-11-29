@@ -1614,3 +1614,19 @@ criterion for the next experiment is to preserve obligations at their
 point of execution as well as the final state. In particular, moving
 an authority-restoring operation across an incompatible access changes
 the meaning even when the two final states agree.
+
+Reduced products can now compose with one another in a shared frame.
+Normal returns merge only factors connected by an incoming footprint.
+For a later violation, composition pulls its predicate back through
+the earlier factors that intersect its support. The other factors
+contribute only their return domains. This retains both safe returns
+and violations when they coexist on one entry, and excludes violations
+reachable only after a nonreturning prefix. The concrete oracle checks
+both groupings for 125 operation triples over 32 entries. A separate
+test checks identical normal returns and different violations when
+the order of a possible access and a completion is reversed.
+
+This experiment still uses a decision formula for the combined entry
+violation predicate. Its support can connect many independent factors,
+and both operands currently require one logical frame. Measurements
+on representative calls and deferred coordinate binding remain open.
