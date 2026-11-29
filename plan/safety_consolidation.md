@@ -2329,3 +2329,12 @@ full caller relation remains identical, then rejects a callee relation
 that reads its result on entry. Inferring and publishing the callee
 descriptor automatically and transporting result payloads remain
 outside this prototype.
+
+The interprocedural worklist now discovers both standalone calls
+and calls whose sole result is assigned. An explicit callee frame
+can export its final coordinate as the result, with the type
+obtained from the output binding in the graph. The graph regression
+registers the caller before the callee and verifies that inference
+revisits it with the inferred return relation. Its result equals
+both inline execution and composition with the manually supplied
+relation. Frame selection remains explicit in the experiment.

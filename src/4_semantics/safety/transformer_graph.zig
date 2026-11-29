@@ -138,7 +138,18 @@ pub const GroupMember = struct {
     // The initial model exports every cell in a callee-local frame.
     // Null retains the shared, argument-free caller-frame convention.
     formals: ?[]const graph.GlobalBindingId = null,
+    // When present, this is the last cell of the local frame.
+    result: ?graph.GlobalBindingId = null,
 };
+
+fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
+    const value = semantic.node(rhs).content;
+    const call = switch (value) {
+        .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,
+        else => value,
+    };
+    return if (call == .function_call) call.function_call else null;
+}
 
 /// Analyze mutually recursive bodies with either shared coordinates
 /// or exact, explicitly bound formal cells.
@@ -166,6 +177,10 @@ pub fn inferGroup(
     var indices: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, usize) = .empty;
     defer indices.deinit(allocator);
     for (members, 0..) |member, index| {
+        if (member.result) |result| {
+            const cells = member.formals orelse return error.InvalidRecursiveGroup;
+            if (cells.len == 0 or cells[cells.len - 1] != result) return error.InvalidRecursiveGroup;
+        }
         const slot = try indices.getOrPut(allocator, member.function);
         if (slot.found_existing) return error.InvalidRecursiveGroup;
         slot.value_ptr.* = index;
@@ -177,8 +192,13 @@ pub fn inferGroup(
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
             const node = semantic.node(block.action.statement).content;
-            if (node != .function_call) continue;
-            const callee = indices.get(node.function_call.callee) orelse continue;
+            const call = switch (node) {
+                .function_call => |call| call,
+                .assignment => |assignment| resultCall(semantic, assignment.value) orelse continue,
+                else => continue,
+            };
+            if (call.callee_value != null) continue;
+            const callee = indices.get(call.callee) orelse continue;
             const uses = &callers[callee];
             if (uses.items.len != 0 and uses.items[uses.items.len - 1] == caller) continue;
             try uses.append(allocator, caller);
@@ -202,7 +222,8 @@ pub fn inferGroup(
                 resolved.* = .{
                     .callee = member.function,
                     .effect = current[callee],
-                    .formal_count = if (member.formals) |formals| formals.len else null,
+                    .formal_count = if (member.formals) |formals| formals.len - @intFromBool(member.result != null) else null,
+                    .result_type = if (member.result) |result| self.graph_ref.binding(result).ty else null,
                 };
             }
             const member = self.group[index];
@@ -334,22 +355,13 @@ const Domain = struct {
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
-        const rhs_node = self.semantic.node(rhs);
-        const call_node = switch (rhs_node.content) {
-            .function_call => rhs_node.content,
-            .struct_field_access => |field| if (field.field_index == 0)
-                self.semantic.node(field.value).content
-            else
-                rhs_node.content,
-            else => rhs_node.content,
-        };
-        if (call_node == .function_call and types.variants(self.semantic, target.ty) != null) {
-            if (!types.equal(self.semantic, target.ty, rhs_node.ty orelse return error.UnsupportedTransformerNode))
-                return error.UnsupportedTransformerNode;
-            _ = try self.binaryChoice(target.ty);
-            return self.directCall(state, call_node.function_call, .{ .slot = destination, .ty = target.ty, .permission = permission });
-        }
         if (types.variants(self.semantic, target.ty) != null) {
+            if (resultCall(self.semantic, rhs)) |call| {
+                const ty_result = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
+                if (!types.equal(self.semantic, target.ty, ty_result)) return error.UnsupportedTransformerNode;
+                _ = try self.binaryChoice(target.ty);
+                return self.directCall(state, call, .{ .slot = destination, .ty = target.ty, .permission = permission });
+            }
             const value = try self.choiceValue(rhs, target.ty);
             const safe = try self.context.select(value.safe, permission, .no);
             return self.apply(state, safe, &.{.{ .slot = destination, .value = value.value }});
@@ -1068,4 +1080,18 @@ test "safety graph choice assignments correlate canonical results with state cha
         &context,
         .{},
     ));
+
+    // The worklist must discover the call in an assignment and revisit
+    // the caller when the callee's result relation becomes available.
+    const callee_body: graph.GlobalBlockId = @enumFromInt(semantic.blocks.items.len);
+    const callee_start: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.append(a, @enumFromInt(5));
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = callee_start, .len = 1 } });
+    var inferred: [2]decision.Relation = undefined;
+    try inferGroup(&semantic, &.{}, &.{
+        .{ .function = @enumFromInt(1), .body = @enumFromInt(0), .formals = &.{ flag, result, resident, saved } },
+        .{ .function = callee, .body = callee_body, .formals = &.{ flag, result }, .result = result },
+    }, &inferred, &context, .{});
+    try std.testing.expectEqualDeep(effect, inferred[1]);
+    try std.testing.expectEqualDeep(body, inferred[0]);
 }
