@@ -2411,3 +2411,15 @@ proves that executing the move statement twice cannot return normally.
 The current bridge uses externally selected custody coordinates and
 covers only whole lexical cells. Indirect and opaque moves and the
 effects of cleanup or replacement still require graph lowering.
+
+Run `frontend-benchmark plan/safety_repros/decision_custody --finite-graph 1`
+to infer a whole-owner movement from compiled Argi source. The probe
+selects a same-type input and output using existing selected Deinit
+evidence. In the control, the specialized forwarding body is one
+assignment whose right-hand side is a move. Its inferred relation
+equals the elementary custody transfer on every entry, including
+rejection of an occupied destination or empty source. The reference
+compiler builds and executes the fixture. Its caller, which prepares
+and destroys real values, remains outside the experimental analysis.
+The owning collection control still reaches 88 nonprimitive bodies
+and this probe does not recognize a transfer of an opaque slot there.

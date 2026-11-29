@@ -215,6 +215,15 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
     defer outcome_frames.deinit();
     var outcome_group: std.ArrayList(decision_graph.GroupMember) = .empty;
     defer outcome_group.deinit(allocator);
+    const standard_contracts = @import("4_semantics/global/standard_contracts.zig");
+    var owned_types: std.ArrayList(graph_mod.GlobalTypeId) = .empty;
+    defer owned_types.deinit(allocator);
+    for (semantic.functions.items, 0..) |function, index| {
+        const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
+        if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
+        if (!function.flags.is_deinit) continue;
+        if (standard_contracts.deinitializedType(semantic, id)) |ty| try owned_types.append(allocator, ty);
+    }
     const Primitive = @TypeOf(semantic.functions.items[0].safety_primitive);
     var reachable_primitives: std.EnumArray(Primitive, usize) = .initFill(0);
     for (semantic.functions.items, 0..) |function, index| {
@@ -225,6 +234,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
+        try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group, outcome_frames.allocator());
         pending.set(index);
         counts.bodies += 1;
@@ -345,6 +355,42 @@ fn measureDecisionOutcomeGroup(
         });
         printDecisionRows(relation, &context, name, cells);
     }
+}
+
+fn measureDecisionCustody(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    owned_types: []const @import("4_semantics/global/graph.zig").GlobalTypeId,
+    allocator: std.mem.Allocator,
+) !void {
+    const types = @import("4_semantics/global/types.zig");
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    if (function.flags.is_once or function.flags.is_c_abi or
+        function.input.len != 1 or function.output.len != 1 or
+        function.input_bindings.len != 1 or function.output_bindings.len != 1) return;
+    const source = semantic.binding_refs.items[function.input_bindings.start];
+    const destination = semantic.binding_refs.items[function.output_bindings.start];
+    const source_type = semantic.binding(source).ty;
+    if (!types.equal(semantic, source_type, semantic.binding(destination).ty)) return;
+    for (owned_types) |ty| {
+        if (types.equal(semantic, source_type, ty)) break;
+    } else return;
+    const bindings = &.{ source, destination };
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const inferred = inference.inferWithEvidence(semantic, function.body.?, bindings, &.{}, .{
+        .custody = bindings,
+    }, &context, .{}) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver, error.MissingCoordinate, error.InvalidEvidenceCoordinate, error.UnprovedSeparation => return,
+        else => return err,
+    };
+    const relation = inferred orelse return;
+    const expected = try decision.Relation.moveCustody(@enumFromInt(0), @enumFromInt(1), .yes, &.{
+        @enumFromInt(0), @enumFromInt(1),
+    }, &context);
+    const name = semantic.text(semantic.declaration(function.declaration).name);
+    std.debug.print("decision_custody function={s} exact_move={}\n", .{ name, std.meta.eql(expected, relation) });
 }
 
 fn measureDecisionOutcomes(
