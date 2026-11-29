@@ -2103,3 +2103,14 @@ this host, excluding the memo table, graph, and compiler memory. This
 isolates reuse in one straight-line fragment with a single receiver.
 It does not estimate behavior for multiple aliasing coordinates,
 nondeterministic control flow, or whole-program compilation.
+
+A saved observation read can now be composed inside the replacement
+summary. In this two-coordinate fragment a read requires a live entry
+snapshot, and a retirement followed by that read introduces a deferred
+disjointness requirement. Reversing the order retains the entry
+validity requirement and final retirement without the disjointness
+requirement. One flag suffices because there is one storage relation
+and no operation in the fragment renews the saved snapshot. The
+enumerable test contrasts both orders and all three overlap classes
+with the dense lifecycle oracle. Graph lowering still treats the
+snapshot as framed caller state.

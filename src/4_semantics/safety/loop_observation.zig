@@ -322,23 +322,34 @@ pub const ReplacementSummary = struct {
     pub const Step = enum {
         destroy,
         initialize,
+        read_snapshot,
     };
 
     core: ReplacementTransfer = .{},
     retires: bool = false,
+    reads_snapshot: bool = false,
+    requires_disjoint: bool = false,
 
     pub fn lift(step: Step) ReplacementSummary {
         return switch (step) {
             .destroy => .{ .core = ReplacementTransfer.lower(.{ .destroy = null }), .retires = true },
             .initialize => .{ .core = ReplacementTransfer.lower(.prepare).then(ReplacementTransfer.lower(.commit)) },
+            .read_snapshot => .{ .core = ReplacementTransfer.lower(.{ .read = false }), .reads_snapshot = true },
         };
     }
 
     pub fn then(first: ReplacementSummary, second: ReplacementSummary) ReplacementSummary {
-        return .{ .core = first.core.then(second.core), .retires = first.retires or second.retires };
+        return .{
+            .core = first.core.then(second.core),
+            .retires = first.retires or second.retires,
+            .reads_snapshot = first.reads_snapshot or second.reads_snapshot,
+            .requires_disjoint = first.requires_disjoint or second.requires_disjoint or
+                (first.retires and second.reads_snapshot),
+        };
     }
 
     fn instantiate(self: *const ReplacementSummary, overlap: Overlap) ReplacementTransfer {
+        if (self.requires_disjoint and overlap != .disjoint) return .{ .impossible = true };
         var replacement = self.core;
         if (self.retires and overlap != .disjoint)
             replacement.retire(ReplacementTransfer.field("saved"), overlap == .covered);
@@ -895,5 +906,39 @@ test "safety loop pulls a positive retirement guard through a disjunctive post-v
     for (expected.rows, 0..) |row, index| {
         const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
         try std.testing.expectEqualDeep(row, closure.evaluate(entry));
+    }
+}
+
+test "safety composition derives overlap obligations for an internal snapshot read" {
+    const Dense = Relation(3);
+    const retire = ReplacementSummary.lift(.destroy);
+    const initialize = ReplacementSummary.lift(.initialize);
+    const read = ReplacementSummary.lift(.read_snapshot);
+    for (std.enums.values(ReplacementSummary.Overlap)) |overlap| {
+        const effect: ?Operation = switch (overlap) {
+            .disjoint => null,
+            .possible => .may_retire,
+            .covered => .retire,
+        };
+        const direct_destroy = Dense.liftState(ReplacementState, Lifecycle{ .destroy = effect });
+        const direct_initialize = Dense.liftState(ReplacementState, @as(Lifecycle, .prepare))
+            .then(Dense.liftState(ReplacementState, @as(Lifecycle, .commit)));
+        const direct_read = Dense.liftState(ReplacementState, Lifecycle{ .read = false });
+        const before = read.then(retire).then(initialize);
+        const after = retire.then(initialize).then(read);
+        try std.testing.expect(!before.requires_disjoint);
+        try std.testing.expect(after.requires_disjoint);
+        try std.testing.expectEqualDeep(after, retire.then(initialize.then(read)));
+        for ([_]ReplacementSummary{ before, after }, [_]Dense{
+            direct_read.then(direct_destroy).then(direct_initialize),
+            direct_destroy.then(direct_initialize).then(direct_read),
+        }) |summary, expected| {
+            for (expected.rows, 0..) |row, index| {
+                const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
+                const exit = summary.apply(overlap, entry);
+                try std.testing.expectEqual(row.violation, exit == null);
+                try std.testing.expectEqual(row.returns, if (exit) |out| Dense.bit(@bitCast(out)) else 0);
+            }
+        }
     }
 }
