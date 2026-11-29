@@ -162,14 +162,16 @@ fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
 }
 
 fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty) or isTagOnlyChoice(semantic, ty);
+    return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty) or isPlainChoice(semantic, ty);
 }
 
-fn isTagOnlyChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+fn isPlainChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const variants = types.variants(semantic, ty) orelse return false;
     if (types.hasDestructor(semantic, ty)) return false;
     for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
-        if (variant.payload_type != null) return false;
+        if (variant.payload_type) |payload| {
+            if (!types.isBuiltin(semantic, payload, .Void) and !isPlainValue(semantic, payload)) return false;
+        }
     }
     return true;
 }
@@ -184,7 +186,7 @@ fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
     if (layout != .regular or types.hasDestructor(semantic, ty)) return false;
     const fields = types.fields(semantic, ty) orelse return false;
     for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
-        if (!isPlainScalar(semantic, field.ty) and !isPlainRecord(semantic, field.ty)) return false;
+        if (!isPlainValue(semantic, field.ty)) return false;
     }
     return true;
 }
@@ -495,16 +497,25 @@ pub const Resolver = struct {
 
     fn readPlainValue(self: Resolver, expression: graph.GlobalNodeId, ty: graph.GlobalTypeId) !Flow.ResolvedEdge {
         if (isPlainRecord(self.semantic, ty)) return self.readRecord(expression);
-        if (isTagOnlyChoice(self.semantic, ty)) return self.readChoice(expression);
+        if (isPlainChoice(self.semantic, ty)) return self.readChoice(expression);
         return self.readScalar(expression);
     }
 
-    fn readChoice(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
+    fn readChoice(self: Resolver, expression: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
         const node = self.semantic.node(expression);
-        if (!isTagOnlyChoice(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
+        if (!isPlainChoice(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
             return error.UnsupportedFiniteGraphAction;
         return switch (node.content) {
-            .choice_literal => |choice| if (choice.payload == null) .{} else error.UnsupportedFiniteGraphAction,
+            .choice_literal => |choice| blk: {
+                const payload = choice.payload orelse break :blk .{};
+                const value = self.semantic.node(payload);
+                const ty = value.ty orelse return error.UnsupportedFiniteGraphAction;
+                if (types.isBuiltin(self.semantic, ty, .Void) and value.content == .struct_value_literal and
+                    value.content.struct_value_literal.fields.len == 0 and value.content.struct_value_literal.assumed_fields.len == 0)
+                    break :blk .{};
+                if (!isPlainValue(self.semantic, ty)) return error.UnsupportedFiniteGraphAction;
+                break :blk self.readPlainValue(payload, ty);
+            },
             .binding_use => |binding| self.readStorage(binding),
             .function_call => |invocation| if (invocation.callee_value == null and
                 self.semantic.function(invocation.callee).output_bindings.len == 1)
@@ -534,10 +545,8 @@ pub const Resolver = struct {
                 var may_return = true;
                 for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
                     const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedFiniteGraphAction;
-                    const effect = if (isPlainRecord(self.semantic, ty))
-                        try self.readRecord(field.value)
-                    else
-                        try self.readScalar(field.value);
+                    if (!isPlainValue(self.semantic, ty)) return error.UnsupportedFiniteGraphAction;
+                    const effect = try self.readPlainValue(field.value, ty);
                     try sequence.appendSlice(self.allocator, effect.operations);
                     if (!effect.may_return) {
                         may_return = false;
