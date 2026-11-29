@@ -78,7 +78,7 @@ pub const LexicalFrame = struct {
                 const binding = semantic.binding(id);
                 const ty = semantic.semanticType(binding.ty);
                 if (!isBool(semantic, binding.ty) and
-                    !(kind == 0 and ty == .pointer and isBool(semantic, ty.pointer.child)))
+                    !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and isBool(semantic, ty.pointer.child)))
                     return error.UnsupportedFiniteSignature;
                 if (kind == 1) {
                     if (binding.initialization) |initializer| {
@@ -221,18 +221,18 @@ pub const Resolver = struct {
                 const actual = self.semantic.node(field.value);
                 const actual_type = self.semantic.semanticType(actual.ty orelse return error.UnsupportedFiniteGraphAction);
                 if (actual_type != .pointer or ty.pointer.child != actual_type.pointer.child or
-                    (ty.pointer.mutability == .read_write and actual_type.pointer.mutability != .read_write))
+                    !ty.pointer.mutability.accepts(actual_type.pointer.mutability))
                     return error.UnsupportedFiniteGraphAction;
                 // A mutable formal can use write authority over its referent.
                 // The verified fragment has no externally visible safety-state
                 // updates, so this obligation holds at call entry.
-                const mode: slots.Slots.Access = if (actual_type.pointer.mutability == .read_write) .write else .read;
+                const mode: slots.Slots.Access = if (ty.pointer.mutability == .read_write) .write else .read;
                 if (actual.content == .address_of) {
                     const referent = self.semantic.node(actual.content.address_of).content;
                     if (referent != .binding_use) return error.UnsupportedFiniteGraphAction;
                     const place = try self.storageSlot(referent.binding_use);
                     try operations_list.appendSlice(self.allocator, &.{
-                        .{ .require_access = .{ .slot = place.region, .mode = mode } },
+                        .{ .require_access = .{ .slot = place.region, .mode = if (actual_type.pointer.mutability == .read_write) .write else mode } },
                         .{ .require_initialized = place.region },
                     });
                 } else {
@@ -758,4 +758,61 @@ test "safety symbolic reference parameters do not prove separate authority" {
             try std.testing.expectError(error.UnprovedObservation, result);
         } else try result;
     }
+}
+
+test "safety finite calls distinguish borrowing from forwarding a reference" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const boolean: graph.GlobalTypeId = @enumFromInt(0);
+    const mutable: graph.GlobalTypeId = @enumFromInt(1);
+    const shared: graph.GlobalTypeId = @enumFromInt(2);
+    try semantic.types.appendSlice(a, &.{
+        .{ .builtin = .Bool },
+        .{ .pointer = .{ .child = boolean, .mutability = .read_write } },
+        .{ .pointer = .{ .child = boolean, .mutability = .read_only } },
+    });
+    for ([_]graph.GlobalTypeId{ boolean, mutable, shared }) |ty|
+        try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = ty, .mutability = .variable });
+    try semantic.binding_refs.append(a, @enumFromInt(2));
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 1 },
+        .output = .{ .start = 0, .len = 0 },
+        .body = @enumFromInt(0),
+        .input_bindings = .{ .start = 0, .len = 1 },
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = @enumFromInt(0) } },
+        .{ .source = source, .ty = mutable, .content = .{ .binding_use = @enumFromInt(1) } },
+        .{ .source = source, .ty = mutable, .content = .{ .address_of = @enumFromInt(0) } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 1 } } } },
+    });
+    try semantic.value_fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(1) });
+
+    var proofs: VerifiedCalls = .empty;
+    defer proofs.deinit(a);
+    try proofs.put(a, @enumFromInt(0), {});
+    const resolver: Resolver = .{
+        .semantic = &semantic,
+        .allocator = a,
+        .references = &.{.{ .binding = @enumFromInt(1), .receiver = 0 }},
+        .storage = &.{.{ .binding = @enumFromInt(0), .region = 1, .producer = 0 }},
+        .verified = &proofs,
+    };
+    const state = try slots.Slots.initEntry(a, .{ .slots = 2, .producers = 1, .receipt_sites = 1, .reference_regions = &.{1} });
+    defer state.deinit(a);
+    try state.observeReference(0, 0, 1);
+    state.initialization[1] = .{ .initialized = true };
+    state.suspendAccess(1, 0, false);
+
+    const forwarded = try resolver.call(@enumFromInt(0), @enumFromInt(3));
+    defer a.free(forwarded.operations);
+    for (forwarded.operations) |op| try op.apply(state, a);
+
+    semantic.value_fields.items[0].value = @enumFromInt(2);
+    const borrowed = try resolver.call(@enumFromInt(0), @enumFromInt(3));
+    defer a.free(borrowed.operations);
+    try std.testing.expectError(error.UnprovedAuthority, borrowed.operations[0].apply(state, a));
 }
