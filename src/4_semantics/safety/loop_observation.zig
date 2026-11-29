@@ -324,7 +324,9 @@ pub const ReplacementSummary = struct {
 
     pub fn infer() ReplacementSummary {
         return .{
-            .core = ReplacementTransfer.lower(.{ .destroy = null }).then(ReplacementTransfer.lower(.commit)),
+            .core = ReplacementTransfer.lower(.{ .destroy = null })
+                .then(ReplacementTransfer.lower(.prepare))
+                .then(ReplacementTransfer.lower(.commit)),
             .saved_effect = .{ .observation = ReplacementTransfer.field("saved") },
         };
     }
@@ -369,7 +371,6 @@ test "safety composed replacement renews only the selected observation" {
         .selected = live,
         .saved = live,
         .destination_owns = true,
-        .prepared_owns = true,
         .write_allowed = true,
     };
     try std.testing.expect(summary.allowsRead(.covered, true, true, state));
@@ -393,23 +394,24 @@ test "safety composed replacement renews only the selected observation" {
     try std.testing.expectEqual(Frame.Row{ .violation = true }, use_saved.rows[entry]);
 }
 
-/// Exact two-slot custody fragment for the replacement oracle. Entry
-/// authority and initialized owning values are supplied by its caller.
+/// Exact two-slot custody fragment for the replacement experiment.
+/// Entry authority and the destination owner come from the caller.
 pub const ReplacementState = packed struct(u9) {
     selected: Observation,
     saved: Observation,
     destination_owns: bool,
-    prepared_owns: bool,
+    prepared_owns: bool = false,
     write_allowed: bool,
 };
 
 const Lifecycle = union(enum) {
     destroy: ?Operation,
+    prepare,
     commit,
     read: bool,
 
     fn evaluate(self: Lifecycle, entry: ReplacementState) ?ReplacementState {
-        if (self != .read and !entry.write_allowed) return null;
+        if (self != .read and self != .prepare and !entry.write_allowed) return null;
         var result = entry;
         switch (self) {
             .destroy => |invalidation| {
@@ -417,6 +419,10 @@ const Lifecycle = union(enum) {
                 result.selected = Operation.retire.evaluate(entry.selected).observation;
                 if (invalidation) |effect| result.saved = effect.evaluate(entry.saved).observation;
                 result.destination_owns = false;
+            },
+            .prepare => {
+                if (entry.prepared_owns) return null;
+                result.prepared_owns = true;
             },
             .commit => {
                 if (entry.destination_owns or !entry.prepared_owns) return null;
@@ -554,7 +560,7 @@ const ReplacementTransfer = struct {
         const saved = field("saved");
         const destination = field("destination_owns");
         const prepared = field("prepared_owns");
-        if (operation != .read) result.positive |= mask(field("write_allowed"));
+        if (operation != .read and operation != .prepare) result.positive |= mask(field("write_allowed"));
         switch (operation) {
             .destroy => |effect| {
                 result.positive |= mask(destination) | mask(selected + live);
@@ -570,6 +576,10 @@ const ReplacementTransfer = struct {
                     },
                     .use_current => {},
                 }
+            },
+            .prepare => {
+                result.negative |= mask(prepared);
+                result.values[prepared] = .{ .set = true };
             },
             .commit => {
                 result.positive |= mask(prepared);
@@ -617,8 +627,13 @@ test "safety symbolic replacement agrees with every dense relation row" {
                 .may_retire => .possible,
                 else => null,
             } else .disjoint;
+            const prepare = ReplacementTransfer.lower(.prepare);
             const regrouped = d.then(c.then(r));
             const dense = Dense.liftState(ReplacementState, destroy)
+                .then(Dense.liftState(ReplacementState, commit))
+                .then(Dense.liftState(ReplacementState, read));
+            const prepared_dense = Dense.liftState(ReplacementState, destroy)
+                .then(Dense.liftState(ReplacementState, @as(Lifecycle, .prepare)))
                 .then(Dense.liftState(ReplacementState, commit))
                 .then(Dense.liftState(ReplacementState, read));
             for (dense.rows, 0..) |row, entry| {
@@ -630,8 +645,12 @@ test "safety symbolic replacement agrees with every dense relation row" {
                     null;
                 if (overlap) |known| {
                     const instantiated = summary.instantiate(known);
-                    try std.testing.expectEqual(result, instantiated.then(r).evaluate(state));
-                    try std.testing.expectEqual(r.then(d).then(c).evaluate(state), r.then(instantiated).evaluate(state));
+                    const eager = d.then(prepare).then(c);
+                    const inferred = instantiated.then(r).evaluate(state);
+                    try std.testing.expectEqual(eager.then(r).evaluate(state), inferred);
+                    try std.testing.expectEqual(prepared_dense.rows[entry].violation, inferred == null);
+                    try std.testing.expectEqual(prepared_dense.rows[entry].returns, if (inferred) |exit| Dense.bit(@bitCast(exit)) else 0);
+                    try std.testing.expectEqual(r.then(eager).evaluate(state), r.then(instantiated).evaluate(state));
                 }
                 try std.testing.expectEqual(result, stepped);
                 try std.testing.expectEqual(result, regrouped.evaluate(state));

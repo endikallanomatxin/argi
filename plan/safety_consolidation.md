@@ -2015,7 +2015,11 @@ specialization. This factoring applies to independent framed
 observations, while callee reads or writes through multiple possibly
 aliasing arguments still need a representation of their dependencies.
 
-The projection still assumes entry authority and custody, including
-the prepared replacement, until those facts can be derived from the
-graph. Conditional normal returns and recursive fixed points require
+The projection lowers preparation into a custody acquisition only
+when the checked replacement plan's initializer is a closed integer
+or record literal. The temporary starts empty, preparation establishes
+custody, and commit consumes it. Initializers with other effects need
+their own interpretation before this projection can support them.
+Entry write authority and destination custody remain assumptions.
+Conditional normal returns and recursive fixed points require
 additional closure properties beyond this deterministic fragment.

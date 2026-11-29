@@ -325,6 +325,8 @@ fn measureObservationCalls(
         if (write != .pointer_assignment) continue;
         const destination = semantic.node(write.pointer_assignment.pointer).content;
         if (destination != .binding_use or destination.binding_use != formal[destruction.retires[0]]) continue;
+        const initializer = semantic.binding(replacement.prepared).initialization orelse continue;
+        if (!isClosedPreparation(semantic, initializer)) continue;
         const replacement_summary = comptime observations.ReplacementSummary.infer();
         const arguments = semantic.node(invocation.input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
@@ -361,7 +363,6 @@ fn measureObservationCalls(
                     .selected = .{ .current_live = true },
                     .saved = .{ .current_live = true },
                     .destination_owns = true,
-                    .prepared_owns = true,
                     .write_allowed = true,
                 });
                 std.debug.print("replacement_projection selected_access={} accepted={}\n", .{ selected, accepts_with_commit });
@@ -370,6 +371,25 @@ fn measureObservationCalls(
                 });
             }
         }
+    }
+}
+
+// This projection supports fresh scalar and record values. Other
+// initializers must be interpreted before producing a custody fact.
+fn isClosedPreparation(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    id: @import("4_semantics/global/graph.zig").GlobalNodeId,
+) bool {
+    switch (semantic.node(id).content) {
+        .int_literal => return true,
+        .struct_value_literal => |record| {
+            if (record.assumed_fields.len != 0) return false;
+            for (semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+                if (!isClosedPreparation(semantic, field.value)) return false;
+            }
+            return true;
+        },
+        else => return false,
     }
 }
 
