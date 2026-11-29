@@ -2319,3 +2319,13 @@ The graph test copies the outcome, overwrites the original and
 checks the continuation on the saved outcome over all entry and
 exit states. Result payloads and direct call-result transport still
 need separate lowering.
+
+Direct calls can bind a sole payloadless choice result from a supplied
+callee relation. The result coordinate is bound alongside the exact
+argument cells and cannot alias one of them. Its old value cannot
+appear in the callee's return or violation formulas. The graph test
+replaces local result construction with a call and verifies that the
+full caller relation remains identical, then rejects a callee relation
+that reads its result on entry. Inferring and publishing the callee
+descriptor automatically and transporting result payloads remain
+outside this prototype.

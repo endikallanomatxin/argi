@@ -476,6 +476,24 @@ pub const Relation = struct {
         return slots;
     }
 
+    /// A fresh result coordinate may not read the caller's overwritten value.
+    pub fn readsEntry(self: Relation, slot: Slot, context: *const Context, allocator: std.mem.Allocator) !bool {
+        const target = coordinate(slot, .input);
+        var seen: std.AutoHashMapUnmanaged(Formula, void) = .empty;
+        defer seen.deinit(allocator);
+        var pending: std.ArrayList(Formula) = .empty;
+        defer pending.deinit(allocator);
+        try pending.appendSlice(allocator, &.{ self.returns, self.violates });
+        while (pending.pop()) |formula| {
+            const node = context.node(formula) orelse continue;
+            if (node.slot == target) return true;
+            if (@intFromEnum(node.slot) > @intFromEnum(target)) continue;
+            if ((try seen.getOrPut(allocator, formula)).found_existing) continue;
+            try pending.appendSlice(allocator, &.{ node.low, node.high });
+        }
+        return false;
+    }
+
     pub fn returnDomain(self: Relation, context: *Context) !Formula {
         return rewrite(context, self.returns, .exists_output);
     }

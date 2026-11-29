@@ -25,6 +25,8 @@ pub const ResolvedCall = struct {
     callee: graph.GlobalFunctionId,
     effect: decision.Relation,
     formal_count: ?usize = null,
+    /// The last formal cell is a fresh coordinate for the sole result tag.
+    result_type: ?graph.GlobalTypeId = null,
 };
 
 pub fn inferWithCalls(
@@ -332,6 +334,21 @@ const Domain = struct {
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
+        const rhs_node = self.semantic.node(rhs);
+        const call_node = switch (rhs_node.content) {
+            .function_call => rhs_node.content,
+            .struct_field_access => |field| if (field.field_index == 0)
+                self.semantic.node(field.value).content
+            else
+                rhs_node.content,
+            else => rhs_node.content,
+        };
+        if (call_node == .function_call and types.variants(self.semantic, target.ty) != null) {
+            if (!types.equal(self.semantic, target.ty, rhs_node.ty orelse return error.UnsupportedTransformerNode))
+                return error.UnsupportedTransformerNode;
+            _ = try self.binaryChoice(target.ty);
+            return self.directCall(state, call_node.function_call, .{ .slot = destination, .ty = target.ty, .permission = permission });
+        }
         if (types.variants(self.semantic, target.ty) != null) {
             const value = try self.choiceValue(rhs, target.ty);
             const safe = try self.context.select(value.safe, permission, .no);
@@ -500,6 +517,48 @@ const Domain = struct {
         return with_receiver.then(try promised.instantiate(mapping, self.footprint, self.context), self.context);
     }
 
+    const ResultTarget = struct { slot: Slot, ty: graph.GlobalTypeId, permission: decision.Formula };
+
+    fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
+        if (call.callee_value != null) return error.UnsupportedTransformerNode;
+        const arguments = self.semantic.node(call.input).content;
+        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
+            return error.UnsupportedTransformerNode;
+        const fields = arguments.struct_value_literal.fields;
+        for (self.calls) |resolved| {
+            if (resolved.callee != call.callee) continue;
+            if ((result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
+            if (resolved.formal_count) |count| {
+                if (fields.len != count) return error.UnsupportedTransformerNode;
+                const allocator = self.context.allocator;
+                const mapping = try allocator.alloc(Slot, count + @intFromBool(result != null));
+                defer allocator.free(mapping);
+                for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count]) |field, *out| {
+                    const argument = self.semantic.node(field.value).content;
+                    if (argument != .address_of) return error.UnsupportedTransformerNode;
+                    const referent = self.semantic.node(argument.address_of).content;
+                    if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
+                        return error.UnsupportedTransformerNode;
+                    out.* = try self.bindingSlot(referent.binding_use);
+                }
+                if (result) |target| {
+                    if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or
+                        try resolved.effect.readsEntry(@enumFromInt(count), self.context, allocator))
+                        return error.UnsupportedTransformerNode;
+                    mapping[count] = target.slot;
+                }
+                const effect = try resolved.effect.instantiate(mapping, self.footprint, self.context);
+                // The successful result is stored only after the callee runs.
+                const returned = try state.then(effect, self.context);
+                if (result) |target| return self.apply(returned, target.permission, &.{});
+                return returned;
+            }
+            if (fields.len != 0 or result != null) return error.UnsupportedTransformerNode;
+            return state.then(resolved.effect, self.context);
+        }
+        return error.MissingCallTransformer;
+    }
+
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {
         switch (action) {
             .none => return state,
@@ -534,35 +593,7 @@ const Domain = struct {
                     defer allocator.free(effect.writes);
                     return try self.apply(state, safe, effect.writes);
                 },
-                .function_call => |call| {
-                    if (call.callee_value != null) return error.UnsupportedTransformerNode;
-                    const arguments = self.semantic.node(call.input).content;
-                    if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
-                        return error.UnsupportedTransformerNode;
-                    const fields = arguments.struct_value_literal.fields;
-                    for (self.calls) |resolved| {
-                        if (resolved.callee != call.callee) continue;
-                        if (resolved.formal_count) |count| {
-                            if (fields.len != count) return error.UnsupportedTransformerNode;
-                            const allocator = self.context.allocator;
-                            const mapping = try allocator.alloc(Slot, fields.len);
-                            defer allocator.free(mapping);
-                            for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping) |field, *out| {
-                                const argument = self.semantic.node(field.value).content;
-                                if (argument != .address_of) return error.UnsupportedTransformerNode;
-                                const referent = self.semantic.node(argument.address_of).content;
-                                if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
-                                    return error.UnsupportedTransformerNode;
-                                out.* = try self.bindingSlot(referent.binding_use);
-                            }
-                            const effect = try resolved.effect.instantiate(mapping, self.footprint, self.context);
-                            return try state.then(effect, self.context);
-                        }
-                        if (fields.len != 0) return error.UnsupportedTransformerNode;
-                        return try state.then(resolved.effect, self.context);
-                    }
-                    return error.MissingCallTransformer;
-                },
+                .function_call => |call| return try self.directCall(state, call, null),
                 .virtual_call => |call| return try self.dispatch(call, state),
                 .abort_statement => return null,
                 else => return error.UnsupportedTransformerNode,
@@ -1008,4 +1039,33 @@ test "safety graph choice assignments correlate canonical results with state cha
             try std.testing.expectEqual(expected == exit, context.evaluate(body.returns, Valuation{ .entry = entry, .exit = @intCast(exit) }));
         }
     }
+
+    // Replace the local choice construction with a call exposing the
+    // same correlation in its own two-coordinate frame.
+    const callee: graph.GlobalFunctionId = @enumFromInt(0);
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = null, .content = .{ .address_of = @enumFromInt(0) } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 1 } } } },
+        .{ .source = source, .ty = choice, .content = .{ .function_call = .{ .callee = callee, .input = @enumFromInt(14) } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = result, .value = @enumFromInt(15) } } },
+    });
+    try semantic.value_fields.append(a, .{ .name = name, .value = @enumFromInt(13) });
+    semantic.node_refs.items[0] = @enumFromInt(16);
+    const formal_scope: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1) };
+    const flag_value = try context.variable(formal_scope[0]);
+    const effect = try decision.Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = formal_scope[1], .value = flag_value },
+    } }, formal_scope, &context);
+    var call: ResolvedCall = .{ .callee = callee, .effect = effect, .formal_count = 1, .result_type = choice };
+    const called = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{call}, &context, .{})).?;
+    try std.testing.expectEqualDeep(body, called);
+    call.effect = try decision.Relation.fromTransformer(.{}, formal_scope, &context);
+    try std.testing.expectError(error.UnsupportedTransformerNode, inferWithCalls(
+        &semantic,
+        @enumFromInt(0),
+        &.{ flag, result, resident, saved },
+        &.{call},
+        &context,
+        .{},
+    ));
 }
