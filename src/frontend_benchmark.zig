@@ -211,6 +211,8 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         proofs.deinit(allocator);
     }
     const decision_graph = @import("4_semantics/safety/transformer_graph.zig");
+    var outcome_frames = std.heap.ArenaAllocator.init(allocator);
+    defer outcome_frames.deinit();
     var outcome_group: std.ArrayList(decision_graph.GroupMember) = .empty;
     defer outcome_group.deinit(allocator);
     const Primitive = @TypeOf(semantic.functions.items[0].safety_primitive);
@@ -223,7 +225,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
-        try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group);
+        try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group, outcome_frames.allocator());
         pending.set(index);
         counts.bodies += 1;
     }
@@ -333,23 +335,15 @@ fn measureDecisionOutcomeGroup(
         },
         else => return err,
     };
-    const Valuation = struct {
-        tag: bool,
-        pub fn read(self: @This(), coordinate: @import("4_semantics/safety/guarded_transformer.zig").Slot) bool {
-            return decision.Relation.decodeCoordinate(coordinate).phase == .output and self.tag;
-        }
-    };
     for (members, relations) |member, relation| {
         const function = semantic.function(member.function);
         const name = semantic.text(semantic.declaration(function.declaration).name);
-        const reads_old_output = try relation.readsEntry(@enumFromInt(0), &context, allocator);
-        std.debug.print("decision_outcome_group function={s} first={} second={} possible_violation={} reads_old_output={}\n", .{
-            name,
-            context.evaluate(relation.returns, Valuation{ .tag = false }),
-            context.evaluate(relation.returns, Valuation{ .tag = true }),
-            relation.violates != .no,
-            reads_old_output,
+        const cells = member.formals.?.len;
+        const reads_old_output = try relation.readsEntry(@enumFromInt(cells - 1), &context, allocator);
+        std.debug.print("decision_outcome_group function={s} possible_violation={} reads_old_output={}\n", .{
+            name, relation.violates != .no, reads_old_output,
         });
+        printDecisionRows(relation, &context, name, cells);
     }
 }
 
@@ -359,6 +353,7 @@ fn measureDecisionOutcomes(
     function: @import("4_semantics/global/graph.zig").Function,
     allocator: std.mem.Allocator,
     group: *std.ArrayList(@import("4_semantics/safety/transformer_graph.zig").GroupMember),
+    frame_allocator: std.mem.Allocator,
 ) !void {
     const graph = @import("4_semantics/global/graph.zig");
     const types = @import("4_semantics/global/types.zig");
@@ -369,9 +364,17 @@ fn measureDecisionOutcomes(
     if (inputs.len != function.input.len or outputs.len != function.output.len) return;
     const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
     const outgoing = semantic.binding_refs.items[outputs.start..][0..outputs.len];
+    var reference_inputs = true;
+    var boolean_inputs = true;
     for (incoming) |binding| {
         const ty = semantic.semanticType(semantic.binding(binding).ty);
-        if (ty != .builtin or ty.builtin != .Bool) return;
+        if (ty == .builtin and ty.builtin == .Bool) {
+            reference_inputs = false;
+        } else if (ty == .pointer and ty.pointer.mutability == .read_write) {
+            const child = semantic.semanticType(ty.pointer.child);
+            if (child != .builtin or child.builtin != .Bool) return;
+            boolean_inputs = false;
+        } else return;
     }
     var has_choice = false;
     for (outgoing) |binding| {
@@ -388,10 +391,18 @@ fn measureDecisionOutcomes(
         }
     }
     if (!has_choice) return;
-    if (incoming.len == 0 and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
-        try group.append(allocator, .{ .function = id, .body = function.body.?, .formals = outgoing, .result = outgoing[0] });
+    if (reference_inputs and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
+        const cells = try std.mem.concat(frame_allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
+        try group.append(allocator, .{
+            .function = id,
+            .body = function.body.?,
+            .formals = cells,
+            .result = outgoing[0],
+            .exact_referents = incoming,
+        });
         return;
     }
+    if (!boolean_inputs) return;
     const bindings = try std.mem.concat(allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
     defer allocator.free(bindings);
     var context: decision.Context = .{ .allocator = allocator };
@@ -412,26 +423,35 @@ fn measureDecisionOutcomes(
         std.debug.print("decision_outcomes function={s} returns={} possible_violation={} reads_old_output={}\n", .{
             name, result.returns != .no, result.violates != .no, reads_old_output,
         });
-        if (bindings.len <= 4) {
-            const Valuation = struct {
-                entry: usize,
-                exit: usize,
+        printDecisionRows(result, &context, name, bindings.len);
+    }
+}
 
-                pub fn read(self: @This(), slot: @import("4_semantics/safety/guarded_transformer.zig").Slot) bool {
-                    const coordinate = decision.Relation.decodeCoordinate(slot);
-                    const bits = if (coordinate.phase == .output) self.exit else self.entry;
-                    return bits & (@as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(@intFromEnum(coordinate.slot)))) != 0;
-                }
-            };
-            const count = @as(usize, 1) << @as(u3, @intCast(bindings.len));
-            for (0..count) |entry| {
-                var returns: u16 = 0;
-                for (0..count) |exit| {
-                    if (context.evaluate(result.returns, Valuation{ .entry = entry, .exit = exit }))
-                        returns |= @as(u16, 1) << @as(u4, @intCast(exit));
-                }
-                std.debug.print("decision_outcome_row function={s} entry={d} returns={x}\n", .{ name, entry, returns });
+fn printDecisionRows(
+    relation: @import("4_semantics/safety/decision_transformer.zig").Relation,
+    context: *const @import("4_semantics/safety/decision_transformer.zig").Context,
+    name: []const u8,
+    cells: usize,
+) void {
+    if (cells <= 4) {
+        const Valuation = struct {
+            entry: usize,
+            exit: usize,
+
+            pub fn read(self: @This(), slot: @import("4_semantics/safety/guarded_transformer.zig").Slot) bool {
+                const coordinate = @import("4_semantics/safety/decision_transformer.zig").Relation.decodeCoordinate(slot);
+                const bits = if (coordinate.phase == .output) self.exit else self.entry;
+                return bits & (@as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(@intFromEnum(coordinate.slot)))) != 0;
             }
+        };
+        const count = @as(usize, 1) << @as(u3, @intCast(cells));
+        for (0..count) |entry| {
+            var returns: u16 = 0;
+            for (0..count) |exit| {
+                if (context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }))
+                    returns |= @as(u16, 1) << @as(u4, @intCast(exit));
+            }
+            std.debug.print("decision_outcome_row function={s} entry={d} returns={x}\n", .{ name, entry, returns });
         }
     }
 }

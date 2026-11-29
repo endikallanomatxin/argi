@@ -63,6 +63,9 @@ pub fn inferWithStorage(
 pub const Evidence = struct {
     extra_slots: usize = 0,
     references: []const ReferenceInput = &.{},
+    /// Explicitly bound live, exact referents. These bindings name their
+    /// pointee cells in the frame, with no separately modeled handle slot.
+    exact_referents: []const graph.GlobalBindingId = &.{},
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
@@ -115,6 +118,7 @@ pub fn inferWithEvidence(
         .footprint = footprint,
         .calls = calls,
         .references = evidence.references,
+        .exact_referents = evidence.exact_referents,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
         .virtual_methods = evidence.virtual_methods,
@@ -142,6 +146,7 @@ pub const GroupMember = struct {
     formals: ?[]const graph.GlobalBindingId = null,
     // When present, this is the last cell of the local frame.
     result: ?graph.GlobalBindingId = null,
+    exact_referents: []const graph.GlobalBindingId = &.{},
 };
 
 fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
@@ -229,7 +234,15 @@ pub fn inferGroup(
                 };
             }
             const member = self.group[index];
-            return (try inferWithCalls(self.graph_ref, member.body, member.formals orelse self.ordered_bindings, calls, self.decision_context, self.token)) orelse .{};
+            return (try inferWithEvidence(
+                self.graph_ref,
+                member.body,
+                member.formals orelse self.ordered_bindings,
+                calls,
+                .{ .exact_referents = member.exact_referents },
+                self.decision_context,
+                self.token,
+            )) orelse .{};
         }
     };
     try @import("recursive_transformer.zig").solveWorklist(callers, results, allocator, cancellation, Evaluator{
@@ -250,12 +263,25 @@ const Domain = struct {
     footprint: []const Slot,
     calls: []const ResolvedCall,
     references: []const ReferenceInput,
+    exact_referents: []const graph.GlobalBindingId,
 
     authority: []const Evidence.Authority,
     virtual_handles: []const Evidence.VirtualHandle,
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.exact_referents, 0..) |binding, index| {
+            _ = try self.coordinate(binding);
+            const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
+            if (ty != .pointer) return error.InvalidEvidenceCoordinate;
+            const referent = self.semantic.semanticType(ty.pointer.child);
+            if (referent != .builtin or referent.builtin != .Bool) return error.InvalidEvidenceCoordinate;
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents[0..index], binding) != null)
+                return error.InvalidEvidenceCoordinate;
+            for (self.references) |reference| {
+                if (reference.binding == binding) return error.InvalidEvidenceCoordinate;
+            }
+        }
         for (self.references, 0..) |reference, index| {
             for (self.references[0..index]) |previous| {
                 if (reference.binding == previous.binding) return error.InvalidEvidenceCoordinate;
@@ -335,6 +361,10 @@ const Domain = struct {
             return .{ .when_false = slot, .when_true = slot };
         }
         if (node.content != .binding_use) return error.UnsupportedTransformerNode;
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, node.content.binding_use) != null) {
+            const slot = try self.coordinate(node.content.binding_use);
+            return .{ .when_false = slot, .when_true = slot };
+        }
         for (self.references) |reference| {
             if (reference.binding != node.content.binding_use) continue;
             if (write) for (reference.targets) |binding| {
@@ -549,6 +579,14 @@ const Domain = struct {
                 defer allocator.free(mapping);
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count]) |field, *out| {
                     const argument = self.semantic.node(field.value).content;
+                    if (argument == .binding_use and
+                        std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, argument.binding_use) != null)
+                    {
+                        const ty = self.semantic.semanticType(self.semantic.binding(argument.binding_use).ty);
+                        if (ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
+                        out.* = try self.coordinate(argument.binding_use);
+                        continue;
+                    }
                     if (argument != .address_of) return error.UnsupportedTransformerNode;
                     const referent = self.semantic.node(argument.address_of).content;
                     if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
@@ -599,7 +637,8 @@ const Domain = struct {
             .statement => |id| switch (self.semantic.node(id).content) {
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
-                    if (assign.cleanup_target != null) return error.UnsupportedTransformerNode;
+                    // A cleanup target is metadata for this Boolean store.
+                    // A checked replacement node is still unsupported.
                     const target = try self.pointerTarget(assign.pointer, true);
                     const value = try self.expression(assign.value);
                     const safe = try self.context.select(value.safe, try self.authorized(target, true), .no);

@@ -2367,3 +2367,19 @@ with no violation or dependency on the old output. The native
 fixture checks the same result. The probe declines the group if it
 contains an unsupported body or call. Effectful argument binding
 and multiple result coordinates are beyond this source probe.
+
+The source probe also infers a group whose arguments are exact,
+live mutable references to Boolean cells. In the compiled control,
+`claim` sets an initially false cell and returns success, or leaves
+an already true cell unchanged and returns decline. `forward_claim`
+passes the same reference and forwards the return. The inferred rows
+for both functions coincide: the false entry has only exit mask
+`2`, meaning success and a true cell, and the true entry has only
+mask `8`, meaning decline and a true cell. Neither depends on the
+old result coordinate. Native execution checks both calls.
+
+The frame stands for referent cells, and calling this fragment
+requires exact live references. Binding two formals to one cell is
+still rejected by relation instantiation. The Boolean control checks
+correlated memory effects without representing owning payloads or
+proving a collection contract.
