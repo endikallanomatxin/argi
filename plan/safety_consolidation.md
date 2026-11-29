@@ -2571,3 +2571,11 @@ only the accepted tag with a true referent. The result retains two
 decision nodes and does not read the old result coordinate. Native
 execution exercises the recursive path. This fixture checks a real
 recursive call and its mutation, with at most one recursive step.
+
+The graph now lowers the registered two-argument opaque move when
+both operands resolve to exact tracked custody cells. It uses the
+ordinary transfer, including occupancy, authority and observation
+retirement. The test removes primitive identity from the same call
+and verifies that it no longer receives this effect. The
+storage-aware move still needs a domain contract for retained
+dependencies and is outside this lowering.

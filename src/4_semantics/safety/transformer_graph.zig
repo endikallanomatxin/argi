@@ -857,6 +857,18 @@ const Domain = struct {
         return error.MissingCallTransformer;
     }
 
+    /// The two-argument primitive has no storage-domain effect. A
+    /// storage-aware move needs a domain contract before it can lower here.
+    fn exactOpaqueMove(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
+        const input = self.semantic.node(input_id).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or
+            input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+        const fields = input.struct_value_literal.fields;
+        const actuals = self.semantic.value_fields.items[fields.start..][0..fields.len];
+        const destination = (try self.indirectCustodyTarget(actuals[0].value)) orelse return error.UnsupportedTransformerNode;
+        return self.custodyMove(state, destination, actuals[1].value);
+    }
+
     fn destructorReceiver(self: Domain, input_id: graph.GlobalNodeId) !CustodyTarget {
         const input = self.semantic.node(input_id).content;
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
@@ -1015,9 +1027,13 @@ const Domain = struct {
                 .replacement => return try self.replaceCustody(state, id),
                 .auto_deinit_binding => |cleanup_id| return try self.cleanupCustody(state, cleanup_id),
                 .function_call => |call| {
-                    if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len and
-                        @import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))
-                        return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
+                    if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len) {
+                        const callee = self.semantic.function(call.callee);
+                        if (callee.safety_primitive == .trusted_opaque_move)
+                            return try self.exactOpaqueMove(state, call.input);
+                        if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))
+                            return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
+                    }
                     return try self.directCall(state, call, null);
                 },
                 .virtual_call => |call| return try self.dispatch(call, state),
@@ -1699,4 +1715,38 @@ test "safety graph moves consume custody through the decision relation" {
     const after_scope = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     try std.testing.expectEqual(.no, after_scope.returns);
     try std.testing.expectEqual(.yes, after_scope.violates);
+
+    const input_id: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{
+        .fields = .{ .start = 0, .len = 2 },
+    } } });
+    try semantic.value_fields.appendSlice(a, &.{
+        .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(4) },
+        .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(1) },
+    });
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 2 },
+        .output = .{ .start = 0, .len = 0 },
+        .safety_primitive = .trusted_opaque_move,
+    });
+    const primitive_call: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .function_call = .{
+        .callee = @enumFromInt(0),
+        .input = input_id,
+    } } });
+    semantic.node_refs.items[0] = primitive_call;
+    semantic.blocks.items[0].nodes.len = 1;
+    const opaque_move = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
+    try std.testing.expectEqualDeep(expected, opaque_move);
+    semantic.functions.items[0].safety_primitive = .none;
+    try std.testing.expectError(error.MissingCallTransformer, inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target },
+        &.{},
+        evidence,
+        &context,
+        .{},
+    ));
 }
