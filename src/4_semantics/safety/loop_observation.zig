@@ -317,13 +317,19 @@ test "safety distinct-frame normalization cannot recover ordered alias effects" 
 /// Oracle for a replacement followed by a read through either the
 /// selected access or an independent snapshot of a possibly overlapping place.
 pub fn replacementAllowsRead(invalidation: ?Operation, selected: bool, entry: Observation, saved: Observation) bool {
-    const Frame = Relation(2);
-    var summary = Frame.liftAt(.use_current, 0).then(Frame.liftAt(.retire, 0));
-    if (invalidation) |effect| summary = summary.then(Frame.liftAt(effect, 1));
-    summary = summary.then(Frame.liftAt(.observe_new, 0));
-    const read = if (selected) Frame.liftAt(.use_current, 0) else Frame.liftAt(.use_current, 1);
-    const index = @as(u6, @as(u3, @bitCast(entry))) | (@as(u6, @as(u3, @bitCast(saved))) << 3);
-    return !summary.then(read).rows[index].violation;
+    const Frame = Relation(3);
+    const destroy = Frame.liftState(ReplacementState, Lifecycle{ .destroy = invalidation });
+    const commit = Frame.liftState(ReplacementState, @as(Lifecycle, .commit));
+    const read = Frame.liftState(ReplacementState, Lifecycle{ .read = selected });
+    const summary = destroy.then(commit).then(read);
+    const state: ReplacementState = .{
+        .selected = entry,
+        .saved = saved,
+        .destination_owns = true,
+        .prepared_owns = true,
+        .write_allowed = true,
+    };
+    return !summary.rows[@as(u9, @bitCast(state))].violation;
 }
 
 test "safety composed replacement renews only the selected observation" {
@@ -347,24 +353,27 @@ test "safety composed replacement renews only the selected observation" {
 
 /// Exact two-slot custody fragment for the replacement oracle. Entry
 /// authority and initialized owning values are supplied by its caller.
-const ReplacementState = packed struct(u6) {
+const ReplacementState = packed struct(u9) {
     selected: Observation,
+    saved: Observation,
     destination_owns: bool,
     prepared_owns: bool,
     write_allowed: bool,
 };
 
-const Lifecycle = enum {
-    destroy,
+const Lifecycle = union(enum) {
+    destroy: ?Operation,
     commit,
+    read: bool,
 
     fn evaluate(self: Lifecycle, entry: ReplacementState) ?ReplacementState {
-        if (!entry.write_allowed) return null;
+        if (self != .read and !entry.write_allowed) return null;
         var result = entry;
         switch (self) {
-            .destroy => {
+            .destroy => |invalidation| {
                 if (!entry.destination_owns or Operation.use_current.evaluate(entry.selected).violation) return null;
                 result.selected = Operation.retire.evaluate(entry.selected).observation;
+                if (invalidation) |effect| result.saved = effect.evaluate(entry.saved).observation;
                 result.destination_owns = false;
             },
             .commit => {
@@ -373,21 +382,23 @@ const Lifecycle = enum {
                 result.destination_owns = true;
                 result.selected = Operation.observe_new.evaluate(entry.selected).observation;
             },
+            .read => |selected| if (Operation.use_current.evaluate(if (selected) entry.selected else entry.saved).violation) return null,
         }
         return result;
     }
 };
 
 test "safety replacement composition preserves custody and intermediate obligations" {
-    const Frame = Relation(2);
-    const destroy = Frame.liftState(ReplacementState, Lifecycle.destroy);
-    const commit = Frame.liftState(ReplacementState, Lifecycle.commit);
+    const Frame = Relation(3);
+    const destroy = Frame.liftState(ReplacementState, Lifecycle{ .destroy = .retire });
+    const commit = Frame.liftState(ReplacementState, @as(Lifecycle, .commit));
     const replacement = destroy.then(commit);
     for (replacement.rows, 0..) |row, index| {
-        const entry: ReplacementState = @bitCast(@as(u6, @intCast(index)));
+        const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
         const valid = entry.write_allowed and entry.destination_owns and entry.prepared_owns and entry.selected.provesCurrent();
         var expected = entry;
         expected.prepared_owns = false;
+        expected.saved = entry.saved.retireCurrent();
         try std.testing.expectEqualDeep(if (valid)
             Frame.Row{ .returns = Frame.bit(@bitCast(expected)) }
         else
@@ -395,11 +406,12 @@ test "safety replacement composition preserves custody and intermediate obligati
     }
     const entry: ReplacementState = .{
         .selected = .{ .current_live = true },
+        .saved = .{ .current_live = true },
         .destination_owns = true,
         .prepared_owns = true,
         .write_allowed = true,
     };
-    const index: u6 = @bitCast(entry);
+    const index: u9 = @bitCast(entry);
     try std.testing.expect(commit.then(destroy).rows[index].violation);
     try std.testing.expect(replacement.then(commit).rows[index].violation);
 }
