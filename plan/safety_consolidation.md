@@ -1599,3 +1599,18 @@ validating the handle alone cannot authorize access through that slot.
 The nested stale-domain and invalidated-region fixtures both reject the
 historical reference under the existing checker and serve as baseline
 controls for this boundary.
+
+The finite solver's access lowering now consumes the deferred call view
+and translates resolved storage identities into the solver's frame.
+Entry obligations use the same finite transfers that check authority
+elsewhere in the solver. Incomplete target sets fail lowering, and
+captured domain mappings still require typed validation before they
+can enter this frame. An exhaustive two-place test compares the
+lowered footprint with concrete destination and loan choices.
+
+This seam tests coordinate binding and an entry obligation. It does
+not define a separate composition law for access. The composition
+criterion for the next experiment is to preserve obligations at their
+point of execution as well as the final state. In particular, moving
+an authority-restoring operation across an incompatible access changes
+the meaning even when the two final states agree.

@@ -168,22 +168,50 @@ pub const Slots = struct {
     /// interpreted as an empty set of accesses.
     pub fn lowerSummaryAccesses(
         allocator: std.mem.Allocator,
-        summary: @import("facts.zig").SafetySummary,
+        call: @import("summary_view.zig").Call,
         resolver: anytype,
     ) ![]Transfer {
-        if (summary.unknown_access) return error.UnsupportedFiniteAccess;
+        if (call.summary.unknown_access) return error.UnsupportedFiniteAccess;
         var operations: std.ArrayList(Transfer) = .empty;
         defer operations.deinit(allocator);
-        for (summary.input_accesses) |access| {
-            const candidates = resolver.inputAccessSlots(access) orelse return error.UnresolvedFiniteAccess;
-            if (candidates.len == 0) return error.UnresolvedFiniteAccess;
-            for (candidates) |slot| try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = access.mode } });
+        for (0..call.summary.input_accesses.len) |index| {
+            const row = call.access(index);
+            const value = switch (row.target) {
+                .reference => |reference| reference,
+                // The mapping still needs entry-state traversal validation.
+                .unresolved, .domain => return error.UnresolvedFiniteAccess,
+            };
+            const exact_symbolic = value.referenced_place == null and
+                value.mutation_places.len == 0 and value.symbolic_pointees.len == 1 and
+                value.opaque_provenance.len == 0;
+            const exact_place = value.referenced_place != null and
+                value.mutation_places.len == 0 and value.symbolic_pointees.len == 0;
+            if (value.reference_target_incomplete or
+                !(value.reference_coverage_complete or exact_place or exact_symbolic))
+                return error.UnresolvedFiniteAccess;
+
+            if (value.referenced_place) |place|
+                try appendAccess(allocator, &operations, resolver, .{ .place = place }, row.effect.mode);
+            for (value.mutation_places) |place|
+                try appendAccess(allocator, &operations, resolver, .{ .place = place }, row.effect.mode);
+            for (value.symbolic_pointees) |identity|
+                try appendAccess(allocator, &operations, resolver, .{ .symbolic = identity }, row.effect.mode);
         }
-        for (summary.global_accesses) |access| {
-            const slot = resolver.globalAccessSlot(access) orelse return error.UnresolvedFiniteAccess;
-            try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = access.mode } });
+        for (call.summary.global_accesses) |access| {
+            try appendAccess(allocator, &operations, resolver, .{ .place = .{ .root = @enumFromInt(access.binding) } }, access.mode);
         }
         return operations.toOwnedSlice(allocator);
+    }
+
+    fn appendAccess(
+        allocator: std.mem.Allocator,
+        operations: *std.ArrayList(Transfer),
+        resolver: anytype,
+        storage: @import("facts.zig").StorageIdentity,
+        mode: Access,
+    ) !void {
+        const slot = resolver.storageSlot(storage) orelse return error.UnresolvedFiniteAccess;
+        try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = mode } });
     }
 
     pub const ReferenceWrite = struct {
@@ -1135,29 +1163,63 @@ test "safety finite authority preserves concurrent reference compatibility" {
     try std.testing.expectError(error.UnprovedAuthority, ordinary.apply(state, a));
 }
 
-test "safety finite summary accesses check all entry candidates before completion" {
+test "safety finite summary accesses check all bound entry candidates before completion" {
     const facts = @import("facts.zig");
     const Resolver = struct {
-        fn inputAccessSlots(_: @This(), access: facts.InputAccess) ?[]const usize {
-            return if (access.target.input_index == 0) &.{ 0, 1 } else null;
-        }
-        fn globalAccessSlot(_: @This(), _: facts.GlobalAccess) ?usize {
+        storage: []const facts.StorageIdentity,
+
+        fn storageSlot(self: @This(), identity: facts.StorageIdentity) ?usize {
+            for (self.storage, 0..) |candidate, index| {
+                if (candidate.eql(identity)) return index;
+            }
             return null;
         }
     };
     const a = std.testing.allocator;
-    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 0, .receipt_sites = 1 });
-    defer state.deinit(a);
-    const summary: facts.SafetySummary = .{ .input_accesses = &.{.{ .target = .{ .input_index = 0 }, .mode = .write }} };
-    const accesses = try Slots.lowerSummaryAccesses(a, summary, Resolver{});
+    const places = [_]facts.Place{ .{ .root = @enumFromInt(8) }, .{ .root = @enumFromInt(2) } };
+    const resolver: Resolver = .{ .storage = &.{ .{ .place = places[0] }, .{ .place = places[1] } } };
+    const summary: facts.SafetySummary = .{ .input_accesses = &.{.{
+        .target = .{ .input_index = 0, .projections = &.{ .{ .field = 1 }, .dereference } },
+        .mode = .write,
+    }} };
+    const value: facts.ValueFacts = .{ .mutation_places = &places, .reference_coverage_complete = true };
+    const accesses = try Slots.lowerSummaryAccesses(a, .{
+        .summary = &summary,
+        .arguments = &.{.{ .fields = &.{.{ .index = 1, .value = &value }} }},
+    }, resolver);
     defer a.free(accesses);
     try std.testing.expectEqual(@as(usize, 2), accesses.len);
-    state.suspendAccess(1, 0, false);
-    try accesses[0].apply(state, a);
-    try std.testing.expectError(error.UnprovedAuthority, accesses[1].apply(state, a));
-    state.completeCurrent(0);
-    try accesses[1].apply(state, a);
-    try std.testing.expectError(error.UnsupportedFiniteAccess, Slots.lowerSummaryAccesses(a, .{ .unknown_access = true }, Resolver{}));
+    // Enumerate the runtime destination and the loaned place independently.
+    // The abstract call must fail whenever one runtime choice could conflict.
+    for ([_]?usize{ null, 0, 1 }) |loaned| {
+        const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 0, .receipt_sites = 1 });
+        defer state.deinit(a);
+        if (loaned) |slot| state.suspendAccess(slot, 0, false);
+        var abstract_failure = false;
+        var concrete_failure = false;
+        for (places) |runtime_target| {
+            if (loaned) |slot| concrete_failure = concrete_failure or runtime_target.eql(places[slot]);
+        }
+        for (accesses) |access| {
+            access.apply(state, a) catch |err| {
+                try std.testing.expectEqual(error.UnprovedAuthority, err);
+                abstract_failure = true;
+            };
+        }
+        try std.testing.expectEqual(concrete_failure, abstract_failure);
+        state.completeCurrent(0);
+        for (accesses) |access| try access.apply(state, a);
+    }
+
+    const incomplete: facts.ValueFacts = .{ .referenced_place = places[0], .reference_target_incomplete = true };
+    try std.testing.expectError(error.UnresolvedFiniteAccess, Slots.lowerSummaryAccesses(a, .{
+        .summary = &summary,
+        .arguments = &.{.{ .fields = &.{.{ .index = 1, .value = &incomplete }} }},
+    }, resolver));
+    try std.testing.expectError(error.UnsupportedFiniteAccess, Slots.lowerSummaryAccesses(a, .{
+        .summary = &.{ .unknown_access = true },
+        .arguments = &.{},
+    }, resolver));
 }
 
 test "safety finite lexical exit retires aliases and requires custody and loans to be discharged" {
