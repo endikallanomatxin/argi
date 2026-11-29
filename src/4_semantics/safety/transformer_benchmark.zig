@@ -28,9 +28,24 @@ pub fn main(init: std.process.Init) !void {
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     const live = try reachableNodes(&context, roots.items);
-    std.debug.print("{s} {d} {d} {d} {d} {d} {d} {d}\n", .{
-        @tagName(mode),        width,   rows, context.nodes.count(), context.decisions.count(),
-        arena.queryCapacity(), elapsed, live,
+    const scratch_bytes = arena.queryCapacity();
+    const interned = context.nodes.count();
+    const cached = context.decisions.count();
+    var published_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer published_arena.deinit();
+    var published: decision.Context = .{ .allocator = published_arena.allocator() };
+    defer published.deinit();
+    const publication_start = std.Io.Clock.awake.now(init.io);
+    try context.copyRoots(&published, roots.items);
+    const publication_ns = publication_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
+    if (published.nodes.count() != live or published.decisions.count() != 0)
+        return error.UnexpectedBenchmarkResult;
+    context.deinit();
+    context = .{ .allocator = arena.allocator() };
+    _ = arena.reset(.free_all);
+    std.debug.print("{s} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        @tagName(mode),                  width,          rows, interned, cached, scratch_bytes, elapsed, live,
+        published_arena.queryCapacity(), publication_ns,
     });
 }
 

@@ -1492,3 +1492,21 @@ Sparse decision writes had 64 reachable nodes out of 128. These counts
 describe formula storage only. They exclude rows, indexes, and caches.
 The full correlated representation has a compact final formula in this
 workload and incurs most of its memory cost while building that formula.
+
+A timed copy of the final formula roots into an empty context separates
+working storage from publication storage. The benchmark checks the
+published node count against the reachable-node count before releasing
+the working arena. Five serial ReleaseFast runs at width 64 gave:
+
+| Encoding | Working arena bytes | Published formula arena bytes | Median publication µs |
+| --- | ---: | ---: | ---: |
+| Decision writes | 42,246 | 8,608 | 13.780 |
+| Decision relation | 4,648,142 | 56,366 | 50.535 |
+| Full correlated relation | 11,565,224 | 25,864 | 28.813 |
+| Local correlated relations | 57,700 | 20,404 | 26.994 |
+| Factored correlated relation | 86,220 | 20,518 | 28.307 |
+
+The publication arena capacity includes the temporary root-remapping
+table's retained capacity. These figures cover formula publication only.
+They exclude retained footprint and write rows. Guarded rows contain no
+decision formulas and their publication is outside this measurement.
