@@ -112,7 +112,7 @@ pub const LexicalFrame = struct {
                 switch (ty) {
                     .pointer => try references.append(allocator, .{ .binding = binding, .receiver = index }),
                     .builtin => if (!isPlainScalar(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
-                    else => if (!isPlainRecord(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
+                    else => if (!isPlainValue(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
                 }
             }
         }
@@ -162,7 +162,16 @@ fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
 }
 
 fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty);
+    return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty) or isTagOnlyChoice(semantic, ty);
+}
+
+fn isTagOnlyChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    const variants = types.variants(semantic, ty) orelse return false;
+    if (types.hasDestructor(semantic, ty)) return false;
+    for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
+        if (variant.payload_type != null) return false;
+    }
+    return true;
 }
 
 fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
@@ -217,10 +226,18 @@ pub const Resolver = struct {
     pub fn resolve(self: Resolver, _: usize, action: Flow.Block.Action, _: Flow.Edge) !Flow.ResolvedEdge {
         const expression = switch (action) {
             .none => return .{},
+            .switch_value => |id| {
+                const selection = self.semantic.switches.items[@intFromEnum(id)];
+                return self.readChoice(selection.expression);
+            },
+            .switch_case => |selected| {
+                const case = self.semantic.switch_cases.items[@intFromEnum(selected.case)];
+                if (case.payload_binding != null) return error.UnsupportedFiniteGraphAction;
+                return .{};
+            },
             .leave_scope => |block| return self.leaveScope(block),
             .statement => |statement| statement,
             .condition => |condition| condition.expression,
-            else => return error.UnsupportedFiniteGraphAction,
         };
         return switch (self.semantic.node(expression).content) {
             .function_call => |invocation| if (action == .statement and invocation.callee_value == null)
@@ -477,7 +494,25 @@ pub const Resolver = struct {
     }
 
     fn readPlainValue(self: Resolver, expression: graph.GlobalNodeId, ty: graph.GlobalTypeId) !Flow.ResolvedEdge {
-        return if (isPlainRecord(self.semantic, ty)) self.readRecord(expression) else self.readScalar(expression);
+        if (isPlainRecord(self.semantic, ty)) return self.readRecord(expression);
+        if (isTagOnlyChoice(self.semantic, ty)) return self.readChoice(expression);
+        return self.readScalar(expression);
+    }
+
+    fn readChoice(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const node = self.semantic.node(expression);
+        if (!isTagOnlyChoice(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
+            return error.UnsupportedFiniteGraphAction;
+        return switch (node.content) {
+            .choice_literal => |choice| if (choice.payload == null) .{} else error.UnsupportedFiniteGraphAction,
+            .binding_use => |binding| self.readStorage(binding),
+            .function_call => |invocation| if (invocation.callee_value == null and
+                self.semantic.function(invocation.callee).output_bindings.len == 1)
+                self.call(invocation.callee, invocation.input)
+            else
+                error.UnsupportedFiniteGraphAction,
+            else => error.UnsupportedFiniteGraphAction,
+        };
     }
 
     fn readRecord(self: Resolver, expression: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
