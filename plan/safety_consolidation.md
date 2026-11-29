@@ -1809,3 +1809,33 @@ rejected after exit. This uses the structured semantic graph and starts
 with no prebuilt observations. The frame builder currently handles
 direct declarations with simple initializers. Owning cleanup,
 parameters, and more general expressions still need lowering.
+
+The frontend benchmark's `--finite-graph` mode runs the experimental
+solver on specialized bodies with no inputs or outputs, and reports
+unsupported bodies separately from safety rejections. It found that all
+reachable nonprimitive bodies of the sampled DynamicArray loop (64),
+owning growth (64), and String cleanup (72) need an input or output
+frame. The solver therefore checked none of those bodies.
+
+For a source-level control, run the benchmark with one worker on this
+module, then move its final `if outside& {}` outside the enclosing branch:
+
+```argi
+main := () -> () {
+    fallback :: Bool = false
+    outside :: &Bool = &fallback
+    if true {
+        local :: Bool = true
+        outside = &local
+        if outside& {}
+    }
+}
+```
+
+In both modules, the finite solver checked the source body and skipped
+four generated bodies with parameters. It agreed with the baseline:
+the original passed and the escaped reference failed. This exposed a
+graph detail absent from the earlier hand-built test. A block may name
+its final statement as its result. The structured flow already executes
+that statement, so the finite solver goes directly to scope retirement.
+Distinct result expressions still require lowering before retirement.

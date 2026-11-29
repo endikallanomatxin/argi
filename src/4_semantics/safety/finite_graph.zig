@@ -97,11 +97,14 @@ pub const Resolver = struct {
     }
 
     fn leaveScope(self: Resolver, block: graph.GlobalBlockId) !Flow.ResolvedEdge {
-        if (self.semantic.blocks.items[@intFromEnum(block)].ret_val != null)
-            return error.UnsupportedFiniteGraphAction;
+        const nodes = scopeNodes(self.semantic, block);
+        if (self.semantic.blocks.items[@intFromEnum(block)].ret_val) |result| {
+            // A trailing statement already executed on the incoming edge.
+            if (nodes.len == 0 or nodes[nodes.len - 1] != result)
+                return error.UnsupportedFiniteGraphAction;
+        }
         var sequence: std.ArrayList(slots.Slots.Transfer) = .empty;
         errdefer sequence.deinit(self.allocator);
-        const nodes = scopeNodes(self.semantic, block);
         var index = nodes.len;
         while (index != 0) {
             index -= 1;
@@ -441,11 +444,12 @@ test "safety lexical graph frame retires a borrowed local on scope exit" {
     });
     for ([_]u32{ 6, 8, 11, 5, 7, 9, 11 }) |id| try semantic.node_refs.append(a, @enumFromInt(id));
     try semantic.blocks.appendSlice(a, &.{
-        .{ .nodes = .{ .start = 0, .len = 3 } },
+        .{ .nodes = .{ .start = 0, .len = 3 }, .ret_val = @enumFromInt(11) },
         .{ .nodes = .{ .start = 3, .len = 3 } },
     });
     for ([_]bool{ false, true }) |read_after_scope| {
         semantic.blocks.items[1].nodes.len = if (read_after_scope) 4 else 3;
+        semantic.blocks.items[1].ret_val = @enumFromInt(if (read_after_scope) @as(u32, 11) else 9);
         const flow = try Flow.lower(a, &semantic, @enumFromInt(1));
         defer flow.deinit(a);
         var arena = std.heap.ArenaAllocator.init(a);

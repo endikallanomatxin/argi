@@ -74,7 +74,9 @@ fn benchmark(io: std.Io, files: []const sf.SourceFile, name: []const u8, edit: ?
 
 // Measure the shapes that a replacement call binder must handle. This
 // samples inference before temporal body feedback and measures static rows.
-fn measureSafetyFootprint(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize) !void {
+const SafetyExperiment = enum { footprint, finite_graph };
+
+fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize, experiment: SafetyExperiment) !void {
     var diagnostics = try diag.Diagnostics.init(&allocator, files);
     defer diagnostics.deinit();
     var pipeline = frontend.FrontendPipeline.init(allocator, io, &diagnostics, .{ .module_jobs = jobs });
@@ -85,6 +87,9 @@ fn measureSafetyFootprint(io: std.Io, allocator: std.mem.Allocator, files: []con
         break :blk false;
     };
     const graph = &pipeline.global_graph.?;
+    std.debug.print("baseline_checked={any}\n", .{checked});
+    if (experiment == .finite_graph) return measureFiniteGraph(io, allocator, &pipeline);
+
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var engine = @import("4_semantics/safety/summaries.zig").Engine.init(arena.allocator());
@@ -140,28 +145,113 @@ fn measureSafetyFootprint(io: std.Io, allocator: std.mem.Allocator, files: []con
             }
         }
     }
-    std.debug.print("baseline_checked={any}\n", .{checked});
     inline for (std.meta.fields(Counts)) |field| {
         std.debug.print("{s}={d}\n", .{ field.name, @field(counts, field.name) });
     }
+}
+
+fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
+    const graph_mod = @import("4_semantics/global/graph.zig");
+    const Flow = @import("4_semantics/safety/structured_flow.zig").Flow;
+    const finite = @import("4_semantics/safety/finite_graph.zig");
+    const Slots = @import("4_semantics/safety/finite_slots.zig").Slots;
+    const TracedResolver = struct {
+        inner: finite.Resolver,
+        unsupported: *?Flow.Block.Action,
+
+        pub fn resolve(self: @This(), block: usize, action: Flow.Block.Action, edge: Flow.Edge) !Flow.ResolvedEdge {
+            return self.inner.resolve(block, action, edge) catch |err| {
+                self.unsupported.* = action;
+                return err;
+            };
+        }
+    };
+    const semantic = &pipeline.global_graph.?;
+    var counts: struct {
+        bodies: usize = 0,
+        requires_parameters: usize = 0,
+        unsupported_frame: usize = 0,
+        unsupported_action: usize = 0,
+        unresolved_storage: usize = 0,
+        accepted: usize = 0,
+        rejected: usize = 0,
+    } = .{};
+    const start = std.Io.Clock.awake.now(io);
+    for (semantic.functions.items, 0..) |function, index| {
+        const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
+        if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
+        if (function.safety_primitive != .none) continue;
+        const body = function.body orelse continue;
+        counts.bodies += 1;
+        if (function.input_bindings.len != 0 or function.output_bindings.len != 0) {
+            counts.requires_parameters += 1;
+            continue;
+        }
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const transient = arena.allocator();
+        const flow = try Flow.lower(transient, semantic, body);
+        const frame = finite.LexicalFrame.build(transient, semantic, flow) catch |err| switch (err) {
+            error.UnsupportedFiniteGraphAction => {
+                counts.unsupported_frame += 1;
+                continue;
+            },
+            else => return err,
+        };
+        const headers = try transient.alloc(?Slots, flow.blocks.len);
+        @memset(headers, null);
+        const initial = try Slots.initEntry(transient, frame.layout);
+        var unsupported: ?Flow.Block.Action = null;
+        const resolver: TracedResolver = .{ .inner = frame.resolver, .unsupported = &unsupported };
+        flow.solveSlots(transient, headers, initial, resolver, null, .{}) catch |err| {
+            if (unsupported) |action| {
+                const node: ?graph_mod.GlobalNodeId = switch (action) {
+                    .statement => |statement| statement,
+                    .condition => |condition| condition.expression,
+                    else => null,
+                };
+                const shape = if (node) |value| @tagName(semantic.node(value).content) else @tagName(action);
+                std.debug.print("finite_graph_unsupported function={d} action={s} error={s}\n", .{ index, shape, @errorName(err) });
+            }
+            switch (err) {
+                error.UnsupportedFiniteGraphAction => counts.unsupported_action += 1,
+                error.UnresolvedFiniteGraphReference => counts.unresolved_storage += 1,
+                error.UnprovedObservation, error.UnprovedAuthority => counts.rejected += 1,
+                else => return err,
+            }
+            continue;
+        };
+        counts.accepted += 1;
+    }
+    inline for (std.meta.fields(@TypeOf(counts))) |field| {
+        std.debug.print("{s}={d}\n", .{ field.name, @field(counts, field.name) });
+    }
+    std.debug.print("finite_graph_us={d}\n", .{@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000)});
 }
 
 pub fn main(init: std.process.Init) !void {
     var allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len < 2 or args.len > 4) {
-        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint] [frontend-jobs]\n", .{});
+        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--finite-graph] [frontend-jobs]\n", .{});
         return error.InvalidArguments;
     }
-    const footprint = args.len >= 3 and std.mem.eql(u8, args[2], "--safety-footprint");
-    const iterations = if (args.len >= 3 and !footprint) try std.fmt.parseInt(usize, args[2], 10) else 10;
+    const experiment: ?SafetyExperiment = if (args.len < 3)
+        null
+    else if (std.mem.eql(u8, args[2], "--safety-footprint"))
+        .footprint
+    else if (std.mem.eql(u8, args[2], "--finite-graph"))
+        .finite_graph
+    else
+        null;
+    const iterations = if (args.len >= 3 and experiment == null) try std.fmt.parseInt(usize, args[2], 10) else 10;
     if (iterations == 0) return error.InvalidArguments;
     const policy: @import("0_commands/frontend_jobs.zig").Jobs = if (args.len == 4) try @import("0_commands/frontend_jobs.zig").Jobs.parse(args[3]) else .auto;
     const jobs = policy.resolve();
     std.debug.print("Frontend jobs: {d}\n", .{jobs});
     const dir = try std.fs.path.resolve(allocator, &.{args[1]});
     const files = try sf.collectModule(&allocator, init.io, "core", dir);
-    if (footprint) return measureSafetyFootprint(init.io, allocator, files.items, jobs);
+    if (experiment) |mode| return measureSafety(init.io, allocator, files.items, jobs, mode);
     var local: ?usize = null;
     var imported: ?usize = null;
     var core: ?usize = null;
