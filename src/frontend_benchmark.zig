@@ -227,6 +227,14 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const transient = arena.allocator();
+            const ordered = @import("4_semantics/safety/ordered_observation.zig");
+            const bindings = semantic.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+            const body_nodes = semantic.blocks.items[@intFromEnum(body)].nodes;
+            for (semantic.node_refs.items[body_nodes.start..][0..body_nodes.len]) |node| {
+                if (try ordered.lowerDestruction(semantic, node, bindings, transient)) |effect| {
+                    std.debug.print("observation_destruction function={d} input={d}\n", .{ index, effect.retires[0] });
+                }
+            }
             const flow = try Flow.lower(transient, semantic, body);
             var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
                 error.UnsupportedFiniteSignature => {

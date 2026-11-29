@@ -3,7 +3,8 @@
 const std = @import("std");
 const model = @import("loop_observation.zig");
 const facts = @import("facts.zig");
-const Graph = @import("../global/graph.zig").GlobalSemanticGraph;
+const graph_mod = @import("../global/graph.zig");
+const Graph = graph_mod.GlobalSemanticGraph;
 const access_bounds = @import("access_bounds.zig");
 
 const Coordinate = u32;
@@ -52,6 +53,36 @@ pub const Summary = struct {
         return true;
     }
 };
+
+/// Project the lifetime transition of selected destruction on normal return.
+/// The caller must separately evaluate the body and establish normal return.
+/// This operation does not summarize body effects or discharge custody.
+pub fn lowerDestruction(
+    graph: *const Graph,
+    node: graph_mod.GlobalNodeId,
+    formals: []const graph_mod.GlobalBindingId,
+    allocator: std.mem.Allocator,
+) !?Summary {
+    const content = graph.node(node).content;
+    if (content != .function_call) return null;
+    const call = content.function_call;
+    if (call.callee_value != null) return null;
+    const callee = graph.function(call.callee);
+    if (!callee.flags.is_deinit or callee.input.len != 1 or callee.output.len != 0) return null;
+    const formal = graph.fields.items[callee.input.start];
+    if (!std.mem.eql(u8, graph.text(formal.name), "self")) return null;
+    const ty = graph.semanticType(formal.ty);
+    if (ty != .pointer or ty.pointer.mutability != .read_write) return null;
+    const arguments = graph.node(call.input).content;
+    if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1 or
+        arguments.struct_value_literal.assumed_fields.len != 0) return null;
+    const argument = graph.node(graph.value_fields.items[arguments.struct_value_literal.fields.start].value).content;
+    if (argument != .binding_use) return null;
+    const index = std.mem.indexOfScalar(graph_mod.GlobalBindingId, formals, argument.binding_use) orelse return null;
+    const coordinate = try allocator.dupe(Coordinate, &.{@intCast(index)});
+    defer allocator.free(coordinate);
+    return try (Summary{ .reads = coordinate }).then(.{ .retires = coordinate }, allocator);
+}
 
 fn invalidation(graph: *const Graph, target: facts.Place, observed: facts.Place) ?model.Operation {
     if (!access_bounds.storageMayOverlap(graph, target, observed)) return null;
