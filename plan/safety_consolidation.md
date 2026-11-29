@@ -2579,3 +2579,12 @@ retirement. The test removes primitive identity from the same call
 and verifies that it no longer receives this effect. The
 storage-aware move still needs a domain contract for retained
 dependencies and is outside this lowering.
+
+The decision algebra can retain a value's may-dependency in a
+domain coordinate independently of cleanup custody. A new test
+composes custody transfer, dependency retention and a later
+relocation that requires absence of a dependency on the old
+backing. It checks all 16 entries. A body that transfers custody
+but omits retention fails the same domain contract. The model
+tracks one dependency atom; binding such atoms to real storage
+generations and deriving retention from graph calls remain open.

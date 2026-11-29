@@ -372,6 +372,13 @@ pub const Relation = struct {
         }, footprint, context);
     }
 
+    /// Accumulate a may-dependency on one tracked generation.
+    /// Custody can move away from a cell while its domain keeps this fact.
+    pub fn retainDependency(value: Slot, domain: Slot, footprint: []const Slot, context: *Context) !Relation {
+        const retained = try context.select(try context.variable(value), .yes, try context.variable(domain));
+        return fromTransformer(.{ .writes = &.{.{ .slot = domain, .value = retained }} }, footprint, context);
+    }
+
     /// Bind exact, disjoint formal cells to caller coordinates and include
     /// identity on the rest of the caller frame. A relation constructed
     /// over distinct formal cells cannot be rebound to overlapping cells:
@@ -689,4 +696,41 @@ test "safety custody transfer checks exact ownership and authority across all en
         .value = .yes,
     }} }, footprint, &context);
     try std.testing.expectEqual(Contract.Failure.unexpected_return, (try contract.check(copy_instead, &context)).?);
+}
+
+test "safety opaque transfers retain dependencies that block later relocation" {
+    var context: Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    const local: Slot = @enumFromInt(0);
+    const occupied: Slot = @enumFromInt(1);
+    const value_dependency: Slot = @enumFromInt(2);
+    const domain_dependency: Slot = @enumFromInt(3);
+    const footprint: []const Slot = &.{ local, occupied, value_dependency, domain_dependency };
+    const custody = try Relation.moveCustody(local, occupied, .yes, footprint, &context);
+    const retain = try Relation.retainDependency(value_dependency, domain_dependency, footprint, &context);
+    const insert = try custody.then(retain, &context);
+
+    const blocked = try context.variable(domain_dependency);
+    const relocate = try Relation.moveCustody(occupied, local, try context.select(blocked, .no, .yes), footprint, &context);
+    const composed = try insert.then(relocate, &context);
+    const Values = struct {
+        bits: u4,
+        pub fn read(self: @This(), coordinate_id: Slot) bool {
+            const slot = Relation.decodeCoordinate(coordinate_id).slot;
+            return self.bits & (@as(u4, 1) << @as(u2, @intCast(@intFromEnum(slot)))) != 0;
+        }
+    };
+    const returns = try composed.returnDomain(&context);
+    for (0..16) |raw| {
+        const bits: u4 = @intCast(raw);
+        const succeeds = bits == 1;
+        try std.testing.expectEqual(succeeds, context.evaluate(returns, Values{ .bits = bits }));
+        try std.testing.expectEqual(!succeeds, context.evaluate(composed.violates, Values{ .bits = bits }));
+    }
+
+    // Even a body that faithfully transfers custody fails this contract
+    // if it omits the dependency contribution.
+    const contract: Contract = .{ .accepts = try insert.returnDomain(&context), .outcomes = insert.returns };
+    try std.testing.expectEqual(null, try contract.check(insert, &context));
+    try std.testing.expectEqual(Contract.Failure.unexpected_return, (try contract.check(custody, &context)).?);
 }
