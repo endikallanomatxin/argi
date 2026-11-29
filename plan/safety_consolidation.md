@@ -1911,3 +1911,12 @@ for 6, 5, and 6. These counts can include several shapes from one body.
 They point to testing typed referent projections together with
 outcome-dependent post-states on growth, where success can change
 backing while an allocation failure preserves it.
+
+The finite graph solver now accepts references to aggregate inputs for
+scalar reads through inline record fields. It assumes that the referent
+is initialized at entry and conservatively checks authority over the
+whole region. Loading a reference field or an owning value requires a
+different transfer. On an Argi record reader the finite solver verified
+the reader body. On the DynamicArray loop workload, supported bodies
+increased from five to nine, and unsupported signatures fell from 52 to
+37. The growth loop remains rejected by the production baseline.

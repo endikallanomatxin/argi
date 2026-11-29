@@ -1,6 +1,7 @@
 //! Exact reference transfers from the specialized semantic graph.
 const std = @import("std");
 const graph = @import("../global/graph.zig");
+const types = @import("../global/types.zig");
 const slots = @import("finite_slots.zig");
 const Flow = @import("structured_flow.zig").Flow;
 
@@ -78,7 +79,8 @@ pub const LexicalFrame = struct {
                 const binding = semantic.binding(id);
                 const ty = semantic.semanticType(binding.ty);
                 if (!isPlainScalar(semantic, binding.ty) and
-                    !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and isPlainScalar(semantic, ty.pointer.child)))
+                    !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and
+                        (isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
                     return error.UnsupportedFiniteSignature;
                 if (kind == 1) {
                     if (binding.initialization) |initializer| {
@@ -221,7 +223,10 @@ pub const Resolver = struct {
                 self.declare(binding)
             else
                 error.UnsupportedFiniteGraphAction,
-            .dereference => |dereference| self.read(dereference.pointer),
+            .dereference => |dereference| if (isPlainScalar(self.semantic, dereference.ty))
+                self.read(dereference.pointer)
+            else
+                error.UnsupportedFiniteGraphAction,
             .pointer_assignment => |assignment| if (action == .statement)
                 self.store(assignment.pointer, assignment.value, assignment.cleanup_target != null)
             else
@@ -398,6 +403,12 @@ pub const Resolver = struct {
         }
         if (node.content == .struct_field_access and isPlainScalar(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
             const field = node.content.struct_field_access;
+            if (try self.projectedReference(field.value)) |reference| {
+                return self.operations(&.{.{ .require_reference_access = .{
+                    .slot = reference.receiver,
+                    .require_initialized_region = true,
+                } }});
+            }
             const invocation = self.semantic.node(field.value).content;
             if (invocation != .function_call or invocation.function_call.callee_value != null)
                 return error.UnsupportedFiniteGraphAction;
@@ -413,6 +424,26 @@ pub const Resolver = struct {
             .{ .require_access = .{ .slot = storage.region, .mode = .read } },
             .{ .require_initialized = storage.region },
         });
+    }
+
+    /// Follow a chain of inline fields to a single reference traversal.
+    /// Authority is currently checked on the whole referent.
+    fn projectedReference(self: Resolver, expression: graph.GlobalNodeId) !?ReferenceSlot {
+        var current = expression;
+        while (true) {
+            const node = self.semantic.node(current);
+            switch (node.content) {
+                .dereference => |dereference| return try self.referenceExpression(dereference.pointer),
+                .struct_field_access => |field| {
+                    const parent = self.semantic.node(field.value);
+                    const parent_type = parent.ty orelse return error.UnsupportedFiniteGraphAction;
+                    const fields = types.fields(self.semantic, parent_type) orelse return error.UnsupportedFiniteGraphAction;
+                    if (field.field_index >= fields.len) return error.UnsupportedFiniteGraphAction;
+                    current = field.value;
+                },
+                else => return null,
+            }
+        }
     }
 
     fn readOperands(self: Resolver, left: graph.GlobalNodeId, right: graph.GlobalNodeId) !Flow.ResolvedEdge {
