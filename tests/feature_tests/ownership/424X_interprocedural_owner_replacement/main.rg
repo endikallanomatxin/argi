@@ -7,10 +7,14 @@ replace := (.target: $&Owner) -> () {
     target&= Owner(.number = 2)
 }
 
+forward_replace := (.destination: $&Owner) -> () {
+    replace(.target = destination)
+}
+
 main := () -> () {
     owner :: Owner = Owner(.number = 1)
     target := $&owner
     saved := &owner.number
-    replace(.target = target)
+    forward_replace(.destination = target)
     if saved& != 1 { abort }
 }

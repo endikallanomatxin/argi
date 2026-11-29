@@ -81,9 +81,21 @@ pub const LoweredReplacement = struct {
 /// Entry authority, destination custody and observation validity remain
 /// requirements of the resulting transformer.
 pub fn lowerReplacement(graph: *const Graph, id: graph_mod.GlobalFunctionId) !?LoweredReplacement {
-    const function = graph.function(id);
-    const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
-    if (function.flags.is_once or function.output.len != 0 or function.input_bindings.len != 1 or body.nodes.len != 2) return null;
+    var current = id;
+    // A forwarding chain longer than the graph repeats a function.
+    // Such a cycle has no terminal replacement to lower here.
+    for (0..graph.functions.items.len) |_| {
+        const function = graph.function(current);
+        if (function.flags.is_deinit or function.flags.is_once or function.output.len != 0) return null;
+        const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
+        if (body.nodes.len != 1) return lowerReplacementBody(graph, function, body);
+        current = forwardedReceiver(graph, function, body) orelse return null;
+    }
+    return null;
+}
+
+fn lowerReplacementBody(graph: *const Graph, function: graph_mod.Function, body: graph_mod.Block) !?LoweredReplacement {
+    if (function.input.len != 1 or function.input_bindings.len != 1 or body.nodes.len != 2) return null;
     const formal = graph.binding_refs.items[function.input_bindings.start];
     const nodes = graph.node_refs.items[body.nodes.start..][0..2];
     if (body.ret_val != null and body.ret_val != nodes[1]) return null;
@@ -112,13 +124,17 @@ fn isEmptyDestruction(graph: *const Graph, node: graph_mod.GlobalNodeId, binding
     if (ty != .pointer or ty.pointer.mutability != .read_write) return false;
     const body = graph.blocks.items[@intFromEnum(callee.body orelse return false)];
     if (body.nodes.len == 0) return body.ret_val == null;
-    if (body.nodes.len != 1 or callee.input_bindings.len != 1) return false;
-    const forwarded = graph.node_refs.items[body.nodes.start];
-    if (body.ret_val != null and body.ret_val != forwarded) return false;
-    const receiver = graph.binding_refs.items[callee.input_bindings.start];
-    const implementation = graph.function(directReceiverCall(graph, forwarded, receiver) orelse return false);
+    const implementation = graph.function(forwardedReceiver(graph, callee, body) orelse return false);
     const implementation_body = graph.blocks.items[@intFromEnum(implementation.body orelse return false)];
     return implementation_body.nodes.len == 0 and implementation_body.ret_val == null;
+}
+
+fn forwardedReceiver(graph: *const Graph, function: graph_mod.Function, body: graph_mod.Block) ?graph_mod.GlobalFunctionId {
+    if (body.nodes.len != 1 or function.input.len != 1 or function.input_bindings.len != 1) return null;
+    const forwarded = graph.node_refs.items[body.nodes.start];
+    if (body.ret_val != null and body.ret_val != forwarded) return null;
+    const receiver = graph.binding_refs.items[function.input_bindings.start];
+    return directReceiverCall(graph, forwarded, receiver);
 }
 
 fn directReceiverCall(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) ?graph_mod.GlobalFunctionId {

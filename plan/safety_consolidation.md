@@ -1975,8 +1975,11 @@ before replacement, the disjoint view and the stale view, assuming
 that both entry observations are live.
 Graph lowering checks that the selected destructor body is empty
 or forwards its sole receiver directly to an empty implementation,
-and that the replacement plan updates the same formal. Bodies with
-other effects fall outside this projection. The lifetime-only
+and that the replacement plan updates the same formal. It can also
+follow direct forwarding calls that preserve the sole receiver
+coordinate without adding effects. The two fixtures exercise this
+across a wrapper with a different formal name. Cycles made solely of
+forwarding calls have no terminal replacement for this projection. The lifetime-only
 result remains a differential probe for invalidation.
 
 The replacement projection also composes destruction, commit and the
