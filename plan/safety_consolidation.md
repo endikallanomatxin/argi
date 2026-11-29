@@ -2338,3 +2338,11 @@ registers the caller before the callee and verifies that inference
 revisits it with the inferred return relation. Its result equals
 both inline execution and composition with the manually supplied
 relation. Frame selection remains explicit in the experiment.
+
+Decision inference now joins the explicit return exit with
+fallthrough. The outcome regression constructs one alternative
+before a bare early return and another before falling through,
+then verifies that the caller still gets the exact correlated
+relation. A block result already present as its final statement
+is processed once. Explicit return expressions and cleanup
+effects are still unsupported by this experimental lowerer.

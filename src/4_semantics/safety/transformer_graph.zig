@@ -122,13 +122,15 @@ pub fn inferWithEvidence(
     try domain.validateEvidence();
     const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
-    var result = headers[flow.normal_exit] orelse decision.Relation{};
+    const normal = headers[flow.normal_exit];
+    const explicit = if (flow.return_exit) |exit| headers[exit] else null;
+    var result = try (normal orelse decision.Relation{}).join(explicit orelse .{}, context);
     // Violations are observable on every reachable prefix, including
     // calls from which control never reaches the normal exit.
     for (headers) |header| {
         if (header) |reached| result.violates = try context.select(result.violates, .yes, reached.violates);
     }
-    if (headers[flow.normal_exit] == null and result.violates == .no) return null;
+    if (normal == null and explicit == null and result.violates == .no) return null;
     return result;
 }
 
@@ -575,8 +577,13 @@ const Domain = struct {
         switch (action) {
             .none => return state,
             .leave_scope => |block| {
-                if (self.semantic.blocks.items[@intFromEnum(block)].ret_val != null)
-                    return error.UnsupportedTransformerNode;
+                const scope = self.semantic.blocks.items[@intFromEnum(block)];
+                if (scope.ret_val) |value| {
+                    // Flow already executed an in-list result as a statement.
+                    if (scope.nodes.len == 0 or
+                        self.semantic.node_refs.items[scope.nodes.start + scope.nodes.len - 1] != value)
+                        return error.UnsupportedTransformerNode;
+                }
                 return state;
             },
             .condition => |condition| {
@@ -607,6 +614,10 @@ const Domain = struct {
                 },
                 .function_call => |call| return try self.directCall(state, call, null),
                 .virtual_call => |call| return try self.dispatch(call, state),
+                .return_statement => |ret| {
+                    if (ret.expression != null or ret.cleanup.len != 0) return error.UnsupportedTransformerNode;
+                    return state;
+                },
                 .abort_statement => return null,
                 else => return error.UnsupportedTransformerNode,
             },
@@ -1087,6 +1098,15 @@ test "safety graph choice assignments correlate canonical results with state cha
     const callee_start: u32 = @intCast(semantic.node_refs.items.len);
     try semantic.node_refs.append(a, @enumFromInt(5));
     try semantic.blocks.append(a, .{ .nodes = .{ .start = callee_start, .len = 1 } });
+    const return_node: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .return_statement = .{
+        .expression = null,
+        .cleanup = .{ .start = 0, .len = 0 },
+    } } });
+    const early_start: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(3), return_node });
+    semantic.blocks.items[2].nodes = .{ .start = early_start, .len = 2 };
+    semantic.blocks.items[1].ret_val = @enumFromInt(4);
     var inferred: [2]decision.Relation = undefined;
     try inferGroup(&semantic, &.{}, &.{
         .{ .function = @enumFromInt(1), .body = @enumFromInt(0), .formals = &.{ flag, result, resident, saved } },
