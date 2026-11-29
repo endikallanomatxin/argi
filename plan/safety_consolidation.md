@@ -2598,3 +2598,11 @@ composition. The projection must establish anchor validity and
 stable membership; it does not infer these from pointer type or
 from the fact that a domain is nonempty. The collection still
 needs to prove the projection from its allocation and slot contracts.
+
+An insertion projection describes the complete tracked dependency
+set for its slot, including the empty set when independently proved.
+The lowerer rejects competing projections for the same operands and
+keeps value and domain coordinates disjoint, so retention uses the
+entry dependencies regardless of composition order. The graph test
+compares two retained atoms against the opposite ordering of their
+elementary transfers.

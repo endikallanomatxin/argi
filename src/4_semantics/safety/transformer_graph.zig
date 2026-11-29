@@ -85,8 +85,9 @@ pub const Evidence = struct {
         anchor: graph.GlobalBindingId,
         source: graph.GlobalBindingId,
         destination: graph.GlobalBindingId,
-        value_dependency: Slot,
-        domain_dependency: Slot,
+        dependencies: []const Dependency,
+
+        pub const Dependency = struct { value: Slot, domain: Slot };
     };
 
     pub const CustodyObservation = struct {
@@ -895,30 +896,45 @@ const Domain = struct {
         const source = self.semantic.node(moved.move_value).content;
         if (source != .binding_use) return error.UnsupportedTransformerNode;
         const destination = (try self.indirectCustodyTarget(actuals[1].value)) orelse return error.UnsupportedTransformerNode;
-        const retention = for (self.opaque_retention) |item| {
-            if (item.anchor == anchor.binding_use and item.source == source.binding_use and
-                item.destination == destination.binding) break item;
-        } else return error.UnsupportedTransformerNode;
-        for ([_]Slot{ retention.value_dependency, retention.domain_dependency }) |slot| {
-            if (@intFromEnum(slot) < self.bindings.len or @intFromEnum(slot) >= self.local_start)
-                return error.InvalidEvidenceCoordinate;
-            for (self.authority) |permission| {
-                if (permission.read == slot or permission.write == slot) return error.InvalidEvidenceCoordinate;
-            }
-            for (self.custody_observations) |observation| {
-                if (observation.live == slot) return error.InvalidEvidenceCoordinate;
-            }
-            for (self.references) |reference| {
-                if (reference.live == slot) return error.InvalidEvidenceCoordinate;
-            }
-            for (self.virtual_handles) |handle| {
-                if (handle.live == slot) return error.InvalidEvidenceCoordinate;
+        var projection: ?Evidence.OpaqueRetention = null;
+        for (self.opaque_retention) |item| {
+            if (item.anchor != anchor.binding_use or item.source != source.binding_use or
+                item.destination != destination.binding) continue;
+            if (projection != null) return error.InvalidEvidenceCoordinate;
+            projection = item;
+        }
+        const retention = projection orelse return error.UnsupportedTransformerNode;
+        for (retention.dependencies) |dependency| {
+            try self.validateDependencySlot(dependency.value);
+            try self.validateDependencySlot(dependency.domain);
+            for (retention.dependencies) |other| {
+                if (dependency.value == other.domain) return error.InvalidEvidenceCoordinate;
             }
         }
-        if (retention.value_dependency == retention.domain_dependency) return error.InvalidEvidenceCoordinate;
-        const transferred = try self.custodyMove(state, destination, actuals[2].value);
-        const retain = try decision.Relation.retainDependency(retention.value_dependency, retention.domain_dependency, self.footprint, self.context);
-        return transferred.then(retain, self.context);
+
+        var transferred = try self.custodyMove(state, destination, actuals[2].value);
+        for (retention.dependencies) |dependency| {
+            const retain = try decision.Relation.retainDependency(dependency.value, dependency.domain, self.footprint, self.context);
+            transferred = try transferred.then(retain, self.context);
+        }
+        return transferred;
+    }
+
+    fn validateDependencySlot(self: Domain, slot: Slot) !void {
+        if (@intFromEnum(slot) < self.bindings.len or @intFromEnum(slot) >= self.local_start)
+            return error.InvalidEvidenceCoordinate;
+        for (self.authority) |permission| {
+            if (permission.read == slot or permission.write == slot) return error.InvalidEvidenceCoordinate;
+        }
+        for (self.custody_observations) |observation| {
+            if (observation.live == slot) return error.InvalidEvidenceCoordinate;
+        }
+        for (self.references) |reference| {
+            if (reference.live == slot) return error.InvalidEvidenceCoordinate;
+        }
+        for (self.virtual_handles) |handle| {
+            if (handle.live == slot) return error.InvalidEvidenceCoordinate;
+        }
     }
 
     fn destructorReceiver(self: Domain, input_id: graph.GlobalNodeId) !CustodyTarget {
@@ -1812,21 +1828,26 @@ test "safety graph moves consume custody through the decision relation" {
     try semantic.value_fields.insert(a, 0, .{ .name = .{ .start = 0, .len = 0 }, .value = anchor_use });
     semantic.nodes.items[@intFromEnum(input_id)].content.struct_value_literal.fields.len = 3;
     const dependent: Evidence = .{
-        .extra_slots = 2,
+        .extra_slots = 4,
         .custody = &.{ source, target },
         .opaque_retention = &.{.{
             .anchor = saved,
             .source = source,
             .destination = target,
-            .value_dependency = @enumFromInt(2),
-            .domain_dependency = @enumFromInt(3),
+            .dependencies = &.{
+                .{ .value = @enumFromInt(2), .domain = @enumFromInt(3) },
+                .{ .value = @enumFromInt(4), .domain = @enumFromInt(5) },
+            },
         }},
     };
-    const domain_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const domain_cells: []const Slot = &.{
+        @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5),
+    };
     const transfer = try decision.Relation.moveCustody(domain_cells[0], domain_cells[1], .yes, domain_cells, &context);
     const retain = try decision.Relation.retainDependency(domain_cells[2], domain_cells[3], domain_cells, &context);
     const through_domain = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, dependent, &context, .{})).?;
-    try std.testing.expectEqualDeep(try transfer.then(retain, &context), through_domain);
+    const second = try decision.Relation.retainDependency(domain_cells[4], domain_cells[5], domain_cells, &context);
+    try std.testing.expectEqualDeep(try (try transfer.then(second, &context)).then(retain, &context), through_domain);
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
         @enumFromInt(0),
