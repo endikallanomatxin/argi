@@ -641,3 +641,42 @@ test "safety transformer erased dispatch composes admitted contract outcomes" {
         );
     }
 }
+
+test "safety transformer independent relation factors preserve internal correlations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const footprint = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
+    };
+    var whole = try decisions.Relation.fromTransformer(.{}, &footprint, &context);
+    var factors: decisions.Formula = .yes;
+    for (0..2) |index| {
+        const pair = footprint[index * 2 ..][0..2];
+        const yes = [_]decisions.Write{ .{ .slot = pair[0], .value = .yes }, .{ .slot = pair[1], .value = .yes } };
+        const no = [_]decisions.Write{ .{ .slot = pair[0], .value = .no }, .{ .slot = pair[1], .value = .no } };
+        const local = try (try decisions.Relation.fromTransformer(.{ .writes = &yes }, pair, &context)).join(
+            try decisions.Relation.fromTransformer(.{ .writes = &no }, pair, &context),
+            &context,
+        );
+        factors = try context.select(factors, local.returns, .no);
+        const expanded = try (try decisions.Relation.fromTransformer(.{ .writes = &yes }, &footprint, &context)).join(
+            try decisions.Relation.fromTransformer(.{ .writes = &no }, &footprint, &context),
+            &context,
+        );
+        whole = try whole.then(expanded, &context);
+    }
+    const frame = try decisions.Relation.fromTransformer(.{}, footprint[4..], &context);
+    const composed: decisions.Relation = .{ .returns = try context.select(factors, frame.returns, .no) };
+    try std.testing.expectEqualDeep(whole, composed);
+    for (0..32) |index| {
+        const entry: Machine.Index = @intCast(index);
+        const outputs = evaluateRelation(composed, &context, entry).exits;
+        var expected: @TypeOf(outputs) = 0;
+        for ([_]Machine.Index{ 0, 3, 12, 15 }) |bits|
+            expected |= Machine.Summary.bit((entry & 16) | bits);
+        try std.testing.expectEqual(expected, outputs);
+    }
+}

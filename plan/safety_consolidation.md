@@ -1408,3 +1408,31 @@ expensive even when the final effect is deterministic. Measure exact
 relations over genuinely interacting coordinates, including the cost of
 projecting and joining those components, before deciding whether they
 belong in a production representation.
+
+### Local relations for correlated writes
+
+A second workload writes pairs of slots. Each pair independently chooses
+between setting both slots false and setting both true. The full encoding
+composes each choice over the complete frame. The local encoding retains
+one relation per pair with the disjoint footprints known by construction.
+All factors are total and have no safety violations. The unit test compares
+the conjunction of two factors and the untouched frame with the whole
+relation, then enumerates the concrete outputs.
+
+Five serial ReleaseFast Linux runs under the same protocol produced:
+
+| Encoding | Pairs | Interned nodes | Arena bytes | Median ms | Peak RSS KiB (median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full relation | 8 | 3,566 | 1,216,714 | 0.693 | 1,416 |
+| Local relations | 8 | 56 | 10,874 | 0.012 | 776 |
+| Full relation | 32 | 153,698 | 42,588,818 | 27.647 | 21,128 |
+| Local relations | 32 | 224 | 43,174 | 0.038 | 904 |
+| Full relation | 64 | 1,137,874 | 363,241,386 | 222.614 | 161,544 |
+| Local relations | 64 | 448 | 57,700 | 0.069 | 904 |
+
+Use modes `correlated_full` and `correlated_local` in the benchmark.
+The local case excludes discovery of independent footprints and never
+merges them. Overlapping read/write footprints, correlated branches
+across regions, and observable order of failures can invalidate this
+factorization. A hybrid representation needs to account for those costs
+and retain the relevant ordering evidence.
