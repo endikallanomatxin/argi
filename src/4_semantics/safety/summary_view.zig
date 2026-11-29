@@ -68,6 +68,18 @@ pub const Call = struct {
         };
     }
 
+    /// The domain identifier is separate from the route to its handle.
+    pub fn invalidation(self: Call, index: usize) ?CapturedDomain {
+        const effect = self.summary.invalidated_domains[index];
+        var route = effect.path;
+        if (route.storage_domain != null) return null;
+        route.storage_domain = effect.domain_index;
+        return switch (self.resolve(route)) {
+            .domain => |domain| domain,
+            else => null,
+        };
+    }
+
     fn resolve(self: Call, path: facts.InputPath) Target {
         if (path.input_index >= self.arguments.len) return .unresolved;
         const argument = self.arguments[path.input_index];

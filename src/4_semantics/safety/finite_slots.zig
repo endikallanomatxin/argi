@@ -237,6 +237,29 @@ pub const Slots = struct {
         try operations.append(allocator, .{ .require_access = .{ .slot = slot, .mode = mode } });
     }
 
+    pub const ProducerInvalidation = struct { producer: usize, definite: bool };
+
+    /// Lower the observation component of a selected outcome. The resolver
+    /// must validate the captured traversal and authority and account for
+    /// possible aliases. Renewal and custody are separate post-state effects.
+    pub fn lowerInvalidations(
+        allocator: std.mem.Allocator,
+        call: @import("summary_view.zig").Call,
+        resolver: anytype,
+    ) ![]Transfer {
+        var operations: std.ArrayList(Transfer) = .empty;
+        defer operations.deinit(allocator);
+        for (0..call.summary.invalidated_domains.len) |index| {
+            const domain = call.invalidation(index) orelse return error.UnresolvedFiniteInvalidation;
+            const producers = (try resolver.invalidatedProducers(domain)) orelse return error.UnresolvedFiniteInvalidation;
+            if (producers.len == 0) return error.UnresolvedFiniteInvalidation;
+            for (producers) |producer| {
+                try operations.append(allocator, .{ .invalidate_observations = producer });
+            }
+        }
+        return operations.toOwnedSlice(allocator);
+    }
+
     pub const ReferenceWrite = struct {
         destination: usize,
         source: usize,
@@ -295,7 +318,7 @@ pub const Slots = struct {
         initialize_plain: usize,
         /// Apply an already authorized invalidation. A may-alias producer
         /// retains both the live and ended possibilities.
-        invalidate_observations: struct { producer: usize, definite: bool },
+        invalidate_observations: ProducerInvalidation,
         set_choice: ChoiceFact,
         forget_choice: usize,
         /// Explicit cleanup or a move has discharged the slot's custody.
@@ -2075,4 +2098,48 @@ test "safety finite possible invalidation covers both alias choices without movi
     try std.testing.expect(entry.observation(0, 0).provesCurrent());
     try std.testing.expect(!entry.observation(1, 1).provesCurrent());
     try std.testing.expect(entry.owner(2, 1).current);
+}
+
+test "safety finite invalidation binds the selected outcome to caller producers" {
+    const facts = @import("facts.zig");
+    const Call = @import("summary_view.zig").Call;
+    const storage: facts.Place = .{ .root = @enumFromInt(42) };
+    const Resolver = struct {
+        target: facts.Place,
+
+        fn invalidatedProducers(self: @This(), captured: Call.CapturedDomain) error{}!?[]const Slots.ProducerInvalidation {
+            if (captured.mapping.traversals.len != 0 or captured.mapping.storages.len != 1 or
+                !captured.mapping.storages[0].eql(self.target)) return null;
+            return &.{ .{ .producer = 1, .definite = true }, .{ .producer = 0, .definite = false } };
+        }
+    };
+    const a = std.testing.allocator;
+    const handle: facts.ValueFacts = .{ .domains = &.{.{ .domain_index = 7, .storages = &.{storage} }} };
+    const summary: facts.SafetySummary = .{};
+    const success = summary.outcomeEffects(.{
+        .output_index = 0,
+        .variant_index = 0,
+        .input_post_states = &.{},
+        .invalidated_domains = &.{.{ .path = .{ .input_index = 0, .projections = &.{.{ .field = 2 }} }, .domain_index = 7 }},
+    });
+    const arguments: []const facts.ValueFacts = &.{.{ .fields = &.{.{ .index = 2, .value = &handle }} }};
+    const resolver: Resolver = .{ .target = storage };
+    const no_change = try Slots.lowerInvalidations(a, .{ .summary = &summary, .arguments = arguments }, resolver);
+    defer a.free(no_change);
+    try std.testing.expectEqual(@as(usize, 0), no_change.len);
+    const changes = try Slots.lowerInvalidations(a, .{ .summary = &success, .arguments = arguments }, resolver);
+    defer a.free(changes);
+    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 2 });
+    defer state.deinit(a);
+    state.observeCurrent(0, 0);
+    state.observeCurrent(1, 1);
+    for (changes) |change| try change.apply(state, a);
+    try std.testing.expect(state.observation(0, 0).current_live);
+    try std.testing.expect(state.observation(0, 0).current_ended);
+    try std.testing.expect(!state.observation(1, 1).current_live);
+    try std.testing.expect(state.observation(1, 1).current_ended);
+    try std.testing.expectError(error.UnresolvedFiniteInvalidation, Slots.lowerInvalidations(a, .{
+        .summary = &success,
+        .arguments = &.{.{}},
+    }, resolver));
 }
