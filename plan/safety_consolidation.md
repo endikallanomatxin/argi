@@ -2301,3 +2301,13 @@ tests. The remaining bridge for this experiment is lowering a
 result construction into the corresponding tag coordinate, including
 through output assignments and forwarded call results. The test uses
 an explicit two-valued coordinate until that lowering is available.
+
+The decision graph lowerer now writes the canonical variant as a
+coordinate for two-way payloadless choices. A structured choice
+test reads that same coordinate with its resolved polarity and
+access requirement. The graph test uses nonconsecutive discriminants,
+checks all entry and exit valuations, and verifies that the
+state update remains correlated with the chosen tag. This is the
+first graph bridge for outcome contracts. Payload handling,
+forwarded choice results and collection effects remain outside
+this fragment.

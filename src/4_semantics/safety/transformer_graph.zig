@@ -3,6 +3,7 @@
 //! outside this model are unsupported rather than interpreted as identity.
 const std = @import("std");
 const graph = @import("../global/graph.zig");
+const types = @import("../global/types.zig");
 const flow_mod = @import("structured_flow.zig");
 const decision = @import("decision_transformer.zig");
 const Slot = @import("guarded_transformer.zig").Slot;
@@ -331,6 +332,14 @@ const Domain = struct {
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
+        const value_node = self.semantic.node(rhs).content;
+        if (value_node == .choice_literal) {
+            const literal = value_node.choice_literal;
+            if (literal.payload != null or !types.equal(self.semantic, target.ty, literal.choice_type))
+                return error.UnsupportedTransformerNode;
+            const tag = try self.variantBit(target.ty, literal.variant);
+            return self.apply(state, permission, &.{.{ .slot = destination, .value = tag }});
+        }
         if (ty != .pointer) {
             _ = try self.bindingSlot(binding);
             const value = try self.expression(rhs);
@@ -375,6 +384,34 @@ const Domain = struct {
     }
 
     const Expression = struct { value: decision.Formula, safe: decision.Formula = .yes };
+
+    fn variantBit(self: Domain, ty: graph.GlobalTypeId, variant: graph.GlobalVariantId) !decision.Formula {
+        const variants = types.variants(self.semantic, ty) orelse return error.UnsupportedTransformerNode;
+        if (variants.len != 2) return error.UnsupportedTransformerNode;
+        for (self.semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
+            if (alternative.payload_type != null) return error.UnsupportedTransformerNode;
+        }
+        const index = @intFromEnum(variant);
+        if (index == variants.start) return .no;
+        if (index == variants.start + 1) return .yes;
+        return error.UnsupportedTransformerNode;
+    }
+
+    fn choicePredicate(self: Domain, test_node: @FieldType(flow_mod.Flow.Block.Action, "condition")) !Expression {
+        const test_info = test_node.choice_test orelse return self.expression(test_node.expression);
+        const subject = self.semantic.node(test_info.choice_value).content;
+        if (subject != .binding_use) return error.UnsupportedTransformerNode;
+        const ty = self.semantic.binding(subject.binding_use).ty;
+        if (!types.equal(self.semantic, ty, test_info.choice_type)) return error.UnsupportedTransformerNode;
+        const slot = try self.coordinate(subject.binding_use);
+        const tag = try self.context.variable(slot);
+        const variant = try self.variantBit(ty, test_info.variant);
+        const predicate = if ((variant == .yes) == test_info.then_has_variant)
+            tag
+        else
+            try self.context.select(tag, .no, .yes);
+        return .{ .value = predicate, .safe = try self.access(slot, false) };
+    }
 
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!Expression {
         return switch (self.semantic.node(id).content) {
@@ -458,7 +495,7 @@ const Domain = struct {
                 return state;
             },
             .condition => |condition| {
-                const predicate = try self.expression(condition.expression);
+                const predicate = try self.choicePredicate(condition);
                 const passes = if (edge.outcome == .matched) predicate.value else try self.context.select(predicate.value, .no, .yes);
                 const filter = try decision.Relation.fromTransformer(.{
                     .returns = try self.context.select(predicate.safe, passes, .no),
@@ -885,4 +922,72 @@ test "safety transformer infers mutually recursive semantic graph bodies" {
     try std.testing.expectEqualDeep(results[0], mapped[0]);
     const forwarded = try mapped[1].instantiate(&.{ @enumFromInt(1), @enumFromInt(0) }, &.{ @enumFromInt(0), @enumFromInt(1) }, &context);
     try std.testing.expectEqualDeep(results[1], forwarded);
+}
+
+test "safety graph choice assignments correlate canonical results with state changes" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const flag: graph.GlobalBindingId = @enumFromInt(0);
+    const result: graph.GlobalBindingId = @enumFromInt(1);
+    const resident: graph.GlobalBindingId = @enumFromInt(2);
+    const bool_type: graph.GlobalTypeId = @enumFromInt(0);
+    const choice: graph.GlobalTypeId = @enumFromInt(1);
+    const name: graph.StringRange = .{ .start = 0, .len = 0 };
+    try semantic.types.appendSlice(a, &.{
+        .{ .builtin = .Bool },
+        .{ .structural_choice = .{ .variants = .{ .start = 0, .len = 2 } } },
+    });
+    try semantic.variants.appendSlice(a, &.{
+        .{ .name = name, .source = source, .value = 10 },
+        .{ .name = name, .source = source, .value = 42 },
+    });
+    for ([_]graph.GlobalTypeId{ bool_type, choice, bool_type }) |ty| {
+        try semantic.bindings.append(a, .{ .name = name, .source = source, .ty = ty, .mutability = .variable });
+    }
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = bool_type, .content = .{ .binding_use = flag } },
+        .{ .source = source, .ty = choice, .content = .{ .choice_literal = .{ .choice_type = choice, .variant = @enumFromInt(0), .payload = null } } },
+        .{ .source = source, .ty = choice, .content = .{ .choice_literal = .{ .choice_type = choice, .variant = @enumFromInt(1), .payload = null } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = result, .value = @enumFromInt(1) } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = result, .value = @enumFromInt(2) } } },
+        .{ .source = source, .ty = null, .content = .{ .if_statement = .{ .condition = @enumFromInt(0), .then_block = @enumFromInt(1), .else_block = @enumFromInt(2) } } },
+        .{ .source = source, .ty = choice, .content = .{ .binding_use = result } },
+        .{ .source = source, .ty = bool_type, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = resident, .value = @enumFromInt(7) } } },
+        .{ .source = source, .ty = null, .content = .{ .if_statement = .{
+            .condition = @enumFromInt(6),
+            .then_block = @enumFromInt(3),
+            .else_block = null,
+            .choice_test = .{ .choice_value = @enumFromInt(6), .choice_type = choice, .variant = @enumFromInt(1), .then_has_variant = true },
+        } } },
+    });
+    for ([_]u32{ 5, 9, 4, 3, 8 }) |id| try semantic.node_refs.append(a, @enumFromInt(id));
+    try semantic.blocks.appendSlice(a, &.{
+        .{ .nodes = .{ .start = 0, .len = 2 } },
+        .{ .nodes = .{ .start = 2, .len = 1 } },
+        .{ .nodes = .{ .start = 3, .len = 1 } },
+        .{ .nodes = .{ .start = 4, .len = 1 } },
+    });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    const body = (try infer(&semantic, @enumFromInt(0), &.{ flag, result, resident }, &context, .{})).?;
+    const Valuation = struct {
+        entry: u3,
+        exit: u3,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const coordinate = decision.Relation.decodeCoordinate(slot);
+            const bits = if (coordinate.phase == .input) self.entry else self.exit;
+            return bits & (@as(u3, 1) << @as(u2, @intCast(@intFromEnum(coordinate.slot)))) != 0;
+        }
+    };
+    try std.testing.expectEqual(.no, body.violates);
+    for (0..8) |raw_entry| {
+        const entry: u3 = @intCast(raw_entry);
+        const expected = if (entry & 1 != 0) @as(u3, 7) else entry & 4;
+        for (0..8) |exit| {
+            try std.testing.expectEqual(expected == exit, context.evaluate(body.returns, Valuation{ .entry = entry, .exit = @intCast(exit) }));
+        }
+    }
 }
