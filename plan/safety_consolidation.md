@@ -1949,3 +1949,36 @@ of observation coordinates, so the two-coordinate test establishes
 semantics only. Checked owner replacement is a candidate for the
 source-level comparison because the graph already ties cleanup and
 commit to one evaluated destination.
+
+#### Interprocedural replacement control
+
+Use this module as the negative baseline:
+
+```argi
+Owner := (.number: Int32)
+
+implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {})
+
+replace := (.target: $&Owner) -> () {
+    deinit(.self = target)
+    target&= Owner(.number = 2)
+}
+
+main := () -> () {
+    owner :: Owner = Owner(.number = 1)
+    other :: Owner = Owner(.number = 1)
+    target := $&owner
+    saved := &owner.number
+    replace(.target = target)
+    if saved& != 1 { abort }
+}
+```
+
+With one frontend worker, the installed baseline rejects the saved
+reference read with an ended-root diagnostic. Moving the read before
+the call or changing the borrow to `&other.number` yields a successful
+build and execution. This control crosses a function boundary, ends
+the old owner generation, and initializes the same destination again.
+It distinguishes a saved subobject observation from the selected
+reference used to replace the owner. The experimental algebra has
+yet to infer and apply the replacement from this graph.
