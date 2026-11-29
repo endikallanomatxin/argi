@@ -135,6 +135,34 @@ const Domain = struct {
         return error.UnresolvedReferenceTarget;
     }
 
+    fn bindingWrite(self: Domain, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !decision.Write {
+        const target = self.semantic.binding(binding);
+        if (target.mutability == .constant) return error.UnsupportedTransformerNode;
+        const ty = self.semantic.semanticType(target.ty);
+        if (ty != .pointer)
+            return .{ .slot = try self.bindingSlot(binding), .value = try self.expression(rhs) };
+
+        const source = try self.pointerTarget(rhs, ty.pointer.mutability == .read_write);
+        for (self.references) |reference| {
+            if (reference.binding != binding) continue;
+            const first = try self.bindingSlot(reference.targets[0]);
+            const second = try self.bindingSlot(reference.targets[1]);
+            const no = try encodeTarget(first, second, source.when_false);
+            const yes = try encodeTarget(first, second, source.when_true);
+            return .{
+                .slot = try self.coordinate(binding),
+                .value = try self.context.select(source.selector, yes, no),
+            };
+        }
+        return error.UnresolvedReferenceTarget;
+    }
+
+    fn encodeTarget(first: Slot, second: Slot, selected: Slot) !decision.Formula {
+        if (selected == first) return .no;
+        if (selected == second) return .yes;
+        return error.UnresolvedReferenceTarget;
+    }
+
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!decision.Formula {
         return switch (self.semantic.node(id).content) {
             .bool_literal => |literal| if (literal) .yes else .no,
@@ -168,8 +196,7 @@ const Domain = struct {
             },
             .statement => |id| switch (self.semantic.node(id).content) {
                 .assignment => |assign| {
-                    if (self.semantic.binding(assign.binding).mutability == .constant) return error.UnsupportedTransformerNode;
-                    const write: decision.Write = .{ .slot = try self.bindingSlot(assign.binding), .value = try self.expression(assign.value) };
+                    const write = try self.bindingWrite(assign.binding, assign.value);
                     const effect = try decision.Relation.fromTransformer(.{ .writes = &.{write} }, self.footprint, self.context);
                     return try state.then(effect, self.context);
                 },
@@ -365,5 +392,37 @@ test "safety transformer semantic graph indirect writes select the exact target 
         for (0..8) |result| {
             try std.testing.expectEqual(expected == result, context.evaluate(actual.returns, Valuation{ .entry = entry, .exit = @intCast(result) }));
         }
+    }
+
+    const saved: graph.GlobalBindingId = @enumFromInt(3);
+    try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = pointer_type, .mutability = .variable });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = saved, .value = @enumFromInt(0) } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = ptr, .value = @enumFromInt(2) } } },
+        .{ .source = source, .ty = pointer_type, .content = .{ .binding_use = saved } },
+        .{ .source = source, .ty = null, .content = .{ .pointer_assignment = .{ .pointer = @enumFromInt(7), .value = @enumFromInt(3) } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(5), @enumFromInt(6), @enumFromInt(8) });
+    semantic.blocks.items[0].nodes = .{ .start = 1, .len = 3 };
+    const updated = (try inferWithStorage(&semantic, @enumFromInt(0), &.{ first, second, ptr, saved }, &.{}, &.{
+        .{ .binding = ptr, .targets = .{ first, second } },
+        // Deliberately reverse the encoding for the snapshot slot.
+        .{ .binding = saved, .targets = .{ second, first } },
+    }, &context, .{})).?;
+    const Snapshot = struct {
+        entry: u4,
+        exit: u4,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const index = @intFromEnum(slot);
+            const value = if (index % 3 == 0) self.entry else self.exit;
+            return value & (@as(u4, 1) << @as(u2, @intCast(index / 3))) != 0;
+        }
+    };
+    for (0..16) |raw| {
+        const entry: u4 = @intCast(raw);
+        const cells = entry & 3;
+        const expected = if (entry & 4 == 0) cells | 8 else (cells & 1) | ((cells & 1) << 1);
+        for (0..16) |result|
+            try std.testing.expectEqual(expected == result, context.evaluate(updated.returns, Snapshot{ .entry = entry, .exit = @intCast(result) }));
     }
 }
