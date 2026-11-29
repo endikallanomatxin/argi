@@ -69,7 +69,7 @@ pub fn solve(
 /// lists are fixed and include every dependency used by evaluation.
 pub fn solveWorklist(
     callers: []const std.ArrayList(usize),
-    results: []decision.Relation,
+    results: anytype,
     allocator: std.mem.Allocator,
     cancellation: Cancellation,
     evaluator: anytype,
