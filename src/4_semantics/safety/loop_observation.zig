@@ -942,3 +942,74 @@ test "safety composition derives overlap obligations for an internal snapshot re
         }
     }
 }
+
+/// Projection of an opaque domain onto one slot selected by a checked
+/// access contract. Other resident values are outside this projection.
+/// Custody of the selected slot is independent of backing observations.
+const ResidentFrame = packed struct(u9) {
+    saved: Observation = .{},
+    fresh: Observation = .{},
+    slot_owned: bool = false,
+    incoming_owned: bool = false,
+    write_allowed: bool = false,
+};
+
+const ResidentOperation = enum {
+    insert,
+    relocate,
+    observe,
+    read_saved,
+    read_fresh,
+
+    fn evaluate(self: ResidentOperation, entry: ResidentFrame) ?ResidentFrame {
+        var post = entry;
+        switch (self) {
+            .insert => {
+                if (!entry.write_allowed or entry.slot_owned or !entry.incoming_owned) return null;
+                post.incoming_owned = false;
+                post.slot_owned = true;
+            },
+            .relocate => {
+                if (!entry.write_allowed) return null;
+                post.saved = Operation.retire.evaluate(entry.saved).observation;
+                post.fresh = Operation.retire.evaluate(entry.fresh).observation;
+            },
+            .observe => {
+                if (!entry.slot_owned) return null;
+                post.fresh = Operation.observe_new.evaluate(entry.fresh).observation;
+            },
+            .read_saved, .read_fresh => {
+                const observation = if (self == .read_saved) entry.saved else entry.fresh;
+                if (Operation.use_current.evaluate(observation).violation) return null;
+            },
+        }
+        return post;
+    }
+};
+
+test "safety a resident owner survives arbitrary relocations while old observations retire" {
+    const Frame = Relation(3);
+    const insert = Frame.liftState(ResidentFrame, @as(ResidentOperation, .insert));
+    const relocate = Frame.liftState(ResidentFrame, @as(ResidentOperation, .relocate));
+    const observe = Frame.liftState(ResidentFrame, @as(ResidentOperation, .observe));
+    const saved_read = Frame.liftState(ResidentFrame, @as(ResidentOperation, .read_saved));
+    const fresh_read = Frame.liftState(ResidentFrame, @as(ResidentOperation, .read_fresh));
+    const entry: ResidentFrame = .{
+        .saved = .{ .current_live = true },
+        .fresh = .{ .current_live = true },
+        .slot_owned = true,
+        .write_allowed = true,
+    };
+    const index: u9 = @bitCast(entry);
+    const repeated = relocate.repeat();
+    const fresh = repeated.then(observe).then(fresh_read).rows[index];
+    try std.testing.expect(!fresh.violation and @popCount(fresh.returns) == 2);
+    const saved = repeated.then(saved_read).rows[index];
+    try std.testing.expectEqual(Frame.Row{ .returns = Frame.bit(index), .violation = true }, saved);
+
+    const ready: ResidentFrame = .{ .incoming_owned = true, .write_allowed = true };
+    const ready_index: u9 = @bitCast(ready);
+    try std.testing.expect(observe.rows[ready_index].violation);
+    try std.testing.expect(!insert.then(repeated).then(observe).then(fresh_read).rows[ready_index].violation);
+    try std.testing.expect(insert.then(insert).rows[ready_index].violation);
+}

@@ -2172,3 +2172,16 @@ A new read of a checked live slot needs evidence from the domain's
 current contents and must retain the backing and shape dependencies.
 In particular, collapsing all values created at one site into one
 ended generation would conflate live resident elements with stale views.
+
+The enumerable resident-slot model projects an opaque domain onto a
+slot selected by a checked contract. Insertion consumes caller custody
+and fills that slot. Relocation retires both old views while preserving
+slot custody. Observation of a full slot renews only its result view.
+The dense relation checks arbitrary repetition of relocation, rejects
+observation of an empty slot and rejects reuse of a consumed incoming
+owner. This isolates the required semantics from allocation-site
+recency. The observed slot is a contract premise, rather than a claim
+that a nonempty domain makes every projected slot live. Deriving this
+premise from bounds and initialization, and transporting hidden
+dependencies through the same transition, are separate integration
+requirements. The experiment does not model the entire collection.
