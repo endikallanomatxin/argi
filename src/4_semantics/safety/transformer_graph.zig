@@ -129,10 +129,16 @@ pub fn inferWithEvidence(
     return result;
 }
 
-pub const GroupMember = struct { function: graph.GlobalFunctionId, body: graph.GlobalBlockId };
+pub const GroupMember = struct {
+    function: graph.GlobalFunctionId,
+    body: graph.GlobalBlockId,
+    // The initial model exports every cell in a callee-local frame.
+    // Null retains the shared, argument-free caller-frame convention.
+    formals: ?[]const graph.GlobalBindingId = null,
+};
 
-/// Analyze a recursive group sharing exact caller coordinates. This
-/// entry point supports the argument-free, caller-frame call form.
+/// Analyze mutually recursive bodies with either shared coordinates
+/// or exact, explicitly bound formal cells.
 pub fn inferGroup(
     semantic: *const graph.GlobalSemanticGraph,
     bindings: []const graph.GlobalBindingId,
@@ -189,9 +195,15 @@ pub fn inferGroup(
             const calls = try allocator_inner.alloc(ResolvedCall, self.deps[index].items.len);
             defer allocator_inner.free(calls);
             for (self.deps[index].items, calls) |callee, *resolved| {
-                resolved.* = .{ .callee = self.group[callee].function, .effect = current[callee] };
+                const member = self.group[callee];
+                resolved.* = .{
+                    .callee = member.function,
+                    .effect = current[callee],
+                    .formal_count = if (member.formals) |formals| formals.len else null,
+                };
             }
-            return (try inferWithCalls(self.graph_ref, self.group[index].body, self.ordered_bindings, calls, self.decision_context, self.token)) orelse .{};
+            const member = self.group[index];
+            return (try inferWithCalls(self.graph_ref, member.body, member.formals orelse self.ordered_bindings, calls, self.decision_context, self.token)) orelse .{};
         }
     };
     try @import("recursive_transformer.zig").solveWorklist(callers, results, allocator, cancellation, Evaluator{
@@ -850,4 +862,27 @@ test "safety transformer infers mutually recursive semantic graph bodies" {
             for (results) |result| try std.testing.expect(!context.evaluate(result.violates, input));
         }
     }
+
+    // Re-run the same recursion with distinct coordinate layouts. The
+    // second callee expects output before flag, while the first expects
+    // flag before output.
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = boolean, .content = .{ .binding_use = output } },
+        .{ .source = source, .ty = null, .content = .{ .address_of = @enumFromInt(0) } },
+        .{ .source = source, .ty = null, .content = .{ .address_of = @enumFromInt(9) } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 2 } } } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 2, .len = 2 } } } },
+    });
+    for ([_]u32{ 10, 11, 11, 10 }) |node|
+        try semantic.value_fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(node) });
+    semantic.nodes.items[6].content.function_call.input = @enumFromInt(12);
+    semantic.nodes.items[7].content.function_call.input = @enumFromInt(13);
+    var mapped: [2]decision.Relation = undefined;
+    try inferGroup(&semantic, &.{}, &.{
+        .{ .function = first, .body = @enumFromInt(0), .formals = &.{ flag, output } },
+        .{ .function = second, .body = @enumFromInt(2), .formals = &.{ output, flag } },
+    }, &mapped, &context, .{});
+    try std.testing.expectEqualDeep(results[0], mapped[0]);
+    const forwarded = try mapped[1].instantiate(&.{ @enumFromInt(1), @enumFromInt(0) }, &.{ @enumFromInt(0), @enumFromInt(1) }, &context);
+    try std.testing.expectEqualDeep(results[1], forwarded);
 }
