@@ -960,6 +960,8 @@ const ResidentFrame = packed struct(u9) {
 
 const ResidentOperation = enum {
     insert,
+    receive_owner,
+    append_disjoint,
     extract,
     relocate,
     observe,
@@ -975,6 +977,16 @@ const ResidentOperation = enum {
         const mask = GuardedTransfer.mask;
         var result: GuardedTransfer = .{};
         switch (self) {
+            .receive_owner => {
+                result.negative = mask(local);
+                result.values[local] = .{ .set = true };
+            },
+            .append_disjoint => {
+                result.positive = mask(write) | mask(local);
+                result.values[local] = .{};
+                result.retire(saved, true);
+                result.retire(fresh, true);
+            },
             .insert, .extract, .relocate => {
                 result.positive = mask(write);
                 if (self == .insert) result.moveCustody(local, slot);
@@ -1001,6 +1013,16 @@ const ResidentOperation = enum {
                 if (!entry.write_allowed or entry.slot_owned or !entry.local_owned) return null;
                 post.local_owned = false;
                 post.slot_owned = true;
+            },
+            .receive_owner => {
+                if (entry.local_owned) return null;
+                post.local_owned = true;
+            },
+            .append_disjoint => {
+                if (!entry.write_allowed or !entry.local_owned) return null;
+                post.local_owned = false;
+                post.saved = entry.saved.retireCurrent();
+                post.fresh = entry.fresh.retireCurrent();
             },
             .extract => {
                 if (!entry.write_allowed or !entry.slot_owned or entry.local_owned) return null;
@@ -1087,4 +1109,40 @@ test "safety extracting and reinserting a resident never revives its old observa
     try std.testing.expect(round_trip.slot_owned and !round_trip.local_owned);
     try std.testing.expect(round_trip.fresh.provesCurrent());
     try std.testing.expect(!round_trip.saved.provesCurrent());
+}
+
+test "safety appending distinct residents does not age the selected owner" {
+    const Dense = Relation(3);
+    const receive: ResidentOperation = .receive_owner;
+    const append: ResidentOperation = .append_disjoint;
+    const relocate: ResidentOperation = .relocate;
+    const observed: ResidentOperation = .observe;
+    const body = receive.transfer().then(append.transfer());
+    var closure = try GuardedClosure.init(std.testing.allocator, &.{
+        .{ .transfer = body },
+        .{ .transfer = relocate.transfer().then(body) },
+    });
+    defer closure.deinit(std.testing.allocator);
+    const dense_body = Dense.liftState(ResidentFrame, receive).then(Dense.liftState(ResidentFrame, append));
+    const expected = dense_body.join(Dense.liftState(ResidentFrame, relocate).then(dense_body)).repeat();
+    for (expected.rows, 0..) |row, index| {
+        const entry: ResidentFrame = @bitCast(@as(u9, @intCast(index)));
+        try std.testing.expectEqualDeep(row, closure.evaluate(entry));
+    }
+
+    const entry: ResidentFrame = .{
+        .slot_owned = true,
+        .write_allowed = true,
+        .saved = .{ .current_live = true },
+    };
+    var returns = closure.evaluate(entry).returns;
+    try std.testing.expect(@popCount(returns) == 2);
+    while (returns != 0) {
+        const index: u9 = @intCast(@ctz(returns));
+        const result: ResidentFrame = @bitCast(index);
+        try std.testing.expect(result.slot_owned and !result.local_owned);
+        try std.testing.expect(observed.transfer().evaluate(result).?.fresh.provesCurrent());
+        returns &= returns - 1;
+    }
+    try std.testing.expect(!body.evaluate(entry).?.saved.provesCurrent());
 }

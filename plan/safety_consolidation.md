@@ -2203,3 +2203,23 @@ round-trip test, reinserting the extracted owner allows a new
 observation while the original snapshot stays invalid. These are
 slot-level transitions. An opaque library implementation must still
 establish the live-slot and disjointness premises at its boundary.
+
+The collection's checked access uses two separate premises. The public
+`get_reference` result and private abort guard establish
+`offset < _length`. The maintained initialized-prefix invariant is
+what makes that in-bounds index a live slot. The raw slot calculation
+uses the allocation and offset, while allocation-slot establishment
+attaches backing provenance. The public helper adds the current shape
+dependency with `depend_on`. An append invalidates shape even when
+there is spare capacity and no backing relocation.
+
+The symbolic closure now tests that distinction on the selected-slot
+projection. Each successful iteration receives a lexical owner and
+appends it to a different slot, with a choice of relocating beforehand.
+The selected resident's custody survives both alternatives. A fresh
+observation remains available after the loop, while the old public
+view becomes stale after any append. The dense model checks all
+512 entries. This projects away unobserved slots and assumes a
+successful append and a destination disjoint from the tracked slot.
+The initialized-prefix invariant and these premises are not inferred
+by the current graph lowerer.
