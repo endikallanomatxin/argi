@@ -141,13 +141,18 @@ pub const LexicalFrame = struct {
             try regions.append(allocator, region);
             try unknown_overlaps.append(allocator, region);
         }
+        const tracked_output: ?TrackedOutput = if (outputs.len == 1 and isPlainChoice(semantic, semantic.binding(outputs[0]).ty))
+            .{ .binding = outputs[0], .variants = types.variants(semantic, semantic.binding(outputs[0]).ty).? }
+        else
+            null;
         return .{
-            .resolver = .{ .semantic = semantic, .allocator = allocator, .references = references.items, .storage = storage.items },
+            .resolver = .{ .semantic = semantic, .allocator = allocator, .references = references.items, .storage = storage.items, .tracked_output = tracked_output },
             .layout = .{
                 .slots = regions.items.len,
                 .producers = regions.items.len,
                 .reference_regions = regions.items,
                 .unknown_overlaps = unknown_overlaps.items,
+                .choice_tests = if (tracked_output) |output| output.variants.len else 0,
             },
             .inputs = inputs.len,
             .outputs = outputs.len,
@@ -221,13 +226,29 @@ fn scopeNodes(semantic: *const graph.GlobalSemanticGraph, block: graph.GlobalBlo
 
 /// The frame builder assigns slots and certifies entry referents.
 /// The solver tracks subsequent reference values and checks their use.
+const TrackedOutput = struct {
+    binding: graph.GlobalBindingId,
+    variants: graph.VariantRange,
+};
+
 pub const CallProof = struct {
     may_return: bool,
+    known_variant: ?graph.GlobalVariantId = null,
 
     /// Publish only after the body and its normal outputs pass validation.
-    pub fn fromHeaders(flow: Flow, headers: []const ?slots.Slots) CallProof {
-        const explicit = if (flow.return_exit) |exit| headers[exit] != null else false;
-        return .{ .may_return = explicit or headers[flow.normal_exit] != null };
+    pub fn fromHeaders(frame: LexicalFrame, flow: Flow, headers: []const ?slots.Slots) CallProof {
+        const explicit = if (flow.return_exit) |exit| headers[exit] else null;
+        const normal = headers[flow.normal_exit];
+        var result: CallProof = .{ .may_return = explicit != null or normal != null };
+        if (!result.may_return) return result;
+        const output = frame.resolver.tracked_output orelse return result;
+        for (0..output.variants.len) |index| {
+            if (explicit) |state| if (!state.provesChoice(index)) continue;
+            if (normal) |state| if (!state.provesChoice(index)) continue;
+            result.known_variant = @enumFromInt(output.variants.start + index);
+            break;
+        }
+        return result;
     }
 };
 
@@ -238,6 +259,7 @@ pub const Resolver = struct {
     allocator: std.mem.Allocator,
     references: []const ReferenceSlot,
     storage: []const StorageSlot = &.{},
+    tracked_output: ?TrackedOutput = null,
     /// Published only after checking a body under the entry assumptions.
     verified: ?*const VerifiedCalls = null,
 
@@ -252,11 +274,10 @@ pub const Resolver = struct {
                 const case = self.semantic.switch_cases.items[@intFromEnum(selected.case)];
                 const selection = self.semantic.switches.items[@intFromEnum(selected.selection)];
                 const subject = self.semantic.node(selection.expression);
-                if (subject.content == .choice_literal) {
-                    const literal = subject.content.choice_literal;
-                    const variants = types.variants(self.semantic, literal.choice_type) orelse
+                if (self.knownChoice(selection.expression)) |variant| {
+                    const variants = types.variants(self.semantic, subject.ty orelse return error.UnsupportedFiniteGraphAction) orelse
                         return error.UnsupportedFiniteGraphAction;
-                    const chosen = @intFromEnum(literal.variant);
+                    const chosen = @intFromEnum(variant);
                     const tested = @intFromEnum(case.variant);
                     // Only compare identities in the same concrete choice.
                     if (chosen >= variants.start and chosen - variants.start < variants.len and
@@ -315,6 +336,17 @@ pub const Resolver = struct {
             else
                 error.UnsupportedFiniteGraphAction,
             else => error.UnsupportedFiniteGraphAction,
+        };
+    }
+
+    fn knownChoice(self: Resolver, expression: graph.GlobalNodeId) ?graph.GlobalVariantId {
+        return switch (self.semantic.node(expression).content) {
+            .choice_literal => |literal| literal.variant,
+            .function_call => |invocation| if (invocation.callee_value == null)
+                ((self.verified orelse return null).get(invocation.callee) orelse return null).known_variant
+            else
+                null,
+            else => null,
         };
     }
 
@@ -617,13 +649,26 @@ pub const Resolver = struct {
         const storage = try self.storageSlot(binding);
         const rhs = try self.readPlainValue(expression, destination.ty);
         if (!rhs.may_return) return rhs;
-        return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
-            rhs.operations,
-            &.{
-                .{ .require_access = .{ .slot = storage.region, .mode = .write } },
-                .{ .initialize_plain = storage.region },
-            },
-        }) };
+        const write = [_]slots.Slots.Transfer{
+            .{ .require_access = .{ .slot = storage.region, .mode = .write } },
+            .{ .initialize_plain = storage.region },
+        };
+        if (self.tracked_output) |output| {
+            if (output.binding == binding) {
+                const known = self.knownChoice(expression);
+                const sequence = try self.allocator.alloc(slots.Slots.Transfer, rhs.operations.len + write.len + output.variants.len);
+                @memcpy(sequence[0..rhs.operations.len], rhs.operations);
+                @memcpy(sequence[rhs.operations.len..][0..write.len], &write);
+                for (sequence[rhs.operations.len + write.len ..], 0..) |*effect, index| {
+                    effect.* = if (known) |variant|
+                        .{ .set_choice = .{ .test_index = index, .matches = @intFromEnum(variant) == output.variants.start + index } }
+                    else
+                        .{ .forget_choice = index };
+                }
+                return .{ .operations = sequence };
+            }
+        }
+        return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{ rhs.operations, &write }) };
     }
 
     fn copy(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {

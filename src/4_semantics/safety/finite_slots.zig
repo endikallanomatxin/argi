@@ -623,6 +623,10 @@ pub const Slots = struct {
         return if (matches) 1 else 2;
     }
 
+    pub fn provesChoice(self: Slots, test_index: usize) bool {
+        return self.choices[test_index] == choiceMask(true);
+    }
+
     fn refineChoices(self: Slots, guards: []const ChoiceFact) bool {
         for (guards) |guard| {
             const possible = &self.choices[guard.test_index];

@@ -273,7 +273,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                 counts.rejected += 1;
                 continue;
             };
-            try proofs.put(allocator, id, finite.CallProof.fromHeaders(flow, headers));
+            try proofs.put(allocator, id, finite.CallProof.fromHeaders(frame, flow, headers));
             counts.accepted += 1;
         }
         if (proofs.count() == previous) break;
