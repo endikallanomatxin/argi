@@ -2401,3 +2401,13 @@ The contract verifier rejects both repetition of a consumed move
 and a body that leaves a second cleanup obligation at the source.
 This transformer still needs graph-derived custody coordinates and
 an authority binding before it can analyze a library operation.
+
+With explicit whole-cell custody coordinates, the graph lowerer now
+composes a direct lexical assignment from `move_value` using the
+guarded custody relation. It checks source and destination types,
+source read and write authority, and destination write authority.
+The test compares graph lowering with the elementary relation and
+proves that executing the move statement twice cannot return normally.
+The current bridge uses externally selected custody coordinates and
+covers only whole lexical cells. Indirect and opaque moves and the
+effects of cleanup or replacement still require graph lowering.

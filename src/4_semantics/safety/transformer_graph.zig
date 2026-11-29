@@ -66,6 +66,8 @@ pub const Evidence = struct {
     /// Explicitly bound live, exact referents. These bindings name their
     /// pointee cells in the frame, with no separately modeled handle slot.
     exact_referents: []const graph.GlobalBindingId = &.{},
+    /// Whole lexical storage cells whose bits denote cleanup custody.
+    custody: []const graph.GlobalBindingId = &.{},
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
@@ -119,6 +121,7 @@ pub fn inferWithEvidence(
         .calls = calls,
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
+        .custody = evidence.custody,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
         .virtual_methods = evidence.virtual_methods,
@@ -264,12 +267,22 @@ const Domain = struct {
     calls: []const ResolvedCall,
     references: []const ReferenceInput,
     exact_referents: []const graph.GlobalBindingId,
+    custody: []const graph.GlobalBindingId,
 
     authority: []const Evidence.Authority,
     virtual_handles: []const Evidence.VirtualHandle,
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.custody, 0..) |binding, index| {
+            _ = try self.coordinate(binding);
+            const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
+            if (ty == .pointer or (ty == .builtin and ty.builtin == .Bool) or
+                types.variants(self.semantic, self.semantic.binding(binding).ty) != null)
+                return error.InvalidEvidenceCoordinate;
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody[0..index], binding) != null)
+                return error.InvalidEvidenceCoordinate;
+        }
         for (self.exact_referents, 0..) |binding, index| {
             _ = try self.coordinate(binding);
             const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
@@ -387,6 +400,24 @@ const Domain = struct {
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null) {
+            const move = self.semantic.node(rhs).content;
+            if (move != .move_value) return error.UnsupportedTransformerNode;
+            const input = self.semantic.node(move.move_value).content;
+            if (input != .binding_use or
+                std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, input.binding_use) == null or
+                !types.equal(self.semantic, self.semantic.binding(input.binding_use).ty, target.ty))
+                return error.UnsupportedTransformerNode;
+            const source = try self.coordinate(input.binding_use);
+            const source_authority = try self.context.select(
+                try self.access(source, false),
+                try self.access(source, true),
+                .no,
+            );
+            const authority = try self.context.select(source_authority, permission, .no);
+            const effect = try decision.Relation.moveCustody(source, destination, authority, self.footprint, self.context);
+            return state.then(effect, self.context);
+        }
         if (types.variants(self.semantic, target.ty) != null) {
             if (resultCall(self.semantic, rhs)) |call| {
                 const ty_result = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
@@ -1175,4 +1206,44 @@ test "safety graph choice assignments correlate canonical results with state cha
     }, &inferred, &context, .{});
     try std.testing.expectEqualDeep(effect, inferred[1]);
     try std.testing.expectEqualDeep(body, inferred[0]);
+}
+
+test "safety graph moves consume custody through the decision relation" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const location: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const owner_type: graph.GlobalTypeId = @enumFromInt(0);
+    const source: graph.GlobalBindingId = @enumFromInt(0);
+    const target: graph.GlobalBindingId = @enumFromInt(1);
+    const permission: Slot = @enumFromInt(2);
+    try semantic.types.append(a, .{ .structural = .{ .fields = .{ .start = 0, .len = 0 } } });
+    for (0..2) |_| try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = location,
+        .ty = owner_type,
+        .mutability = .variable,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = owner_type, .content = .{ .binding_use = source } },
+        .{ .source = location, .ty = owner_type, .content = .{ .move_value = @enumFromInt(0) } },
+        .{ .source = location, .ty = null, .content = .{ .assignment = .{ .binding = target, .value = @enumFromInt(1) } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(2), @enumFromInt(2) });
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    const evidence: Evidence = .{
+        .extra_slots = 1,
+        .custody = &.{ source, target },
+        .authority = &.{.{ .binding = source, .write = permission }},
+    };
+    const footprint: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), permission };
+    const expected = try decision.Relation.moveCustody(footprint[0], footprint[1], try context.variable(permission), footprint, &context);
+    const actual = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
+    try std.testing.expectEqualDeep(expected, actual);
+    semantic.blocks.items[0].nodes.len = 2;
+    const twice = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
+    try std.testing.expectEqual(.no, twice.returns);
+    try std.testing.expectEqual(.yes, twice.violates);
 }
