@@ -249,9 +249,9 @@ pub const Slots = struct {
         const Call = @import("summary_view.zig").Call;
 
         state: Slots,
-        /// The index is the finite slot. Missing entries have no concrete
-        /// place and cannot validate a captured traversal.
-        places: []const ?facts.Place,
+        /// The index is the finite slot. Symbolic regions do not certify
+        /// an exact place for an intermediate reference traversal.
+        identities: []const ?facts.StorageIdentity,
         /// Entry snapshots indexed by the callee-relative route to the
         /// handle, excluding the selected domain.
         handles: []const Handle,
@@ -265,44 +265,51 @@ pub const Slots = struct {
             return null;
         }
 
-        fn findSlot(self: DomainFrame, place: facts.Place) ?usize {
-            for (self.places, 0..) |entry, slot| {
-                if (entry) |candidate| if (candidate.eql(place)) return slot;
+        fn findSlot(self: DomainFrame, identity: facts.StorageIdentity) ?usize {
+            for (self.identities, 0..) |entry, slot| {
+                if (entry) |candidate| if (candidate.eql(identity)) return slot;
             }
             return null;
         }
 
         pub fn observedTarget(self: DomainFrame, place: facts.Place) ?facts.Place {
-            const slot = self.findSlot(place) orelse return null;
+            const slot = self.findSlot(.{ .place = place }) orelse return null;
             if (!self.state.canAccessReference(slot, .read, false)) return null;
             var targets = self.state.knownTargets(slot) orelse return null;
             const region = targets.next() orelse return null;
             if (targets.next() != null) return null;
-            return self.places[region];
+            const identity = self.identities[region] orelse return null;
+            return if (identity == .place) identity.place else null;
         }
 
-        pub fn checkedInvalidatedPlaces(self: DomainFrame, captured: Call.CapturedDomain) error{}!?[]const facts.Place {
-            if (self.places.len != self.state.layout.slots or captured.mapping.symbolic_pointees.len != 0)
-                return null;
-            const handle = self.handleSlot(captured) orelse return null;
-            if (handle >= self.places.len or !self.state.initialization[handle].definitelyInitialized() or
+        fn canAccess(self: DomainFrame, identity: facts.StorageIdentity, mode: Access) bool {
+            const slot = self.findSlot(identity) orelse return false;
+            if (identity == .symbolic and std.mem.indexOfScalar(usize, self.state.layout.unknown_overlaps, slot) == null)
+                return false;
+            return !self.state.accessSuspended(slot, mode) and
+                (mode != .read or self.state.initialization[slot].definitelyInitialized());
+        }
+
+        pub fn checksInvalidation(self: DomainFrame, captured: Call.CapturedDomain) bool {
+            if (self.identities.len != self.state.layout.slots) return false;
+            const handle = self.handleSlot(captured) orelse return false;
+            if (handle >= self.identities.len or !self.state.initialization[handle].definitelyInitialized() or
                 self.state.accessSuspended(handle, .read) or self.state.unobserved[handle])
-                return null;
+                return false;
             for (self.state.observationRow(handle)) |witness| {
-                if (witness.current_ended or witness.historical) return null;
+                if (witness.current_ended or witness.historical) return false;
             }
-            if (!captured.mapping.traversalsMatch(self)) return null;
+            if (!captured.mapping.traversalsMatch(self)) return false;
             for (captured.mapping.required_reads) |identity| {
-                if (identity != .place) return null;
-                const slot = self.findSlot(identity.place) orelse return null;
-                if (!self.state.initialization[slot].definitelyInitialized() or self.state.accessSuspended(slot, .read))
-                    return null;
+                if (!self.canAccess(identity, .read)) return false;
             }
             for (captured.mapping.storages) |place| {
-                const slot = self.findSlot(place) orelse return null;
-                if (self.state.accessSuspended(slot, .write)) return null;
+                if (!self.canAccess(.{ .place = place }, .write)) return false;
             }
-            return captured.mapping.storages;
+            for (captured.mapping.symbolic_pointees) |identity| {
+                if (!self.canAccess(.{ .symbolic = identity }, .write)) return false;
+            }
+            return true;
         }
     };
 
@@ -320,8 +327,10 @@ pub const Slots = struct {
         defer operations.deinit(allocator);
         for (0..call.summary.invalidated_domains.len) |index| {
             const domain = call.invalidation(index) orelse return error.UnresolvedFiniteInvalidation;
-            const targets = (try resolver.checkedInvalidatedPlaces(domain)) orelse return error.UnresolvedFiniteInvalidation;
-            if (targets.len == 0) return error.UnresolvedFiniteInvalidation;
+            if (!resolver.checksInvalidation(domain)) return error.UnresolvedFiniteInvalidation;
+            const targets = domain.mapping.storages;
+            const symbolic = domain.mapping.symbolic_pointees;
+            if (targets.len == 0 and symbolic.len == 0) return error.UnresolvedFiniteInvalidation;
             for (targets) |target| {
                 for (target.projections) |projection| {
                     if (projection == .dereference or projection == .dynamic_index)
@@ -330,12 +339,13 @@ pub const Slots = struct {
             }
             for (producers) |entry| {
                 var definite = true;
-                var possible = false;
+                var possible = symbolic.len != 0;
                 for (targets) |target| {
                     definite = definite and entry.storage == .place and target.isPrefixOf(entry.storage.place);
                     possible = possible or entry.storage == .symbolic or
                         @import("access_bounds.zig").storageMayOverlap(graph, target, entry.storage.place);
                 }
+                for (symbolic) |identity| definite = definite and entry.storage.eql(.{ .symbolic = identity });
                 if (possible) try operations.append(allocator, .{ .invalidate_observations = .{
                     .producer = entry.producer,
                     .definite = definite,
@@ -2215,7 +2225,7 @@ test "safety finite invalidation binds the selected outcome to caller producers"
     state.initialization[4] = .{ .initialized = true };
     const resolver: Slots.DomainFrame = .{
         .state = state,
-        .places = &.{ enclosing, storage, producers[2].storage.place, intermediate, null },
+        .identities = &.{ .{ .place = enclosing }, .{ .place = storage }, producers[2].storage, .{ .place = intermediate }, null },
         .handles = &.{.{ .route = .{ .input_index = 0, .projections = &.{.{ .field = 2 }} }, .slot = 4 }},
     };
     const no_change = try Slots.lowerInvalidations(a, &graph, .{ .summary = &summary, .arguments = arguments }, producers, resolver);
@@ -2250,7 +2260,7 @@ test "safety finite domain traversal rejects a retargeted or expired intermediat
     const field: facts.Place = .{ .root = @enumFromInt(1) };
     const selected: facts.Place = .{ .root = @enumFromInt(2) };
     const other: facts.Place = .{ .root = @enumFromInt(3) };
-    const frame: Slots.DomainFrame = .{ .state = state, .places = &.{ null, field, selected, other }, .handles = &.{.{ .route = .{ .input_index = 0 }, .slot = 0 }} };
+    const frame: Slots.DomainFrame = .{ .state = state, .identities = &.{ null, .{ .place = field }, .{ .place = selected }, .{ .place = other } }, .handles = &.{.{ .route = .{ .input_index = 0 }, .slot = 0 }} };
     const captured: @import("summary_view.zig").Call.CapturedDomain = .{
         .route = .{ .input_index = 0, .storage_domain = 0 },
         .handle = .{},
@@ -2262,12 +2272,49 @@ test "safety finite domain traversal rejects a retargeted or expired intermediat
     };
     state.initialization[0] = .{ .initialized = true };
     try state.observeReference(1, 0, 2);
-    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) != null);
+    try std.testing.expect(frame.checksInvalidation(captured));
     state.suspendAccess(2, 0, false);
-    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) == null);
+    try std.testing.expect(!frame.checksInvalidation(captured));
     state.completeCurrent(0);
     state.age(0);
-    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) == null);
+    try std.testing.expect(!frame.checksInvalidation(captured));
     try state.observeReference(1, 1, 3);
-    try std.testing.expect((try frame.checkedInvalidatedPlaces(captured)) == null);
+    try std.testing.expect(!frame.checksInvalidation(captured));
+}
+
+test "safety symbolic domain invalidation preserves possible aliases and checks their loans" {
+    const facts = @import("facts.zig");
+    const a = std.testing.allocator;
+    const identity: facts.SymbolicPointeeId = @enumFromInt(12);
+    const other: facts.SymbolicPointeeId = @enumFromInt(13);
+    const state = try Slots.initEntry(a, .{ .slots = 3, .producers = 2, .receipt_sites = 1, .unknown_overlaps = &.{ 1, 2 } });
+    defer state.deinit(a);
+    state.initialization[0] = .{ .initialized = true };
+    state.observeCurrent(1, 0);
+    state.observeCurrent(2, 1);
+    const frame: Slots.DomainFrame = .{
+        .state = state,
+        .identities = &.{ null, .{ .symbolic = identity }, .{ .symbolic = other } },
+        .handles = &.{.{ .route = .{ .input_index = 0 }, .slot = 0 }},
+    };
+    const summary: facts.SafetySummary = .{
+        .invalidated_domains = &.{.{ .path = .{ .input_index = 0 }, .domain_index = 1 }},
+    };
+    const call: @import("summary_view.zig").Call = .{
+        .summary = &summary,
+        .arguments = &.{.{ .domains = &.{.{ .domain_index = 1, .storages = &.{}, .symbolic_pointees = &.{identity} }} }},
+    };
+    const producers: []const Slots.ProducerStorage = &.{
+        .{ .producer = 0, .storage = .{ .symbolic = identity } },
+        .{ .producer = 1, .storage = .{ .symbolic = other } },
+    };
+    const graph: @import("../global/graph.zig").GlobalSemanticGraph = .{};
+    state.suspendAccess(2, 0, false);
+    try std.testing.expectError(error.UnresolvedFiniteInvalidation, Slots.lowerInvalidations(a, &graph, call, producers, frame));
+    state.completeCurrent(0);
+    const effects = try Slots.lowerInvalidations(a, &graph, call, producers, frame);
+    defer a.free(effects);
+    for (effects) |effect| try effect.apply(state, a);
+    try std.testing.expectEqual(Observation{ .current_ended = true }, state.observation(1, 0));
+    try std.testing.expectEqual(Observation{ .current_live = true, .current_ended = true }, state.observation(2, 1));
 }
