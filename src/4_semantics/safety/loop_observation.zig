@@ -314,14 +314,12 @@ test "safety distinct-frame normalization cannot recover ordered alias effects" 
     try std.testing.expect(after.violation and after.returns == 0);
 }
 
-/// Oracle for a replacement followed by a read through either the
+/// Compose a replacement followed by a read through either the
 /// selected access or an independent snapshot of a possibly overlapping place.
 pub fn replacementAllowsRead(invalidation: ?Operation, selected: bool, entry: Observation, saved: Observation) bool {
-    const Frame = Relation(3);
-    const destroy = Frame.liftState(ReplacementState, Lifecycle{ .destroy = invalidation });
-    const commit = Frame.liftState(ReplacementState, @as(Lifecycle, .commit));
-    const read = Frame.liftState(ReplacementState, Lifecycle{ .read = selected });
-    const summary = destroy.then(commit).then(read);
+    const summary = ReplacementTransfer.lower(.{ .destroy = invalidation })
+        .then(ReplacementTransfer.lower(.commit))
+        .then(ReplacementTransfer.lower(.{ .read = selected }));
     const state: ReplacementState = .{
         .selected = entry,
         .saved = saved,
@@ -329,7 +327,7 @@ pub fn replacementAllowsRead(invalidation: ?Operation, selected: bool, entry: Ob
         .prepared_owns = true,
         .write_allowed = true,
     };
-    return !summary.rows[@as(u9, @bitCast(state))].violation;
+    return summary.evaluate(state) != null;
 }
 
 test "safety composed replacement renews only the selected observation" {
@@ -416,58 +414,170 @@ test "safety replacement composition preserves custody and intermediate obligati
     try std.testing.expect(replacement.then(commit).rows[index].violation);
 }
 
-/// Partial deterministic relations have one successor per successful
-/// entry. Absence denotes an obligation failure in this fragment.
-const SparseReplacement = struct {
-    const Row = struct { entry: u9, exit: u9 };
-    rows: []const Row,
+/// A conjunction of entry requirements and simultaneous post-values.
+/// Each post-value is a constant or a disjunction of entry bits. The
+/// positive requirements in this fragment only inspect coordinates
+/// whose updates are copies or constants. Negative requirements can
+/// cross disjunctive updates, such as retirement of an observation.
+const ReplacementTransfer = struct {
+    const Width = @bitSizeOf(ReplacementState);
+    const Bit = u4;
+    const Value = struct {
+        inputs: u9 = 0,
+        set: bool = false,
+    };
 
-    fn lift(operation: Lifecycle, allocator: std.mem.Allocator) !SparseReplacement {
-        var rows: std.ArrayList(Row) = .empty;
-        defer rows.deinit(allocator);
-        for (0..512) |raw| {
-            const index: u9 = @intCast(raw);
-            const post = operation.evaluate(@bitCast(index)) orelse continue;
-            try rows.append(allocator, .{ .entry = index, .exit = @bitCast(post) });
-        }
-        return .{ .rows = try rows.toOwnedSlice(allocator) };
+    positive: u9 = 0,
+    negative: u9 = 0,
+    impossible: bool = false,
+    values: [Width]Value = identityValues(),
+
+    fn identityValues() [Width]Value {
+        var values: [Width]Value = undefined;
+        for (&values, 0..) |*value, index| value.* = .{ .inputs = mask(@intCast(index)) };
+        return values;
     }
 
-    fn apply(self: SparseReplacement, entry: u9) ?u9 {
-        const index = std.sort.binarySearch(Row, self.rows, entry, struct {
-            fn compare(wanted: u9, row: Row) std.math.Order {
-                return std.math.order(wanted, row.entry);
-            }
-        }.compare) orelse return null;
-        return self.rows[index].exit;
+    fn mask(index: Bit) u9 {
+        return @as(u9, 1) << index;
     }
 
-    fn then(first: SparseReplacement, second: SparseReplacement, allocator: std.mem.Allocator) !SparseReplacement {
-        var rows: std.ArrayList(Row) = .empty;
-        defer rows.deinit(allocator);
-        for (first.rows) |row| {
-            const exit = second.apply(row.exit) orelse continue;
-            try rows.append(allocator, .{ .entry = row.entry, .exit = exit });
+    fn field(comptime name: []const u8) Bit {
+        return @bitOffsetOf(ReplacementState, name);
+    }
+
+    fn require(self: *ReplacementTransfer, value: Value, expected: bool) void {
+        if (value.set) {
+            self.impossible = self.impossible or !expected;
+        } else if (expected) {
+            // Positive tests only target live observations, authority
+            // and custody. Their updates never disjoin entry bits.
+            std.debug.assert(@popCount(value.inputs) <= 1);
+            self.positive |= value.inputs;
+            self.impossible = self.impossible or value.inputs == 0;
+        } else {
+            self.negative |= value.inputs;
         }
-        return .{ .rows = try rows.toOwnedSlice(allocator) };
+    }
+
+    fn substitute(self: ReplacementTransfer, value: Value) Value {
+        if (value.set) return .{ .set = true };
+        var inputs = value.inputs;
+        var result: u9 = 0;
+        while (inputs != 0) {
+            const input = self.values[@ctz(inputs)];
+            if (input.set) return .{ .set = true };
+            result |= input.inputs;
+            inputs &= inputs - 1;
+        }
+        return .{ .inputs = result };
+    }
+
+    fn then(first: ReplacementTransfer, second: ReplacementTransfer) ReplacementTransfer {
+        var result = first;
+        result.impossible = first.impossible or second.impossible;
+        for (&result.values, second.values, 0..) |*post, value, index| {
+            const bit = mask(@intCast(index));
+            if (second.positive & bit != 0) result.require(first.values[index], true);
+            if (second.negative & bit != 0) result.require(first.values[index], false);
+            post.* = first.substitute(value);
+        }
+        if (result.impossible or result.positive & result.negative != 0) return .{ .impossible = true };
+        for (&result.values) |*value| {
+            value.* = if (value.set or value.inputs & result.positive != 0)
+                .{ .set = true }
+            else
+                .{ .inputs = value.inputs & ~result.negative };
+        }
+        return result;
+    }
+
+    fn lower(operation: Lifecycle) ReplacementTransfer {
+        var result: ReplacementTransfer = .{};
+        const live = @bitOffsetOf(Observation, "current_live");
+        const ended = @bitOffsetOf(Observation, "current_ended");
+        const historical = @bitOffsetOf(Observation, "historical");
+        const selected = field("selected");
+        const saved = field("saved");
+        const destination = field("destination_owns");
+        const prepared = field("prepared_owns");
+        if (operation != .read) result.positive |= mask(field("write_allowed"));
+        switch (operation) {
+            .destroy => |effect| {
+                result.positive |= mask(destination) | mask(selected + live);
+                result.negative |= mask(selected + ended) | mask(selected + historical);
+                result.values[destination] = .{};
+                result.values[selected + ended].inputs |= mask(selected + live);
+                result.values[selected + live] = .{};
+                switch (effect orelse return result) {
+                    .retire, .may_retire => {
+                        result.values[saved + ended].inputs |= mask(saved + live);
+                        if (effect == .retire) result.values[saved + live] = .{};
+                    },
+                    .observe_new => {
+                        result.values[saved + live] = .{ .set = true };
+                        result.values[saved + ended] = .{};
+                        result.values[saved + historical] = .{};
+                    },
+                    .use_current => {},
+                }
+            },
+            .commit => {
+                result.positive |= mask(prepared);
+                result.negative |= mask(destination);
+                result.values[prepared] = .{};
+                result.values[destination] = .{ .set = true };
+                result.values[selected + live] = .{ .set = true };
+                result.values[selected + ended] = .{};
+                result.values[selected + historical] = .{};
+            },
+            .read => |of_selected| {
+                const base = if (of_selected) selected else saved;
+                result.positive |= mask(base + live);
+                result.negative |= mask(base + ended) | mask(base + historical);
+            },
+        }
+        return result;
+    }
+
+    fn evaluate(self: ReplacementTransfer, entry: ReplacementState) ?ReplacementState {
+        const bits: u9 = @bitCast(entry);
+        if (self.impossible or bits & self.positive != self.positive or bits & self.negative != 0) return null;
+        var result: u9 = 0;
+        for (self.values, 0..) |value, index| {
+            if (value.set or value.inputs & bits != 0) result |= mask(@intCast(index));
+        }
+        return @bitCast(result);
     }
 };
 
-test "safety sparse deterministic replacement agrees with every dense relation row" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+test "safety symbolic replacement agrees with every dense relation row" {
     const Dense = Relation(3);
-    for ([_]?Operation{ null, .retire, .may_retire }) |invalidation| {
+    for ([_]?Operation{ null, .retire, .may_retire, .observe_new, .use_current }) |invalidation| {
         const destroy: Lifecycle = .{ .destroy = invalidation };
         const commit: Lifecycle = .commit;
-        const sparse = try (try SparseReplacement.lift(destroy, a)).then(try SparseReplacement.lift(commit, a), a);
-        const dense = Dense.liftState(ReplacementState, destroy).then(Dense.liftState(ReplacementState, commit));
-        try std.testing.expectEqual(@as(usize, 8), sparse.rows.len);
-        for (dense.rows, 0..) |row, entry| {
-            const result = sparse.apply(@intCast(entry));
-            try std.testing.expectEqual(row.violation, result == null);
-            try std.testing.expectEqual(row.returns, if (result) |exit| Dense.bit(exit) else 0);
+        for ([_]bool{ false, true }) |selected| {
+            const read: Lifecycle = .{ .read = selected };
+            const d = ReplacementTransfer.lower(destroy);
+            const c = ReplacementTransfer.lower(commit);
+            const r = ReplacementTransfer.lower(read);
+            const symbolic = d.then(c).then(r);
+            const regrouped = d.then(c.then(r));
+            const dense = Dense.liftState(ReplacementState, destroy)
+                .then(Dense.liftState(ReplacementState, commit))
+                .then(Dense.liftState(ReplacementState, read));
+            for (dense.rows, 0..) |row, entry| {
+                const state: ReplacementState = @bitCast(@as(u9, @intCast(entry)));
+                const result = symbolic.evaluate(state);
+                const stepped = if (d.evaluate(state)) |after_destroy|
+                    if (c.evaluate(after_destroy)) |after_commit| r.evaluate(after_commit) else null
+                else
+                    null;
+                try std.testing.expectEqual(result, stepped);
+                try std.testing.expectEqual(result, regrouped.evaluate(state));
+                try std.testing.expectEqual(row.violation, result == null);
+                try std.testing.expectEqual(row.returns, if (result) |exit| Dense.bit(@bitCast(exit)) else 0);
+            }
         }
     }
 }

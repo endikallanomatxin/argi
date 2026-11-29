@@ -1992,3 +1992,21 @@ controls under the assumption that both entry observations are live.
 It does not verify intervening statements, the destructor body, or
 the replacement commit. It is a differential probe for invalidation,
 not an alternative acceptance decision.
+
+The replacement projection also composes destruction, commit and the
+selected or saved read as normalized guarded updates. Each update is a
+simultaneous assignment of constants or disjunctions of entry bits.
+Composition substitutes these assignments into the next requirements and
+post-values, simplifies under the resulting entry guard, and retains no
+operation trace or enumerated transition rows. Interpreting the same
+updates one at a time or composing them first gives the same result for
+all 512 inputs in the two-observation fragment. The dense relation with
+direct lifecycle rules supplies an independent reference for the test.
+
+This representation currently specializes invalidation to the overlap
+of the caller's places before composition. The projection also assumes
+entry authority and custody, including the prepared replacement, until
+those facts can be derived from the graph. A caller-independent summary
+needs guards for the alias alternatives before reduction. Conditional
+normal returns and recursive fixed points require additional closure
+properties beyond this deterministic fragment.
