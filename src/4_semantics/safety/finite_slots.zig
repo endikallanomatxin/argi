@@ -252,8 +252,18 @@ pub const Slots = struct {
         /// The index is the finite slot. Missing entries have no concrete
         /// place and cannot validate a captured traversal.
         places: []const ?facts.Place,
-        /// Slot of the evaluated handle whose mapping was captured.
-        handle_slot: usize,
+        /// Entry snapshots indexed by the callee-relative route to the
+        /// handle, excluding the selected domain.
+        handles: []const Handle,
+
+        pub const Handle = struct { route: facts.InputPath, slot: usize };
+
+        fn handleSlot(self: DomainFrame, captured: Call.CapturedDomain) ?usize {
+            var route = captured.route;
+            route.storage_domain = null;
+            for (self.handles) |handle| if (handle.route.eql(route)) return handle.slot;
+            return null;
+        }
 
         fn findSlot(self: DomainFrame, place: facts.Place) ?usize {
             for (self.places, 0..) |entry, slot| {
@@ -272,13 +282,13 @@ pub const Slots = struct {
         }
 
         pub fn checkedInvalidatedPlaces(self: DomainFrame, captured: Call.CapturedDomain) error{}!?[]const facts.Place {
-            if (self.places.len != self.state.layout.slots or self.handle_slot >= self.places.len or
-                captured.mapping.symbolic_pointees.len != 0)
+            if (self.places.len != self.state.layout.slots or captured.mapping.symbolic_pointees.len != 0)
                 return null;
-            if (!self.state.initialization[self.handle_slot].definitelyInitialized() or
-                self.state.accessSuspended(self.handle_slot, .read) or self.state.unobserved[self.handle_slot])
+            const handle = self.handleSlot(captured) orelse return null;
+            if (handle >= self.places.len or !self.state.initialization[handle].definitelyInitialized() or
+                self.state.accessSuspended(handle, .read) or self.state.unobserved[handle])
                 return null;
-            for (self.state.observationRow(self.handle_slot)) |witness| {
+            for (self.state.observationRow(handle)) |witness| {
                 if (witness.current_ended or witness.historical) return null;
             }
             if (!captured.mapping.traversalsMatch(self)) return null;
@@ -2177,7 +2187,6 @@ test "safety finite possible invalidation covers both alias choices without movi
 
 test "safety finite invalidation binds the selected outcome to caller producers" {
     const facts = @import("facts.zig");
-    const Call = @import("summary_view.zig").Call;
     const enclosing: facts.Place = .{ .root = @enumFromInt(42) };
     const storage: facts.Place = .{ .root = enclosing.root, .projections = &.{.{ .field = 2 }} };
     const producers: []const Slots.ProducerStorage = &.{
@@ -2186,17 +2195,9 @@ test "safety finite invalidation binds the selected outcome to caller producers"
         .{ .producer = 2, .storage = .{ .place = .{ .root = @enumFromInt(43) } } },
     };
     const graph: @import("../global/graph.zig").GlobalSemanticGraph = .{};
-    const Resolver = struct {
-        target: facts.Place,
-
-        fn checkedInvalidatedPlaces(self: @This(), captured: Call.CapturedDomain) error{}!?[]const facts.Place {
-            if (captured.mapping.traversals.len != 0 or captured.mapping.storages.len != 1 or
-                !captured.mapping.storages[0].eql(self.target)) return null;
-            return captured.mapping.storages;
-        }
-    };
     const a = std.testing.allocator;
-    const handle: facts.ValueFacts = .{ .domains = &.{.{ .domain_index = 7, .storages = &.{storage} }} };
+    const intermediate: facts.Place = .{ .root = @enumFromInt(44) };
+    const handle: facts.ValueFacts = .{ .domains = &.{.{ .domain_index = 7, .storages = &.{storage}, .traversals = &.{.{ .slot = intermediate, .target = storage }} }} };
     const summary: facts.SafetySummary = .{};
     const success = summary.outcomeEffects(.{
         .output_index = 0,
@@ -2205,17 +2206,30 @@ test "safety finite invalidation binds the selected outcome to caller producers"
         .invalidated_domains = &.{.{ .path = .{ .input_index = 0, .projections = &.{.{ .field = 2 }} }, .domain_index = 7 }},
     });
     const arguments: []const facts.ValueFacts = &.{.{ .fields = &.{.{ .index = 2, .value = &handle }} }};
-    const resolver: Resolver = .{ .target = storage };
-    const no_change = try Slots.lowerInvalidations(a, &graph, .{ .summary = &summary, .arguments = arguments }, producers, resolver);
-    defer a.free(no_change);
-    try std.testing.expectEqual(@as(usize, 0), no_change.len);
-    const changes = try Slots.lowerInvalidations(a, &graph, .{ .summary = &success, .arguments = arguments }, producers, resolver);
-    defer a.free(changes);
-    const state = try Slots.initEntry(a, .{ .slots = 3, .producers = 3 });
+    const state = try Slots.initEntry(a, .{ .slots = 5, .producers = 4, .reference_regions = &.{1} });
     defer state.deinit(a);
     state.observeCurrent(0, 0);
     state.observeCurrent(1, 1);
     state.observeCurrent(2, 2);
+    try state.observeReference(3, 3, 1);
+    state.initialization[4] = .{ .initialized = true };
+    const resolver: Slots.DomainFrame = .{
+        .state = state,
+        .places = &.{ enclosing, storage, producers[2].storage.place, intermediate, null },
+        .handles = &.{.{ .route = .{ .input_index = 0, .projections = &.{.{ .field = 2 }} }, .slot = 4 }},
+    };
+    const no_change = try Slots.lowerInvalidations(a, &graph, .{ .summary = &summary, .arguments = arguments }, producers, resolver);
+    defer a.free(no_change);
+    try std.testing.expectEqual(@as(usize, 0), no_change.len);
+    var wrong_handle = resolver;
+    wrong_handle.handles = &.{.{ .route = .{ .input_index = 0, .projections = &.{.{ .field = 3 }} }, .slot = 4 }};
+    try std.testing.expectError(error.UnresolvedFiniteInvalidation, Slots.lowerInvalidations(a, &graph, .{
+        .summary = &success,
+        .arguments = arguments,
+    }, producers, wrong_handle));
+    try std.testing.expect(state.observation(1, 1).provesCurrent());
+    const changes = try Slots.lowerInvalidations(a, &graph, .{ .summary = &success, .arguments = arguments }, producers, resolver);
+    defer a.free(changes);
     for (changes) |change| try change.apply(state, a);
     try std.testing.expect(state.observation(0, 0).current_live);
     try std.testing.expect(state.observation(0, 0).current_ended);
@@ -2236,8 +2250,9 @@ test "safety finite domain traversal rejects a retargeted or expired intermediat
     const field: facts.Place = .{ .root = @enumFromInt(1) };
     const selected: facts.Place = .{ .root = @enumFromInt(2) };
     const other: facts.Place = .{ .root = @enumFromInt(3) };
-    const frame: Slots.DomainFrame = .{ .state = state, .places = &.{ null, field, selected, other }, .handle_slot = 0 };
+    const frame: Slots.DomainFrame = .{ .state = state, .places = &.{ null, field, selected, other }, .handles = &.{.{ .route = .{ .input_index = 0 }, .slot = 0 }} };
     const captured: @import("summary_view.zig").Call.CapturedDomain = .{
+        .route = .{ .input_index = 0, .storage_domain = 0 },
         .handle = .{},
         .mapping = .{
             .domain_index = 0,

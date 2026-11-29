@@ -50,6 +50,7 @@ pub const Call = struct {
     };
 
     pub const CapturedDomain = struct {
+        route: facts.InputPath,
         handle: facts.ValueFacts,
         mapping: facts.DomainFacts,
     };
@@ -102,7 +103,7 @@ pub const Call = struct {
             for (value.domains) |mapping| {
                 if (mapping.domain_index == domain_index and
                     (mapping.storages.len != 0 or mapping.symbolic_pointees.len != 0))
-                    return .{ .domain = .{ .handle = value, .mapping = mapping } };
+                    return .{ .domain = .{ .route = path, .handle = value, .mapping = mapping } };
             }
         }
         return .unresolved;
