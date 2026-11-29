@@ -181,9 +181,11 @@ pub const Resolver = struct {
         return switch (self.semantic.node(expression).content) {
             .function_call => |invocation| if (action == .statement and invocation.callee_value == null)
                 self.call(invocation.callee, invocation.input)
+            else if (action == .condition)
+                self.readBool(expression)
             else
                 error.UnsupportedFiniteGraphAction,
-            .binding_use => if (action == .condition)
+            .binding_use, .struct_field_access => if (action == .condition)
                 self.readBool(expression)
             else
                 error.UnsupportedFiniteGraphAction,
@@ -209,11 +211,15 @@ pub const Resolver = struct {
         };
     }
 
-    fn call(self: Resolver, callee: graph.GlobalFunctionId, input: graph.GlobalNodeId) !Flow.ResolvedEdge {
+    fn call(self: Resolver, callee: graph.GlobalFunctionId, input: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
         const function = self.semantic.function(callee);
-        if (function.body == null or function.safety_primitive != .none or function.output_bindings.len != 0 or
+        if (function.body == null or function.safety_primitive != .none or
             function.flags.is_c_abi or function.flags.is_once)
             return error.UnsupportedFiniteGraphAction;
+        const outputs = function.output_bindings;
+        for (self.semantic.binding_refs.items[outputs.start..][0..outputs.len]) |output| {
+            if (!isBool(self.semantic, self.semantic.binding(output).ty)) return error.UnsupportedFiniteGraphAction;
+        }
         const arguments = self.semantic.node(input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
             return error.UnsupportedFiniteGraphAction;
@@ -256,6 +262,8 @@ pub const Resolver = struct {
             } else {
                 const argument_read = try self.readBool(field.value);
                 try operations_list.appendSlice(self.allocator, argument_read.operations);
+                if (!argument_read.may_return)
+                    return .{ .operations = try operations_list.toOwnedSlice(self.allocator), .may_return = false };
             }
         }
         return .{ .operations = try operations_list.toOwnedSlice(self.allocator), .may_return = proof.may_return };
@@ -333,6 +341,23 @@ pub const Resolver = struct {
     fn readBool(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         const node = self.semantic.node(expression);
         if (node.content == .bool_literal) return .{};
+        if (node.content == .function_call) {
+            const invocation = node.content.function_call;
+            if (invocation.callee_value != null or
+                self.semantic.function(invocation.callee).output_bindings.len != 1)
+                return error.UnsupportedFiniteGraphAction;
+            return self.call(invocation.callee, invocation.input);
+        }
+        if (node.content == .struct_field_access and isBool(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
+            const field = node.content.struct_field_access;
+            const invocation = self.semantic.node(field.value).content;
+            if (invocation != .function_call or invocation.function_call.callee_value != null)
+                return error.UnsupportedFiniteGraphAction;
+            const direct = invocation.function_call;
+            if (field.field_index >= self.semantic.function(direct.callee).output_bindings.len)
+                return error.UnsupportedFiniteGraphAction;
+            return self.call(direct.callee, direct.input);
+        }
         if (node.content != .binding_use or !isBool(self.semantic, self.semantic.binding(node.content.binding_use).ty))
             return error.UnsupportedFiniteGraphAction;
         const storage = try self.storageSlot(node.content.binding_use);
@@ -348,6 +373,7 @@ pub const Resolver = struct {
         if (destination.mutability == .constant) return error.UnsupportedFiniteGraphAction;
         const storage = try self.storageSlot(binding);
         const rhs = try self.readBool(expression);
+        if (!rhs.may_return) return rhs;
         return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
             rhs.operations,
             &.{
@@ -398,6 +424,7 @@ pub const Resolver = struct {
             // Plain Boolean contents carry no safety facts. This slice
             // only supports writes into already initialized referents.
             const rhs = try self.readBool(value_node);
+            if (!rhs.may_return) return rhs;
             return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
                 rhs.operations,
                 &.{.{ .require_reference_access = .{ .slot = address.receiver, .mode = .write } }},
