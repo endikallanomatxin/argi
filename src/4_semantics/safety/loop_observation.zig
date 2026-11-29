@@ -660,3 +660,67 @@ test "safety symbolic replacement agrees with every dense relation row" {
         }
     }
 }
+
+/// Symbolic closure for X = identity ∪ body ; X. A failed prefix
+/// contributes a violation independently of which prefixes return.
+/// The orbit is finite for a fixed frame, since guards and post-values
+/// consist of fixed-width masks. Repetition can still be expensive as
+/// the frame grows. This computes only finite outcomes.
+const ReplacementClosure = struct {
+    prefixes: std.ArrayList(ReplacementTransfer) = .empty,
+
+    fn init(allocator: std.mem.Allocator, body: ReplacementTransfer) !ReplacementClosure {
+        var result: ReplacementClosure = .{};
+        errdefer result.prefixes.deinit(allocator);
+        var prefix: ReplacementTransfer = .{};
+        while (true) {
+            for (result.prefixes.items) |seen| {
+                if (std.meta.eql(seen, prefix)) return result;
+            }
+            try result.prefixes.append(allocator, prefix);
+            if (prefix.impossible) return result;
+            prefix = body.then(prefix);
+        }
+    }
+
+    fn evaluate(self: ReplacementClosure, entry: ReplacementState) Relation(3).Row {
+        var outcome: Relation(3).Row = .{};
+        for (self.prefixes.items) |prefix| {
+            if (prefix.evaluate(entry)) |exit| {
+                outcome.returns |= Relation(3).bit(@bitCast(exit));
+            } else {
+                outcome.violation = true;
+            }
+        }
+        return outcome;
+    }
+};
+
+test "safety symbolic closure matches dense fixed point including later violations" {
+    const Dense = Relation(3);
+    const destroy: Lifecycle = .{ .destroy = .retire };
+    const prepare: Lifecycle = .prepare;
+    const commit: Lifecycle = .commit;
+    const read: Lifecycle = .{ .read = false };
+    const d = ReplacementTransfer.lower(destroy);
+    const p = ReplacementTransfer.lower(prepare);
+    const c = ReplacementTransfer.lower(commit);
+    const r = ReplacementTransfer.lower(read);
+    const dense_destroy = Dense.liftState(ReplacementState, destroy);
+    const dense_prepare = Dense.liftState(ReplacementState, prepare);
+    const dense_commit = Dense.liftState(ReplacementState, commit);
+    const dense_read = Dense.liftState(ReplacementState, read);
+    for ([_]ReplacementTransfer{ d.then(p).then(c), r.then(d).then(p).then(c), d }, [_]Dense{
+        dense_destroy.then(dense_prepare).then(dense_commit),
+        dense_read.then(dense_destroy).then(dense_prepare).then(dense_commit),
+        dense_destroy,
+    }) |body, dense_body| {
+        var closure = try ReplacementClosure.init(std.testing.allocator, body);
+        defer closure.prefixes.deinit(std.testing.allocator);
+        const reference = dense_body.repeat();
+        for (reference.rows, 0..) |expected, index| {
+            const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
+            try std.testing.expectEqualDeep(expected, closure.evaluate(entry));
+        }
+    }
+}

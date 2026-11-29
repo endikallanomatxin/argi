@@ -2023,3 +2023,20 @@ their own interpretation before this projection can support them.
 Entry write authority and destination custody remain assumptions.
 Conditional normal returns and recursive fixed points require
 additional closure properties beyond this deterministic fragment.
+
+For deterministic bodies, a symbolic reference closure starts at
+identity and repeatedly prepends the body until a normalized update
+repeats or a prefix fails for every entry. Its union preserves a
+failure at a later iteration even when an earlier iteration returns.
+This solves the finite-outcome equation for a loop with an optional
+exit after each iteration, or a recursive function with the same
+base case and a single deterministic prefix before its tail call.
+It does not represent infinite executions explicitly. Equality is of
+the entire normalized guard and post-state, and the fixed-width
+representation gives a finite orbit without an iteration limit.
+Storage is proportional to the number of distinct prefixes and
+cycle detection compares those prefixes pairwise, so this is a
+reference for testing reductions, not a bound suitable for a general
+solver. Tests compare all 512 entries with the dense relation for
+repeated replacement, a loop that reads a snapshot invalidated on its
+first iteration, and repeated destruction.
