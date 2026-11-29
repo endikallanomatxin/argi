@@ -2470,3 +2470,10 @@ and verifies that the published relation can be instantiated with
 only the public coordinates. Caller-supplied observation coordinates
 are preserved. This projection hides inferred validity bits; the
 caller of the experiment still selects the binding frame.
+
+An inferred constant observation no longer requires its local binding
+in the published frame. The graph introduces one private validity
+coordinate, and its statically known target needs no handle-value bit.
+The coexistence regression now supplies only the two custody cells
+and the incoming observation. It checks renewal, stale-use rejection,
+and instantiation with that same public frame.

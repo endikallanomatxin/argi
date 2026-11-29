@@ -131,7 +131,6 @@ pub fn inferWithEvidence(
             const node = semantic.node(block.action.statement).content;
             if (node != .binding_declaration) continue;
             const binding = node.binding_declaration;
-            if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, binding) == null) continue;
             for (observations.items) |existing| {
                 if (existing.binding == binding) break;
             } else {
@@ -157,6 +156,7 @@ pub fn inferWithEvidence(
         .exact_referents = evidence.exact_referents,
         .custody = evidence.custody,
         .custody_observations = observations.items,
+        .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
         .virtual_methods = evidence.virtual_methods,
@@ -325,6 +325,7 @@ const Domain = struct {
     exact_referents: []const graph.GlobalBindingId,
     custody: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
+    explicit_custody_observations: usize,
 
     authority: []const Evidence.Authority,
     virtual_handles: []const Evidence.VirtualHandle,
@@ -332,7 +333,7 @@ const Domain = struct {
 
     fn validateEvidence(self: Domain) !void {
         for (self.custody_observations, 0..) |observation, index| {
-            _ = try self.coordinate(observation.binding);
+            if (index < self.explicit_custody_observations) _ = try self.coordinate(observation.binding);
             try self.validateEvidenceSlot(observation.live);
             const ty = self.semantic.semanticType(self.semantic.binding(observation.binding).ty);
             if (ty != .pointer or ty.pointer.mutability != .read_write or
@@ -392,6 +393,7 @@ const Domain = struct {
             }
         }
         for (self.authority, 0..) |permission, index| {
+            _ = try self.coordinate(permission.binding);
             for (self.authority[0..index]) |previous| {
                 if (previous.binding == permission.binding) return error.InvalidEvidenceCoordinate;
             }
@@ -483,11 +485,14 @@ const Domain = struct {
         if (node != .binding_use) return null;
         for (self.custody_observations) |observation| {
             if (observation.binding != node.binding_use) continue;
-            const handle = try self.coordinate(observation.binding);
+            const handle_access = if (self.coordinate(observation.binding) catch null) |handle|
+                try self.access(handle, false)
+            else
+                decision.Formula.yes;
             return .{
                 .binding = observation.target,
                 .ready = try self.context.select(
-                    try self.access(handle, false),
+                    handle_access,
                     try self.evidenceBit(observation.live),
                     .no,
                 ),
@@ -1486,19 +1491,19 @@ test "safety graph moves consume custody through the decision relation" {
     const both: Evidence = .{
         .extra_slots = 1,
         .custody = &.{ source, target },
-        .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(4) }},
+        .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(3) }},
     };
-    const bindings = &.{ source, target, saved, fresh };
+    const bindings = &.{ source, target, saved };
     var inspect = both;
     inspect.retain_local_observations = true;
     const rebound = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, inspect, &context, .{})).?;
-    const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .output));
-    const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .output));
+    const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .output));
+    const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .output));
     try std.testing.expectEqual(.no, try context.select(old_live, rebound.returns, .no));
     try std.testing.expectEqual(rebound.returns, try context.select(new_live, rebound.returns, .no));
 
     const published = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
-    const published_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4) };
+    const published_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
     try std.testing.expectEqualDeep(published, try published.instantiate(published_cells, published_cells, &context));
 
     try semantic.node_refs.append(a, @enumFromInt(8));
@@ -1511,6 +1516,6 @@ test "safety graph moves consume custody through the decision relation" {
     const refreshed = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     const owned_and_vacant = try context.select(owned, vacant, .no);
     try std.testing.expectEqual(owned_and_vacant, try refreshed.returnDomain(&context));
+    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(4), &context, a));
-    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(5), &context, a));
 }
