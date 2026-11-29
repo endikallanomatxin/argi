@@ -138,9 +138,11 @@ fn walkBlock(
 
     const function = graph.function(id);
     if (function.flags.is_deinit or function.flags.is_once or function.output.len != 0 or
-        function.input.len != 1 or function.input_bindings.len != 1) return null;
+        function.input.len == 0 or function.input.len > 2 or function.input_bindings.len != function.input.len) return null;
     const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
-    const formal = graph.binding_refs.items[function.input_bindings.start];
+    const formals = graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+    const formal = formals[0];
+    const snapshot = if (formals.len == 2) formals[1] else null;
     const nodes = graph.node_refs.items[body.nodes.start..][0..body.nodes.len];
     if (body.ret_val) |value| {
         if (nodes.len == 0 or value != nodes[nodes.len - 1]) return null;
@@ -149,6 +151,10 @@ fn walkBlock(
     for (nodes) |node| {
         statements.* += 1;
         const step = switch (graph.node(node).content) {
+            .binding_declaration => |binding| if (isSnapshotRead(graph, binding, snapshot orelse return null))
+                model.ReplacementSummary.lift(.read_snapshot)
+            else
+                return null,
             .replacement => if (try isClosedInitialization(graph, node, formal))
                 model.ReplacementSummary.lift(.initialize)
             else
@@ -163,6 +169,17 @@ fn walkBlock(
     }
     cache.getPtr(id).?.* = result;
     return result;
+}
+
+// Scalar snapshots have no implicit move, cleanup, or traversal effects.
+fn isSnapshotRead(graph: *const Graph, binding: graph_mod.GlobalBindingId, snapshot: graph_mod.GlobalBindingId) bool {
+    const local = graph.binding(binding);
+    const ty = graph.semanticType(local.ty);
+    if (ty != .builtin or ty.builtin != .Int32) return false;
+    const value = graph.node(local.initialization orelse return false).content;
+    if (value != .dereference) return false;
+    const pointer = graph.node(value.dereference.pointer).content;
+    return pointer == .binding_use and pointer.binding_use == snapshot;
 }
 
 fn isClosedInitialization(graph: *const Graph, node: graph_mod.GlobalNodeId, formal: graph_mod.GlobalBindingId) !bool {

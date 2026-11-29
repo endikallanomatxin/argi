@@ -316,9 +316,35 @@ fn measureObservationCalls(
         const replacement = try ordered.lowerReplacement(semantic, invocation.callee, allocator) orelse continue;
         const destruction = replacement.lifetime;
         const arguments = semantic.node(invocation.input).content;
-        if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
-        const actual = semantic.value_fields.items[arguments.struct_value_literal.fields.start].value;
+        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0) continue;
+        const fields = arguments.struct_value_literal.fields;
+        if (fields.len == 0 or fields.len > 2) continue;
+        const actuals = semantic.value_fields.items[fields.start..][0..fields.len];
+        const formals = semantic.function(invocation.callee).input;
+        if (formals.len != fields.len) continue;
+        const names = semantic.fields.items[formals.start..][0..formals.len];
+        const actual = replacementActual(semantic, actuals, names[0].name) orelse continue;
         const owner = try ordered.argumentPlace(semantic, actual, allocator) orelse continue;
+        if (fields.len == 2) {
+            const snapshot_actual = replacementActual(semantic, actuals, names[1].name) orelse continue;
+            const snapshot = try ordered.argumentPlace(semantic, snapshot_actual, allocator) orelse continue;
+            const overlap = replacementOverlap(semantic, owner, snapshot);
+            const entry: observations.ReplacementState = .{
+                .selected = .{ .current_live = true },
+                .saved = .{ .current_live = true },
+                .destination_owns = true,
+                .write_allowed = true,
+            };
+            var interpreted: ordered.Interpretation = .{ .entry = entry, .overlap = overlap };
+            if (!try ordered.interpretReplacement(semantic, invocation.callee, allocator, &interpreted))
+                return error.ReplacementInterpretationUnsupported;
+            const exit = replacement.transfer.apply(overlap, entry);
+            if (!std.meta.eql(exit, interpreted.entry)) return error.ReplacementInterpretationMismatch;
+            std.debug.print("replacement_call overlap={s} requires_disjoint={} accepted={}\n", .{
+                @tagName(overlap), replacement.transfer.requires_disjoint, exit != null,
+            });
+            continue;
+        }
         for (nodes, 0..) |candidate, read_index| {
             const statement = semantic.node(candidate).content;
             if (statement != .if_statement) continue;
@@ -341,11 +367,7 @@ fn measureObservationCalls(
                 const read_pointer = semantic.node(pointer).content;
                 const selected = actual_node == .binding_use and read_pointer == .binding_use and
                     actual_node.binding_use == read_pointer.binding_use;
-                const overlap: observations.ReplacementSummary.Overlap = if (ordered.invalidation(semantic, owner, saved)) |effect| switch (effect) {
-                    .may_retire => .possible,
-                    .retire => .covered,
-                    else => unreachable,
-                } else .disjoint;
+                const overlap = replacementOverlap(semantic, owner, saved);
                 const entry: observations.ReplacementState = .{
                     .selected = .{ .current_live = true },
                     .saved = .{ .current_live = true },
@@ -375,6 +397,30 @@ fn measureObservationCalls(
             }
         }
     }
+}
+
+fn replacementActual(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    actuals: []const @import("4_semantics/global/graph.zig").ValueField,
+    name: @import("4_semantics/global/graph.zig").StringRange,
+) ?@import("4_semantics/global/graph.zig").GlobalNodeId {
+    for (actuals) |actual| {
+        if (std.mem.eql(u8, semantic.text(actual.name), semantic.text(name))) return actual.value;
+    }
+    return null;
+}
+
+fn replacementOverlap(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    owner: @import("4_semantics/safety/facts.zig").Place,
+    snapshot: @import("4_semantics/safety/facts.zig").Place,
+) @import("4_semantics/safety/loop_observation.zig").ReplacementSummary.Overlap {
+    const ordered = @import("4_semantics/safety/ordered_observation.zig");
+    return if (ordered.invalidation(semantic, owner, snapshot)) |effect| switch (effect) {
+        .may_retire => .possible,
+        .retire => .covered,
+        else => unreachable,
+    } else .disjoint;
 }
 
 fn observationComparisonPointer(

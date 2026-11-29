@@ -2114,3 +2114,23 @@ and no operation in the fragment renews the saved snapshot. The
 enumerable test contrasts both orders and all three overlap classes
 with the dense lifecycle oracle. Graph lowering still treats the
 snapshot as framed caller state.
+
+The graph experiment also lowers a scalar load through a second
+formal. For a source-level comparison, add this function to the
+replacement fixture and call it with the destination owner and either
+a snapshot of that owner's field or a snapshot of another owner's field.
+
+```argi
+replace_and_read := (.target: $&Owner, .snapshot: &Int32) -> () {
+    replace(.target = target)
+    observed := snapshot&
+}
+```
+
+The same callee summary accepts the disjoint call and rejects the
+overlapping call. Moving the load before the replacement admits
+overlap. Direct interpretation agrees with the symbolic result in
+all three cases, and the reference checker rejects the unsafe call
+for observing storage after an aliased participant consumed it.
+The two-coordinate graph fragment supports one read-only scalar
+snapshot and still assumes entry validity, custody and write authority.
