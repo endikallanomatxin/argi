@@ -102,6 +102,25 @@ pub fn lowerDestruction(
     return try (Summary{ .reads = coordinate }).then(.{ .retires = coordinate }, allocator);
 }
 
+/// Resolve a borrow through the same immutable aliases used by lexical cleanup.
+pub fn argumentPlace(graph: *const Graph, argument: graph_mod.GlobalNodeId, allocator: std.mem.Allocator) !?facts.Place {
+    const lexical = @import("../global/lexical_storage.zig");
+    var target = lexical.addressedTarget(graph, argument) orelse return null;
+    var reverse: std.ArrayList(facts.Projection) = .empty;
+    defer reverse.deinit(allocator);
+    while (true) switch (graph.node(target).content) {
+        .binding_use => |binding| {
+            std.mem.reverse(facts.Projection, reverse.items);
+            return .{ .root = binding, .projections = try reverse.toOwnedSlice(allocator) };
+        },
+        .struct_field_access => |field| {
+            try reverse.append(allocator, .{ .field = field.field_index });
+            target = field.value;
+        },
+        else => return null,
+    };
+}
+
 fn substituteCoordinate(mapping: []const Coordinate, coordinate: Coordinate) !Coordinate {
     if (coordinate >= mapping.len) return error.MissingObservationCoordinate;
     return mapping[coordinate];

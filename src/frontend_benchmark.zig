@@ -227,14 +227,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const transient = arena.allocator();
-            const ordered = @import("4_semantics/safety/ordered_observation.zig");
-            const bindings = semantic.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
-            const body_nodes = semantic.blocks.items[@intFromEnum(body)].nodes;
-            for (semantic.node_refs.items[body_nodes.start..][0..body_nodes.len]) |node| {
-                if (try ordered.lowerDestruction(semantic, node, bindings, transient)) |effect| {
-                    std.debug.print("observation_destruction function={d} input={d}\n", .{ index, effect.retires[0] });
-                }
-            }
+            try measureObservationCalls(semantic, body, transient);
             const flow = try Flow.lower(transient, semantic, body);
             var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
                 error.UnsupportedFiniteSignature => {
@@ -302,6 +295,68 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         }
     }
     std.debug.print("finite_graph_us={d}\n", .{@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000)});
+}
+
+// Compare the observation projection only. The benchmark keeps the
+// baseline diagnostic and the finite graph verdict separate.
+fn measureObservationCalls(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    body: @import("4_semantics/global/graph.zig").GlobalBlockId,
+    allocator: std.mem.Allocator,
+) !void {
+    const ordered = @import("4_semantics/safety/ordered_observation.zig");
+    const graph = @import("4_semantics/global/graph.zig");
+    const statements = semantic.blocks.items[@intFromEnum(body)].nodes;
+    const nodes = semantic.node_refs.items[statements.start..][0..statements.len];
+    for (nodes, 0..) |id, call_index| {
+        const node = semantic.node(id).content;
+        if (node != .function_call or node.function_call.callee_value != null) continue;
+        const invocation = node.function_call;
+        const callee = semantic.function(invocation.callee);
+        const callee_body = semantic.blocks.items[@intFromEnum(callee.body orelse continue)];
+        if (callee.input_bindings.len != 1 or callee_body.nodes.len == 0) continue;
+        const formal = semantic.binding_refs.items[callee.input_bindings.start..][0..1];
+        const destruction = try ordered.lowerDestruction(semantic, semantic.node_refs.items[callee_body.nodes.start], formal, allocator) orelse continue;
+        const arguments = semantic.node(invocation.input).content;
+        if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
+        const actual = semantic.value_fields.items[arguments.struct_value_literal.fields.start].value;
+        const owner = try ordered.argumentPlace(semantic, actual, allocator) orelse continue;
+        for (nodes, 0..) |candidate, read_index| {
+            const statement = semantic.node(candidate).content;
+            if (statement != .if_statement) continue;
+            const condition = semantic.node(statement.if_statement.condition).content;
+            if (condition != .comparison) continue;
+            for ([_]graph.GlobalNodeId{ condition.comparison.left, condition.comparison.right }) |operand| {
+                const pointer = observationComparisonPointer(semantic, operand) orelse continue;
+                const saved = try ordered.argumentPlace(semantic, pointer, allocator) orelse continue;
+                const check: ordered.Summary = .{ .reads = &.{1} };
+                const projected = if (call_index < read_index)
+                    try destruction.then(check, allocator)
+                else
+                    try check.then(destruction, allocator);
+                var result: [2]@import("4_semantics/safety/loop_observation.zig").Observation = undefined;
+                const accepted = projected.apply(semantic, &.{
+                    .{ .storage = owner, .observation = .{ .current_live = true } },
+                    .{ .storage = saved, .observation = .{ .current_live = true } },
+                }, &result);
+                std.debug.print("observation_projection callee={d} read_after_call={} accepted={}\n", .{
+                    @intFromEnum(invocation.callee), call_index < read_index, accepted,
+                });
+            }
+        }
+    }
+}
+
+fn observationComparisonPointer(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    node: @import("4_semantics/global/graph.zig").GlobalNodeId,
+) ?@import("4_semantics/global/graph.zig").GlobalNodeId {
+    return switch (semantic.node(node).content) {
+        .dereference => |read| read.pointer,
+        .comparison => |comparison| observationComparisonPointer(semantic, comparison.left) orelse
+            observationComparisonPointer(semantic, comparison.right),
+        else => null,
+    };
 }
 
 pub fn main(init: std.process.Init) !void {

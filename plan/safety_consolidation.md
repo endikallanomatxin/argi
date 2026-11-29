@@ -1982,3 +1982,13 @@ the old owner generation, and initializes the same destination again.
 It distinguishes a saved subobject observation from the selected
 reference used to replace the owner. The experimental algebra has
 yet to infer and apply the replacement from this graph.
+
+The finite-graph benchmark also reports the observation projection of
+the replacement control. It extracts the callee's leading selected
+destruction, binds the actual argument and saved borrow through lexical
+storage resolution, then composes the relevant comparison read in
+source order. The projection agrees with the baseline on all three
+controls under the assumption that both entry observations are live.
+It does not verify intervening statements, the destructor body, or
+the replacement commit. It is a differential probe for invalidation,
+not an alternative acceptance decision.
