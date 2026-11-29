@@ -85,9 +85,7 @@ pub const Evidence = struct {
         anchor: graph.GlobalBindingId,
         source: graph.GlobalBindingId,
         destination: graph.GlobalBindingId,
-        dependencies: []const Dependency,
-
-        pub const Dependency = struct { value: Slot, domain: Slot };
+        dependencies: []const decision.Relation.Dependency,
     };
 
     pub const CustodyObservation = struct {
@@ -912,12 +910,10 @@ const Domain = struct {
             }
         }
 
-        var transferred = try self.custodyMove(state, destination, actuals[2].value);
-        for (retention.dependencies) |dependency| {
-            const retain = try decision.Relation.retainDependency(dependency.value, dependency.domain, self.footprint, self.context);
-            transferred = try transferred.then(retain, self.context);
-        }
-        return transferred;
+        const transferred = try self.custodyMove(state, destination, actuals[2].value);
+        if (retention.dependencies.len == 0) return transferred;
+        const retain = try decision.Relation.retainDependencies(retention.dependencies, self.footprint, self.context);
+        return transferred.then(retain, self.context);
     }
 
     fn validateDependencySlot(self: Domain, slot: Slot) !void {
@@ -1837,6 +1833,7 @@ test "safety graph moves consume custody through the decision relation" {
             .dependencies = &.{
                 .{ .value = @enumFromInt(2), .domain = @enumFromInt(3) },
                 .{ .value = @enumFromInt(4), .domain = @enumFromInt(5) },
+                .{ .value = @enumFromInt(4), .domain = @enumFromInt(3) },
             },
         }},
     };
@@ -1844,10 +1841,12 @@ test "safety graph moves consume custody through the decision relation" {
         @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5),
     };
     const transfer = try decision.Relation.moveCustody(domain_cells[0], domain_cells[1], .yes, domain_cells, &context);
-    const retain = try decision.Relation.retainDependency(domain_cells[2], domain_cells[3], domain_cells, &context);
+    const retain = try decision.Relation.retainDependencies(&.{.{ .value = domain_cells[2], .domain = domain_cells[3] }}, domain_cells, &context);
     const through_domain = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, dependent, &context, .{})).?;
-    const second = try decision.Relation.retainDependency(domain_cells[4], domain_cells[5], domain_cells, &context);
-    try std.testing.expectEqualDeep(try (try transfer.then(second, &context)).then(retain, &context), through_domain);
+    const second = try decision.Relation.retainDependencies(&.{.{ .value = domain_cells[4], .domain = domain_cells[5] }}, domain_cells, &context);
+    const shared = try decision.Relation.retainDependencies(&.{.{ .value = domain_cells[4], .domain = domain_cells[3] }}, domain_cells, &context);
+    const serial = try (try (try transfer.then(shared, &context)).then(second, &context)).then(retain, &context);
+    try std.testing.expectEqualDeep(serial, through_domain);
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
         @enumFromInt(0),

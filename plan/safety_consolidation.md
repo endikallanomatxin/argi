@@ -2606,3 +2606,12 @@ keeps value and domain coordinates disjoint, so retention uses the
 entry dependencies regardless of composition order. The graph test
 compares two retained atoms against the opposite ordering of their
 elementary transfers.
+
+Dependency retention now builds one simultaneous update per
+insertion. Contributions to the same coordinate are disjoined
+before constructing the relation, so the graph composes one
+retention relation rather than one per atom. The graph regression
+matches the batched relation against serial accumulation, including
+two contributions to one domain coordinate and a third contribution
+to a different coordinate. This reduces the number of compositions;
+runtime and memory savings on real collection code remain unmeasured.

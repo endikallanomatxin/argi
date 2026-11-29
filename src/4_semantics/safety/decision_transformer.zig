@@ -372,11 +372,32 @@ pub const Relation = struct {
         }, footprint, context);
     }
 
-    /// Accumulate a may-dependency on one tracked generation.
-    /// Custody can move away from a cell while its domain keeps this fact.
-    pub fn retainDependency(value: Slot, domain: Slot, footprint: []const Slot, context: *Context) !Relation {
-        const retained = try context.select(try context.variable(value), .yes, try context.variable(domain));
-        return fromTransformer(.{ .writes = &.{.{ .slot = domain, .value = retained }} }, footprint, context);
+    pub const Dependency = struct { value: Slot, domain: Slot };
+
+    /// Accumulate may-dependencies as one simultaneous update. Several
+    /// value atoms can contribute to the same domain coordinate.
+    pub fn retainDependencies(dependencies: []const Dependency, footprint: []const Slot, context: *Context) !Relation {
+        const allocator = context.allocator;
+        var by_domain: std.AutoHashMapUnmanaged(Slot, Formula) = .empty;
+        defer by_domain.deinit(allocator);
+        for (dependencies) |dependency| {
+            const entry = try by_domain.getOrPut(allocator, dependency.domain);
+            const old = if (entry.found_existing) entry.value_ptr.* else try context.variable(dependency.domain);
+            entry.value_ptr.* = try context.select(try context.variable(dependency.value), .yes, old);
+        }
+        const writes = try allocator.alloc(Write, by_domain.count());
+        defer allocator.free(writes);
+        var entries = by_domain.iterator();
+        for (writes) |*write| {
+            const entry = entries.next().?;
+            write.* = .{ .slot = entry.key_ptr.*, .value = entry.value_ptr.* };
+        }
+        std.mem.sortUnstable(Write, writes, {}, struct {
+            fn lessThan(_: void, left: Write, right: Write) bool {
+                return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+            }
+        }.lessThan);
+        return fromTransformer(.{ .writes = writes }, footprint, context);
     }
 
     /// Bind exact, disjoint formal cells to caller coordinates and include
@@ -707,7 +728,7 @@ test "safety opaque transfers retain dependencies that block later relocation" {
     const domain_dependency: Slot = @enumFromInt(3);
     const footprint: []const Slot = &.{ local, occupied, value_dependency, domain_dependency };
     const custody = try Relation.moveCustody(local, occupied, .yes, footprint, &context);
-    const retain = try Relation.retainDependency(value_dependency, domain_dependency, footprint, &context);
+    const retain = try Relation.retainDependencies(&.{.{ .value = value_dependency, .domain = domain_dependency }}, footprint, &context);
     const insert = try custody.then(retain, &context);
 
     const blocked = try context.variable(domain_dependency);
