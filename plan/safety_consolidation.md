@@ -2255,3 +2255,14 @@ Changing the backing or invalidating the boundary association must
 discard the witness. This rule assumes the analysis has proved exact
 end initialization and the increment expression. It does not yet
 derive those premises from the traced graph.
+
+The graph benchmark now reports scalar publication candidates using
+receiver, field index and the boundary binding from the store's
+right-hand side. It finds field 1 and the saved `offset` in the
+specialized `push_assume_capacity` body without testing any of those
+names in the matcher. The graph marks the saved binding as a variable.
+Its initializer alone therefore cannot prove that this value reaches
+the store unchanged. The candidate is diagnostic evidence for the
+scalar relationship. Reaching definitions, overflow and the matching
+opaque move still need to be established before using it to publish
+a prefix fact.

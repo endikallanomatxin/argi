@@ -220,6 +220,15 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
+        const publication = @import("4_semantics/safety/prefix_publication.zig");
+        const body = semantic.blocks.items[@intFromEnum(function.body.?)];
+        for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |node| {
+            const candidate = publication.boundaryIncrement(semantic, node) orelse continue;
+            const name = semantic.text(semantic.declaration(function.declaration).name);
+            std.debug.print("prefix_increment_candidate function={s} field={d} snapshot={s}\n", .{
+                name, candidate.field, semantic.text(semantic.binding(candidate.snapshot).name),
+            });
+        }
         pending.set(index);
         counts.bodies += 1;
     }
