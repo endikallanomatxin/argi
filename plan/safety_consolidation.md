@@ -2432,3 +2432,14 @@ graph regression compares a move through two fresh addresses with
 the direct relation and rejects a move whose addresses coincide.
 A stored reference still needs separate temporal evidence and is
 outside this fragment, as are projections into opaque allocations.
+
+A saved reference to a custody cell may be supplied as an exact
+target plus an independent observation coordinate. Evaluating it
+requires both handle access and live observation evidence. A
+successful transfer retires tracked observations of both affected
+cells. The graph regression first moves through a valid saved
+reference, then compares a round trip through fresh places followed
+by a use of the old reference. Restoring custody in the original
+cell does not restore the old observation. This fragment has no
+support for assigning new targets to these saved references, and
+the observation bindings are still explicit analysis evidence.

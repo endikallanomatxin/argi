@@ -68,9 +68,17 @@ pub const Evidence = struct {
     exact_referents: []const graph.GlobalBindingId = &.{},
     /// Whole lexical storage cells whose bits denote cleanup custody.
     custody: []const graph.GlobalBindingId = &.{},
+    custody_observations: []const CustodyObservation = &.{},
+
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
+
+    pub const CustodyObservation = struct {
+        binding: graph.GlobalBindingId,
+        target: graph.GlobalBindingId,
+        live: Slot,
+    };
 
     pub const VirtualHandle = struct {
         binding: graph.GlobalBindingId,
@@ -122,6 +130,7 @@ pub fn inferWithEvidence(
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
         .custody = evidence.custody,
+        .custody_observations = evidence.custody_observations,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
         .virtual_methods = evidence.virtual_methods,
@@ -268,12 +277,37 @@ const Domain = struct {
     references: []const ReferenceInput,
     exact_referents: []const graph.GlobalBindingId,
     custody: []const graph.GlobalBindingId,
+    custody_observations: []const Evidence.CustodyObservation,
 
     authority: []const Evidence.Authority,
     virtual_handles: []const Evidence.VirtualHandle,
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.custody_observations, 0..) |observation, index| {
+            _ = try self.coordinate(observation.binding);
+            try self.validateEvidenceSlot(observation.live);
+            const ty = self.semantic.semanticType(self.semantic.binding(observation.binding).ty);
+            if (ty != .pointer or ty.pointer.mutability != .read_write or
+                std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, observation.target) == null or
+                !types.equal(self.semantic, ty.pointer.child, self.semantic.binding(observation.target).ty))
+                return error.InvalidEvidenceCoordinate;
+            for (self.custody_observations[0..index]) |previous| {
+                if (previous.binding == observation.binding or previous.live == observation.live)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            for (self.authority) |permission| {
+                if (permission.read == observation.live or permission.write == observation.live)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            for (self.references) |reference| {
+                if (reference.binding == observation.binding or reference.live == observation.live)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            for (self.virtual_handles) |handle| {
+                if (handle.live == observation.live) return error.InvalidEvidenceCoordinate;
+            }
+        }
         for (self.custody, 0..) |binding, index| {
             _ = try self.coordinate(binding);
             const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
@@ -409,27 +443,59 @@ const Domain = struct {
         return binding;
     }
 
-    fn custodyMove(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !State {
+    const CustodyTarget = struct { binding: graph.GlobalBindingId, ready: decision.Formula = .yes };
+
+    fn indirectCustodyTarget(self: Domain, pointer: graph.GlobalNodeId) !?CustodyTarget {
+        if (self.freshCustodyTarget(pointer)) |binding| return .{ .binding = binding };
+        const node = self.semantic.node(pointer).content;
+        if (node != .binding_use) return null;
+        for (self.custody_observations) |observation| {
+            if (observation.binding != node.binding_use) continue;
+            const handle = try self.coordinate(observation.binding);
+            return .{
+                .binding = observation.target,
+                .ready = try self.context.select(
+                    try self.access(handle, false),
+                    try self.evidenceBit(observation.live),
+                    .no,
+                ),
+            };
+        }
+        return null;
+    }
+
+    fn custodyMove(self: Domain, state: State, target: CustodyTarget, rhs: graph.GlobalNodeId) !State {
         const move = self.semantic.node(rhs).content;
         if (move != .move_value) return error.UnsupportedTransformerNode;
-        const source_binding = switch (self.semantic.node(move.move_value).content) {
-            .binding_use => |source| source,
-            .dereference => |read| self.freshCustodyTarget(read.pointer) orelse return error.UnsupportedTransformerNode,
+        const source_target: CustodyTarget = switch (self.semantic.node(move.move_value).content) {
+            .binding_use => |source| .{ .binding = source },
+            .dereference => |read| try self.indirectCustodyTarget(read.pointer) orelse return error.UnsupportedTransformerNode,
             else => return error.UnsupportedTransformerNode,
         };
-        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, source_binding) == null or
-            !types.equal(self.semantic, self.semantic.binding(source_binding).ty, self.semantic.binding(binding).ty))
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, source_target.binding) == null or
+            !types.equal(self.semantic, self.semantic.binding(source_target.binding).ty, self.semantic.binding(target.binding).ty))
             return error.UnsupportedTransformerNode;
-        const source = try self.coordinate(source_binding);
-        const destination = try self.coordinate(binding);
-        const source_authority = try self.context.select(
-            try self.access(source, false),
-            try self.access(source, true),
-            .no,
-        );
-        const authority = try self.context.select(source_authority, try self.access(destination, true), .no);
+        const source = try self.coordinate(source_target.binding);
+        const destination = try self.coordinate(target.binding);
+        var authority = try self.context.select(source_target.ready, target.ready, .no);
+        authority = try self.context.select(authority, try self.access(source, false), .no);
+        authority = try self.context.select(authority, try self.access(source, true), .no);
+        authority = try self.context.select(authority, try self.access(destination, true), .no);
         const effect = try decision.Relation.moveCustody(source, destination, authority, self.footprint, self.context);
-        return state.then(effect, self.context);
+        const moved = try state.then(effect, self.context);
+        var retired: std.ArrayList(decision.Write) = .empty;
+        defer retired.deinit(self.context.allocator);
+        for (self.custody_observations) |observation| {
+            if (observation.target == source_target.binding or observation.target == target.binding)
+                try retired.append(self.context.allocator, .{ .slot = observation.live, .value = .no });
+        }
+        if (retired.items.len == 0) return moved;
+        std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
+            fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
+                return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+            }
+        }.lessThan);
+        return self.apply(moved, .yes, retired.items);
     }
 
     fn assignment(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !State {
@@ -439,7 +505,7 @@ const Domain = struct {
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
-            return self.custodyMove(state, binding, rhs);
+            return self.custodyMove(state, .{ .binding = binding }, rhs);
         if (types.variants(self.semantic, target.ty) != null) {
             if (resultCall(self.semantic, rhs)) |call| {
                 const ty_result = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
@@ -699,7 +765,7 @@ const Domain = struct {
             .statement => |id| switch (self.semantic.node(id).content) {
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
-                    if (self.freshCustodyTarget(assign.pointer)) |target|
+                    if (try self.indirectCustodyTarget(assign.pointer)) |target|
                         return try self.custodyMove(state, target, assign.value);
                     // A cleanup target is metadata for this Boolean store.
                     // A checked replacement node is still unsupported.
@@ -1302,4 +1368,40 @@ test "safety graph moves consume custody through the decision relation" {
         &context,
         .{},
     ));
+
+    // Move out and back using fresh addresses. A saved reference to
+    // the source still observes the generation that the first move ended.
+    const saved: graph.GlobalBindingId = @enumFromInt(2);
+    try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = location,
+        .ty = reference_type,
+        .mutability = .constant,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = owner_type, .content = .{ .move_value = @enumFromInt(3) } },
+        .{ .source = location, .ty = null, .content = .{ .assignment = .{ .binding = source, .value = @enumFromInt(9) } } },
+        .{ .source = location, .ty = reference_type, .content = .{ .binding_use = saved } },
+    });
+    semantic.nodes.items[6].content.dereference.pointer = @enumFromInt(11);
+    semantic.nodes.items[8].content.pointer_assignment.pointer = @enumFromInt(4);
+    const observed: Evidence = .{
+        .extra_slots = 1,
+        .custody = &.{ source, target },
+        .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(3) }},
+    };
+    const through_saved = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
+    const live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+    const vacant = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input)), .no, .yes);
+    const ready = try context.select(live, try context.select(owned, vacant, .no), .no);
+    try std.testing.expectEqual(ready, try through_saved.returnDomain(&context));
+
+    try semantic.node_refs.append(a, @enumFromInt(8));
+    semantic.node_refs.items[0] = @enumFromInt(2);
+    semantic.node_refs.items[1] = @enumFromInt(10);
+    semantic.blocks.items[0].nodes.len = 3;
+    const stale = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
+    try std.testing.expectEqual(.no, stale.returns);
+    try std.testing.expectEqual(.yes, stale.violates);
 }
