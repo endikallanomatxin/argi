@@ -77,12 +77,12 @@ pub const LexicalFrame = struct {
             for (bindings) |id| {
                 const binding = semantic.binding(id);
                 const ty = semantic.semanticType(binding.ty);
-                if (!isBool(semantic, binding.ty) and
-                    !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and isBool(semantic, ty.pointer.child)))
+                if (!isPlainScalar(semantic, binding.ty) and
+                    !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and isPlainScalar(semantic, ty.pointer.child)))
                     return error.UnsupportedFiniteSignature;
                 if (kind == 1) {
                     if (binding.initialization) |initializer| {
-                        if (semantic.node(initializer).content != .bool_literal) return error.UnsupportedFiniteSignature;
+                        if (!isScalarLiteral(semantic.node(initializer))) return error.UnsupportedFiniteSignature;
                     }
                 }
                 if ((try seen.getOrPut(allocator, id)).found_existing) return error.UnsupportedFiniteSignature;
@@ -109,7 +109,7 @@ pub const LexicalFrame = struct {
                 try regions.append(allocator, index);
                 switch (ty) {
                     .pointer => try references.append(allocator, .{ .binding = binding, .receiver = index }),
-                    .builtin => |builtin| if (builtin != .Bool) return error.UnsupportedFiniteGraphAction,
+                    .builtin => if (!isPlainScalar(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
                     else => return error.UnsupportedFiniteGraphAction,
                 }
             }
@@ -138,9 +138,32 @@ pub const LexicalFrame = struct {
     }
 };
 
-fn isBool(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const shape = semantic.semanticType(ty);
-    return shape == .builtin and shape.builtin == .Bool;
+    return shape == .builtin and switch (shape.builtin) {
+        .Bool,
+        .Int8,
+        .Int16,
+        .Int32,
+        .Int64,
+        .UIntNative,
+        .UInt8,
+        .UInt16,
+        .UInt32,
+        .UInt64,
+        .Float16,
+        .Float32,
+        .Float64,
+        => true,
+        else => false,
+    };
+}
+
+fn isScalarLiteral(node: graph.Node) bool {
+    return switch (node.content) {
+        .bool_literal, .int_literal, .float_literal => true,
+        else => false,
+    };
 }
 
 fn scopeNodes(semantic: *const graph.GlobalSemanticGraph, block: graph.GlobalBlockId) []const graph.GlobalNodeId {
@@ -182,11 +205,11 @@ pub const Resolver = struct {
             .function_call => |invocation| if (action == .statement and invocation.callee_value == null)
                 self.call(invocation.callee, invocation.input)
             else if (action == .condition)
-                self.readBool(expression)
+                self.readScalar(expression)
             else
                 error.UnsupportedFiniteGraphAction,
-            .binding_use, .struct_field_access => if (action == .condition)
-                self.readBool(expression)
+            .binding_use, .struct_field_access, .binary_operation, .comparison => if (action == .condition)
+                self.readScalar(expression)
             else
                 error.UnsupportedFiniteGraphAction,
             .return_statement => |ret| if (ret.expression == null and ret.cleanup.len == 0)
@@ -218,7 +241,7 @@ pub const Resolver = struct {
             return error.UnsupportedFiniteGraphAction;
         const outputs = function.output_bindings;
         for (self.semantic.binding_refs.items[outputs.start..][0..outputs.len]) |output| {
-            if (!isBool(self.semantic, self.semantic.binding(output).ty)) return error.UnsupportedFiniteGraphAction;
+            if (!isPlainScalar(self.semantic, self.semantic.binding(output).ty)) return error.UnsupportedFiniteGraphAction;
         }
         const arguments = self.semantic.node(input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
@@ -260,7 +283,7 @@ pub const Resolver = struct {
                     } });
                 }
             } else {
-                const argument_read = try self.readBool(field.value);
+                const argument_read = try self.readScalar(field.value);
                 try operations_list.appendSlice(self.allocator, argument_read.operations);
                 if (!argument_read.may_return)
                     return .{ .operations = try operations_list.toOwnedSlice(self.allocator), .may_return = false };
@@ -302,10 +325,15 @@ pub const Resolver = struct {
         const initializer = binding.initialization orelse return error.UnsupportedFiniteGraphAction;
         const rhs = self.semantic.node(initializer).content;
         return switch (self.semantic.semanticType(binding.ty)) {
-            .builtin => |builtin| if (builtin == .Bool and rhs == .bool_literal)
-                self.operations(&.{ .{ .produce = storage.producer }, .{ .initialize_plain = storage.region } })
-            else
-                error.UnsupportedFiniteGraphAction,
+            .builtin => blk: {
+                if (!isPlainScalar(self.semantic, binding.ty)) return error.UnsupportedFiniteGraphAction;
+                const value = try self.readScalar(initializer);
+                if (!value.may_return) break :blk value;
+                break :blk .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
+                    value.operations,
+                    &.{ .{ .produce = storage.producer }, .{ .initialize_plain = storage.region } },
+                }) };
+            },
             .pointer => blk: {
                 if (rhs != .address_of) return error.UnsupportedFiniteGraphAction;
                 const borrow_ops = try self.borrow(try self.referenceSlot(id), rhs.address_of);
@@ -338,9 +366,14 @@ pub const Resolver = struct {
         return self.operations(&.{.{ .require_reference_access = .{ .slot = reference.receiver } }});
     }
 
-    fn readBool(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
+    fn readScalar(self: Resolver, expression: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
         const node = self.semantic.node(expression);
-        if (node.content == .bool_literal) return .{};
+        if (isScalarLiteral(node)) return .{};
+        switch (node.content) {
+            .binary_operation => |operation| return self.readOperands(operation.left, operation.right),
+            .comparison => |operation| return self.readOperands(operation.left, operation.right),
+            else => {},
+        }
         if (node.content == .function_call) {
             const invocation = node.content.function_call;
             if (invocation.callee_value != null or
@@ -348,7 +381,7 @@ pub const Resolver = struct {
                 return error.UnsupportedFiniteGraphAction;
             return self.call(invocation.callee, invocation.input);
         }
-        if (node.content == .struct_field_access and isBool(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
+        if (node.content == .struct_field_access and isPlainScalar(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
             const field = node.content.struct_field_access;
             const invocation = self.semantic.node(field.value).content;
             if (invocation != .function_call or invocation.function_call.callee_value != null)
@@ -358,7 +391,7 @@ pub const Resolver = struct {
                 return error.UnsupportedFiniteGraphAction;
             return self.call(direct.callee, direct.input);
         }
-        if (node.content != .binding_use or !isBool(self.semantic, self.semantic.binding(node.content.binding_use).ty))
+        if (node.content != .binding_use or !isPlainScalar(self.semantic, self.semantic.binding(node.content.binding_use).ty))
             return error.UnsupportedFiniteGraphAction;
         const storage = try self.storageSlot(node.content.binding_use);
         return self.operations(&.{
@@ -367,12 +400,22 @@ pub const Resolver = struct {
         });
     }
 
+    fn readOperands(self: Resolver, left: graph.GlobalNodeId, right: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const first = try self.readScalar(left);
+        if (!first.may_return) return first;
+        const second = try self.readScalar(right);
+        return .{
+            .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{ first.operations, second.operations }),
+            .may_return = second.may_return,
+        };
+    }
+
     fn assign(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         const destination = self.semantic.binding(binding);
-        if (!isBool(self.semantic, destination.ty)) return self.copy(binding, expression);
+        if (!isPlainScalar(self.semantic, destination.ty)) return self.copy(binding, expression);
         if (destination.mutability == .constant) return error.UnsupportedFiniteGraphAction;
         const storage = try self.storageSlot(binding);
-        const rhs = try self.readBool(expression);
+        const rhs = try self.readScalar(expression);
         if (!rhs.may_return) return rhs;
         return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
             rhs.operations,
@@ -420,10 +463,10 @@ pub const Resolver = struct {
         const address = try self.referenceExpression(address_node);
         const address_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
         if (address_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
-        if (isBool(self.semantic, address_type.child)) {
-            // Plain Boolean contents carry no safety facts. This slice
+        if (isPlainScalar(self.semantic, address_type.child)) {
+            // Plain scalar contents carry no safety facts. This slice
             // only supports writes into already initialized referents.
-            const rhs = try self.readBool(value_node);
+            const rhs = try self.readScalar(value_node);
             if (!rhs.may_return) return rhs;
             return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
                 rhs.operations,

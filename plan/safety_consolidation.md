@@ -1892,3 +1892,12 @@ aborts before the caller would dereference an expired reference. The
 finite solver accepts both bodies, while the baseline reports the
 expired reference. This difference concerns reachability of the access;
 a stale argument evaluated before the call still fails validation.
+
+The finite graph frame accepts built-in numeric scalars as well as
+Bool. Primitive arithmetic and comparisons evaluate operand safety
+in order. Numeric values remain abstracted away. A source-level
+UIntNative counter loop and its caller were both verified. In the
+DynamicArray loop fixture, five of 64 reachable bodies verified,
+six reached unsupported assignments, one reached an unsupported
+frame, and 52 still had unsupported signatures. The checker still
+reports nonconvergence in the loop under the production baseline.
