@@ -205,7 +205,11 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
     var pending = try std.DynamicBitSetUnmanaged.initEmpty(allocator, semantic.functions.items.len);
     defer pending.deinit(allocator);
     var proofs: finite.VerifiedCalls = .empty;
-    defer proofs.deinit(allocator);
+    defer {
+        var values = proofs.valueIterator();
+        while (values.next()) |proof| allocator.free(proof.outcome_masks);
+        proofs.deinit(allocator);
+    }
     for (semantic.functions.items, 0..) |function, index| {
         const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
         if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
@@ -273,7 +277,9 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                 counts.rejected += 1;
                 continue;
             };
-            try proofs.put(allocator, id, finite.CallProof.fromHeaders(frame, flow, headers));
+            const proof = try finite.CallProof.fromHeaders(allocator, frame, flow, headers);
+            errdefer allocator.free(proof.outcome_masks);
+            try proofs.put(allocator, id, proof);
             counts.accepted += 1;
         }
         if (proofs.count() == previous) break;

@@ -233,21 +233,23 @@ const TrackedOutput = struct {
 
 pub const CallProof = struct {
     may_return: bool,
-    known_variant: ?graph.GlobalVariantId = null,
+    first_variant: u32 = 0,
+    outcome_masks: []const u2 = &.{},
 
     /// Publish only after the body and its normal outputs pass validation.
-    pub fn fromHeaders(frame: LexicalFrame, flow: Flow, headers: []const ?slots.Slots) CallProof {
+    pub fn fromHeaders(allocator: std.mem.Allocator, frame: LexicalFrame, flow: Flow, headers: []const ?slots.Slots) !CallProof {
         const explicit = if (flow.return_exit) |exit| headers[exit] else null;
         const normal = headers[flow.normal_exit];
         var result: CallProof = .{ .may_return = explicit != null or normal != null };
         if (!result.may_return) return result;
         const output = frame.resolver.tracked_output orelse return result;
-        for (0..output.variants.len) |index| {
-            if (explicit) |state| if (!state.provesChoice(index)) continue;
-            if (normal) |state| if (!state.provesChoice(index)) continue;
-            result.known_variant = @enumFromInt(output.variants.start + index);
-            break;
+        const masks = try allocator.alloc(u2, output.variants.len);
+        for (masks, 0..) |*mask, index| {
+            mask.* = if (explicit) |state| state.choicePossibilities(index) else 0;
+            if (normal) |state| mask.* |= state.choicePossibilities(index);
         }
+        result.first_variant = output.variants.start;
+        result.outcome_masks = masks;
         return result;
     }
 };
@@ -273,18 +275,9 @@ pub const Resolver = struct {
             .switch_case => |selected| {
                 const case = self.semantic.switch_cases.items[@intFromEnum(selected.case)];
                 const selection = self.semantic.switches.items[@intFromEnum(selected.selection)];
-                const subject = self.semantic.node(selection.expression);
-                if (self.knownChoice(selection.expression)) |variant| {
-                    const variants = types.variants(self.semantic, subject.ty orelse return error.UnsupportedFiniteGraphAction) orelse
-                        return error.UnsupportedFiniteGraphAction;
-                    const chosen = @intFromEnum(variant);
-                    const tested = @intFromEnum(case.variant);
-                    // Only compare identities in the same concrete choice.
-                    if (chosen >= variants.start and chosen - variants.start < variants.len and
-                        tested >= variants.start and tested - variants.start < variants.len and
-                        (chosen == tested) != (edge.outcome == .matched))
-                        return .{ .may_return = false };
-                }
+                const mask = self.choicePossibilities(selection.expression, case.variant);
+                const desired: u2 = if (edge.outcome == .matched) 1 else 2;
+                if (mask & desired == 0) return .{ .may_return = false };
                 const binding = case.payload_binding orelse return .{};
                 if (edge.outcome != .matched) return .{};
                 if (case.payload_mode != .value) return error.UnsupportedFiniteGraphAction;
@@ -339,14 +332,22 @@ pub const Resolver = struct {
         };
     }
 
-    fn knownChoice(self: Resolver, expression: graph.GlobalNodeId) ?graph.GlobalVariantId {
+    fn choicePossibilities(self: Resolver, expression: graph.GlobalNodeId, variant: graph.GlobalVariantId) u2 {
+        const index = @intFromEnum(variant);
         return switch (self.semantic.node(expression).content) {
-            .choice_literal => |literal| literal.variant,
-            .function_call => |invocation| if (invocation.callee_value == null)
-                ((self.verified orelse return null).get(invocation.callee) orelse return null).known_variant
-            else
-                null,
-            else => null,
+            .choice_literal => |literal| blk: {
+                const variants = types.variants(self.semantic, literal.choice_type) orelse break :blk 3;
+                if (index < variants.start or index - variants.start >= variants.len) break :blk 3;
+                break :blk if (literal.variant == variant) 1 else 2;
+            },
+            .function_call => |invocation| blk: {
+                if (invocation.callee_value != null) break :blk 3;
+                const proofs = self.verified orelse break :blk 3;
+                const proof = proofs.get(invocation.callee) orelse break :blk 3;
+                if (index < proof.first_variant or index - proof.first_variant >= proof.outcome_masks.len) break :blk 3;
+                break :blk proof.outcome_masks[index - proof.first_variant];
+            },
+            else => 3,
         };
     }
 
@@ -655,15 +656,15 @@ pub const Resolver = struct {
         };
         if (self.tracked_output) |output| {
             if (output.binding == binding) {
-                const known = self.knownChoice(expression);
                 const sequence = try self.allocator.alloc(slots.Slots.Transfer, rhs.operations.len + write.len + output.variants.len);
                 @memcpy(sequence[0..rhs.operations.len], rhs.operations);
                 @memcpy(sequence[rhs.operations.len..][0..write.len], &write);
                 for (sequence[rhs.operations.len + write.len ..], 0..) |*effect, index| {
-                    effect.* = if (known) |variant|
-                        .{ .set_choice = .{ .test_index = index, .matches = @intFromEnum(variant) == output.variants.start + index } }
-                    else
-                        .{ .forget_choice = index };
+                    const mask = self.choicePossibilities(expression, @enumFromInt(output.variants.start + index));
+                    effect.* = switch (mask) {
+                        1, 2 => .{ .set_choice = .{ .test_index = index, .matches = mask == 1 } },
+                        else => .{ .forget_choice = index },
+                    };
                 }
                 return .{ .operations = sequence };
             }
