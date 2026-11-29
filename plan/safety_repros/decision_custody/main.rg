@@ -20,12 +20,21 @@ dispose_explicitly := (.value: Owner) -> () {
     deinit(.self = $&local)
 }
 
+replace_owner := (.old: Owner, .new: Owner) -> (.result: Owner) {
+    local ::= ~old
+    local = ~new
+    result = ~local
+}
+
 main := () -> () {
     source ::= Owner(.number = 7)
     initial ::= forward_owner(.value = ~source).result
     received ::= forward_borrowed(.value = ~initial).result
     if received.number != 7 { abort }
     dispose_owner(.value = ~received)
-    explicit ::= Owner(.number = 8)
+    former ::= Owner(.number = 8)
+    next ::= Owner(.number = 9)
+    explicit ::= replace_owner(.old = ~former, .new = ~next).result
+    if explicit.number != 9 { abort }
     dispose_explicitly(.value = ~explicit)
 }

@@ -367,20 +367,22 @@ fn measureDecisionCustody(
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const decision = @import("4_semantics/safety/decision_transformer.zig");
     if (function.flags.is_once or function.flags.is_c_abi or
-        function.input.len != 1 or function.output.len > 1 or
-        function.input_bindings.len != 1 or function.output_bindings.len != function.output.len) return;
-    const source = semantic.binding_refs.items[function.input_bindings.start];
-    const source_type = semantic.binding(source).ty;
-    var frame = [2]@TypeOf(source){ source, undefined };
-    if (function.output.len == 1) {
-        const destination = semantic.binding_refs.items[function.output_bindings.start];
-        if (!types.equal(semantic, source_type, semantic.binding(destination).ty)) return;
-        frame[1] = destination;
+        function.input.len == 0 or function.input.len > 2 or function.output.len > 1 or
+        function.input_bindings.len != function.input.len or function.output_bindings.len != function.output.len) return;
+    const inputs = semantic.binding_refs.items[function.input_bindings.start..][0..function.input.len];
+    const outputs = semantic.binding_refs.items[function.output_bindings.start..][0..function.output.len];
+    const source_type = semantic.binding(inputs[0]).ty;
+    for (inputs[1..]) |binding| {
+        if (!types.equal(semantic, source_type, semantic.binding(binding).ty)) return;
+    }
+    for (outputs) |binding| {
+        if (!types.equal(semantic, source_type, semantic.binding(binding).ty)) return;
     }
     for (owned_types) |ty| {
         if (types.equal(semantic, source_type, ty)) break;
     } else return;
-    const bindings = frame[0 .. 1 + function.output.len];
+    const bindings = try std.mem.concat(allocator, @TypeOf(inputs[0]), &.{ inputs, outputs });
+    defer allocator.free(bindings);
     var context: decision.Context = .{ .allocator = allocator };
     defer context.deinit();
     const inferred = inference.inferWithEvidence(semantic, function.body.?, bindings, &.{}, .{
@@ -391,6 +393,10 @@ fn measureDecisionCustody(
     };
     const relation = inferred orelse return;
     const name = semantic.text(semantic.declaration(function.declaration).name);
+    if (inputs.len == 2) {
+        printDecisionRows(relation, &context, name, bindings.len);
+        return;
+    }
     if (function.output.len == 0) {
         const slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
         const source_slot: slot = @enumFromInt(0);

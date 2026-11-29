@@ -2509,3 +2509,12 @@ empty. In the compiled custody control both paths infer the same
 consumption relation from an owning input. Duplicating the explicit
 call makes the reference checker reject it and the experimental
 relation ceases to match successful consumption.
+
+The decision lowerer now interprets a checked whole-local replacement
+plan by moving into its private prepared cell, applying the selected
+cleanup, and moving into the destination. Each step reuses the
+ordinary custody operations. The compiled `replace_owner` control
+requires both input owners and an empty output. Its only normal
+exit has both inputs consumed and the output owned, and native
+execution confirms that the second value survives. Indirect
+replacement and effectful destructor bodies remain unsupported.

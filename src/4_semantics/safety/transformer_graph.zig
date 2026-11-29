@@ -3,6 +3,7 @@
 //! outside this model are unsupported rather than interpreted as identity.
 const std = @import("std");
 const graph = @import("../global/graph.zig");
+const replacement_plan = @import("../global/replacement.zig");
 const types = @import("../global/types.zig");
 const flow_mod = @import("structured_flow.zig");
 const decision = @import("decision_transformer.zig");
@@ -131,8 +132,11 @@ pub fn inferWithEvidence(
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
             const node = semantic.node(block.action.statement).content;
-            if (node != .binding_declaration) continue;
-            const id = node.binding_declaration;
+            const id = switch (node) {
+                .binding_declaration => |binding| binding,
+                .replacement => (try replacement_plan.plan(semantic, block.action.statement)).prepared,
+                else => continue,
+            };
             if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, id) != null or
                 std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, id) != null) continue;
             const local = semantic.binding(id);
@@ -850,6 +854,40 @@ const Domain = struct {
         return self.apply(retired, safe, &.{.{ .slot = slot, .value = .no }});
     }
 
+    fn cleanupCustody(self: Domain, state: State, cleanup_id: graph.GlobalAutoDeinitId) !State {
+        const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
+        const binding = cleanup.ownerBinding() orelse return error.UnsupportedTransformerNode;
+        if (cleanup.storage != .binding or
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
+            return error.UnsupportedTransformerNode;
+        const slot = try self.coordinate(binding);
+        const occupied = try self.context.variable(slot);
+        const empty = try self.context.select(occupied, .no, .yes);
+        if (cleanup.fields.len == 0 and cleanup.self_field_index == 0) {
+            if (cleanup.deinit_fn) |destructor| {
+                if (@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor)) {
+                    const receiver = try self.destructorReceiver(cleanup.input orelse return error.UnsupportedTransformerNode);
+                    if (receiver.binding != binding) return error.UnsupportedTransformerNode;
+                    return try self.destroyCustody(state, receiver, true);
+                }
+            }
+        }
+        return try self.apply(state, empty, &.{});
+    }
+
+    fn replaceCustody(self: Domain, state: State, node: graph.GlobalNodeId) !State {
+        const plan = try replacement_plan.plan(self.semantic, node);
+        const write = self.semantic.node(plan.write).content;
+        if (write != .assignment or
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, write.assignment.binding) == null or
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, plan.prepared) == null)
+            return error.UnsupportedTransformerNode;
+        const initializer = self.semantic.binding(plan.prepared).initialization orelse return error.UnsupportedTransformerNode;
+        const prepared = try self.custodyMove(state, .{ .binding = plan.prepared }, initializer);
+        const cleaned = try self.cleanupCustody(prepared, plan.cleanup);
+        return self.custodyMove(cleaned, .{ .binding = write.assignment.binding }, plan.result);
+    }
+
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {
         switch (action) {
             .none => return state,
@@ -928,26 +966,8 @@ const Domain = struct {
                     defer allocator.free(effect.writes);
                     return try self.apply(state, safe, effect.writes);
                 },
-                .auto_deinit_binding => |cleanup_id| {
-                    const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
-                    const binding = cleanup.ownerBinding() orelse return error.UnsupportedTransformerNode;
-                    if (cleanup.storage != .binding or
-                        std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
-                        return error.UnsupportedTransformerNode;
-                    const slot = try self.coordinate(binding);
-                    const occupied = try self.context.variable(slot);
-                    const empty = try self.context.select(occupied, .no, .yes);
-                    if (cleanup.fields.len == 0 and cleanup.self_field_index == 0) {
-                        if (cleanup.deinit_fn) |destructor| {
-                            if (@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor)) {
-                                const receiver = try self.destructorReceiver(cleanup.input orelse return error.UnsupportedTransformerNode);
-                                if (receiver.binding != binding) return error.UnsupportedTransformerNode;
-                                return try self.destroyCustody(state, receiver, true);
-                            }
-                        }
-                    }
-                    return try self.apply(state, empty, &.{});
-                },
+                .replacement => return try self.replaceCustody(state, id),
+                .auto_deinit_binding => |cleanup_id| return try self.cleanupCustody(state, cleanup_id),
                 .function_call => |call| {
                     if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len and
                         @import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))
