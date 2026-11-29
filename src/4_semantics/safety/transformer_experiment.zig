@@ -303,3 +303,65 @@ test "safety transformer repeated call composition keeps a single overwrite row"
     for (0..32) |entry|
         try std.testing.expectEqualDeep(Machine.interpret(@intCast(entry), &.{.complete}), applySymbolic(summary, @intCast(entry)));
 }
+
+test "safety transformer complementary guards reduce without losing violations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const yes = guarded.Literal{ .slot = Coordinates.pending.slot(), .value = true };
+    const no = guarded.Literal{ .slot = Coordinates.pending.slot(), .value = false };
+    const alternatives = [_]guarded.Alternative{
+        .{ .guard = &.{yes}, .result = .violation },
+        .{ .guard = &.{no}, .result = .violation },
+        .{ .guard = &.{no} },
+    };
+    const combined = try (guarded.Transformer{ .alternatives = &alternatives }).join(.{}, allocator);
+    try std.testing.expectEqual(@as(usize, 2), combined.alternatives.len);
+    for (0..32) |index| {
+        const entry: Machine.Index = @intCast(index);
+        try std.testing.expectEqualDeep(
+            applySymbolic(.{ .alternatives = &alternatives }, entry),
+            applySymbolic(combined, entry),
+        );
+    }
+}
+
+test "safety transformer reduces independent irrelevant branches before composition grows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var summary = guarded.Transformer.identity;
+    for (0..64) |index| {
+        const slot: guarded.Slot = @enumFromInt(index);
+        const arms = [_]guarded.Alternative{
+            .{ .guard = &.{.{ .slot = slot, .value = false }} },
+            .{ .guard = &.{.{ .slot = slot, .value = true }} },
+        };
+        summary = try summary.then(.{ .alternatives = &arms }, allocator);
+        try std.testing.expectEqual(@as(usize, 1), summary.alternatives.len);
+        try std.testing.expectEqual(@as(usize, 0), summary.alternatives[0].guard.len);
+    }
+}
+
+test "safety transformer measures cross product of independent conditional writes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var summary = guarded.Transformer.identity;
+    for (0..8) |index| {
+        const test_slot: guarded.Slot = @enumFromInt(index * 2);
+        const output: guarded.Slot = @enumFromInt(index * 2 + 1);
+        const alternatives = [_]guarded.Alternative{
+            .{
+                .guard = &.{.{ .slot = test_slot, .value = false }},
+                .result = .{ .returns = &.{.{ .slot = output, .value = .{ .constant = false } }} },
+            },
+            .{
+                .guard = &.{.{ .slot = test_slot, .value = true }},
+                .result = .{ .returns = &.{.{ .slot = output, .value = .{ .constant = true } }} },
+            },
+        };
+        summary = try summary.then(.{ .alternatives = &alternatives }, allocator);
+        try std.testing.expectEqual(@as(usize, 1) << @intCast(index + 1), summary.alternatives.len);
+    }
+}

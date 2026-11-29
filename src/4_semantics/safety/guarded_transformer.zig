@@ -29,10 +29,10 @@ pub const Transformer = struct {
         defer result.deinit(allocator);
         for (first.alternatives) |before| {
             switch (before.result) {
-                .violation => try appendUnique(&result, allocator, before),
+                .violation => try includeAlternative(&result, allocator, before),
                 .returns => |writes| for (second.alternatives) |after| {
                     if (try composeAlternative(allocator, before.guard, writes, after)) |alternative|
-                        try appendUnique(&result, allocator, alternative);
+                        try includeAlternative(&result, allocator, alternative);
                 },
             }
         }
@@ -42,24 +42,70 @@ pub const Transformer = struct {
     pub fn join(a: Transformer, b: Transformer, allocator: std.mem.Allocator) !Transformer {
         var result: std.ArrayList(Alternative) = .empty;
         defer result.deinit(allocator);
-        for (a.alternatives) |alt| try appendUnique(&result, allocator, alt);
-        for (b.alternatives) |alt| try appendUnique(&result, allocator, alt);
+        for (a.alternatives) |alt| try includeAlternative(&result, allocator, alt);
+        for (b.alternatives) |alt| try includeAlternative(&result, allocator, alt);
         return .{ .alternatives = try result.toOwnedSlice(allocator) };
     }
 
-    fn appendUnique(result: *std.ArrayList(Alternative), allocator: std.mem.Allocator, alt: Alternative) !void {
-        for (result.items) |existing| if (sameAlternative(existing, alt)) return;
-        try result.append(allocator, alt);
+    fn includeAlternative(result: *std.ArrayList(Alternative), allocator: std.mem.Allocator, incoming: Alternative) !void {
+        var alternative = incoming;
+        var index: usize = 0;
+        while (index < result.items.len) {
+            const existing = result.items[index];
+            if (!sameResult(existing, alternative)) {
+                index += 1;
+                continue;
+            }
+            if (implies(alternative.guard, existing.guard)) return;
+            if (implies(existing.guard, alternative.guard)) {
+                _ = result.swapRemove(index);
+                continue;
+            }
+            if (complementaryIndex(existing.guard, alternative.guard)) |opposite| {
+                const common = try allocator.alloc(Literal, alternative.guard.len - 1);
+                @memcpy(common[0..opposite], alternative.guard[0..opposite]);
+                @memcpy(common[opposite..], alternative.guard[opposite + 1 ..]);
+                alternative.guard = common;
+                _ = result.swapRemove(index);
+                // The weaker guard can now reduce an earlier alternative.
+                index = 0;
+                continue;
+            }
+            index += 1;
+        }
+        try result.append(allocator, alternative);
     }
 };
 
-fn sameAlternative(a: Alternative, b: Alternative) bool {
-    if (std.meta.activeTag(a.result) != std.meta.activeTag(b.result) or a.guard.len != b.guard.len) return false;
-    for (a.guard, b.guard) |left, right| if (!std.meta.eql(left, right)) return false;
+fn sameResult(a: Alternative, b: Alternative) bool {
+    if (std.meta.activeTag(a.result) != std.meta.activeTag(b.result)) return false;
     if (a.result == .violation) return true;
     if (a.result.returns.len != b.result.returns.len) return false;
     for (a.result.returns, b.result.returns) |left, right| if (!std.meta.eql(left, right)) return false;
     return true;
+}
+
+fn implies(known: []const Literal, required: []const Literal) bool {
+    if (required.len > known.len) return false;
+    var index: usize = 0;
+    for (required) |term| {
+        while (index < known.len and @intFromEnum(known[index].slot) < @intFromEnum(term.slot)) : (index += 1) {}
+        if (index == known.len or !std.meta.eql(known[index], term)) return false;
+        index += 1;
+    }
+    return true;
+}
+
+fn complementaryIndex(a: []const Literal, b: []const Literal) ?usize {
+    if (a.len != b.len) return null;
+    var opposite: ?usize = null;
+    for (a, b, 0..) |left, right, index| {
+        if (left.slot != right.slot) return null;
+        if (left.value == right.value) continue;
+        if (opposite != null) return null;
+        opposite = index;
+    }
+    return opposite;
 }
 
 fn lookup(writes: []const Write, slot: Slot) Expression {
