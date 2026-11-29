@@ -78,7 +78,7 @@ pub const LexicalFrame = struct {
             for (bindings) |id| {
                 const binding = semantic.binding(id);
                 const ty = semantic.semanticType(binding.ty);
-                if (!isPlainScalar(semantic, binding.ty) and
+                if (!isPlainScalar(semantic, binding.ty) and !(kind == 0 and isPlainRecord(semantic, binding.ty)) and
                     !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and
                         (isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
                     return error.UnsupportedFiniteSignature;
@@ -159,6 +159,16 @@ fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
         => true,
         else => false,
     };
+}
+
+fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    const shape = semantic.semanticType(ty);
+    if (shape != .structural or shape.structural.layout != .regular) return false;
+    const fields = shape.structural.fields;
+    for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
+        if (!isPlainScalar(semantic, field.ty) and !isPlainRecord(semantic, field.ty)) return false;
+    }
+    return true;
 }
 
 fn isScalarLiteral(node: graph.Node) bool {
@@ -292,7 +302,10 @@ pub const Resolver = struct {
                     } });
                 }
             } else {
-                const argument_read = try self.readScalar(field.value);
+                const argument_read = if (isPlainRecord(self.semantic, self.semantic.binding(formal).ty))
+                    try self.readRecord(field.value)
+                else
+                    try self.readScalar(field.value);
                 try operations_list.appendSlice(self.allocator, argument_read.operations);
                 if (!argument_read.may_return)
                     return .{ .operations = try operations_list.toOwnedSlice(self.allocator), .may_return = false };
@@ -407,6 +420,9 @@ pub const Resolver = struct {
         }
         if (node.content == .struct_field_access and isPlainScalar(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
             const field = node.content.struct_field_access;
+            if (self.semantic.node(field.value).ty) |parent| {
+                if (isPlainRecord(self.semantic, parent)) return self.readRecord(field.value);
+            }
             if (try self.projectedReference(field.value)) |reference| {
                 return self.operations(&.{.{ .require_reference_access = .{
                     .slot = reference.receiver,
@@ -423,7 +439,11 @@ pub const Resolver = struct {
         }
         if (node.content != .binding_use or !isPlainScalar(self.semantic, self.semantic.binding(node.content.binding_use).ty))
             return error.UnsupportedFiniteGraphAction;
-        const storage = try self.storageSlot(node.content.binding_use);
+        return self.readStorage(node.content.binding_use);
+    }
+
+    fn readStorage(self: Resolver, binding: graph.GlobalBindingId) !Flow.ResolvedEdge {
+        const storage = try self.storageSlot(binding);
         return self.operations(&.{
             .{ .require_access = .{ .slot = storage.region, .mode = .read } },
             .{ .require_initialized = storage.region },
@@ -448,6 +468,36 @@ pub const Resolver = struct {
                 else => return null,
             }
         }
+    }
+
+    fn readRecord(self: Resolver, expression: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
+        const node = self.semantic.node(expression);
+        if (!isPlainRecord(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
+            return error.UnsupportedFiniteGraphAction;
+        return switch (node.content) {
+            .binding_use => |binding| self.readStorage(binding),
+            .struct_field_access => |field| self.readRecord(field.value),
+            .struct_value_literal => |record| blk: {
+                if (record.assumed_fields.len != 0) return error.UnsupportedFiniteGraphAction;
+                var sequence: std.ArrayList(slots.Slots.Transfer) = .empty;
+                errdefer sequence.deinit(self.allocator);
+                var may_return = true;
+                for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+                    const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedFiniteGraphAction;
+                    const effect = if (isPlainRecord(self.semantic, ty))
+                        try self.readRecord(field.value)
+                    else
+                        try self.readScalar(field.value);
+                    try sequence.appendSlice(self.allocator, effect.operations);
+                    if (!effect.may_return) {
+                        may_return = false;
+                        break;
+                    }
+                }
+                break :blk .{ .operations = try sequence.toOwnedSlice(self.allocator), .may_return = may_return };
+            },
+            else => error.UnsupportedFiniteGraphAction,
+        };
     }
 
     fn readOperands(self: Resolver, left: graph.GlobalNodeId, right: graph.GlobalNodeId) !Flow.ResolvedEdge {
@@ -971,4 +1021,41 @@ test "safety finite calls distinguish borrowing from forwarding a reference" {
     const borrowed = try resolver.call(@enumFromInt(0), @enumFromInt(3));
     defer a.free(borrowed.operations);
     try std.testing.expectError(error.UnprovedAuthority, borrowed.operations[0].apply(state, a));
+}
+
+test "safety structural scalar record projections read the copied input slot" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const number: graph.GlobalTypeId = @enumFromInt(0);
+    const record: graph.GlobalTypeId = @enumFromInt(1);
+    const binding: graph.GlobalBindingId = @enumFromInt(0);
+    try semantic.types.appendSlice(a, &.{
+        .{ .builtin = .UIntNative },
+        .{ .structural = .{ .fields = .{ .start = 0, .len = 1 } } },
+    });
+    try semantic.fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = number });
+    try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = record, .mutability = .constant });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = record, .content = .{ .binding_use = binding } },
+        .{ .source = source, .ty = number, .content = .{ .struct_field_access = .{
+            .value = @enumFromInt(0),
+            .field_name = .{ .start = 0, .len = 0 },
+            .field_index = 0,
+        } } },
+    });
+    const resolver: Resolver = .{
+        .semantic = &semantic,
+        .allocator = a,
+        .references = &.{},
+        .storage = &.{.{ .binding = binding, .region = 0, .producer = 0 }},
+    };
+    const effect = try resolver.readScalar(@enumFromInt(1));
+    defer a.free(effect.operations);
+    const state = try slots.Slots.initEntry(a, .{ .slots = 1, .producers = 1 });
+    defer state.deinit(a);
+    try std.testing.expectError(error.UnprovedObservation, effect.operations[1].apply(state, a));
+    state.initialization[0] = .{ .initialized = true };
+    for (effect.operations) |operation| try operation.apply(state, a);
 }
