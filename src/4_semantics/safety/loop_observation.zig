@@ -415,3 +415,59 @@ test "safety replacement composition preserves custody and intermediate obligati
     try std.testing.expect(commit.then(destroy).rows[index].violation);
     try std.testing.expect(replacement.then(commit).rows[index].violation);
 }
+
+/// Partial deterministic relations have one successor per successful
+/// entry. Absence denotes an obligation failure in this fragment.
+const SparseReplacement = struct {
+    const Row = struct { entry: u9, exit: u9 };
+    rows: []const Row,
+
+    fn lift(operation: Lifecycle, allocator: std.mem.Allocator) !SparseReplacement {
+        var rows: std.ArrayList(Row) = .empty;
+        defer rows.deinit(allocator);
+        for (0..512) |raw| {
+            const index: u9 = @intCast(raw);
+            const post = operation.evaluate(@bitCast(index)) orelse continue;
+            try rows.append(allocator, .{ .entry = index, .exit = @bitCast(post) });
+        }
+        return .{ .rows = try rows.toOwnedSlice(allocator) };
+    }
+
+    fn apply(self: SparseReplacement, entry: u9) ?u9 {
+        const index = std.sort.binarySearch(Row, self.rows, entry, struct {
+            fn compare(wanted: u9, row: Row) std.math.Order {
+                return std.math.order(wanted, row.entry);
+            }
+        }.compare) orelse return null;
+        return self.rows[index].exit;
+    }
+
+    fn then(first: SparseReplacement, second: SparseReplacement, allocator: std.mem.Allocator) !SparseReplacement {
+        var rows: std.ArrayList(Row) = .empty;
+        defer rows.deinit(allocator);
+        for (first.rows) |row| {
+            const exit = second.apply(row.exit) orelse continue;
+            try rows.append(allocator, .{ .entry = row.entry, .exit = exit });
+        }
+        return .{ .rows = try rows.toOwnedSlice(allocator) };
+    }
+};
+
+test "safety sparse deterministic replacement agrees with every dense relation row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Dense = Relation(3);
+    for ([_]?Operation{ null, .retire, .may_retire }) |invalidation| {
+        const destroy: Lifecycle = .{ .destroy = invalidation };
+        const commit: Lifecycle = .commit;
+        const sparse = try (try SparseReplacement.lift(destroy, a)).then(try SparseReplacement.lift(commit, a), a);
+        const dense = Dense.liftState(ReplacementState, destroy).then(Dense.liftState(ReplacementState, commit));
+        try std.testing.expectEqual(@as(usize, 8), sparse.rows.len);
+        for (dense.rows, 0..) |row, entry| {
+            const result = sparse.apply(@intCast(entry));
+            try std.testing.expectEqual(row.violation, result == null);
+            try std.testing.expectEqual(row.returns, if (result) |exit| Dense.bit(exit) else 0);
+        }
+    }
+}
