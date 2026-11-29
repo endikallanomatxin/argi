@@ -36,10 +36,12 @@ replace_indirectly := (.old: Owner, .new: Owner) -> (.result: Owner) {
 loop_owner := (.value: Owner, .enabled: Bool) -> (.result: Owner) {
     local ::= ~value
     running :: Bool = enabled
+    repeat :: Bool = enabled
     while running {
         temporary ::= ~[$&local]&
         [$&local]&= ~temporary
-        running = false
+        running = repeat
+        repeat = false
     }
     result = ~local
 }

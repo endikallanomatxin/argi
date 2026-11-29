@@ -2552,3 +2552,13 @@ guard valuations. The benchmark allocated 324 decision nodes while
 inferring the relation, including transient nodes. This shows
 convergence on one compiled custody loop; its guard bounds the
 concrete iteration count and does not represent collection growth.
+
+The multi-iteration custody control keeps a second private Boolean
+to execute two iterations when enabled. Compared with the one-step
+version, inference allocates 480 rather than 324 decision nodes,
+including intermediate formulas. Both publish nine reachable nodes
+across the return and violation predicates. The eight public rows
+and the native behavior agree. The measurement shows the effect of
+hiding two local loop-control bits on this finite example. It does
+not establish a bound for unbounded collection loops or compare
+whole-compiler memory.

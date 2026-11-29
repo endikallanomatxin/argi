@@ -405,7 +405,9 @@ fn measureDecisionCustody(
     const relation = inferred orelse return;
     const name = semantic.text(semantic.declaration(function.declaration).name);
     if (inputs.len == 2) {
-        std.debug.print("decision_custody function={s} allocated_decision_nodes={d}\n", .{ name, context.nodes.count() });
+        std.debug.print("decision_custody function={s} allocated_decision_nodes={d} retained_decision_nodes={d}\n", .{
+            name, context.nodes.count(), try relation.reachableNodeCount(&context, allocator),
+        });
         printDecisionRows(relation, &context, name, bindings.len);
         return;
     }
