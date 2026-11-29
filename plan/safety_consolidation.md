@@ -2588,3 +2588,13 @@ backing. It checks all 16 entries. A body that transfers custody
 but omits retention fails the same domain contract. The model
 tracks one dependency atom; binding such atoms to real storage
 generations and deriving retention from graph calls remain open.
+
+A registered storage-aware insertion can now lower when an explicit
+graph-side projection connects its anchor, exact slot and moved
+value to a dependency coordinate. It composes retention after the
+custody move and refuses a call without matching evidence. The graph
+regression compares the full relation against the elementary
+composition. The projection must establish anchor validity and
+stable membership; it does not infer these from pointer type or
+from the fact that a domain is nonempty. The collection still
+needs to prove the projection from its allocation and slot contracts.

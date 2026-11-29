@@ -70,12 +70,24 @@ pub const Evidence = struct {
     /// Whole lexical storage cells whose bits denote cleanup custody.
     custody: []const graph.GlobalBindingId = &.{},
     custody_observations: []const CustodyObservation = &.{},
+    opaque_retention: []const OpaqueRetention = &.{},
     // Tests can inspect the inferred local observation bits on return.
     retain_local_observations: bool = false,
 
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
+
+    /// One complete dependency projection for an exact slot and
+    /// value. The provider establishes anchor validity, stable slot
+    /// membership and a conservative dependency for the moved value.
+    pub const OpaqueRetention = struct {
+        anchor: graph.GlobalBindingId,
+        source: graph.GlobalBindingId,
+        destination: graph.GlobalBindingId,
+        value_dependency: Slot,
+        domain_dependency: Slot,
+    };
 
     pub const CustodyObservation = struct {
         binding: graph.GlobalBindingId,
@@ -196,6 +208,7 @@ pub fn inferWithEvidence(
         .scalar_start = scalar_start,
         .scalar_locals = scalar_locals.items,
         .custody_observations = observations.items,
+        .opaque_retention = evidence.opaque_retention,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
@@ -369,6 +382,7 @@ const Domain = struct {
     scalar_start: usize,
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
+    opaque_retention: []const Evidence.OpaqueRetention,
     explicit_custody_observations: usize,
 
     authority: []const Evidence.Authority,
@@ -869,6 +883,44 @@ const Domain = struct {
         return self.custodyMove(state, destination, actuals[1].value);
     }
 
+    fn opaqueMoveIntoDomain(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
+        const input = self.semantic.node(input_id).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 3 or
+            input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+        const fields = input.struct_value_literal.fields;
+        const actuals = self.semantic.value_fields.items[fields.start..][0..fields.len];
+        const anchor = self.semantic.node(actuals[0].value).content;
+        const moved = self.semantic.node(actuals[2].value).content;
+        if (anchor != .binding_use or moved != .move_value) return error.UnsupportedTransformerNode;
+        const source = self.semantic.node(moved.move_value).content;
+        if (source != .binding_use) return error.UnsupportedTransformerNode;
+        const destination = (try self.indirectCustodyTarget(actuals[1].value)) orelse return error.UnsupportedTransformerNode;
+        const retention = for (self.opaque_retention) |item| {
+            if (item.anchor == anchor.binding_use and item.source == source.binding_use and
+                item.destination == destination.binding) break item;
+        } else return error.UnsupportedTransformerNode;
+        for ([_]Slot{ retention.value_dependency, retention.domain_dependency }) |slot| {
+            if (@intFromEnum(slot) < self.bindings.len or @intFromEnum(slot) >= self.local_start)
+                return error.InvalidEvidenceCoordinate;
+            for (self.authority) |permission| {
+                if (permission.read == slot or permission.write == slot) return error.InvalidEvidenceCoordinate;
+            }
+            for (self.custody_observations) |observation| {
+                if (observation.live == slot) return error.InvalidEvidenceCoordinate;
+            }
+            for (self.references) |reference| {
+                if (reference.live == slot) return error.InvalidEvidenceCoordinate;
+            }
+            for (self.virtual_handles) |handle| {
+                if (handle.live == slot) return error.InvalidEvidenceCoordinate;
+            }
+        }
+        if (retention.value_dependency == retention.domain_dependency) return error.InvalidEvidenceCoordinate;
+        const transferred = try self.custodyMove(state, destination, actuals[2].value);
+        const retain = try decision.Relation.retainDependency(retention.value_dependency, retention.domain_dependency, self.footprint, self.context);
+        return transferred.then(retain, self.context);
+    }
+
     fn destructorReceiver(self: Domain, input_id: graph.GlobalNodeId) !CustodyTarget {
         const input = self.semantic.node(input_id).content;
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
@@ -1029,8 +1081,11 @@ const Domain = struct {
                 .function_call => |call| {
                     if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len) {
                         const callee = self.semantic.function(call.callee);
-                        if (callee.safety_primitive == .trusted_opaque_move)
-                            return try self.exactOpaqueMove(state, call.input);
+                        switch (callee.safety_primitive) {
+                            .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
+                            .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, call.input),
+                            else => {},
+                        }
                         if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))
                             return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
                     }
@@ -1741,6 +1796,38 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqualDeep(expected, opaque_move);
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expectError(error.MissingCallTransformer, inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target },
+        &.{},
+        evidence,
+        &context,
+        .{},
+    ));
+
+    semantic.functions.items[0].safety_primitive = .trusted_opaque_move_in;
+    semantic.functions.items[0].input.len = 3;
+    const anchor_use: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = reference_type, .content = .{ .binding_use = saved } });
+    try semantic.value_fields.insert(a, 0, .{ .name = .{ .start = 0, .len = 0 }, .value = anchor_use });
+    semantic.nodes.items[@intFromEnum(input_id)].content.struct_value_literal.fields.len = 3;
+    const dependent: Evidence = .{
+        .extra_slots = 2,
+        .custody = &.{ source, target },
+        .opaque_retention = &.{.{
+            .anchor = saved,
+            .source = source,
+            .destination = target,
+            .value_dependency = @enumFromInt(2),
+            .domain_dependency = @enumFromInt(3),
+        }},
+    };
+    const domain_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const transfer = try decision.Relation.moveCustody(domain_cells[0], domain_cells[1], .yes, domain_cells, &context);
+    const retain = try decision.Relation.retainDependency(domain_cells[2], domain_cells[3], domain_cells, &context);
+    const through_domain = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, dependent, &context, .{})).?;
+    try std.testing.expectEqualDeep(try transfer.then(retain, &context), through_domain);
+    try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
         @enumFromInt(0),
         &.{ source, target },
