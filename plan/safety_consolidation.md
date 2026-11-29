@@ -2358,3 +2358,12 @@ returns with the Boolean post-value true, and decline with it false.
 The reference compiler builds and executes both branches. This source
 probe analyzes the leaf body. Calls in the executable are still
 validated by the reference checker.
+
+The compiled outcome fixture also contains a direct result-forwarding
+call. The benchmark infers the group of argument-free functions
+with a sole binary payloadless result using the graph worklist.
+Both the producer and the forwarder return only the first variant,
+with no violation or dependency on the old output. The native
+fixture checks the same result. The probe declines the group if it
+contains an unsupported body or call. Effectful argument binding
+and multiple result coordinates are beyond this source probe.

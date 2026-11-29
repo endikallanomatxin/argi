@@ -210,6 +210,9 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         while (values.next()) |proof| allocator.free(proof.outcome_masks);
         proofs.deinit(allocator);
     }
+    const decision_graph = @import("4_semantics/safety/transformer_graph.zig");
+    var outcome_group: std.ArrayList(decision_graph.GroupMember) = .empty;
+    defer outcome_group.deinit(allocator);
     const Primitive = @TypeOf(semantic.functions.items[0].safety_primitive);
     var reachable_primitives: std.EnumArray(Primitive, usize) = .initFill(0);
     for (semantic.functions.items, 0..) |function, index| {
@@ -220,10 +223,11 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
-        try measureDecisionOutcomes(semantic, function, allocator);
+        try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group);
         pending.set(index);
         counts.bodies += 1;
     }
+    try measureDecisionOutcomeGroup(semantic, allocator, outcome_group.items);
     while (pending.count() != 0) {
         const previous = proofs.count();
         for (semantic.functions.items, 0..) |function, index| {
@@ -310,10 +314,51 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
 
 // Compare the observation projection only. The benchmark keeps the
 // baseline diagnostic and the finite graph verdict separate.
+fn measureDecisionOutcomeGroup(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    allocator: std.mem.Allocator,
+    members: []const @import("4_semantics/safety/transformer_graph.zig").GroupMember,
+) !void {
+    if (members.len == 0) return;
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const relations = try allocator.alloc(decision.Relation, members.len);
+    defer allocator.free(relations);
+    inference.inferGroup(semantic, &.{}, members, relations, &context, .{}) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver => {
+            std.debug.print("decision_outcome_group unsupported={s}\n", .{@errorName(err)});
+            return;
+        },
+        else => return err,
+    };
+    const Valuation = struct {
+        tag: bool,
+        pub fn read(self: @This(), coordinate: @import("4_semantics/safety/guarded_transformer.zig").Slot) bool {
+            return decision.Relation.decodeCoordinate(coordinate).phase == .output and self.tag;
+        }
+    };
+    for (members, relations) |member, relation| {
+        const function = semantic.function(member.function);
+        const name = semantic.text(semantic.declaration(function.declaration).name);
+        const reads_old_output = try relation.readsEntry(@enumFromInt(0), &context, allocator);
+        std.debug.print("decision_outcome_group function={s} first={} second={} possible_violation={} reads_old_output={}\n", .{
+            name,
+            context.evaluate(relation.returns, Valuation{ .tag = false }),
+            context.evaluate(relation.returns, Valuation{ .tag = true }),
+            relation.violates != .no,
+            reads_old_output,
+        });
+    }
+}
+
 fn measureDecisionOutcomes(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    id: @import("4_semantics/global/graph.zig").GlobalFunctionId,
     function: @import("4_semantics/global/graph.zig").Function,
     allocator: std.mem.Allocator,
+    group: *std.ArrayList(@import("4_semantics/safety/transformer_graph.zig").GroupMember),
 ) !void {
     const graph = @import("4_semantics/global/graph.zig");
     const types = @import("4_semantics/global/types.zig");
@@ -343,6 +388,10 @@ fn measureDecisionOutcomes(
         }
     }
     if (!has_choice) return;
+    if (incoming.len == 0 and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
+        try group.append(allocator, .{ .function = id, .body = function.body.?, .formals = outgoing, .result = outgoing[0] });
+        return;
+    }
     const bindings = try std.mem.concat(allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
     defer allocator.free(bindings);
     var context: decision.Context = .{ .allocator = allocator };
