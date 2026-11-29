@@ -2285,3 +2285,19 @@ the check, even when the union of outcomes would admit the change.
 Only the success relation supports a subsequent observation.
 This is an algebra test for checked contracts, without new language
 syntax or graph lowering for a library-specific representation.
+
+The decision relation used by the erased-dispatch experiment can
+express the same contract without a separate algebra for outcomes.
+The return tag is a coordinate in the relation and stays correlated
+with resident custody across joins. A caller composes a continuation
+whose feasibility predicate tests that coordinate. The regression
+rejects custody incorrectly published on error and demonstrates that
+an unconditional observation fails where the continuation guarded by
+success passes.
+
+The Semantic Graph already stores canonical variant identities on
+choice literals, and structured flow retains the polarity of choice
+tests. The remaining bridge for this experiment is lowering a
+result construction into the corresponding tag coordinate, including
+through output assignments and forwarded call results. The test uses
+an explicit two-valued coordinate until that lowering is available.

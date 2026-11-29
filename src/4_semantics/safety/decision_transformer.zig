@@ -535,3 +535,47 @@ pub const Contract = struct {
         };
     }
 };
+
+test "safety decision contracts retain custody correlated with the return tag" {
+    var context: Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    const resident: Slot = @enumFromInt(0);
+    const success: Slot = @enumFromInt(1);
+    const footprint: []const Slot = &.{ resident, success };
+    const established = try Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = resident, .value = .yes },
+        .{ .slot = success, .value = .yes },
+    } }, footprint, &context);
+    const unchanged = try Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = success, .value = .no },
+    } }, footprint, &context);
+    const body = try established.join(unchanged, &context);
+    const entry_live = try context.variable(Relation.coordinate(resident, .input));
+    const contract: Contract = .{
+        .accepts = try context.select(entry_live, .no, .yes),
+        .outcomes = body.returns,
+    };
+    try std.testing.expectEqual(null, try contract.check(body, &context));
+    const wrong_error = try Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = resident, .value = .yes },
+        .{ .slot = success, .value = .no },
+    } }, footprint, &context);
+    try std.testing.expectEqual(Contract.Failure.unexpected_return, (try contract.check(wrong_error, &context)).?);
+
+    const tag = try context.variable(success);
+    const has_resident = try context.variable(resident);
+    const missing_resident = try context.select(has_resident, .no, .yes);
+    const observe_success = try Relation.fromTransformer(.{
+        .returns = try context.select(tag, has_resident, .no),
+        .violates = try context.select(tag, missing_resident, .no),
+    }, footprint, &context);
+    const observe_unconditionally = try Relation.fromTransformer(.{
+        .returns = has_resident,
+        .violates = missing_resident,
+    }, footprint, &context);
+    const call = try contract.call(&context);
+    const guarded = try call.then(observe_success, &context);
+    const unguarded = try call.then(observe_unconditionally, &context);
+    try std.testing.expectEqual(.no, try context.select(contract.accepts, guarded.violates, .no));
+    try std.testing.expectEqual(contract.accepts, try context.select(contract.accepts, unguarded.violates, .no));
+}
