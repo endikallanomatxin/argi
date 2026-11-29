@@ -351,6 +351,27 @@ pub const Relation = struct {
         return relation;
     }
 
+    /// Move a cleanup obligation between exact cells. Authority is a
+    /// predicate over the same entry coordinates as the custody bits.
+    pub fn moveCustody(source: Slot, destination: Slot, authority: Formula, footprint: []const Slot, context: *Context) !Relation {
+        if (source == destination) return error.UnprovedSeparation;
+        const source_owned = try context.variable(source);
+        const destination_owned = try context.variable(destination);
+        const source_ready = try context.select(destination_owned, .no, source_owned);
+        const ready = try context.select(authority, source_ready, .no);
+        const clear: Write = .{ .slot = source, .value = .no };
+        const fill: Write = .{ .slot = destination, .value = .yes };
+        const writes = if (@intFromEnum(source) < @intFromEnum(destination))
+            [2]Write{ clear, fill }
+        else
+            [2]Write{ fill, clear };
+        return fromTransformer(.{
+            .returns = ready,
+            .violates = try context.select(ready, .no, .yes),
+            .writes = &writes,
+        }, footprint, context);
+    }
+
     /// Bind exact, disjoint formal cells to caller coordinates and include
     /// identity on the rest of the caller frame. A relation constructed
     /// over distinct formal cells cannot be rebound to overlapping cells:
@@ -596,4 +617,47 @@ test "safety decision contracts retain custody correlated with the return tag" {
     const unguarded = try call.then(observe_unconditionally, &context);
     try std.testing.expectEqual(.no, try context.select(contract.accepts, guarded.violates, .no));
     try std.testing.expectEqual(contract.accepts, try context.select(contract.accepts, unguarded.violates, .no));
+}
+
+test "safety custody transfer checks exact ownership and authority across all entries" {
+    var context: Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    const source: Slot = @enumFromInt(1);
+    const destination: Slot = @enumFromInt(0);
+    const permission: Slot = @enumFromInt(2);
+    const footprint: []const Slot = &.{ destination, source, permission };
+    const authority = try context.variable(permission);
+    const transfer = try Relation.moveCustody(source, destination, authority, footprint, &context);
+    try std.testing.expectError(error.UnprovedSeparation, Relation.moveCustody(source, source, authority, footprint, &context));
+
+    const Values = struct {
+        entry: u3,
+        exit: u3,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const coordinate = Relation.decodeCoordinate(slot);
+            const value = if (coordinate.phase == .output) self.exit else self.entry;
+            return value & (@as(u3, 1) << @as(u2, @intCast(@intFromEnum(coordinate.slot)))) != 0;
+        }
+    };
+    for (0..8) |raw| {
+        const entry: u3 = @intCast(raw);
+        const accepted = entry == 6;
+        try std.testing.expectEqual(!accepted, context.evaluate(transfer.violates, Values{ .entry = entry, .exit = 0 }));
+        for (0..8) |exit| {
+            try std.testing.expectEqual(accepted and exit == 5, context.evaluate(transfer.returns, Values{
+                .entry = entry,
+                .exit = @intCast(exit),
+            }));
+        }
+    }
+
+    const contract: Contract = .{ .accepts = try transfer.returnDomain(&context), .outcomes = transfer.returns };
+    try std.testing.expectEqual(null, try contract.check(transfer, &context));
+    const repeated = try transfer.then(transfer, &context);
+    try std.testing.expectEqual(Contract.Failure.stronger_requirement, (try contract.check(repeated, &context)).?);
+    const copy_instead = try Relation.fromTransformer(.{ .writes = &.{.{
+        .slot = destination,
+        .value = .yes,
+    }} }, footprint, &context);
+    try std.testing.expectEqual(Contract.Failure.unexpected_return, (try contract.check(copy_instead, &context)).?);
 }

@@ -2392,3 +2392,12 @@ requires read and write authority for every mutable formal because
 its relations do not yet carry intermediate may-access footprints.
 A framed final value cannot establish that the callee never accessed
 the cell. Result-store authority is checked after the callee returns.
+
+The decision relation can now encode a custody move over exact cells.
+It composes a full-source, empty-destination and authority requirement
+with simultaneous updates that clear the source and fill the
+destination. An enumerable check covers every entry and exit pair.
+The contract verifier rejects both repetition of a consumed move
+and a body that leaves a second cleanup obligation at the source.
+This transformer still needs graph-derived custody coordinates and
+an authority binding before it can analyze a library operation.
