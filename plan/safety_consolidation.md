@@ -1646,3 +1646,20 @@ separate alias-aware semantics, and computing a caller post-state
 without enumerating candidate outputs remains an open part of the
 architecture. A timing comparison should measure that operation
 separately from membership.
+
+A bound product also computes a caller post-state in the independent
+Boolean domain. It checks whether each factor admits a return and
+queries both values for every output in that factor. The disjoint
+footprints make the conjunction of return feasibility exact for
+independent input facts. Untouched cells retain their entry values;
+the possibility of a violation is computed independently of returns.
+The oracle enumerates all 243 abstract inputs in each of two frames,
+projecting their concrete outcomes to the same independent domain.
+No caller-specific formulas are interned during application.
+
+For a factor with k cells and n reachable nodes this implementation
+visits O(k n) nodes in the worst case and reuses O(n) memo storage.
+It loses correlations when publishing the independent post-state.
+The reduced factor representation can preserve them during summary
+composition. Applying an unknown alias binding or retaining selected
+correlations in a caller dataflow state needs additional experiments.

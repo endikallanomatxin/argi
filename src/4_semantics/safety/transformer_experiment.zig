@@ -958,6 +958,9 @@ test "safety bound product matches eager instantiation without rebuilding local 
     }, scope[2..3], &context) }, &context, allocator);
     const eager = try product.materialize(scope[0..4], &context, allocator);
     var mapped: [scope.len]bool = undefined;
+    const Truth = decisions.Context.Truth;
+    var scratch: std.AutoHashMapUnmanaged(decisions.Formula, Truth) = .empty;
+    defer scratch.deinit(allocator);
     for ([_][4]guarded.Slot{
         .{ scope[0], scope[1], scope[2], scope[3] },
         .{ scope[4], scope[2], scope[0], scope[1] },
@@ -965,9 +968,11 @@ test "safety bound product matches eager instantiation without rebuilding local 
         const expected = try eager.instantiate(&mapping, &scope, &context);
         const before = context.nodes.count();
         const bound = try product.bind(&context, &mapping, &mapped);
+        var concrete: [32]Machine.Summary.Row = undefined;
         for (0..32) |raw_entry| {
             const entry: Machine.Index = @intCast(raw_entry);
             const result = evaluateRelation(expected, &context, entry);
+            concrete[raw_entry] = result;
             try std.testing.expectEqual(result.violation, bound.violates(DecisionInput{ .bits = entry }));
             for (0..32) |raw_exit| {
                 const exit: Machine.Index = @intCast(raw_exit);
@@ -975,6 +980,41 @@ test "safety bound product matches eager instantiation without rebuilding local 
                     result.exits & Machine.Summary.bit(exit) != 0,
                     bound.returns(DecisionInput{ .bits = entry }, DecisionInput{ .bits = exit }),
                 );
+            }
+        }
+        for (0..std.math.pow(usize, 3, scope.len)) |assignment| {
+            var digits = assignment;
+            var entry: [scope.len]Truth = undefined;
+            for (&entry) |*cell| {
+                cell.* = @enumFromInt(digits % 3);
+                digits /= 3;
+            }
+            var returns: u32 = 0;
+            var violation = false;
+            for (concrete, 0..) |row, raw| {
+                const bits: Machine.Index = @intCast(raw);
+                for (entry, scope) |cell, slot| {
+                    if (cell != .either and entryBit(bits, slot) != (cell == .yes)) break;
+                } else {
+                    returns |= row.exits;
+                    violation = violation or row.violation;
+                }
+            }
+            var exit: [scope.len]Truth = undefined;
+            const result = try bound.apply(&entry, &exit, &scratch, allocator);
+            try std.testing.expectEqual(returns != 0, result.may_return);
+            try std.testing.expectEqual(violation, result.may_violate);
+            if (returns == 0) continue;
+            for (exit, scope) |cell, slot| {
+                var low = false;
+                var high = false;
+                for (0..32) |raw| {
+                    const bits: Machine.Index = @intCast(raw);
+                    if (returns & Machine.Summary.bit(bits) == 0) continue;
+                    if (entryBit(bits, slot)) high = true else low = true;
+                }
+                const expected_cell: Truth = if (low and high) .either else if (high) .yes else .no;
+                try std.testing.expectEqual(expected_cell, cell);
             }
         }
         try std.testing.expectEqual(before, context.nodes.count());

@@ -162,6 +162,71 @@ pub const Product = struct {
             };
         }
 
+        const Truth = decision.Context.Truth;
+
+        pub const Outcome = struct {
+            may_return: bool,
+            may_violate: bool,
+        };
+
+        const PartialEnvironment = struct {
+            mapping: []const Slot,
+            entry: []const Truth,
+            output_test: ?struct { slot: Slot, value: bool } = null,
+
+            pub fn read(self: PartialEnvironment, encoded: Slot) ?bool {
+                const coordinate = decision.Relation.decodeCoordinate(encoded);
+                const caller = self.mapping[@intFromEnum(coordinate.slot)];
+                return switch (coordinate.phase) {
+                    .input => switch (self.entry[@intFromEnum(caller)]) {
+                        .yes => true,
+                        .no => false,
+                        .either => null,
+                    },
+                    .output => if (self.output_test) |test_value|
+                        if (test_value.slot == coordinate.slot) test_value.value else null
+                    else
+                        null,
+                    .intermediate => unreachable,
+                };
+            }
+        };
+
+        /// Compute the best independent Boolean approximation of the
+        /// returning states. Entry and exit buffers must be disjoint.
+        /// Only read exit when may_return is true.
+        pub fn apply(
+            self: Bound,
+            entry: []const Truth,
+            exit: []Truth,
+            scratch: *std.AutoHashMapUnmanaged(decision.Formula, Truth),
+            allocator: std.mem.Allocator,
+        ) !Outcome {
+            if (entry.len != self.written_frame.len or exit.len != entry.len) return error.InvalidFrame;
+            var environment: PartialEnvironment = .{ .mapping = self.mapping, .entry = entry };
+            const violation = try self.context.evaluatePartial(self.product.violates, environment, scratch, allocator) != .no;
+            // Factors have disjoint supports, including inputs. Each must
+            // have an outcome for a global return to exist.
+            for (self.product.factors.items) |factor| {
+                if (try self.context.evaluatePartial(factor.relation.returns, environment, scratch, allocator) == .no)
+                    return .{ .may_return = false, .may_violate = violation };
+            }
+            @memcpy(exit, entry);
+            for (self.product.factors.items) |factor| {
+                for (factor.footprint) |slot| {
+                    environment.output_test = .{ .slot = slot, .value = false };
+                    const low = try self.context.evaluatePartial(factor.relation.returns, environment, scratch, allocator) != .no;
+                    environment.output_test.?.value = true;
+                    const high = try self.context.evaluatePartial(factor.relation.returns, environment, scratch, allocator) != .no;
+                    std.debug.assert(low or high);
+                    exit[@intFromEnum(self.mapping[@intFromEnum(slot)])] =
+                        if (low and high) .either else if (high) .yes else .no;
+                }
+                environment.output_test = null;
+            }
+            return .{ .may_return = true, .may_violate = violation };
+        }
+
         pub fn violates(self: Bound, entry: anytype) bool {
             const input: Environment(@TypeOf(entry), void) = .{ .mapping = self.mapping, .entry = entry, .exit = {} };
             // Entry predicates contain no output coordinates.
