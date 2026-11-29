@@ -601,3 +601,43 @@ test "safety transformer caller instantiation checks conflicting aliased writes 
         try std.testing.expectEqual(expected, applyDecision(instantiated, &context, entry).exits);
     }
 }
+
+test "safety transformer erased dispatch composes admitted contract outcomes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+
+    const identity = try decisionRelationIdentity(&context);
+    const write = try decisionRelation(.copy_indirect, &context, allocator);
+    const complete = try decisionRelation(.complete, &context, allocator);
+    const wrong = try decisionRelation(.retarget, &context, allocator);
+    const possible_outcomes = try identity.join(write, &context);
+    const contract: decisions.Contract = .{
+        .accepts = try context.select(write.violates, .no, .yes),
+        .outcomes = possible_outcomes.returns,
+    };
+    try std.testing.expectEqual(null, try contract.check(identity, &context));
+    try std.testing.expectEqual(null, try contract.check(write, &context));
+    try std.testing.expectEqual(.unexpected_return, (try contract.check(wrong, &context)).?);
+    const unguarded: decisions.Contract = .{ .outcomes = possible_outcomes.returns };
+    try std.testing.expectEqual(.stronger_requirement, (try unguarded.check(write, &context)).?);
+
+    const call = try contract.call(&context);
+    const call_before_completion = try call.then(complete, &context);
+    const call_after_completion = try complete.then(call, &context);
+    for (0..32) |index| {
+        const entry: Machine.Index = @intCast(index);
+        const write_outcome = Machine.interpret(entry, &.{.copy_indirect});
+        const expected = if (write_outcome.violation)
+            write_outcome
+        else
+            Machine.interpret(entry, &.{.complete}).join(Machine.interpret(entry, &.{ .copy_indirect, .complete }));
+        try std.testing.expectEqualDeep(expected, evaluateRelation(call_before_completion, &context, entry));
+        try std.testing.expectEqualDeep(
+            Machine.interpret(entry, &.{.complete}).join(Machine.interpret(entry, &.{ .complete, .copy_indirect })),
+            evaluateRelation(call_after_completion, &context, entry),
+        );
+    }
+}

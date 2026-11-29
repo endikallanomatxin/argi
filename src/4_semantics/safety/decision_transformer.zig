@@ -301,3 +301,31 @@ pub const Relation = struct {
         return result;
     }
 };
+
+/// Contract approximation for erased dispatch over a shared relation footprint.
+/// The precondition is a predicate over entry coordinates only. Divergence is
+/// permitted. Access footprints and termination promises require separate facts.
+pub const Contract = struct {
+    accepts: Formula = .yes,
+    outcomes: Formula,
+
+    pub const Failure = enum { stronger_requirement, unexpected_return };
+
+    pub fn check(self: Contract, implementation: Relation, context: *Context) !?Failure {
+        if (try context.select(self.accepts, implementation.violates, .no) != .no)
+            return .stronger_requirement;
+        const permitted_returns = try context.select(self.accepts, implementation.returns, .no);
+        const outside_contract = try context.select(self.outcomes, .no, permitted_returns);
+        if (outside_contract != .no) return .unexpected_return;
+        return null;
+    }
+
+    /// The caller proves the contract precondition and may observe any
+    /// promised return. A rejection is an obligation even if no body returns.
+    pub fn call(self: Contract, context: *Context) !Relation {
+        return .{
+            .returns = try context.select(self.accepts, self.outcomes, .no),
+            .violates = try context.select(self.accepts, .no, .yes),
+        };
+    }
+};
