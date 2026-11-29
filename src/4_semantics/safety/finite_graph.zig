@@ -15,6 +15,7 @@ pub const StorageSlot = struct {
     region: usize,
     /// Generation producer for the binding's current storage.
     producer: usize,
+    pattern_scope: ?graph.GlobalBlockId = null,
 };
 
 /// Assign one slot and one storage producer per supported lexical binding.
@@ -115,6 +116,21 @@ pub const LexicalFrame = struct {
                     else => if (!isPlainValue(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
                 }
             }
+        }
+        for (flow.blocks) |block| {
+            if (block.action != .switch_case) continue;
+            const selected = block.action.switch_case;
+            const case = semantic.switch_cases.items[@intFromEnum(selected.case)];
+            const binding = case.payload_binding orelse continue;
+            const subject = semantic.switches.items[@intFromEnum(selected.selection)].expression;
+            const subject_type = semantic.node(subject).ty orelse return error.UnsupportedFiniteGraphAction;
+            if (!isPlainChoice(semantic, subject_type) or case.payload_mode != .value or
+                !isPlainValue(semantic, semantic.binding(binding).ty))
+                return error.UnsupportedFiniteGraphAction;
+            if ((try seen.getOrPut(allocator, binding)).found_existing) return error.UnsupportedFiniteGraphAction;
+            const slot = storage.items.len;
+            try storage.append(allocator, .{ .binding = binding, .region = slot, .producer = slot, .pattern_scope = case.body });
+            try regions.append(allocator, slot);
         }
         var external: std.ArrayList(ExternalReference) = .empty;
         var unknown_overlaps: std.ArrayList(usize) = .empty;
@@ -225,7 +241,7 @@ pub const Resolver = struct {
     /// Published only after checking a body under the entry assumptions.
     verified: ?*const VerifiedCalls = null,
 
-    pub fn resolve(self: Resolver, _: usize, action: Flow.Block.Action, _: Flow.Edge) !Flow.ResolvedEdge {
+    pub fn resolve(self: Resolver, _: usize, action: Flow.Block.Action, edge: Flow.Edge) !Flow.ResolvedEdge {
         const expression = switch (action) {
             .none => return .{},
             .switch_value => |id| {
@@ -234,8 +250,15 @@ pub const Resolver = struct {
             },
             .switch_case => |selected| {
                 const case = self.semantic.switch_cases.items[@intFromEnum(selected.case)];
-                if (case.payload_binding != null) return error.UnsupportedFiniteGraphAction;
-                return .{};
+                const binding = case.payload_binding orelse return .{};
+                if (edge.outcome != .matched) return .{};
+                if (case.payload_mode != .value) return error.UnsupportedFiniteGraphAction;
+                const storage = try self.storageSlot(binding);
+                if (storage.pattern_scope != case.body) return error.UnsupportedFiniteGraphAction;
+                return self.operations(&.{
+                    .{ .produce = storage.producer },
+                    .{ .initialize_plain = storage.region },
+                });
             },
             .leave_scope => |block| return self.leaveScope(block),
             .statement => |statement| statement,
@@ -355,6 +378,10 @@ pub const Resolver = struct {
             if (content != .binding_declaration) continue;
             const storage = try self.storageSlot(content.binding_declaration);
             try sequence.append(self.allocator, .{ .end_lexical_slot = .{ .slot = storage.region, .producer = storage.producer } });
+        }
+        for (self.storage) |storage| {
+            if (storage.pattern_scope == block)
+                try sequence.append(self.allocator, .{ .end_lexical_slot = .{ .slot = storage.region, .producer = storage.producer } });
         }
         return .{ .operations = try sequence.toOwnedSlice(self.allocator) };
     }
