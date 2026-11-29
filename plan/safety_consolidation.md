@@ -1663,3 +1663,30 @@ It loses correlations when publishing the independent post-state.
 The reduced factor representation can preserve them during summary
 composition. Applying an unknown alias binding or retaining selected
 correlations in a caller dataflow state needs additional experiments.
+
+The `deferred_apply` benchmark copies one entry bit per independent
+two-cell factor. Each of 4,096 calls rotates the pairs, varies the
+caller entry facts, and checks the resulting frame outside the timer.
+Three serial ReleaseFast runs gave the following median per-call times:
+
+| Factors | Binding, µs | Application, µs | Retained arena, bytes |
+| ---: | ---: | ---: | ---: |
+| 16 | 0.065 | 2.47 | 50,972 |
+| 64 | 0.242 | 10.53 | 185,738 |
+| 256 | 0.724 | 35.47 | 672,034 |
+| 1,024 | 2.60 | 130.08 | 2,780,330 |
+
+The reusable query arena retained 156 bytes at every width. No
+application interned a decision node. The retained arena column
+includes summary construction and the caller buffers. Timed binding
+excludes allocation and construction of the coordinate map. These
+results measure small fixed factors, so they do not characterize
+connected factors or production compiler throughput. The earlier
+eager remapping benchmark measures a different operation.
+
+The installed compiler baseline with one frontend worker rejected
+`183_dynamic_array_push_through_loop_parameter` for nonconvergence,
+accepted `28_dynamic_array_owning_growth`, and rejected
+`29X_dynamic_array_growth_invalidates_old_alias` for an ended root.
+The new application path is experimental and was not used in those
+builds.

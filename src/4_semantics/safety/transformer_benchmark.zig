@@ -4,13 +4,14 @@ const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product };
+const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
     if (arguments.len != 3) return error.ExpectedModeAndWidth;
     const mode = std.meta.stringToEnum(Mode, arguments[1]) orelse return error.InvalidMode;
     const width = try std.fmt.parseInt(u16, arguments[2], 10);
+    if (mode == .deferred_apply) return measureDeferredApplication(init.io, width);
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var context: decision.Context = .{ .allocator = arena.allocator() };
@@ -25,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
         .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
         .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local, &roots),
         .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product, &roots),
+        .deferred_apply => unreachable,
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     const live = try reachableNodes(&context, roots.items);
@@ -49,6 +51,64 @@ pub fn main(init: std.process.Init) !void {
     });
     if (mode == .decision_relation or mode == .correlated_full)
         try measureReuse(init.io, mode, width, &published, roots.items);
+}
+
+fn measureDeferredApplication(io: std.Io, width: usize) !void {
+    const repetitions = 4096;
+    const allocator = std.heap.page_allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const retained = arena.allocator();
+    var context: decision.Context = .{ .allocator = retained };
+    defer context.deinit();
+    var product: Product = .{};
+    for (0..width) |index| {
+        const left: guarded.Slot = @enumFromInt(index * 2);
+        const right: guarded.Slot = @enumFromInt(index * 2 + 1);
+        const scope = try retained.dupe(guarded.Slot, &.{ left, right });
+        // Each independent pair copies its left entry bit to the right.
+        const relation = try decision.Relation.fromTransformer(.{
+            .writes = &.{.{ .slot = right, .value = try context.variable(left) }},
+        }, scope, &context);
+        try product.append(.{ .footprint = scope, .relation = relation }, &context, retained);
+    }
+
+    const Truth = decision.Context.Truth;
+    const mapping = try retained.alloc(guarded.Slot, width * 2);
+    const frame = try retained.alloc(bool, mapping.len);
+    const entry = try retained.alloc(Truth, mapping.len);
+    const exit = try retained.alloc(Truth, mapping.len);
+    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_arena.deinit();
+    const temporary = scratch_arena.allocator();
+    var scratch: std.AutoHashMapUnmanaged(decision.Formula, Truth) = .empty;
+    defer scratch.deinit(temporary);
+
+    const nodes = context.nodes.count();
+    var binding_ns: i96 = 0;
+    var application_ns: i96 = 0;
+    for (0..repetitions) |iteration| {
+        for (mapping, entry, 0..) |*slot, *value, index| {
+            slot.* = @enumFromInt(((index / 2 + iteration) % width) * 2 + index % 2);
+            value.* = @enumFromInt((index / 2 + iteration + index % 2) % 3);
+        }
+        const start = std.Io.Clock.awake.now(io);
+        const bound = try product.bind(&context, mapping, frame);
+        const bound_at = std.Io.Clock.awake.now(io);
+        const result = try bound.apply(entry, exit, &scratch, temporary);
+        const end = std.Io.Clock.awake.now(io);
+        binding_ns += start.durationTo(bound_at).toNanoseconds();
+        application_ns += bound_at.durationTo(end).toNanoseconds();
+        if (!result.may_return or result.may_violate) return error.UnexpectedBenchmarkResult;
+        for (0..width) |pair| {
+            if (exit[pair * 2] != entry[pair * 2] or exit[pair * 2 + 1] != entry[pair * 2])
+                return error.UnexpectedBenchmarkResult;
+        }
+    }
+    if (nodes != context.nodes.count()) return error.UnexpectedBenchmarkResult;
+    std.debug.print("deferred_apply {d} {d} {d} {d} {d} {d} {d}\n", .{
+        width, repetitions, binding_ns, application_ns, nodes, arena.queryCapacity(), scratch_arena.queryCapacity(),
+    });
 }
 
 fn measureReuse(io: std.Io, mode: Mode, width: usize, published: *const decision.Context, roots: []const decision.Formula) !void {
