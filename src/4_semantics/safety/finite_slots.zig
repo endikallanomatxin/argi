@@ -1180,9 +1180,13 @@ pub const Slots = struct {
         self.renewRelocatingOpaque(relocation.domain);
         // Only checked post-value destinations observe the newly stored
         // backing. Other aliases retain their aged observations.
-        self.observationRow(relocation.receiver)[producer] = .{ .current_live = true };
-        for (relocation.updated_fields) |field|
-            self.observationRow(field)[producer] = .{ .current_live = true };
+        self.publishNewObservation(relocation.receiver, producer);
+        for (relocation.updated_fields) |field| self.publishNewObservation(field, producer);
+    }
+
+    fn publishNewObservation(self: Slots, slot: usize, producer: usize) void {
+        const observation_row = self.observationRow(slot);
+        observation_row[producer] = observation_model.Operation.observe_new.evaluate(observation_row[producer]).observation;
     }
 
     fn renewProducer(self: Slots, producer: usize, relocated_row: ?usize) void {

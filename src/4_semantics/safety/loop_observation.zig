@@ -40,6 +40,7 @@ pub const Operation = enum {
     use_current,
     retire,
     may_retire,
+    observe_new,
 
     pub const Result = struct {
         observation: Observation,
@@ -51,6 +52,7 @@ pub const Operation = enum {
             .use_current => .{ .observation = entry, .violation = !entry.provesCurrent() },
             .retire => .{ .observation = entry.retireCurrent() },
             .may_retire => .{ .observation = entry.join(entry.retireCurrent()) },
+            .observe_new => .{ .observation = .{ .current_live = true } },
         };
     }
 };
@@ -296,4 +298,18 @@ test "safety distinct-frame normalization cannot recover ordered alias effects" 
     const after = aliased_retire.then(aliased_read).apply(current);
     try std.testing.expect(!before.violation and before.returns != 0);
     try std.testing.expect(after.violation and after.returns == 0);
+}
+
+test "safety composed replacement renews only the selected observation" {
+    const Frame = Relation(2);
+    const replacement = Frame.liftAt(.retire, 0).then(Frame.liftAt(.retire, 1)).then(Frame.liftAt(.observe_new, 0));
+    const active: u3 = @bitCast(Observation{ .current_live = true });
+    const ended: u3 = @bitCast(Observation{ .current_ended = true });
+    const entry = @as(u6, active) | (@as(u6, active) << 3);
+    const exit = @as(u6, active) | (@as(u6, ended) << 3);
+    try std.testing.expectEqual(Frame.Row{ .returns = Frame.bit(exit) }, replacement.rows[entry]);
+    const use_selected = replacement.then(Frame.liftAt(.use_current, 0));
+    const use_saved = replacement.then(Frame.liftAt(.use_current, 1));
+    try std.testing.expectEqual(Frame.Row{ .returns = Frame.bit(exit) }, use_selected.rows[entry]);
+    try std.testing.expectEqual(Frame.Row{ .violation = true }, use_saved.rows[entry]);
 }
