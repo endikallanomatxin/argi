@@ -1778,3 +1778,15 @@ tracked regions, and its size when enabled is proportional to slots times
 region count in bits. Sparse per-slot region universes are worth measuring
 when production graphs supply overlap and targeting data. Target unions
 and observation joins are independent, so some correlations are lost.
+
+The graph slice now lowers an indirect assignment of a reference into
+an already initialized reference slot. The address's observed generation
+and write authority are checked over every possible destination. The
+source reference is copied as a value. A singleton destination gets
+a strong replacement, while multiple candidates receive weak writes.
+An unknown destination weakly updates the region universe during
+propagation and still fails validation. The finite-domain test compares
+the may-write state with both concrete destination choices. The graph
+test writes through a pointer to a reference slot before dereferencing
+the updated value. First initialization and owning replacement still
+require generation and cleanup transitions beyond this slice.

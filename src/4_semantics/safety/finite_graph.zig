@@ -30,6 +30,10 @@ pub const Resolver = struct {
         };
         return switch (self.semantic.node(expression).content) {
             .dereference => |dereference| self.read(dereference.pointer),
+            .pointer_assignment => |assignment| if (action == .statement and assignment.cleanup_target == null)
+                self.store(assignment.pointer, assignment.value)
+            else
+                error.UnsupportedFiniteGraphAction,
             .assignment => |assignment| if (action == .statement)
                 self.copy(assignment.binding, assignment.value)
             else
@@ -68,6 +72,15 @@ pub const Resolver = struct {
             .{ .require_access = .{ .slot = destination.receiver, .mode = .write } },
             .{ .copy_reference = .{ .destination = destination.receiver, .source = source.receiver, .definite = true } },
         });
+    }
+
+    fn store(self: Resolver, address_node: graph.GlobalNodeId, value_node: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const address = try self.referenceExpression(address_node);
+        const source = try self.referenceExpression(value_node);
+        const address_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
+        if (address_type.mutability != .read_write or address_type.child != self.semantic.binding(source.binding).ty)
+            return error.UnsupportedFiniteGraphAction;
+        return self.operations(&.{.{ .store_reference = .{ .address = address.receiver, .source = source.receiver } }});
     }
 
     fn operations(self: Resolver, sequence: []const slots.Slots.Transfer) !Flow.ResolvedEdge {
@@ -185,4 +198,39 @@ test "safety finite graph validates reference copies and subsequent reads in ord
             },
         }
     }
+
+    const pointer_to_pointer: graph.GlobalTypeId = @enumFromInt(2);
+    const address_binding: graph.GlobalBindingId = @enumFromInt(2);
+    try semantic.types.append(a, .{ .pointer = .{ .child = pointer, .mutability = .read_write } });
+    try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = pointer_to_pointer, .mutability = .constant });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = pointer_to_pointer, .content = .{ .binding_use = address_binding } },
+        .{ .source = source, .ty = null, .content = .{ .pointer_assignment = .{ .pointer = @enumFromInt(5), .value = @enumFromInt(0) } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(6), @enumFromInt(4) });
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 3, .len = 2 } });
+    const store_flow = try Flow.lower(a, &semantic, @enumFromInt(3));
+    defer store_flow.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const initial = try slots.Slots.initEntry(a, .{ .slots = 5, .producers = 2, .receipt_sites = 1, .reference_regions = &.{ 1, 2, 4 } });
+    try initial.observeReference(1, 0, 4);
+    initial.age(0);
+    try initial.observeReference(0, 0, 2);
+    try initial.observeReference(3, 1, 1);
+    initial.suspendAccess(4, 0, true);
+    const headers = try a.alloc(?slots.Slots, store_flow.blocks.len);
+    defer a.free(headers);
+    @memset(headers, null);
+    defer for (headers) |header| if (header) |state| state.deinit(a);
+    try store_flow.solveSlots(a, headers, initial, Resolver{
+        .semantic = &semantic,
+        .allocator = arena.allocator(),
+        .references = &.{
+            .{ .binding = binding, .receiver = 0 },
+            .{ .binding = destination, .receiver = 1 },
+            .{ .binding = address_binding, .receiver = 3 },
+        },
+    }, null, .{});
+    try std.testing.expect(headers[store_flow.normal_exit].?.observation(1, 0).provesCurrent());
 }

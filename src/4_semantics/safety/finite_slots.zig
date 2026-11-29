@@ -309,6 +309,8 @@ pub const Slots = struct {
         reference_post_states: []const ReferenceWrite,
         select: Selection,
         require_reference_read: usize,
+        /// Store into initialized reference slots selected by a tracked address.
+        store_reference: struct { address: usize, source: usize },
         require_initialized: usize,
         extract_opaque_element: struct { selection: Selection, domain: OpaqueRows, result_producer: usize },
         require_access: struct { slot: usize, mode: Access, concurrent: bool = false },
@@ -347,6 +349,7 @@ pub const Slots = struct {
                 } else true,
                 .select => |selection| validSelection(layout, selection),
                 .require_reference_read => |slot| slot < layout.slots and layout.reference_regions.len != 0,
+                .store_reference => |store| store.address < layout.slots and store.source < layout.slots and layout.reference_regions.len != 0,
                 .extract_opaque_element => |op| hasDomain(layout, op.domain) and validSelection(layout, op.selection) and
                     op.selection.mode == .write and op.selection.region == op.domain.current and
                     op.result_producer < layout.producers and op.result_producer != op.domain.producer,
@@ -400,13 +403,21 @@ pub const Slots = struct {
         }
 
         fn requiresCheck(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized or self == .require_reference_read;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized or self == .require_reference_read or self == .store_reference;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
+            if (self == .store_reference) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                const store = self.store_reference;
+                if (state.accessSuspended(store.source, .read)) return error.UnprovedAuthority;
+                if (!state.initialization[store.source].definitelyInitialized() or
+                    !state.canAccessReference(store.address, .write))
+                    return error.UnprovedObservation;
+            }
             if (self == .require_reference_read) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
-                if (!state.canReadReference(self.require_reference_read)) return error.UnprovedObservation;
+                if (!state.canAccessReference(self.require_reference_read, .read)) return error.UnprovedObservation;
             }
             if (self == .require_initialized) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
@@ -509,6 +520,7 @@ pub const Slots = struct {
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
                 .require_access, .require_reference_read, .require_initialized => {},
+                .store_reference => |store| try state.storeReference(allocator, store.address, store.source),
                 .suspend_access => |loan| state.suspendLoan(loan.slot, loan.receipt_site, if (loan.exclusive) .write else .read, loan.concurrent),
                 .start_execution => |site| state.ageExecution(site),
                 .complete_execution => |site| state.completeCurrent(site),
@@ -639,21 +651,65 @@ pub const Slots = struct {
         bits[bit / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(bit % @bitSizeOf(usize));
     }
 
-    fn canReadReference(self: Slots, slot: usize) bool {
-        const bits = self.targetRow(slot);
-        if (bits.len == 0 or bits[0] & 1 != 0) return false;
-        var witnessed = false;
-        for (bits, 0..) |word, index| {
-            var remaining = word;
-            while (remaining != 0) {
-                const bit = index * @bitSizeOf(usize) + @ctz(remaining);
-                remaining &= remaining - 1;
-                const region = self.layout.reference_regions[bit - 1];
-                if (!self.canSelect(.{ .receiver = slot, .region = region, .destination = slot })) return false;
-                witnessed = true;
+    const TargetIterator = struct {
+        regions: []const usize,
+        words: []const usize,
+        word: usize = 0,
+        remaining: usize = 0,
+
+        fn next(self: *TargetIterator) ?usize {
+            while (self.remaining == 0) {
+                if (self.word == self.words.len) return null;
+                self.remaining = self.words[self.word];
+                self.word += 1;
             }
+            const bit = (self.word - 1) * @bitSizeOf(usize) + @ctz(self.remaining);
+            self.remaining &= self.remaining - 1;
+            return self.regions[bit - 1];
+        }
+    };
+
+    fn knownTargets(self: Slots, slot: usize) ?TargetIterator {
+        const words = self.targetRow(slot);
+        if (words.len == 0 or words[0] & 1 != 0) return null;
+        return .{ .regions = self.layout.reference_regions, .words = words };
+    }
+
+    fn canAccessReference(self: Slots, slot: usize, mode: Access) bool {
+        var targets = self.knownTargets(slot) orelse return false;
+        var witnessed = false;
+        while (targets.next()) |region| {
+            if (!self.canSelect(.{ .receiver = slot, .region = region, .destination = slot, .mode = mode }))
+                return false;
+            // Writing through a current reference to an initialized slot
+            // does not require a storage-generation renewal.
+            if (mode == .write and !self.initialization[region].definitelyInitialized()) return false;
+            witnessed = true;
         }
         return witnessed;
+    }
+
+    fn storeReference(self: Slots, allocator: std.mem.Allocator, address: usize, source: usize) !void {
+        var targets = self.knownTargets(address) orelse {
+            // Propagation must cover every effect of a known subset.
+            // Validation still rejects the unproved address.
+            for (self.layout.reference_regions) |region| self.writeReference(region, source, false);
+            return;
+        };
+        const first = targets.next() orelse return;
+        const second = targets.next() orelse {
+            self.writeReference(first, source, true);
+            return;
+        };
+        // A destination can alias the evaluated address or the source.
+        // A weak self-write preserves the source, but the address bitmap
+        // needs a snapshot if it can be updated by the store itself.
+        const words = try allocator.dupe(usize, targets.words);
+        defer allocator.free(words);
+        targets.words = words;
+        self.writeReference(first, source, false);
+        self.writeReference(second, source, false);
+        while (targets.next()) |region| self.writeReference(region, source, false);
     }
 
     pub fn observeCurrent(self: Slots, destination: usize, producer: usize) void {
@@ -1872,4 +1928,42 @@ test "safety finite reference targets cover both branch outcomes independently o
     second.observeCurrent(0, 0);
     first.include(second);
     try std.testing.expectError(error.UnprovedObservation, read.apply(first, a));
+}
+
+test "safety finite indirect reference stores update every possible destination weakly" {
+    const a = std.testing.allocator;
+    const layout: Slots.Layout = .{
+        .slots = 7,
+        .producers = 2,
+        .receipt_sites = 1,
+        .reference_regions = &.{ 2, 3, 4, 5, 6 },
+    };
+    const first = try Slots.initEntry(a, layout);
+    defer first.deinit(a);
+    try first.observeReference(0, 0, 2);
+    try first.observeReference(1, 1, 6);
+    try first.observeReference(2, 0, 4);
+    try first.observeReference(3, 0, 5);
+    const second = try first.clone(a);
+    defer second.deinit(a);
+    try second.observeReference(0, 0, 3);
+
+    const store: Slots.Transfer = .{ .store_reference = .{ .address = 0, .source = 1 } };
+    const joined = try first.clone(a);
+    defer joined.deinit(a);
+    joined.include(second);
+    try store.apply(joined, a);
+    try store.apply(first, a);
+    try store.apply(second, a);
+    try std.testing.expect(joined.covers(first) and joined.covers(second));
+    var exact = first.knownTargets(2).?;
+    try std.testing.expectEqual(@as(?usize, 6), exact.next());
+    try std.testing.expectEqual(@as(?usize, null), exact.next());
+    var possible = joined.knownTargets(2).?;
+    try std.testing.expectEqual(@as(?usize, 4), possible.next());
+    try std.testing.expectEqual(@as(?usize, 6), possible.next());
+    try std.testing.expectEqual(@as(?usize, null), possible.next());
+
+    joined.suspendAccess(3, 0, false);
+    try std.testing.expectError(error.UnprovedObservation, store.apply(joined, a));
 }
