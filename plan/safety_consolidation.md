@@ -1445,3 +1445,13 @@ connects two previously independent pairs through a cross-region write
 and checks the result against whole-footprint composition. The product
 accepts total, violation-free factors. Partial transitions can be applied
 to its materialized relation, retaining their ordering.
+
+The product now supports partial factors without materializing unrelated
+outputs. It stores safe return relations by footprint and a separate
+violation predicate over entry coordinates. Composing a new violation
+first substitutes through the affected factors. Its reachability also
+requires a returning outcome from each unaffected prefix factor.
+The existing violation predicate is retained independently of the return
+domains. This preserves failure order even across disjoint footprints.
+The rule relies on exact footprint separation and does not distribute
+a nondeterministic join across factors.

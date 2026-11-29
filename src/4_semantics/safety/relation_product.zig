@@ -1,5 +1,5 @@
-//! Exact products for total, violation-free transitions. Partial operations
-//! can consume the materialized relation, which preserves their ordering.
+//! Factorized safe returns and a separate predicate on entry violations.
+//! All effects must explicitly declare their exact read and write footprint.
 const std = @import("std");
 const decision = @import("decision_transformer.zig");
 const Slot = @import("guarded_transformer.zig").Slot;
@@ -11,12 +11,17 @@ pub const Factor = struct {
 };
 
 pub const Product = struct {
-    factors: std.ArrayList(Factor) = .empty,
+    const StoredFactor = struct {
+        footprint: []const Slot,
+        relation: decision.Relation,
+        return_domain: decision.Formula,
+    };
+
+    factors: std.ArrayList(StoredFactor) = .empty,
+    violates: decision.Formula = .no,
 
     /// Footprints stored in the product belong to the caller's arena.
     pub fn append(self: *Product, incoming: Factor, context: *decision.Context, arena: std.mem.Allocator) !void {
-        if (!try incoming.relation.totalWithoutViolation(context)) return error.PartialFactor;
-
         var affected: std.ArrayList(usize) = .empty;
         defer affected.deinit(context.allocator);
         var merged_scope: []const Slot = incoming.footprint;
@@ -31,23 +36,43 @@ pub const Product = struct {
             previous_scope = try merge(arena, previous_scope, factor.footprint, .union_set);
             previous.returns = try context.select(previous.returns, factor.relation.returns, .no);
         }
-        const updated = if (affected.items.len == 0) incoming.relation else blk: {
+        var updated = if (affected.items.len == 0) incoming.relation else blk: {
             previous = try previous.frame(try merge(arena, merged_scope, previous_scope, .difference), context);
             const next = try incoming.relation.frame(try merge(arena, merged_scope, incoming.footprint, .difference), context);
             break :blk try previous.then(next, context);
         };
+        // A newly found violation is reachable only if all unrelated
+        // prefix factors have at least one returning outcome. Their
+        // footprints are independent, so existential projection commutes
+        // with conjunction here. Previous violations remain observable.
+        var new_violation = updated.violates;
+        if (new_violation != .no) {
+            var affected_index: usize = 0;
+            for (self.factors.items, 0..) |factor, index| {
+                if (affected_index < affected.items.len and affected.items[affected_index] == index) {
+                    affected_index += 1;
+                    continue;
+                }
+                new_violation = try context.select(factor.return_domain, new_violation, .no);
+                if (new_violation == .no) break;
+            }
+        }
+        const violations = try context.select(self.violates, .yes, new_violation);
+        const domain = try updated.returnDomain(context);
+        updated.violates = .no;
         try self.factors.ensureUnusedCapacity(arena, 1);
         var end = affected.items.len;
         while (end != 0) {
             end -= 1;
             _ = self.factors.swapRemove(affected.items[end]);
         }
-        self.factors.appendAssumeCapacity(.{ .footprint = merged_scope, .relation = updated });
+        self.factors.appendAssumeCapacity(.{ .footprint = merged_scope, .relation = updated, .return_domain = domain });
+        self.violates = violations;
     }
 
     /// Include identity for untouched coordinates in the requested footprint.
     pub fn materialize(self: Product, footprint: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !decision.Relation {
-        var result: decision.Relation = .{ .returns = .yes };
+        var result: decision.Relation = .{ .returns = .yes, .violates = self.violates };
         var untouched = footprint;
         for (self.factors.items) |factor| {
             untouched = try merge(arena, untouched, factor.footprint, .difference);

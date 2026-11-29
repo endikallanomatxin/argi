@@ -278,8 +278,8 @@ pub const Relation = struct {
         return .{ .returns = try context.select(self.returns, identity.returns, .no), .violates = self.violates };
     }
 
-    pub fn totalWithoutViolation(self: Relation, context: *Context) !bool {
-        return self.violates == .no and try rewrite(context, self.returns, .exists_output) == .yes;
+    pub fn returnDomain(self: Relation, context: *Context) !Formula {
+        return rewrite(context, self.returns, .exists_output);
     }
 
     const Rewrite = enum { lift_input, output_to_middle, input_to_middle, exists_middle, exists_output };

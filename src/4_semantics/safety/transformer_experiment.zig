@@ -716,5 +716,50 @@ test "safety transformer product merges connected factors before applying an eff
         try full.then(try glue.frame(&.{ scope[1], scope[3], scope[4] }, &context), &context),
         try product.materialize(&scope, &context, allocator),
     );
-    try std.testing.expectError(error.PartialFactor, product.append(.{ .footprint = &scope, .relation = .{} }, &context, allocator));
+}
+
+test "safety transformer product keeps failure order across independent partial effects" {
+    const product_mod = @import("relation_product.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const a = Coordinates.reference.slot();
+    const b = Coordinates.saved.slot();
+    const remaining = comptime [_]guarded.Slot{ Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot() };
+    const witness = try context.variable(a);
+    // No return when a is false. A different coordinate can fail, but
+    // only after the first operation returns.
+    const pass: product_mod.Factor = .{
+        .footprint = &.{a},
+        .relation = try decisions.Relation.fromTransformer(.{ .returns = witness }, &.{a}, &context),
+    };
+    const fault: product_mod.Factor = .{
+        .footprint = &.{b},
+        .relation = try decisions.Relation.fromTransformer(.{
+            .returns = try context.select(try context.variable(b), .no, .yes),
+            .violates = try context.variable(b),
+        }, &.{b}, &context),
+    };
+    var forward: product_mod.Product = .{};
+    try forward.append(pass, &context, allocator);
+    try forward.append(fault, &context, allocator);
+    var reverse: product_mod.Product = .{};
+    try reverse.append(fault, &context, allocator);
+    try reverse.append(pass, &context, allocator);
+    try std.testing.expectEqual(@as(usize, 2), forward.factors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), reverse.factors.items.len);
+    const scope = comptime [_]guarded.Slot{ Coordinates.reference.slot(), Coordinates.saved.slot() } ++ remaining;
+    const first = try pass.relation.frame(&.{b}, &context);
+    const second = try fault.relation.frame(&.{a}, &context);
+    const left = try forward.materialize(&scope, &context, allocator);
+    const right = try reverse.materialize(&scope, &context, allocator);
+    try std.testing.expectEqualDeep(try (try first.then(second, &context)).frame(&remaining, &context), left);
+    try std.testing.expectEqualDeep(try (try second.then(first, &context)).frame(&remaining, &context), right);
+    for (0..32) |raw| {
+        const entry: Machine.Index = @intCast(raw);
+        try std.testing.expectEqual(entryBit(entry, a) and entryBit(entry, b), evaluateRelation(left, &context, entry).violation);
+        try std.testing.expectEqual(entryBit(entry, b), evaluateRelation(right, &context, entry).violation);
+    }
 }
