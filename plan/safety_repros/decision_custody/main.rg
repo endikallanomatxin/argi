@@ -26,6 +26,13 @@ replace_owner := (.old: Owner, .new: Owner) -> (.result: Owner) {
     result = ~local
 }
 
+replace_indirectly := (.old: Owner, .new: Owner) -> (.result: Owner) {
+    local ::= ~old
+    target := $&local
+    target&= ~new
+    result = ~local
+}
+
 main := () -> () {
     source ::= Owner(.number = 7)
     initial ::= forward_owner(.value = ~source).result
@@ -37,4 +44,8 @@ main := () -> () {
     explicit ::= replace_owner(.old = ~former, .new = ~next).result
     if explicit.number != 9 { abort }
     dispose_explicitly(.value = ~explicit)
+    first ::= Owner(.number = 10)
+    second ::= Owner(.number = 11)
+    indirect ::= replace_indirectly(.old = ~first, .new = ~second).result
+    if indirect.number != 11 { abort }
 }

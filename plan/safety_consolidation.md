@@ -2518,3 +2518,12 @@ requires both input owners and an empty output. Its only normal
 exit has both inputs consumed and the output owned, and native
 execution confirms that the second value survives. Indirect
 replacement and effectful destructor bodies remain unsupported.
+
+Checked pointer replacement now accepts an exact whole-cell destination.
+The graph lowerer checks the observed destination before preparing the
+replacement, then uses that captured cell for cleanup and commit.
+The compiled indirect replacement through a local reference has the
+same custody rows as the direct replacement. This fragment retires
+affected observations and does not yet renew the selected handle after
+the commit. Projected destinations and effectful destructors remain
+outside this experiment.

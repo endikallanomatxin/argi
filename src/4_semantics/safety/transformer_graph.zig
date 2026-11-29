@@ -878,14 +878,34 @@ const Domain = struct {
     fn replaceCustody(self: Domain, state: State, node: graph.GlobalNodeId) !State {
         const plan = try replacement_plan.plan(self.semantic, node);
         const write = self.semantic.node(plan.write).content;
-        if (write != .assignment or
-            std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, write.assignment.binding) == null or
+        const destination: CustodyTarget = switch (write) {
+            .assignment => |assign| .{ .binding = assign.binding },
+            .pointer_assignment => |assign| try self.indirectCustodyTarget(assign.pointer) orelse return error.UnsupportedTransformerNode,
+            else => return error.UnsupportedTransformerNode,
+        };
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, destination.binding) == null or
             std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, plan.prepared) == null)
             return error.UnsupportedTransformerNode;
+
         const initializer = self.semantic.binding(plan.prepared).initialization orelse return error.UnsupportedTransformerNode;
-        const prepared = try self.custodyMove(state, .{ .binding = plan.prepared }, initializer);
-        const cleaned = try self.cleanupCustody(prepared, plan.cleanup);
-        return self.custodyMove(cleaned, .{ .binding = write.assignment.binding }, plan.result);
+        const captured = try self.apply(state, destination.ready, &.{});
+        const prepared = try self.custodyMove(captured, .{ .binding = plan.prepared }, initializer);
+        const cleaned = if (write == .assignment)
+            try self.cleanupCustody(prepared, plan.cleanup)
+        else blk: {
+            const cleanup = self.semantic.auto_deinits.items[@intFromEnum(plan.cleanup)];
+            if (cleanup.fields.len != 0 or cleanup.self_field_index != 0) return error.UnsupportedTransformerNode;
+            const destructor = cleanup.deinit_fn orelse return error.UnsupportedTransformerNode;
+            const input = self.semantic.node(cleanup.input orelse return error.UnsupportedTransformerNode).content;
+            if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
+                input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+            if (!@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor))
+                return error.UnsupportedTransformerNode;
+            // The plan binds cleanup and commit to the destination
+            // evaluated before the RHS. Do not re-read its observation.
+            break :blk try self.destroyCustody(prepared, .{ .binding = destination.binding }, true);
+        };
+        return self.custodyMove(cleaned, .{ .binding = destination.binding }, plan.result);
     }
 
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {
