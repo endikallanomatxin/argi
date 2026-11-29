@@ -532,6 +532,11 @@ const ReplacementTransfer = struct {
             if (second.negative & bit != 0) result.require(first.values[index], false);
             post.* = first.substitute(value);
         }
+        return result.normalized();
+    }
+
+    fn normalized(transfer: ReplacementTransfer) ReplacementTransfer {
+        var result = transfer;
         if (result.impossible or result.positive & result.negative != 0) return .{ .impossible = true };
         for (&result.values) |*value| {
             value.* = if (value.set or value.inputs & result.positive != 0)
@@ -671,8 +676,6 @@ const ReplacementClosure = struct {
     failures: std.ArrayList(Guard) = .empty,
 
     const Branch = struct {
-        // Positive tests are restricted to copy-or-constant slots,
-        // as in the obligations of ReplacementTransfer.
         when: Guard = .{},
         transfer: ReplacementTransfer,
     };
@@ -721,8 +724,46 @@ const ReplacementClosure = struct {
         self.failures.deinit(allocator);
     }
 
+    const Seen = std.AutoHashMapUnmanaged(ReplacementTransfer, void);
+
+    fn extend(
+        self: *ReplacementClosure,
+        allocator: std.mem.Allocator,
+        seen: *Seen,
+        prefix: ReplacementTransfer,
+        step: ReplacementTransfer,
+        required: u9,
+    ) std.mem.Allocator.Error!void {
+        if (prefix.impossible) return;
+        if (required == 0) {
+            try self.recordFailures(allocator, prefix, step);
+            const extended = prefix.then(step);
+            if (extended.impossible) return;
+            const entry = try seen.getOrPut(allocator, extended);
+            if (!entry.found_existing) try self.prefixes.append(allocator, extended);
+            return;
+        }
+
+        const value = prefix.values[@ctz(required)];
+        const rest = required & (required - 1);
+        if (value.set) return self.extend(allocator, seen, prefix, step, rest);
+
+        // The first true input selects one disjoint cube of the
+        // disjunction. No input bits outside this expression are split.
+        var remaining = prefix;
+        var inputs = value.inputs;
+        while (inputs != 0) {
+            const input = ReplacementTransfer.mask(@intCast(@ctz(inputs)));
+            var selected = remaining;
+            selected.positive |= input;
+            try self.extend(allocator, seen, selected.normalized(), step, rest);
+            remaining.negative |= input;
+            inputs &= inputs - 1;
+        }
+    }
+
     fn init(allocator: std.mem.Allocator, branches: []const Branch) !ReplacementClosure {
-        var seen: std.AutoHashMapUnmanaged(ReplacementTransfer, void) = .empty;
+        var seen: Seen = .empty;
         defer seen.deinit(allocator);
         var result: ReplacementClosure = .{};
         errdefer result.deinit(allocator);
@@ -733,13 +774,8 @@ const ReplacementClosure = struct {
         while (next < result.prefixes.items.len) : (next += 1) {
             const prefix = result.prefixes.items[next];
             for (branches) |branch| {
-                const feasible = prefix.then(.{ .positive = branch.when.positive, .negative = branch.when.negative });
-                if (feasible.impossible) continue;
-                try result.recordFailures(allocator, feasible, branch.transfer);
-                const extended = feasible.then(branch.transfer);
-                if (extended.impossible) continue;
-                const entry = try seen.getOrPut(allocator, extended);
-                if (!entry.found_existing) try result.prefixes.append(allocator, extended);
+                const feasible = prefix.then(.{ .negative = branch.when.negative });
+                try result.extend(allocator, &seen, feasible, branch.transfer, branch.when.positive);
             }
         }
         return result;
@@ -832,6 +868,27 @@ test "safety loop distinguishes disabled destruction from denied destruction" {
         if (!entry.destination_owns) row.* = .{};
     }
     const expected = dense.repeat();
+    for (expected.rows, 0..) |row, index| {
+        const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
+        try std.testing.expectEqualDeep(row, closure.evaluate(entry));
+    }
+}
+
+test "safety loop pulls a positive retirement guard through a disjunctive post-value" {
+    const Dense = Relation(3);
+    const destroy: Lifecycle = .{ .destroy = .retire };
+    const read: Lifecycle = .{ .read = false };
+    const ended = ReplacementTransfer.mask(ReplacementTransfer.field("saved") + @bitOffsetOf(Observation, "current_ended"));
+    var closure = try ReplacementClosure.init(std.testing.allocator, &.{
+        .{ .transfer = ReplacementTransfer.lower(destroy) },
+        .{ .when = .{ .positive = ended }, .transfer = ReplacementTransfer.lower(read) },
+    });
+    defer closure.deinit(std.testing.allocator);
+    var dense_read = Dense.liftState(ReplacementState, read);
+    for (&dense_read.rows, 0..) |*row, index| {
+        if (@as(u9, @intCast(index)) & ended == 0) row.* = .{};
+    }
+    const expected = Dense.liftState(ReplacementState, destroy).join(dense_read).repeat();
     for (expected.rows, 0..) |row, index| {
         const entry: ReplacementState = @bitCast(@as(u9, @intCast(index)));
         try std.testing.expectEqualDeep(row, closure.evaluate(entry));

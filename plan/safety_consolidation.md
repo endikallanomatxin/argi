@@ -2062,3 +2062,11 @@ unconditional choices, this union can require multiple guards. The
 enumerable regression checks conditional destruction: empty slots
 disable the branch, while a live destination without write authority
 can still reach a violation.
+
+Positive branch conditions can inspect a post-value built from several
+entry bits. The closure splits only the inputs of that post-value into
+disjoint cases according to the first true bit. Negative tests pull
+back to a single conjunction. The retirement regression exercises the
+case where an observation is ended on entry or becomes ended through
+destruction. This is an exact reference for the fixed frame. Multiple
+disjunctions can still multiply the number of feasible cases.
