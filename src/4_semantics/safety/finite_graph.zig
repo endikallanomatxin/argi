@@ -372,6 +372,21 @@ pub const Resolver = struct {
         switch (node.content) {
             .binary_operation => |operation| return self.readOperands(operation.left, operation.right),
             .comparison => |operation| return self.readOperands(operation.left, operation.right),
+            .dereference => |dereference| {
+                if (!isPlainScalar(self.semantic, dereference.ty)) return error.UnsupportedFiniteGraphAction;
+                const reference = try self.referenceExpression(dereference.pointer);
+                return self.operations(&.{.{ .require_reference_access = .{
+                    .slot = reference.receiver,
+                    .require_initialized_region = true,
+                } }});
+            },
+            .explicit_cast => |cast| {
+                const operand = self.semantic.node(cast.value);
+                if (!isPlainScalar(self.semantic, cast.target_type) or
+                    !isPlainScalar(self.semantic, operand.ty orelse return error.UnsupportedFiniteGraphAction))
+                    return error.UnsupportedFiniteGraphAction;
+                return self.readScalar(cast.value);
+            },
             else => {},
         }
         if (node.content == .function_call) {
