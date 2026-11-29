@@ -519,7 +519,8 @@ fn printDecisionRows(
                 if (context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }))
                     returns |= @as(u16, 1) << @as(u4, @intCast(exit));
             }
-            std.debug.print("decision_outcome_row function={s} entry={d} returns={x}\n", .{ name, entry, returns });
+            const violates = context.evaluate(relation.violates, Valuation{ .entry = entry, .exit = 0 });
+            std.debug.print("decision_outcome_row function={s} entry={d} returns={x} violates={}\n", .{ name, entry, returns, violates });
         }
     }
 }

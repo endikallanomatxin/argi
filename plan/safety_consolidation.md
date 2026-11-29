@@ -2534,3 +2534,11 @@ that renewed handle. Adding a second borrow before the replacement
 and moving through it instead makes the experimental relation have
 no normal return on the valid owning inputs. The reference checker
 reports that the second borrow depends on a root that has ended.
+
+The saved-alias negative control is checked in as
+`plan/safety_repros/decision_custody_stale`. Run both custody
+modules with `frontend-benchmark <module> --finite-graph 1`.
+For the two-owned entry, the selected-reference case reports
+`returns=10 violates=false` and the stale-reference case reports
+`returns=0 violates=true`. The violation column distinguishes an
+invalid execution from a path with no normal return for other reasons.
