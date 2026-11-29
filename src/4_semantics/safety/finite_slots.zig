@@ -317,7 +317,7 @@ pub const Slots = struct {
         copy_reference_to_candidates: struct { source: usize, destinations: []const usize },
         reference_post_states: []const ReferenceWrite,
         select: Selection,
-        require_reference_access: struct { slot: usize, mode: Access = .read },
+        require_reference_access: struct { slot: usize, mode: Access = .read, require_initialized_region: bool = false },
         /// Store into initialized reference slots selected by a tracked address.
         store_reference: struct { address: usize, source: usize },
         require_initialized: usize,
@@ -423,13 +423,13 @@ pub const Slots = struct {
                 const store = self.store_reference;
                 if (state.accessSuspended(store.source, .read)) return error.UnprovedAuthority;
                 if (!state.initialization[store.source].definitelyInitialized() or
-                    !state.canAccessReference(store.address, .write))
+                    !state.canAccessReference(store.address, .write, true))
                     return error.UnprovedObservation;
             }
             if (self == .require_reference_access) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 const access = self.require_reference_access;
-                if (!state.canAccessReference(access.slot, access.mode)) return error.UnprovedObservation;
+                if (!state.canAccessReference(access.slot, access.mode, access.require_initialized_region)) return error.UnprovedObservation;
             }
             if (self == .require_initialized) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
@@ -686,7 +686,7 @@ pub const Slots = struct {
         return .{ .regions = self.layout.reference_regions, .words = words };
     }
 
-    fn canAccessReference(self: Slots, slot: usize, mode: Access) bool {
+    fn canAccessReference(self: Slots, slot: usize, mode: Access, require_initialized_region: bool) bool {
         var targets = self.knownTargets(slot) orelse return false;
         var witnessed = false;
         while (targets.next()) |region| {
@@ -694,7 +694,7 @@ pub const Slots = struct {
                 return false;
             // Writing through a current reference to an initialized slot
             // does not require a storage-generation renewal.
-            if (mode == .write and !self.initialization[region].definitelyInitialized()) return false;
+            if ((mode == .write or require_initialized_region) and !self.initialization[region].definitelyInitialized()) return false;
             witnessed = true;
         }
         return witnessed;

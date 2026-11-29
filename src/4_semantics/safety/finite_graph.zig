@@ -150,11 +150,15 @@ fn scopeNodes(semantic: *const graph.GlobalSemanticGraph, block: graph.GlobalBlo
 
 /// The frame builder assigns slots and certifies entry referents.
 /// The solver tracks subsequent reference values and checks their use.
+pub const VerifiedCalls = std.AutoHashMapUnmanaged(graph.GlobalFunctionId, void);
+
 pub const Resolver = struct {
     semantic: *const graph.GlobalSemanticGraph,
     allocator: std.mem.Allocator,
     references: []const ReferenceSlot,
     storage: []const StorageSlot = &.{},
+    /// Published only after checking a body under the entry assumptions.
+    verified: ?*const VerifiedCalls = null,
 
     pub fn resolve(self: Resolver, _: usize, action: Flow.Block.Action, _: Flow.Edge) !Flow.ResolvedEdge {
         const expression = switch (action) {
@@ -165,6 +169,10 @@ pub const Resolver = struct {
             else => return error.UnsupportedFiniteGraphAction,
         };
         return switch (self.semantic.node(expression).content) {
+            .function_call => |invocation| if (action == .statement and invocation.callee_value == null)
+                self.call(invocation.callee, invocation.input)
+            else
+                error.UnsupportedFiniteGraphAction,
             .binding_use => if (action == .condition)
                 self.readBool(expression)
             else
@@ -189,6 +197,58 @@ pub const Resolver = struct {
                 error.UnsupportedFiniteGraphAction,
             else => error.UnsupportedFiniteGraphAction,
         };
+    }
+
+    fn call(self: Resolver, callee: graph.GlobalFunctionId, input: graph.GlobalNodeId) !Flow.ResolvedEdge {
+        const function = self.semantic.function(callee);
+        if (function.body == null or function.safety_primitive != .none or function.output_bindings.len != 0 or
+            function.flags.is_c_abi or function.flags.is_once)
+            return error.UnsupportedFiniteGraphAction;
+        const arguments = self.semantic.node(input).content;
+        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
+            return error.UnsupportedFiniteGraphAction;
+        const fields = arguments.struct_value_literal.fields;
+        const formals = function.input_bindings;
+        if (fields.len != formals.len) return error.UnsupportedFiniteGraphAction;
+        const proofs = self.verified orelse return error.UnsupportedFiniteGraphAction;
+        if (!proofs.contains(callee)) return error.UnprovedFiniteCallee;
+
+        var operations_list: std.ArrayList(slots.Slots.Transfer) = .empty;
+        errdefer operations_list.deinit(self.allocator);
+        for (self.semantic.value_fields.items[fields.start..][0..fields.len], self.semantic.binding_refs.items[formals.start..][0..formals.len]) |field, formal| {
+            const ty = self.semantic.semanticType(self.semantic.binding(formal).ty);
+            if (ty == .pointer) {
+                const actual = self.semantic.node(field.value);
+                const actual_type = self.semantic.semanticType(actual.ty orelse return error.UnsupportedFiniteGraphAction);
+                if (actual_type != .pointer or ty.pointer.child != actual_type.pointer.child or
+                    (ty.pointer.mutability == .read_write and actual_type.pointer.mutability != .read_write))
+                    return error.UnsupportedFiniteGraphAction;
+                // A mutable formal can use write authority over its referent.
+                // The verified fragment has no externally visible safety-state
+                // updates, so this obligation holds at call entry.
+                const mode: slots.Slots.Access = if (actual_type.pointer.mutability == .read_write) .write else .read;
+                if (actual.content == .address_of) {
+                    const referent = self.semantic.node(actual.content.address_of).content;
+                    if (referent != .binding_use) return error.UnsupportedFiniteGraphAction;
+                    const place = try self.storageSlot(referent.binding_use);
+                    try operations_list.appendSlice(self.allocator, &.{
+                        .{ .require_access = .{ .slot = place.region, .mode = mode } },
+                        .{ .require_initialized = place.region },
+                    });
+                } else {
+                    const reference = try self.referenceExpression(field.value);
+                    try operations_list.append(self.allocator, .{ .require_reference_access = .{
+                        .slot = reference.receiver,
+                        .mode = mode,
+                        .require_initialized_region = true,
+                    } });
+                }
+            } else {
+                const argument_read = try self.readBool(field.value);
+                try operations_list.appendSlice(self.allocator, argument_read.operations);
+            }
+        }
+        return .{ .operations = try operations_list.toOwnedSlice(self.allocator) };
     }
 
     fn leaveScope(self: Resolver, block: graph.GlobalBlockId) !Flow.ResolvedEdge {

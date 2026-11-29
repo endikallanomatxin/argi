@@ -1866,3 +1866,21 @@ assumptions. Its caller still reaches an unsupported call. Distinct
 entry observations do not yet support invalidation of possibly
 aliased inputs. Combining those operations requires alias-aware
 generation changes and caller-side contract substitution.
+
+The finite graph benchmark now verifies direct statement calls to
+already checked functions with Bool and reference-to-Bool inputs and
+no outputs. The callee's proof grants an identity safety transfer at
+the call boundary. Argument evaluation checks initialization, live
+observations, and access authority before applying it. This fragment
+can change scalar contents through references while preserving the
+tracked safety state. The benchmark retries callers when a new callee
+proof becomes available. Recursive calls remain unproved, and a
+nonreturning callee is conservatively treated as possibly returning.
+
+With one frontend worker, both checkers accepted a call passing live
+references to a helper that conditionally writes a Bool. Both rejected
+the caller when the observed argument came from a scope that had
+ended, while the finite solver still verified the helper in isolation.
+This validates an interprocedural boundary for the scalar fragment.
+Calls that change generations, custody, or receipts require summaries
+that carry those state changes.

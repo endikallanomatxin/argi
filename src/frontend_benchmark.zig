@@ -173,60 +173,82 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         unsupported_frame: usize = 0,
         unsupported_action: usize = 0,
         unresolved_storage: usize = 0,
+        unproved_callee: usize = 0,
         accepted: usize = 0,
         rejected: usize = 0,
     } = .{};
     const start = std.Io.Clock.awake.now(io);
+    var pending = try std.DynamicBitSetUnmanaged.initEmpty(allocator, semantic.functions.items.len);
+    defer pending.deinit(allocator);
+    var proofs: finite.VerifiedCalls = .empty;
+    defer proofs.deinit(allocator);
     for (semantic.functions.items, 0..) |function, index| {
         const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
         if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
-        if (function.safety_primitive != .none) continue;
-        const body = function.body orelse continue;
+        if (function.safety_primitive != .none or function.body == null) continue;
+        pending.set(index);
         counts.bodies += 1;
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const transient = arena.allocator();
-        const flow = try Flow.lower(transient, semantic, body);
-        const frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
-            error.UnsupportedFiniteSignature => {
-                counts.unsupported_signature += 1;
-                continue;
-            },
-            error.UnsupportedFiniteGraphAction => {
-                counts.unsupported_frame += 1;
-                continue;
-            },
-            else => return err,
-        };
-        const headers = try transient.alloc(?Slots, flow.blocks.len);
-        @memset(headers, null);
-        const initial = try frame.entry(transient);
-        var unsupported: ?Flow.Block.Action = null;
-        const resolver: TracedResolver = .{ .inner = frame.resolver, .unsupported = &unsupported };
-        flow.solveSlots(transient, headers, initial, resolver, null, .{}) catch |err| {
-            if (unsupported) |action| {
-                const node: ?graph_mod.GlobalNodeId = switch (action) {
-                    .statement => |statement| statement,
-                    .condition => |condition| condition.expression,
-                    else => null,
-                };
-                const shape = if (node) |value| @tagName(semantic.node(value).content) else @tagName(action);
-                std.debug.print("finite_graph_unsupported function={d} action={s} error={s}\n", .{ index, shape, @errorName(err) });
-            }
-            switch (err) {
-                error.UnsupportedFiniteGraphAction => counts.unsupported_action += 1,
-                error.UnresolvedFiniteGraphReference => counts.unresolved_storage += 1,
-                error.UnprovedObservation, error.UnprovedAuthority => counts.rejected += 1,
-                else => return err,
-            }
-            continue;
-        };
-        frame.checkOutputs(flow, headers) catch {
-            counts.rejected += 1;
-            continue;
-        };
-        counts.accepted += 1;
     }
+    while (pending.count() != 0) {
+        const previous = proofs.count();
+        for (semantic.functions.items, 0..) |function, index| {
+            if (!pending.isSet(index)) continue;
+            pending.unset(index);
+            const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
+            const body = function.body.?;
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const transient = arena.allocator();
+            const flow = try Flow.lower(transient, semantic, body);
+            var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
+                error.UnsupportedFiniteSignature => {
+                    counts.unsupported_signature += 1;
+                    continue;
+                },
+                error.UnsupportedFiniteGraphAction => {
+                    counts.unsupported_frame += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            frame.resolver.verified = &proofs;
+            const headers = try transient.alloc(?Slots, flow.blocks.len);
+            @memset(headers, null);
+            const initial = try frame.entry(transient);
+            var unsupported: ?Flow.Block.Action = null;
+            const resolver: TracedResolver = .{ .inner = frame.resolver, .unsupported = &unsupported };
+            flow.solveSlots(transient, headers, initial, resolver, null, .{}) catch |err| {
+                if (err == error.UnprovedFiniteCallee) {
+                    pending.set(index);
+                    continue;
+                }
+                if (unsupported) |action| {
+                    const node: ?graph_mod.GlobalNodeId = switch (action) {
+                        .statement => |statement| statement,
+                        .condition => |condition| condition.expression,
+                        else => null,
+                    };
+                    const shape = if (node) |value| @tagName(semantic.node(value).content) else @tagName(action);
+                    std.debug.print("finite_graph_unsupported function={d} action={s} error={s}\n", .{ index, shape, @errorName(err) });
+                }
+                switch (err) {
+                    error.UnsupportedFiniteGraphAction => counts.unsupported_action += 1,
+                    error.UnresolvedFiniteGraphReference => counts.unresolved_storage += 1,
+                    error.UnprovedObservation, error.UnprovedAuthority => counts.rejected += 1,
+                    else => return err,
+                }
+                continue;
+            };
+            frame.checkOutputs(flow, headers) catch {
+                counts.rejected += 1;
+                continue;
+            };
+            try proofs.put(allocator, id, {});
+            counts.accepted += 1;
+        }
+        if (proofs.count() == previous) break;
+    }
+    counts.unproved_callee = pending.count();
     inline for (std.meta.fields(@TypeOf(counts))) |field| {
         std.debug.print("{s}={d}\n", .{ field.name, @field(counts, field.name) });
     }
