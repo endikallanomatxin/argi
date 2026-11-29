@@ -293,6 +293,9 @@ pub const Slots = struct {
     pub const Transfer = union(enum) {
         produce: usize,
         initialize_plain: usize,
+        /// Apply an already authorized invalidation. A may-alias producer
+        /// retains both the live and ended possibilities.
+        invalidate_observations: struct { producer: usize, definite: bool },
         set_choice: ChoiceFact,
         forget_choice: usize,
         /// Explicit cleanup or a move has discharged the slot's custody.
@@ -331,6 +334,7 @@ pub const Slots = struct {
             return switch (self) {
                 .produce => |producer| producer < layout.producers,
                 .initialize_plain => |slot| slot < layout.slots,
+                .invalidate_observations => |effect| effect.producer < layout.producers,
                 .set_choice => |fact| fact.test_index < layout.choice_tests,
                 .forget_choice => |test_index| test_index < layout.choice_tests,
                 .end_lexical_slot => |end| end.slot < layout.slots and end.producer < layout.producers,
@@ -496,6 +500,7 @@ pub const Slots = struct {
             switch (self) {
                 .produce => |producer| state.age(producer),
                 .initialize_plain => |slot| state.clearValue(slot, .{ .initialized = true }),
+                .invalidate_observations => |effect| state.retireObservations(effect.producer, effect.definite),
                 .set_choice => |fact| state.choices[fact.test_index] = choiceMask(fact.matches),
                 .forget_choice => |test_index| state.choices[test_index] = 3,
                 .end_lexical_slot => |end| {
@@ -2047,4 +2052,27 @@ test "safety relocation outcomes preserve the old observation only on failure" {
             try std.testing.expect(state.owner(backing.current, 1).current);
         }
     }
+}
+
+test "safety finite possible invalidation covers both alias choices without moving custody" {
+    const a = std.testing.allocator;
+    const layout: Slots.Layout = .{ .slots = 3, .producers = 2 };
+    const entry = try Slots.initEntry(a, layout);
+    defer entry.deinit(a);
+    entry.observeCurrent(0, 0);
+    entry.observeCurrent(1, 1);
+    entry.owner(2, 1).current = true;
+    const expected = try entry.clone(a);
+    defer expected.deinit(a);
+    const aliased = try entry.clone(a);
+    defer aliased.deinit(a);
+    const exact: Slots.Transfer = .{ .invalidate_observations = .{ .producer = 1, .definite = true } };
+    try exact.apply(aliased, a);
+    expected.include(aliased);
+    const weak: Slots.Transfer = .{ .invalidate_observations = .{ .producer = 1, .definite = false } };
+    try weak.apply(entry, a);
+    try std.testing.expect(entry.covers(expected) and expected.covers(entry));
+    try std.testing.expect(entry.observation(0, 0).provesCurrent());
+    try std.testing.expect(!entry.observation(1, 1).provesCurrent());
+    try std.testing.expect(entry.owner(2, 1).current);
 }
