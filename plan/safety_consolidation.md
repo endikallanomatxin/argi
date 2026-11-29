@@ -2346,3 +2346,15 @@ then verifies that the caller still gets the exact correlated
 relation. A block result already present as its final statement
 is processed once. Explicit return expressions and cleanup
 effects are still unsupported by this experimental lowerer.
+
+Run `frontend-benchmark plan/safety_repros/decision_outcome --finite-graph 1`
+to inspect outcome relations inferred from compiled Argi source. The
+probe selects Boolean input cells and Boolean or binary payloadless
+output cells by type. For frames of at most four cells it prints a
+hexadecimal set of exits for each entry. The fixture's early-success
+body produces mask `20` when its Boolean input is true and mask `4`
+otherwise, regardless of the old result cells. This means success
+returns with the Boolean post-value true, and decline with it false.
+The reference compiler builds and executes both branches. This source
+probe analyzes the leaf body. Calls in the executable are still
+validated by the reference checker.

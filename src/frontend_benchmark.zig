@@ -220,6 +220,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
+        try measureDecisionOutcomes(semantic, function, allocator);
         pending.set(index);
         counts.bodies += 1;
     }
@@ -309,6 +310,83 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
 
 // Compare the observation projection only. The benchmark keeps the
 // baseline diagnostic and the finite graph verdict separate.
+fn measureDecisionOutcomes(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    allocator: std.mem.Allocator,
+) !void {
+    const graph = @import("4_semantics/global/graph.zig");
+    const types = @import("4_semantics/global/types.zig");
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const inputs = function.input_bindings;
+    const outputs = function.output_bindings;
+    if (inputs.len != function.input.len or outputs.len != function.output.len) return;
+    const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
+    const outgoing = semantic.binding_refs.items[outputs.start..][0..outputs.len];
+    for (incoming) |binding| {
+        const ty = semantic.semanticType(semantic.binding(binding).ty);
+        if (ty != .builtin or ty.builtin != .Bool) return;
+    }
+    var has_choice = false;
+    for (outgoing) |binding| {
+        const ty = semantic.binding(binding).ty;
+        if (types.variants(semantic, ty)) |variants| {
+            if (variants.len != 2) return;
+            for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
+                if (variant.payload_type != null) return;
+            }
+            has_choice = true;
+        } else {
+            const shape = semantic.semanticType(ty);
+            if (shape != .builtin or shape.builtin != .Bool) return;
+        }
+    }
+    if (!has_choice) return;
+    const bindings = try std.mem.concat(allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
+    defer allocator.free(bindings);
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const name = semantic.text(semantic.declaration(function.declaration).name);
+    const relation = inference.infer(semantic, function.body.?, bindings, &context, .{}) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver => {
+            std.debug.print("decision_outcomes function={s} unsupported={s}\n", .{ name, @errorName(err) });
+            return;
+        },
+        else => return err,
+    };
+    if (relation) |result| {
+        var reads_old_output = false;
+        for (outgoing, incoming.len..) |_, index| {
+            reads_old_output = reads_old_output or try result.readsEntry(@enumFromInt(index), &context, allocator);
+        }
+        std.debug.print("decision_outcomes function={s} returns={} possible_violation={} reads_old_output={}\n", .{
+            name, result.returns != .no, result.violates != .no, reads_old_output,
+        });
+        if (bindings.len <= 4) {
+            const Valuation = struct {
+                entry: usize,
+                exit: usize,
+
+                pub fn read(self: @This(), slot: @import("4_semantics/safety/guarded_transformer.zig").Slot) bool {
+                    const coordinate = decision.Relation.decodeCoordinate(slot);
+                    const bits = if (coordinate.phase == .output) self.exit else self.entry;
+                    return bits & (@as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(@intFromEnum(coordinate.slot)))) != 0;
+                }
+            };
+            const count = @as(usize, 1) << @as(u3, @intCast(bindings.len));
+            for (0..count) |entry| {
+                var returns: u16 = 0;
+                for (0..count) |exit| {
+                    if (context.evaluate(result.returns, Valuation{ .entry = entry, .exit = exit }))
+                        returns |= @as(u16, 1) << @as(u4, @intCast(exit));
+                }
+                std.debug.print("decision_outcome_row function={s} entry={d} returns={x}\n", .{ name, entry, returns });
+            }
+        }
+    }
+}
+
 fn measureObservationCalls(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     body: @import("4_semantics/global/graph.zig").GlobalBlockId,

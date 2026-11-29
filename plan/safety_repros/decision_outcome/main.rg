@@ -1,0 +1,18 @@
+choose := (.ready: Bool) -> (.result: (..accepted, ..declined), .resident: Bool) {
+    if ready {
+        resident = true
+        result = ..accepted
+        return
+    }
+    resident = false
+    result = ..declined
+}
+
+main := () -> () {
+    answer ::= choose(.ready = true)
+    if answer.resident == false { abort }
+    if answer.result != ..accepted { abort }
+    rejected ::= choose(.ready = false)
+    if rejected.resident { abort }
+    if rejected.result != ..declined { abort }
+}
