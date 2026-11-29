@@ -239,22 +239,45 @@ pub const Slots = struct {
 
     pub const ProducerInvalidation = struct { producer: usize, definite: bool };
 
+    pub const ProducerStorage = struct {
+        producer: usize,
+        storage: @import("facts.zig").StorageIdentity,
+    };
+
     /// Lower the observation component of a selected outcome. The resolver
-    /// must validate the captured traversal and authority and account for
-    /// possible aliases. Renewal and custody are separate post-state effects.
+    /// certifies the mapping and its traversal and authority in the entry
+    /// state. The frame supplies one storage identity per tracked producer.
     pub fn lowerInvalidations(
         allocator: std.mem.Allocator,
+        graph: *const @import("../global/graph.zig").GlobalSemanticGraph,
         call: @import("summary_view.zig").Call,
+        producers: []const ProducerStorage,
         resolver: anytype,
     ) ![]Transfer {
         var operations: std.ArrayList(Transfer) = .empty;
         defer operations.deinit(allocator);
         for (0..call.summary.invalidated_domains.len) |index| {
             const domain = call.invalidation(index) orelse return error.UnresolvedFiniteInvalidation;
-            const producers = (try resolver.invalidatedProducers(domain)) orelse return error.UnresolvedFiniteInvalidation;
-            if (producers.len == 0) return error.UnresolvedFiniteInvalidation;
-            for (producers) |producer| {
-                try operations.append(allocator, .{ .invalidate_observations = producer });
+            const targets = (try resolver.checkedInvalidatedPlaces(domain)) orelse return error.UnresolvedFiniteInvalidation;
+            if (targets.len == 0) return error.UnresolvedFiniteInvalidation;
+            for (targets) |target| {
+                for (target.projections) |projection| {
+                    if (projection == .dereference or projection == .dynamic_index)
+                        return error.UnresolvedFiniteInvalidation;
+                }
+            }
+            for (producers) |entry| {
+                var definite = true;
+                var possible = false;
+                for (targets) |target| {
+                    definite = definite and entry.storage == .place and target.isPrefixOf(entry.storage.place);
+                    possible = possible or entry.storage == .symbolic or
+                        @import("access_bounds.zig").storageMayOverlap(graph, target, entry.storage.place);
+                }
+                if (possible) try operations.append(allocator, .{ .invalidate_observations = .{
+                    .producer = entry.producer,
+                    .definite = definite,
+                } });
             }
         }
         return operations.toOwnedSlice(allocator);
@@ -2103,14 +2126,21 @@ test "safety finite possible invalidation covers both alias choices without movi
 test "safety finite invalidation binds the selected outcome to caller producers" {
     const facts = @import("facts.zig");
     const Call = @import("summary_view.zig").Call;
-    const storage: facts.Place = .{ .root = @enumFromInt(42) };
+    const enclosing: facts.Place = .{ .root = @enumFromInt(42) };
+    const storage: facts.Place = .{ .root = enclosing.root, .projections = &.{.{ .field = 2 }} };
+    const producers: []const Slots.ProducerStorage = &.{
+        .{ .producer = 0, .storage = .{ .place = enclosing } },
+        .{ .producer = 1, .storage = .{ .place = storage } },
+        .{ .producer = 2, .storage = .{ .place = .{ .root = @enumFromInt(43) } } },
+    };
+    const graph: @import("../global/graph.zig").GlobalSemanticGraph = .{};
     const Resolver = struct {
         target: facts.Place,
 
-        fn invalidatedProducers(self: @This(), captured: Call.CapturedDomain) error{}!?[]const Slots.ProducerInvalidation {
+        fn checkedInvalidatedPlaces(self: @This(), captured: Call.CapturedDomain) error{}!?[]const facts.Place {
             if (captured.mapping.traversals.len != 0 or captured.mapping.storages.len != 1 or
                 !captured.mapping.storages[0].eql(self.target)) return null;
-            return &.{ .{ .producer = 1, .definite = true }, .{ .producer = 0, .definite = false } };
+            return captured.mapping.storages;
         }
     };
     const a = std.testing.allocator;
@@ -2124,22 +2154,24 @@ test "safety finite invalidation binds the selected outcome to caller producers"
     });
     const arguments: []const facts.ValueFacts = &.{.{ .fields = &.{.{ .index = 2, .value = &handle }} }};
     const resolver: Resolver = .{ .target = storage };
-    const no_change = try Slots.lowerInvalidations(a, .{ .summary = &summary, .arguments = arguments }, resolver);
+    const no_change = try Slots.lowerInvalidations(a, &graph, .{ .summary = &summary, .arguments = arguments }, producers, resolver);
     defer a.free(no_change);
     try std.testing.expectEqual(@as(usize, 0), no_change.len);
-    const changes = try Slots.lowerInvalidations(a, .{ .summary = &success, .arguments = arguments }, resolver);
+    const changes = try Slots.lowerInvalidations(a, &graph, .{ .summary = &success, .arguments = arguments }, producers, resolver);
     defer a.free(changes);
-    const state = try Slots.initEntry(a, .{ .slots = 2, .producers = 2 });
+    const state = try Slots.initEntry(a, .{ .slots = 3, .producers = 3 });
     defer state.deinit(a);
     state.observeCurrent(0, 0);
     state.observeCurrent(1, 1);
+    state.observeCurrent(2, 2);
     for (changes) |change| try change.apply(state, a);
     try std.testing.expect(state.observation(0, 0).current_live);
     try std.testing.expect(state.observation(0, 0).current_ended);
     try std.testing.expect(!state.observation(1, 1).current_live);
     try std.testing.expect(state.observation(1, 1).current_ended);
-    try std.testing.expectError(error.UnresolvedFiniteInvalidation, Slots.lowerInvalidations(a, .{
+    try std.testing.expect(state.observation(2, 2).provesCurrent());
+    try std.testing.expectError(error.UnresolvedFiniteInvalidation, Slots.lowerInvalidations(a, &graph, .{
         .summary = &success,
         .arguments = &.{.{}},
-    }, resolver));
+    }, producers, resolver));
 }
