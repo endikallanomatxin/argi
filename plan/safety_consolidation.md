@@ -2080,3 +2080,26 @@ rules. The benchmark compares the complete resulting state and the
 observed read verdict. This is a differential check of composition
 and graph traversal, while the dense oracle remains independent
 of the elementary update encoding.
+
+The benchmark reports graph statement visits in the two modes and the
+in-memory size of the resulting update. To isolate reuse across call
+depth, replace the forwarding function in the positive fixture with
+a chain of functions that each call the preceding function twice on
+the same formal. The innermost function remains the checked replacement
+with two statements. With one frontend worker, the checked programs
+and both interpretations agreed at each measured depth.
+
+| Forwarding layers | Summary statement visits | Direct statement visits | Bytes per resulting update |
+| ---: | ---: | ---: | ---: |
+| 1 | 4 | 6 | 44 |
+| 4 | 10 | 62 | 44 |
+| 8 | 18 | 1,022 | 44 |
+| 12 | 26 | 16,382 | 44 |
+
+The counts include each call statement. The direct traversal expands
+both call edges and the summary traversal memoizes the shared callee
+within each inference. The byte count is the inline update size on
+this host, excluding the memo table, graph, and compiler memory. This
+isolates reuse in one straight-line fragment with a single receiver.
+It does not estimate behavior for multiple aliasing coordinates,
+nondeterministic control flow, or whole-program compilation.

@@ -365,7 +365,10 @@ fn measureObservationCalls(
                     false;
                 if (!std.meta.eql(expected_exit, interpreted.entry) or accepts_direct != accepts_with_commit)
                     return error.ReplacementInterpretationMismatch;
-                std.debug.print("replacement_projection selected_access={} accepted={} direct={}\n", .{ selected, accepts_with_commit, accepts_direct });
+                std.debug.print("replacement_projection selected_access={} accepted={} direct={} summary_statements={d} direct_statements={d} summary_bytes={d}\n", .{
+                    selected,                                 accepts_with_commit, accepts_direct, replacement.statements, interpreted.statements,
+                    @sizeOf(observations.ReplacementSummary),
+                });
                 std.debug.print("observation_projection callee={d} read_after_call={} accepted={}\n", .{
                     @intFromEnum(invocation.callee), call_index < read_index, accepted,
                 });

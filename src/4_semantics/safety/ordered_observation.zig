@@ -75,6 +75,7 @@ pub const Summary = struct {
 pub const LoweredReplacement = struct {
     lifetime: Summary,
     transfer: model.ReplacementSummary,
+    statements: usize,
 };
 
 /// Lower a graph-proven straight-line fragment into callee coordinates.
@@ -83,16 +84,19 @@ pub const LoweredReplacement = struct {
 pub fn lowerReplacement(graph: *const Graph, id: graph_mod.GlobalFunctionId, allocator: std.mem.Allocator) !?LoweredReplacement {
     var cache: ReplacementCache = .empty;
     defer cache.deinit(allocator);
-    const transfer = try walkBlock(graph, id, allocator, &cache, null) orelse return null;
+    var statements: usize = 0;
+    const transfer = try walkBlock(graph, id, allocator, &cache, null, &statements) orelse return null;
     return .{
         .lifetime = if (transfer.retires) .{ .reads = &.{0}, .retires = &.{0} } else .{},
         .transfer = transfer,
+        .statements = statements,
     };
 }
 
 pub const Interpretation = struct {
     entry: ?model.ReplacementState,
     overlap: model.ReplacementSummary.Overlap,
+    statements: usize = 0,
 
     fn apply(self: *Interpretation, step: model.ReplacementSummary) void {
         if (self.entry) |entry| self.entry = step.apply(self.overlap, entry);
@@ -109,7 +113,9 @@ pub fn interpretReplacement(
 ) !bool {
     var active: ReplacementCache = .empty;
     defer active.deinit(allocator);
-    return (try walkBlock(graph, id, allocator, &active, state)) != null;
+    var statements: usize = 0;
+    defer state.statements = statements;
+    return (try walkBlock(graph, id, allocator, &active, state, &statements)) != null;
 }
 
 // A null entry represents an active visit or an unsupported summary.
@@ -121,6 +127,7 @@ fn walkBlock(
     allocator: std.mem.Allocator,
     cache: *ReplacementCache,
     direct: ?*Interpretation,
+    statements: *usize,
 ) !?model.ReplacementSummary {
     const entry = try cache.getOrPut(allocator, id);
     if (entry.found_existing) return entry.value_ptr.*;
@@ -140,6 +147,7 @@ fn walkBlock(
     }
     var result: model.ReplacementSummary = .{};
     for (nodes) |node| {
+        statements.* += 1;
         const step = switch (graph.node(node).content) {
             .replacement => if (try isClosedInitialization(graph, node, formal))
                 model.ReplacementSummary.lift(.initialize)
@@ -148,7 +156,7 @@ fn walkBlock(
             .function_call => if (isEmptyDestruction(graph, node, formal))
                 model.ReplacementSummary.lift(.destroy)
             else
-                (try walkBlock(graph, directReceiverCall(graph, node, formal) orelse return null, allocator, cache, direct)) orelse return null,
+                (try walkBlock(graph, directReceiverCall(graph, node, formal) orelse return null, allocator, cache, direct, statements)) orelse return null,
             else => return null,
         };
         if (direct) |state| state.apply(step) else result = result.then(step);
