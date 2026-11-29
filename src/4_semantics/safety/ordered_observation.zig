@@ -3,6 +3,8 @@
 const std = @import("std");
 const model = @import("loop_observation.zig");
 const facts = @import("facts.zig");
+const Graph = @import("../global/graph.zig").GlobalSemanticGraph;
+const access_bounds = @import("access_bounds.zig");
 
 const Coordinate = u32;
 const Conflict = struct { retired: Coordinate, read: Coordinate };
@@ -31,25 +33,34 @@ pub const Summary = struct {
     /// the same resource and carry different entry evidence.
     pub const Input = struct { storage: facts.Place, observation: model.Observation };
 
-    /// This oracle uses exact whole storage identities. The caller has
-    /// already established authority, and the output is read only on success.
-    pub fn apply(self: Summary, inputs: []const Input, output: []model.Observation) bool {
+    /// The caller establishes authority. On success, a containing exact
+    /// region retires an observation and other overlap may retire it.
+    pub fn apply(self: Summary, graph: *const Graph, inputs: []const Input, output: []model.Observation) bool {
         for (self.reads) |read| {
             if (model.Operation.use_current.evaluate(inputs[read].observation).violation) return false;
         }
         for (self.conflicts) |pair| {
-            if (inputs[pair.retired].storage.eql(inputs[pair.read].storage)) return false;
+            if (invalidation(graph, inputs[pair.retired].storage, inputs[pair.read].storage) != null) return false;
         }
         for (inputs, output) |input, *value| {
             value.* = input.observation;
             for (self.retires) |retired| {
-                if (inputs[retired].storage.eql(input.storage))
-                    value.* = model.Operation.retire.evaluate(value.*).observation;
+                if (invalidation(graph, inputs[retired].storage, input.storage)) |operation|
+                    value.* = operation.evaluate(value.*).observation;
             }
         }
         return true;
     }
 };
+
+fn invalidation(graph: *const Graph, target: facts.Place, observed: facts.Place) ?model.Operation {
+    if (!access_bounds.storageMayOverlap(graph, target, observed)) return null;
+    if (!target.isPrefixOf(observed)) return .may_retire;
+    for (target.projections) |projection| {
+        if (projection == .dynamic_index or projection == .dereference) return .may_retire;
+    }
+    return .retire;
+}
 
 fn add(comptime T: type, list: *std.ArrayList(T), allocator: std.mem.Allocator, value: T) !void {
     for (list.items) |existing| if (std.meta.eql(existing, value)) return;
@@ -73,6 +84,7 @@ test "safety ordered summaries retain alias obligations through repeated composi
     const later = try retire.then(read, a);
     const earlier = try read.then(retire, a);
     const repeated = try later.then(later, a);
+    const graph: Graph = .{};
     try std.testing.expectEqualDeep(later, repeated);
     for ([_]bool{ false, true }) |alias| {
         for (0..8) |bits| {
@@ -84,13 +96,38 @@ test "safety ordered summaries retain alias obligations through repeated composi
             };
             var output: [2]model.Observation = undefined;
             const after_retire = if (alias) saved.retireCurrent() else saved;
-            try std.testing.expectEqual(after_retire.provesCurrent(), later.apply(inputs, &output));
+            try std.testing.expectEqual(after_retire.provesCurrent(), later.apply(&graph, inputs, &output));
             if (after_retire.provesCurrent()) {
                 try std.testing.expectEqual(current.retireCurrent(), output[0]);
                 try std.testing.expectEqual(after_retire, output[1]);
             }
-            try std.testing.expectEqual(saved.provesCurrent(), earlier.apply(inputs, &output));
+            try std.testing.expectEqual(saved.provesCurrent(), earlier.apply(&graph, inputs, &output));
             if (saved.provesCurrent()) try std.testing.expectEqual(after_retire, output[1]);
         }
+    }
+}
+
+test "safety ordered summaries invalidate owner fields only after replacement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const retire: Summary = .{ .retires = &.{0} };
+    const read: Summary = .{ .reads = &.{1} };
+    const late = try retire.then(read, a);
+    const early = try read.then(retire, a);
+    const graph: Graph = .{};
+    for ([_]bool{ false, true }) |same_owner| {
+        const current: model.Observation = .{ .current_live = true };
+        const inputs: []const Summary.Input = &.{
+            .{ .storage = .{ .root = @enumFromInt(0) }, .observation = current },
+            .{ .storage = .{
+                .root = @enumFromInt(@intFromBool(!same_owner)),
+                .projections = &.{.{ .field = 0 }},
+            }, .observation = current },
+        };
+        var output: [2]model.Observation = undefined;
+        try std.testing.expect(early.apply(&graph, inputs, &output));
+        try std.testing.expectEqual(!same_owner, output[1].provesCurrent());
+        try std.testing.expectEqual(!same_owner, late.apply(&graph, inputs, &output));
     }
 }
