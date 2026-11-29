@@ -680,3 +680,41 @@ test "safety transformer independent relation factors preserve internal correlat
         try std.testing.expectEqual(expected, outputs);
     }
 }
+
+test "safety transformer product merges connected factors before applying an effect" {
+    const product_mod = @import("relation_product.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const scope = comptime [_]guarded.Slot{
+        Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
+    };
+    var product: product_mod.Product = .{};
+    var full = try decisionRelationIdentity(&context);
+    for (0..2) |index| {
+        const pair = scope[index * 2 ..][0..2];
+        const yes = [_]decisions.Write{ .{ .slot = pair[0], .value = .yes }, .{ .slot = pair[1], .value = .yes } };
+        const no = [_]decisions.Write{ .{ .slot = pair[0], .value = .no }, .{ .slot = pair[1], .value = .no } };
+        const local = try (try decisions.Relation.fromTransformer(.{ .writes = &yes }, pair, &context)).join(
+            try decisions.Relation.fromTransformer(.{ .writes = &no }, pair, &context),
+            &context,
+        );
+        try product.append(.{ .footprint = pair, .relation = local }, &context, allocator);
+        const untouched: []const guarded.Slot = if (index == 0) scope[2..] else &.{ scope[0], scope[1], scope[4] };
+        full = try full.then(try local.frame(untouched, &context), &context);
+    }
+    try std.testing.expectEqual(@as(usize, 2), product.factors.items.len);
+    const glue_scope = [_]guarded.Slot{ scope[0], scope[2] };
+    const writes = [_]decisions.Write{.{ .slot = scope[2], .value = try context.variable(scope[0]) }};
+    const glue = try decisions.Relation.fromTransformer(.{ .writes = &writes }, &glue_scope, &context);
+    try product.append(.{ .footprint = &glue_scope, .relation = glue }, &context, allocator);
+    try std.testing.expectEqual(@as(usize, 1), product.factors.items.len);
+    try std.testing.expectEqualSlices(guarded.Slot, scope[0..4], product.factors.items[0].footprint);
+    try std.testing.expectEqualDeep(
+        try full.then(try glue.frame(&.{ scope[1], scope[3], scope[4] }, &context), &context),
+        try product.materialize(&scope, &context, allocator),
+    );
+    try std.testing.expectError(error.PartialFactor, product.append(.{ .footprint = &scope, .relation = .{} }, &context, allocator));
+}

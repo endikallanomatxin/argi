@@ -1436,3 +1436,12 @@ merges them. Overlapping read/write footprints, correlated branches
 across regions, and observable order of failures can invalidate this
 factorization. A hybrid representation needs to account for those costs
 and retain the relevant ordering evidence.
+
+The `correlated_product` mode adds incremental overlap detection and
+a totality check to the local case. It retained 448 interned nodes and
+85,798 arena bytes for 64 pairs, with a five-run median of 0.186 ms.
+The disjoint workload does not exercise merging. A separate unit test
+connects two previously independent pairs through a cross-region write
+and checks the result against whole-footprint composition. The product
+accepts total, violation-free factors. Partial transitions can be applied
+to its materialized relation, retaining their ordering.

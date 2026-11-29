@@ -2,8 +2,9 @@
 const std = @import("std");
 const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
+const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local };
+const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
@@ -19,8 +20,9 @@ pub fn main(init: std.process.Init) !void {
         .guarded_rows => try guardedRows(arena.allocator(), width),
         .decision_writes => try decisionWrites(arena.allocator(), &context, width, false),
         .decision_relation => try decisionWrites(arena.allocator(), &context, width, true),
-        .correlated_full => try correlatedRelations(arena.allocator(), &context, width, false),
-        .correlated_local => try correlatedRelations(arena.allocator(), &context, width, true),
+        .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full),
+        .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local),
+        .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product),
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     std.debug.print("{s} {d} {d} {d} {d} {d} {d}\n", .{
@@ -73,26 +75,32 @@ fn decisionWrites(allocator: std.mem.Allocator, context: *decision.Context, widt
     return summary.writes.len;
 }
 
-fn correlatedRelations(allocator: std.mem.Allocator, context: *decision.Context, width: usize, local: bool) !usize {
+fn correlatedRelations(allocator: std.mem.Allocator, context: *decision.Context, width: usize, mode: enum { full, local, product }) !usize {
     const footprint = try allocator.alloc(guarded.Slot, width * 2);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
-    const factors = try allocator.alloc(decision.Relation, if (local) width else 1);
-    if (!local) factors[0] = try decision.Relation.fromTransformer(.{}, footprint, context);
+    const factors = try allocator.alloc(decision.Relation, switch (mode) {
+        .full => 1,
+        .local => width,
+        .product => 0,
+    });
+    var product: Product = .{};
+    if (mode == .full) factors[0] = try decision.Relation.fromTransformer(.{}, footprint, context);
     for (0..width) |index| {
         const a = footprint[index * 2];
         const b = footprint[index * 2 + 1];
-        const scope = if (local) footprint[index * 2 ..][0..2] else footprint;
+        const scope = if (mode == .full) footprint else footprint[index * 2 ..][0..2];
         const yes = [_]decision.Write{ .{ .slot = a, .value = .yes }, .{ .slot = b, .value = .yes } };
         const no = [_]decision.Write{ .{ .slot = a, .value = .no }, .{ .slot = b, .value = .no } };
         const choice = try (try decision.Relation.fromTransformer(.{ .writes = &yes }, scope, context)).join(
             try decision.Relation.fromTransformer(.{ .writes = &no }, scope, context),
             context,
         );
-        if (local)
-            factors[index] = choice
-        else
-            factors[0] = try factors[0].then(choice, context);
+        switch (mode) {
+            .local => factors[index] = choice,
+            .full => factors[0] = try factors[0].then(choice, context),
+            .product => try product.append(.{ .footprint = scope, .relation = choice }, context, allocator),
+        }
     }
     for (factors) |factor| if (factor.returns == .no or factor.violates != .no) return error.UnexpectedBenchmarkResult;
-    return factors.len;
+    return if (mode == .product) product.factors.items.len else factors.len;
 }

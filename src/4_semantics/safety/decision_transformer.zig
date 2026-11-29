@@ -272,7 +272,17 @@ pub const Relation = struct {
         };
     }
 
-    const Rewrite = enum { lift_input, output_to_middle, input_to_middle, exists_middle };
+    /// Add identity constraints for additional, disjoint coordinates.
+    pub fn frame(self: Relation, slots: []const Slot, context: *Context) !Relation {
+        const identity = try fromTransformer(.{}, slots, context);
+        return .{ .returns = try context.select(self.returns, identity.returns, .no), .violates = self.violates };
+    }
+
+    pub fn totalWithoutViolation(self: Relation, context: *Context) !bool {
+        return self.violates == .no and try rewrite(context, self.returns, .exists_output) == .yes;
+    }
+
+    const Rewrite = enum { lift_input, output_to_middle, input_to_middle, exists_middle, exists_output };
 
     fn rewrite(context: *Context, formula: Formula, action: Rewrite) !Formula {
         var memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty;
@@ -286,14 +296,14 @@ pub const Relation = struct {
         const low = try rewriteCached(context, node.low, action, memo);
         const high = try rewriteCached(context, node.high, action, memo);
         const index = @intFromEnum(node.slot);
-        const result = if (action == .exists_middle and index % 3 == 1)
+        const result = if ((action == .exists_middle and index % 3 == 1) or (action == .exists_output and index % 3 == 2))
             try context.select(low, .yes, high)
         else blk: {
             const mapped: Slot = switch (action) {
                 .lift_input => coordinate(node.slot, .input),
                 .output_to_middle => @enumFromInt(if (index % 3 == 2) index - 1 else index),
                 .input_to_middle => @enumFromInt(if (index % 3 == 0) index + 1 else index),
-                .exists_middle => node.slot,
+                .exists_middle, .exists_output => node.slot,
             };
             break :blk try context.select(try context.variable(mapped), high, low);
         };
