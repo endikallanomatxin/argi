@@ -2562,3 +2562,12 @@ and the native behavior agree. The measurement shows the effect of
 hiding two local loop-control bits on this finite example. It does
 not establish a bound for unbounded collection loops or compare
 whole-compiler memory.
+
+The compiled outcome module now also exercises recursive summary
+inference. `claim_recursive` enters its base case when the referent
+is true and otherwise makes one write before forwarding a recursive
+call on the same cell. All four enumerated public entry rows reach
+only the accepted tag with a true referent. The result retains two
+decision nodes and does not read the old result coordinate. Native
+execution exercises the recursive path. This fixture checks a real
+recursive call and its mutation, with at most one recursive step.

@@ -350,8 +350,8 @@ fn measureDecisionOutcomeGroup(
         const name = semantic.text(semantic.declaration(function.declaration).name);
         const cells = member.formals.?.len;
         const reads_old_output = try relation.readsEntry(@enumFromInt(cells - 1), &context, allocator);
-        std.debug.print("decision_outcome_group function={s} possible_violation={} reads_old_output={}\n", .{
-            name, relation.violates != .no, reads_old_output,
+        std.debug.print("decision_outcome_group function={s} possible_violation={} reads_old_output={} retained_decision_nodes={d}\n", .{
+            name, relation.violates != .no, reads_old_output, try relation.reachableNodeCount(&context, allocator),
         });
         printDecisionRows(relation, &context, name, cells);
     }

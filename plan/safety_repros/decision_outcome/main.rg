@@ -29,12 +29,24 @@ forward_claim := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
     result = claim(.cell = cell).result
 }
 
+claim_recursive := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
+    if cell& {
+        result = ..accepted
+        return
+    }
+    cell&= true
+    result = claim_recursive(.cell = cell).result
+}
+
 main := () -> () {
     if forward_decision().result != ..accepted { abort }
     cell :: Bool = false
     if forward_claim(.cell = $&cell).result != ..accepted { abort }
     if cell == false { abort }
     if forward_claim(.cell = $&cell).result != ..declined { abort }
+    cell = false
+    if claim_recursive(.cell = $&cell).result != ..accepted { abort }
+    if cell == false { abort }
     answer ::= choose(.ready = true)
     if answer.resident == false { abort }
     if answer.result != ..accepted { abort }
