@@ -47,6 +47,31 @@ pub fn main(init: std.process.Init) !void {
         @tagName(mode),                  width,          rows, interned, cached, scratch_bytes, elapsed, live,
         published_arena.queryCapacity(), publication_ns,
     });
+    if (mode == .decision_relation or mode == .correlated_full)
+        try measureReuse(init.io, mode, width, &published, roots.items);
+}
+
+fn measureReuse(io: std.Io, mode: Mode, width: usize, published: *const decision.Context, roots: []const decision.Formula) !void {
+    const repetitions = 128;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var work: decision.Context = .{ .allocator = arena.allocator() };
+    defer work.deinit();
+    var mapped: [2]decision.Formula = roots[0..2].*;
+    const import_start = std.Io.Clock.awake.now(io);
+    try published.copyRoots(&work, &mapped);
+    const import_ns = import_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    const effect: decision.Relation = .{ .returns = mapped[0], .violates = mapped[1] };
+    var summary = effect;
+    const start = std.Io.Clock.awake.now(io);
+    for (0..repetitions) |_| summary = try summary.then(effect, &work);
+    const compose_ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    // Both workloads assign values independently of previous outputs.
+    if (summary.returns != effect.returns or summary.violates != effect.violates)
+        return error.UnexpectedBenchmarkResult;
+    std.debug.print("reuse {s} {d} {d} {d} {d} {d} {d}\n", .{
+        @tagName(mode), width, repetitions, import_ns, compose_ns, work.nodes.count(), arena.queryCapacity(),
+    });
 }
 
 fn guardedRows(allocator: std.mem.Allocator, width: usize) !usize {

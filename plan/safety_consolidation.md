@@ -1510,3 +1510,18 @@ The publication arena capacity includes the temporary root-remapping
 table's retained capacity. These figures cover formula publication only.
 They exclude retained footprint and write rows. Guarded rows contain no
 decision formulas and their publication is outside this measurement.
+
+The full-relation modes also import the published roots into a fresh
+context and compose the imported relation with itself 128 times. These
+two workloads are idempotent and check that both final roots equal the
+imported roots. Five serial ReleaseFast runs at width 64 gave:
+
+| Encoding | Median import µs | Median composition µs per call | Interned nodes after reuse | Reuse arena bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Decision relation | 41.070 | 24.182 | 320 | 2,016,708 |
+| Full correlated relation | 24.830 | 23.839 | 192 | 1,899,882 |
+
+No extra decision nodes survive in the intern table for these repeated
+compositions. The arena still retains capacity from composition scratch
+allocations. This is a same-frame reuse measurement and excludes argument
+remapping, alias resolution, and graph traversal.
