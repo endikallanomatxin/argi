@@ -1920,3 +1920,12 @@ different transfer. On an Argi record reader the finite solver verified
 the reader body. On the DynamicArray loop workload, supported bodies
 increased from five to nine, and unsupported signatures fell from 52 to
 37. The growth loop remains rejected by the production baseline.
+
+An outcome-edge control places a relocation only on the successful
+edge and routes failure directly to a read of the previously saved
+observation. The finite solver accepts the failure read and rejects
+the same read on success. The receiver remains current and custody
+stays with the container on both edges. This exercises the target
+interpretation of an outcome-sensitive call summary. The test
+supplies the effects explicitly: graph-level inference and binding
+of those outcomes still need to connect the callee to these edges.

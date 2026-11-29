@@ -2006,3 +2006,41 @@ test "safety nonreturning edges still validate obligations before terminating" {
         try std.testing.expect(headers[1] == null);
     }
 }
+
+test "safety relocation outcomes preserve the old observation only on failure" {
+    const a = std.testing.allocator;
+    const backing: Slots.OpaqueRows = .{ .producer = 0, .current = 3, .historical = 4 };
+    const layout: Slots.Layout = .{ .slots = 5, .producers = 2, .opaque_rows = &.{backing} };
+    const relocate: Slots.Transfer = .{ .relocate_backing = .{ .domain = backing, .receiver = 0 } };
+    const use_saved: Slots.Transfer = .{ .select = .{ .receiver = 1, .region = backing.current, .destination = 2 } };
+    for ([_]bool{ false, true }) |use_after_success| {
+        const inspect: []const Slots.Transfer = &.{use_saved};
+        const program: Program = .{ .allocator = a, .edges_by_block = &.{
+            &.{
+                .{ .destination = 1, .operations = &.{relocate} },
+                .{ .destination = 2, .operations = &.{} },
+            },
+            &.{.{ .destination = 3, .operations = if (use_after_success) inspect else &.{} }},
+            &.{.{ .destination = 3, .operations = inspect }},
+            &.{},
+        } };
+        const initial = try Slots.initEntry(a, layout);
+        initial.observeCurrent(0, 0);
+        initial.observeCurrent(1, 0);
+        initial.owner(backing.current, 1).current = true;
+        var headers: [4]?Slots = @splat(null);
+        defer for (headers) |header| if (header) |state| state.deinit(a);
+        const solved = program.solve(&headers, 0, initial);
+        if (use_after_success) {
+            try std.testing.expectError(error.UnprovedObservation, solved);
+        } else {
+            try solved;
+        }
+        for ([_]bool{ true, false }, headers[1..3]) |moved, header| {
+            const state = header.?;
+            try std.testing.expectEqual(!moved, state.observation(1, 0).provesCurrent());
+            try std.testing.expect(state.observation(0, 0).provesCurrent());
+            try std.testing.expect(state.owner(backing.current, 1).current);
+        }
+    }
+}
