@@ -250,6 +250,20 @@ pub const Resolver = struct {
             },
             .switch_case => |selected| {
                 const case = self.semantic.switch_cases.items[@intFromEnum(selected.case)];
+                const selection = self.semantic.switches.items[@intFromEnum(selected.selection)];
+                const subject = self.semantic.node(selection.expression);
+                if (subject.content == .choice_literal) {
+                    const literal = subject.content.choice_literal;
+                    const variants = types.variants(self.semantic, literal.choice_type) orelse
+                        return error.UnsupportedFiniteGraphAction;
+                    const chosen = @intFromEnum(literal.variant);
+                    const tested = @intFromEnum(case.variant);
+                    // Only compare identities in the same concrete choice.
+                    if (chosen >= variants.start and chosen - variants.start < variants.len and
+                        tested >= variants.start and tested - variants.start < variants.len and
+                        (chosen == tested) != (edge.outcome == .matched))
+                        return .{ .may_return = false };
+                }
                 const binding = case.payload_binding orelse return .{};
                 if (edge.outcome != .matched) return .{};
                 if (case.payload_mode != .value) return error.UnsupportedFiniteGraphAction;
@@ -1144,4 +1158,35 @@ test "safety structural scalar record projections read the copied input slot" {
     try std.testing.expectError(error.UnprovedObservation, effect.operations[1].apply(state, a));
     state.initialization[0] = .{ .initialized = true };
     for (effect.operations) |operation| try operation.apply(state, a);
+}
+
+test "safety finite match prunes only the infeasible edge of a known choice" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const choice: graph.GlobalTypeId = @enumFromInt(0);
+    try semantic.types.append(a, .{ .structural_choice = .{ .variants = .{ .start = 0, .len = 2 } } });
+    try semantic.nodes.append(a, .{ .source = source, .ty = choice, .content = .{ .choice_literal = .{
+        .choice_type = choice,
+        .variant = @enumFromInt(1),
+        .payload = null,
+    } } });
+    try semantic.switches.append(a, .{
+        .expression = @enumFromInt(0),
+        .cases = .{ .start = 0, .len = 1 },
+        .default_block = null,
+    });
+    try semantic.switch_cases.append(a, .{
+        .value = @enumFromInt(0),
+        .variant = @enumFromInt(0),
+        .body = @enumFromInt(0),
+    });
+    const resolver: Resolver = .{ .semantic = &semantic, .allocator = a, .references = &.{} };
+    const action: Flow.Block.Action = .{ .switch_case = .{ .selection = @enumFromInt(0), .case = @enumFromInt(0) } };
+    try std.testing.expect(!(try resolver.resolve(0, action, .{ .destination = 1, .outcome = .matched })).may_return);
+    try std.testing.expect((try resolver.resolve(0, action, .{ .destination = 2, .outcome = .unmatched })).may_return);
+    semantic.switch_cases.items[0].variant = @enumFromInt(1);
+    try std.testing.expect((try resolver.resolve(0, action, .{ .destination = 1, .outcome = .matched })).may_return);
+    try std.testing.expect(!(try resolver.resolve(0, action, .{ .destination = 2, .outcome = .unmatched })).may_return);
 }
