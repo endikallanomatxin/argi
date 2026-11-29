@@ -1146,3 +1146,63 @@ test "safety appending distinct residents does not age the selected owner" {
     }
     try std.testing.expect(!body.evaluate(entry).?.saved.provesCurrent());
 }
+
+/// Relative position of a fixed query in a verified initialized prefix.
+/// The order alone is sufficient for append, even at unbounded lengths.
+const PrefixPosition = enum(u3) {
+    occupied,
+    boundary,
+    beyond,
+
+    fn classify(index: usize, initialized_end: usize) PrefixPosition {
+        return switch (std.math.order(index, initialized_end)) {
+            .lt => .occupied,
+            .eq => .boundary,
+            .gt => .beyond,
+        };
+    }
+
+    fn bit(self: PrefixPosition) u8 {
+        return Relation(1).bit(@intFromEnum(self));
+    }
+
+    /// Publishes one successful write at the old end. A length update
+    /// without that write has no such transfer.
+    fn append() Relation(1) {
+        var result: Relation(1) = .{};
+        result.rows[@intFromEnum(PrefixPosition.occupied)].returns = PrefixPosition.occupied.bit();
+        result.rows[@intFromEnum(PrefixPosition.boundary)].returns = PrefixPosition.occupied.bit();
+        result.rows[@intFromEnum(PrefixPosition.beyond)].returns = PrefixPosition.boundary.bit() | PrefixPosition.beyond.bit();
+        return result;
+    }
+
+    fn requireResident() Relation(1) {
+        var result: Relation(1) = .{};
+        result.rows[@intFromEnum(PrefixPosition.occupied)].returns = PrefixPosition.occupied.bit();
+        result.rows[@intFromEnum(PrefixPosition.boundary)].violation = true;
+        result.rows[@intFromEnum(PrefixPosition.beyond)].violation = true;
+        return result;
+    }
+};
+
+test "safety initialized-prefix append derives residency at the old boundary" {
+    const append = PrefixPosition.append();
+    const repeats = append.repeat();
+    const read = PrefixPosition.requireResident();
+    for (0..16) |index| {
+        for (0..16) |len| {
+            const entry = PrefixPosition.classify(index, len);
+            const concrete = PrefixPosition.classify(index, len + 1);
+            try std.testing.expect(append.rows[@intFromEnum(entry)].returns & concrete.bit() != 0);
+            for (0..16) |iterations| {
+                const exit = PrefixPosition.classify(index, len + iterations);
+                try std.testing.expect(repeats.rows[@intFromEnum(entry)].returns & exit.bit() != 0);
+            }
+        }
+    }
+    const boundary = @intFromEnum(PrefixPosition.boundary);
+    try std.testing.expect(repeats.then(read).rows[boundary].violation);
+    const required_first_append = append.then(repeats).then(read);
+    try std.testing.expectEqual(Relation(1).Row{ .returns = PrefixPosition.occupied.bit() }, required_first_append.rows[boundary]);
+    try std.testing.expect(required_first_append.rows[@intFromEnum(PrefixPosition.beyond)].violation);
+}

@@ -2223,3 +2223,16 @@ view becomes stale after any append. The dense model checks all
 successful append and a destination disjoint from the tracked slot.
 The initialized-prefix invariant and these premises are not inferred
 by the current graph lowerer.
+
+An initialized-prefix projection tracks a fixed query as occupied,
+at the boundary, or beyond it. A successful write at the old end
+followed by publication establishes occupancy for the boundary
+query. A query beyond the boundary may stay beyond or reach it.
+The resulting transformer is independent of capacity and length.
+Its closure preserves occupancy for arbitrary further appends,
+and a zero-iteration exit alone cannot justify a boundary read.
+The test checks containment of concrete positions for 4,096
+length, index and iteration combinations. This relation assumes
+the effect is an initialized append. It supplies no proof for a
+bare length assignment, and the graph still needs to establish
+the link between the write and publication.
