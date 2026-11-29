@@ -394,30 +394,52 @@ const Domain = struct {
         return error.UnresolvedReferenceTarget;
     }
 
+    /// A fresh address has no saved observation to revalidate. Stored
+    /// reference values need separate temporal evidence before use here.
+    fn freshCustodyTarget(self: Domain, pointer: graph.GlobalNodeId) ?graph.GlobalBindingId {
+        const node = self.semantic.node(pointer);
+        const ty = self.semantic.semanticType(node.ty orelse return null);
+        if (ty != .pointer or ty.pointer.mutability != .read_write or node.content != .address_of) return null;
+        const addressed = self.semantic.node(node.content.address_of).content;
+        if (addressed != .binding_use) return null;
+        const binding = addressed.binding_use;
+        if (self.semantic.binding(binding).mutability == .constant or
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null or
+            !types.equal(self.semantic, self.semantic.binding(binding).ty, ty.pointer.child)) return null;
+        return binding;
+    }
+
+    fn custodyMove(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !State {
+        const move = self.semantic.node(rhs).content;
+        if (move != .move_value) return error.UnsupportedTransformerNode;
+        const source_binding = switch (self.semantic.node(move.move_value).content) {
+            .binding_use => |source| source,
+            .dereference => |read| self.freshCustodyTarget(read.pointer) orelse return error.UnsupportedTransformerNode,
+            else => return error.UnsupportedTransformerNode,
+        };
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, source_binding) == null or
+            !types.equal(self.semantic, self.semantic.binding(source_binding).ty, self.semantic.binding(binding).ty))
+            return error.UnsupportedTransformerNode;
+        const source = try self.coordinate(source_binding);
+        const destination = try self.coordinate(binding);
+        const source_authority = try self.context.select(
+            try self.access(source, false),
+            try self.access(source, true),
+            .no,
+        );
+        const authority = try self.context.select(source_authority, try self.access(destination, true), .no);
+        const effect = try decision.Relation.moveCustody(source, destination, authority, self.footprint, self.context);
+        return state.then(effect, self.context);
+    }
+
     fn assignment(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId) !State {
         const target = self.semantic.binding(binding);
         if (target.mutability == .constant) return error.UnsupportedTransformerNode;
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
-        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null) {
-            const move = self.semantic.node(rhs).content;
-            if (move != .move_value) return error.UnsupportedTransformerNode;
-            const input = self.semantic.node(move.move_value).content;
-            if (input != .binding_use or
-                std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, input.binding_use) == null or
-                !types.equal(self.semantic, self.semantic.binding(input.binding_use).ty, target.ty))
-                return error.UnsupportedTransformerNode;
-            const source = try self.coordinate(input.binding_use);
-            const source_authority = try self.context.select(
-                try self.access(source, false),
-                try self.access(source, true),
-                .no,
-            );
-            const authority = try self.context.select(source_authority, permission, .no);
-            const effect = try decision.Relation.moveCustody(source, destination, authority, self.footprint, self.context);
-            return state.then(effect, self.context);
-        }
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
+            return self.custodyMove(state, binding, rhs);
         if (types.variants(self.semantic, target.ty) != null) {
             if (resultCall(self.semantic, rhs)) |call| {
                 const ty_result = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
@@ -677,6 +699,8 @@ const Domain = struct {
             .statement => |id| switch (self.semantic.node(id).content) {
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
+                    if (self.freshCustodyTarget(assign.pointer)) |target|
+                        return try self.custodyMove(state, target, assign.value);
                     // A cleanup target is metadata for this Boolean store.
                     // A checked replacement node is still unsupported.
                     const target = try self.pointerTarget(assign.pointer, true);
@@ -1246,4 +1270,36 @@ test "safety graph moves consume custody through the decision relation" {
     const twice = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
     try std.testing.expectEqual(.no, twice.returns);
     try std.testing.expectEqual(.yes, twice.violates);
+
+    const reference_type: graph.GlobalTypeId = @enumFromInt(1);
+    try semantic.types.append(a, .{ .pointer = .{ .child = owner_type, .mutability = .read_write } });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = owner_type, .content = .{ .binding_use = target } },
+        .{ .source = location, .ty = reference_type, .content = .{ .address_of = @enumFromInt(3) } },
+        .{ .source = location, .ty = reference_type, .content = .{ .address_of = @enumFromInt(0) } },
+        .{ .source = location, .ty = owner_type, .content = .{ .dereference = .{
+            .pointer = @enumFromInt(5),
+            .ty = owner_type,
+            .pointer_type = reference_type,
+        } } },
+        .{ .source = location, .ty = owner_type, .content = .{ .move_value = @enumFromInt(6) } },
+        .{ .source = location, .ty = null, .content = .{ .pointer_assignment = .{
+            .pointer = @enumFromInt(4),
+            .value = @enumFromInt(7),
+        } } },
+    });
+    semantic.node_refs.items[0] = @enumFromInt(8);
+    semantic.blocks.items[0].nodes.len = 1;
+    const indirect = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
+    try std.testing.expectEqualDeep(expected, indirect);
+    semantic.nodes.items[8].content.pointer_assignment.pointer = @enumFromInt(5);
+    try std.testing.expectError(error.UnprovedSeparation, inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target },
+        &.{},
+        evidence,
+        &context,
+        .{},
+    ));
 }

@@ -2423,3 +2423,12 @@ compiler builds and executes the fixture. Its caller, which prepares
 and destroys real values, remains outside the experimental analysis.
 The owning collection control still reaches 88 nonprimitive bodies
 and this probe does not recognize a transfer of an opaque slot there.
+
+The custody graph lowerer also accepts an indirect move when either
+operand uses a fresh mutable address of a tracked whole lexical cell.
+It resolves that address to the same custody coordinate as a direct
+use and composes the same relation and authority requirements. The
+graph regression compares a move through two fresh addresses with
+the direct relation and rejects a move whose addresses coincide.
+A stored reference still needs separate temporal evidence and is
+outside this fragment, as are projections into opaque allocations.
