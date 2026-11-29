@@ -1734,3 +1734,18 @@ a mutation or a custody transfer. Finite lowering still needs typed
 slot lookup for the remaining suffix. Multiple indirect traversals,
 variant-dependent storage, and domain validation require entry-state
 information beyond this binding step.
+
+The finite solver now lowers a direct dereference of an exactly bound
+reference input from structured Semantic Graph flow. A dereference
+uses the observation and authority check already used for checked
+element selection. Its transfer leaves the state intact, so reads can
+occur in the same ordered operation sequence as state updates. The
+graph test executes the identical dereference with a current witness,
+a historical witness, and a loan on the referent. The latter two fail
+at the dereference after the solver checks its fixed point.
+
+This slice assumes the frame builder supplies an exact initialized
+referent. It covers direct reads and conservatively treats both edges
+of a supported condition as possible. Other expressions and
+state-changing graph operations still need direct lowering before
+the experiment can analyze collection growth.

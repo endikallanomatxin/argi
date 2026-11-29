@@ -295,6 +295,7 @@ pub const Slots = struct {
         copy_reference_to_candidates: struct { source: usize, destinations: []const usize },
         reference_post_states: []const ReferenceWrite,
         select: Selection,
+        require_observation: Selection,
         extract_opaque_element: struct { selection: Selection, domain: OpaqueRows, result_producer: usize },
         require_access: struct { slot: usize, mode: Access, concurrent: bool = false },
         suspend_access: struct { slot: usize, receipt_site: usize, exclusive: bool, concurrent: bool = false },
@@ -330,7 +331,7 @@ pub const Slots = struct {
                 .reference_post_states => |writes| for (writes) |write| {
                     if (!validWrite(layout, write)) break false;
                 } else true,
-                .select => |selection| validSelection(layout, selection),
+                .select, .require_observation => |selection| validSelection(layout, selection),
                 .extract_opaque_element => |op| hasDomain(layout, op.domain) and validSelection(layout, op.selection) and
                     op.selection.mode == .write and op.selection.region == op.domain.current and
                     op.result_producer < layout.producers and op.result_producer != op.domain.producer,
@@ -376,7 +377,7 @@ pub const Slots = struct {
 
         fn requiredSelection(self: Transfer) ?Selection {
             return switch (self) {
-                .select => |selected| selected,
+                .select, .require_observation => |selected| selected,
                 .extract_opaque_element => |extraction| extraction.selection,
                 else => null,
             };
@@ -483,7 +484,7 @@ pub const Slots = struct {
                     for (write.destinations) |destination| state.writeReferenceValue(destination, value, false);
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
-                .require_access => {},
+                .require_access, .require_observation => {},
                 .suspend_access => |loan| state.suspendLoan(loan.slot, loan.receipt_site, if (loan.exclusive) .write else .read, loan.concurrent),
                 .start_execution => |site| state.ageExecution(site),
                 .complete_execution => |site| state.completeCurrent(site),
