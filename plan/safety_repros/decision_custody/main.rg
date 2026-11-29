@@ -11,9 +11,14 @@ forward_borrowed := (.value: Owner) -> (.result: Owner) {
     result = ~borrow&
 }
 
+dispose_owner := (.value: Owner) -> () {
+    local ::= ~value
+}
+
 main := () -> () {
     source ::= Owner(.number = 7)
     initial ::= forward_owner(.value = ~source).result
     received ::= forward_borrowed(.value = ~initial).result
     if received.number != 7 { abort }
+    dispose_owner(.value = ~received)
 }

@@ -2491,3 +2491,13 @@ They start empty or invalid and are projected away at publication.
 Cleanup on the empty path is verified; live destruction remains
 outside this fragment. Both forwarding bodies infer the same
 public custody relation.
+
+The custody lowerer also handles automatic whole-cell cleanup when
+the selected destructor is known to have an empty body. Cleanup on
+a full cell requires authority, consumes custody and retires its
+observations. The empty path skips the destructor. Both graph
+experiments share the proof of an empty destructor. The compiled
+`dispose_owner` control moves its input into a local and lets scope
+cleanup consume it. Its inferred public relation requires the input
+owner and returns with that custody cleared. A nonempty destructor
+still requires a separately inferred effect.

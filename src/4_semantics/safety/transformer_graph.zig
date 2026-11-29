@@ -550,19 +550,25 @@ const Domain = struct {
         authority = try self.context.select(authority, try self.access(destination, true), .no);
         const effect = try decision.Relation.moveCustody(source, destination, authority, self.footprint, self.context);
         const moved = try state.then(effect, self.context);
+        return self.retireCustodyObservations(moved, source_target.binding, target.binding, .yes);
+    }
+
+    fn retireCustodyObservations(self: Domain, state: State, source: graph.GlobalBindingId, destination: graph.GlobalBindingId, when: decision.Formula) !State {
         var retired: std.ArrayList(decision.Write) = .empty;
         defer retired.deinit(self.context.allocator);
         for (self.custody_observations) |observation| {
-            if (observation.target == source_target.binding or observation.target == target.binding)
-                try retired.append(self.context.allocator, .{ .slot = observation.live, .value = .no });
+            if (observation.target == source or observation.target == destination) {
+                const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(observation.live));
+                try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
+            }
         }
-        if (retired.items.len == 0) return moved;
+        if (retired.items.len == 0) return state;
         std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
             fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
                 return @intFromEnum(left.slot) < @intFromEnum(right.slot);
             }
         }.lessThan);
-        return self.apply(moved, .yes, retired.items);
+        return self.apply(state, .yes, retired.items);
     }
 
     fn bindCustodyObservation(
@@ -909,12 +915,28 @@ const Domain = struct {
                     const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
                     const binding = cleanup.ownerBinding() orelse return error.UnsupportedTransformerNode;
                     if (cleanup.storage != .binding or
-                        std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) == null)
+                        std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
                         return error.UnsupportedTransformerNode;
-                    // Only the empty path skips cleanup. A live owner
-                    // requires a separate summary of actual destruction.
-                    const occupied = try self.context.variable(try self.coordinate(binding));
-                    return try self.apply(state, try self.context.select(occupied, .no, .yes), &.{});
+                    const slot = try self.coordinate(binding);
+                    const occupied = try self.context.variable(slot);
+                    const empty = try self.context.select(occupied, .no, .yes);
+                    if (cleanup.fields.len == 0 and cleanup.self_field_index == 0) {
+                        if (cleanup.deinit_fn) |destructor| {
+                            if (@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor)) {
+                                const input = self.semantic.node(cleanup.input orelse return error.UnsupportedTransformerNode).content;
+                                if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
+                                    input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+                                const receiver = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+                                if (freshCustodyTarget(self.semantic, self.custody, receiver) != binding)
+                                    return error.UnsupportedTransformerNode;
+                                const permission = try self.access(slot, true);
+                                const safe = try self.context.select(occupied, permission, .yes);
+                                const retired = try self.retireCustodyObservations(state, binding, binding, occupied);
+                                return try self.apply(retired, safe, &.{.{ .slot = slot, .value = .no }});
+                            }
+                        }
+                    }
+                    return try self.apply(state, empty, &.{});
                 },
                 .function_call => |call| return try self.directCall(state, call, null),
                 .virtual_call => |call| return try self.dispatch(call, state),

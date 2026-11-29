@@ -367,16 +367,20 @@ fn measureDecisionCustody(
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const decision = @import("4_semantics/safety/decision_transformer.zig");
     if (function.flags.is_once or function.flags.is_c_abi or
-        function.input.len != 1 or function.output.len != 1 or
-        function.input_bindings.len != 1 or function.output_bindings.len != 1) return;
+        function.input.len != 1 or function.output.len > 1 or
+        function.input_bindings.len != 1 or function.output_bindings.len != function.output.len) return;
     const source = semantic.binding_refs.items[function.input_bindings.start];
-    const destination = semantic.binding_refs.items[function.output_bindings.start];
     const source_type = semantic.binding(source).ty;
-    if (!types.equal(semantic, source_type, semantic.binding(destination).ty)) return;
+    var frame = [2]@TypeOf(source){ source, undefined };
+    if (function.output.len == 1) {
+        const destination = semantic.binding_refs.items[function.output_bindings.start];
+        if (!types.equal(semantic, source_type, semantic.binding(destination).ty)) return;
+        frame[1] = destination;
+    }
     for (owned_types) |ty| {
         if (types.equal(semantic, source_type, ty)) break;
     } else return;
-    const bindings = &.{ source, destination };
+    const bindings = frame[0 .. 1 + function.output.len];
     var context: decision.Context = .{ .allocator = allocator };
     defer context.deinit();
     const inferred = inference.inferWithEvidence(semantic, function.body.?, bindings, &.{}, .{
@@ -386,10 +390,22 @@ fn measureDecisionCustody(
         else => return err,
     };
     const relation = inferred orelse return;
+    const name = semantic.text(semantic.declaration(function.declaration).name);
+    if (function.output.len == 0) {
+        const slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
+        const source_slot: slot = @enumFromInt(0);
+        const owned = try context.variable(source_slot);
+        const expected = try decision.Relation.fromTransformer(.{
+            .returns = owned,
+            .violates = try context.select(owned, .no, .yes),
+            .writes = &.{.{ .slot = source_slot, .value = .no }},
+        }, &.{source_slot}, &context);
+        std.debug.print("decision_custody function={s} exact_consumption={}\n", .{ name, std.meta.eql(expected, relation) });
+        return;
+    }
     const expected = try decision.Relation.moveCustody(@enumFromInt(0), @enumFromInt(1), .yes, &.{
         @enumFromInt(0), @enumFromInt(1),
     }, &context);
-    const name = semantic.text(semantic.declaration(function.declaration).name);
     std.debug.print("decision_custody function={s} exact_move={}\n", .{ name, std.meta.eql(expected, relation) });
 }
 

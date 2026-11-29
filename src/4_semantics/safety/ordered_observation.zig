@@ -194,8 +194,13 @@ fn isClosedInitialization(graph: *const Graph, node: graph_mod.GlobalNodeId, for
 
 fn isEmptyDestruction(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) bool {
     const id = directForwardedCall(graph, node, &.{binding}) orelse return false;
+    return emptyDestructor(graph, id);
+}
+
+pub fn emptyDestructor(graph: *const Graph, id: graph_mod.GlobalFunctionId) bool {
     const callee = graph.function(id);
-    if (!callee.flags.is_deinit) return false;
+    if (!callee.flags.is_deinit or callee.flags.is_once or callee.flags.is_c_abi or
+        callee.input.len != 1 or callee.output.len != 0) return false;
     const formal = graph.fields.items[callee.input.start];
     if (!std.mem.eql(u8, graph.text(formal.name), "self")) return false;
     const ty = graph.semanticType(formal.ty);
