@@ -7,11 +7,10 @@ const Flow = @import("structured_flow.zig").Flow;
 pub const ReferenceSlot = struct {
     binding: graph.GlobalBindingId,
     receiver: usize,
-    region: usize,
 };
 
-/// The frame builder certifies the exact initialized region for each
-/// reference input. The solver still checks liveness and authority.
+/// The frame builder assigns slots and certifies entry referents.
+/// The solver tracks subsequent reference values and checks their use.
 pub const Resolver = struct {
     semantic: *const graph.GlobalSemanticGraph,
     allocator: std.mem.Allocator,
@@ -56,19 +55,13 @@ pub const Resolver = struct {
 
     fn read(self: Resolver, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         const reference = try self.referenceExpression(expression);
-        return self.operations(&.{.{ .require_observation = .{
-            .receiver = reference.receiver,
-            .destination = reference.receiver,
-            .region = reference.region,
-        } }});
+        return self.operations(&.{.{ .require_reference_read = reference.receiver }});
     }
 
     fn copy(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         if (self.semantic.binding(binding).mutability == .constant) return error.UnsupportedFiniteGraphAction;
         const source = try self.referenceExpression(expression);
         const destination = try self.referenceSlot(binding);
-        // A fixed exact region cannot represent a retargeted reference.
-        if (source.region != destination.region) return error.UnresolvedFiniteGraphReference;
         return self.operations(&.{
             .{ .require_access = .{ .slot = source.receiver, .mode = .read } },
             .{ .require_initialized = source.receiver },
@@ -104,8 +97,8 @@ test "safety finite graph validates reference copies and subsequent reads in ord
     for ([_]enum { current, historical, loaned }{ .current, .historical, .loaned }) |entry| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const initial = try slots.Slots.initEntry(a, .{ .slots = 2, .producers = 1, .receipt_sites = 1 });
-        initial.observeCurrent(0, 0);
+        const initial = try slots.Slots.initEntry(a, .{ .slots = 2, .producers = 1, .receipt_sites = 1, .reference_regions = &.{1} });
+        try initial.observeReference(0, 0, 1);
         if (entry == .historical) initial.age(0);
         if (entry == .loaned) initial.suspendAccess(1, 0, true);
         const headers = try a.alloc(?slots.Slots, flow.blocks.len);
@@ -115,7 +108,7 @@ test "safety finite graph validates reference copies and subsequent reads in ord
         const resolver: Resolver = .{
             .semantic = &semantic,
             .allocator = arena.allocator(),
-            .references = &.{.{ .binding = binding, .receiver = 0, .region = 1 }},
+            .references = &.{.{ .binding = binding, .receiver = 0 }},
         };
         var failure: ?slots.Program.Failure = null;
         const result = flow.solveSlots(a, headers, initial, resolver, &failure, .{});
@@ -128,8 +121,8 @@ test "safety finite graph validates reference copies and subsequent reads in ord
         }
     }
 
-    // Assign a fresh observation of the same region to an older slot. A
-    // sibling reference to that region must continue to observe its old epoch.
+    // A new referent replaces the destination snapshot. The sibling
+    // retains the observation of its original region.
     const destination: graph.GlobalBindingId = @enumFromInt(1);
     try semantic.bindings.append(a, .{ .name = .{ .start = 0, .len = 0 }, .source = source, .ty = pointer, .mutability = .variable });
     try semantic.nodes.appendSlice(a, &.{
@@ -148,13 +141,14 @@ test "safety finite graph validates reference copies and subsequent reads in ord
     for ([_]enum { current, historical, uninitialized, loaned_destination }{ .current, .historical, .uninitialized, .loaned_destination }) |entry| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const initial = try slots.Slots.initEntry(a, .{ .slots = 4, .producers = 1, .receipt_sites = 1 });
-        initial.observeCurrent(1, 0);
-        initial.observeCurrent(3, 0);
+        const initial = try slots.Slots.initEntry(a, .{ .slots = 5, .producers = 1, .receipt_sites = 1, .reference_regions = &.{ 2, 4 } });
+        try initial.observeReference(1, 0, 4);
+        try initial.observeReference(3, 0, 4);
         initial.age(0);
-        if (entry != .uninitialized) initial.observeCurrent(0, 0);
+        if (entry != .uninitialized) try initial.observeReference(0, 0, 2);
         if (entry == .historical) initial.age(0);
         if (entry == .loaned_destination) initial.suspendAccess(1, 0, true);
+        if (entry == .current) initial.suspendAccess(4, 0, true);
         const selected_flow = if (entry == .uninitialized or entry == .loaned_destination) assignment_flow else copied_flow;
         const headers = try a.alloc(?slots.Slots, selected_flow.blocks.len);
         defer a.free(headers);
@@ -164,8 +158,8 @@ test "safety finite graph validates reference copies and subsequent reads in ord
             .semantic = &semantic,
             .allocator = arena.allocator(),
             .references = &.{
-                .{ .binding = binding, .receiver = 0, .region = 2 },
-                .{ .binding = destination, .receiver = 1, .region = 2 },
+                .{ .binding = binding, .receiver = 0 },
+                .{ .binding = destination, .receiver = 1 },
             },
         };
         var failure: ?slots.Program.Failure = null;

@@ -1762,3 +1762,19 @@ suspended destination. The exact frame currently requires source and
 destination to select the same region. Dynamic target sets and
 interprocedural graph lowering are still needed for general replacement
 and collection growth.
+
+The finite frame can now track referent sets independently of observation
+generations. The layout fixes the universe of regions before solving.
+A reference assignment replaces both the target set and the snapshot;
+weak updates and joins take the union, and an unknown target survives a
+join. Reads check authority for every possible region and validate the
+retained observations. The direct graph test retargets a reference away
+from a loaned region. A finite-domain test enumerates which candidate
+region is loaned and verifies the effect of an exact overwrite.
+
+The optional target table uses one packed bit row per slot, with one bit
+reserved for unknown targets. It allocates no rows for layouts without
+tracked regions, and its size when enabled is proportional to slots times
+region count in bits. Sparse per-slot region universes are worth measuring
+when production graphs supply overlap and targeting data. Target unions
+and observation joins are independent, so some correlations are lost.

@@ -109,6 +109,9 @@ pub const Slots = struct {
         producers: usize,
         receipt_sites: usize = 0,
         choice_tests: usize = 0,
+        /// Sorted caller-frame regions for tracked reference targets.
+        reference_regions: []const usize = &.{},
+
         opaque_rows: []const OpaqueRows = &.{},
         /// Symmetric pairs from the typed overlap analysis. Overlap is not
         /// transitive: disjoint siblings may both overlap a whole record.
@@ -116,9 +119,19 @@ pub const Slots = struct {
         /// Regions that may alias every slot, in ascending slot order.
         unknown_overlaps: []const usize = &.{},
 
+        fn targetWords(self: Layout) usize {
+            if (self.reference_regions.len == 0) return 0;
+            // Bit zero represents an untracked target.
+            return self.reference_regions.len / @bitSizeOf(usize) + 1;
+        }
+
         /// Each opaque row belongs to exactly one domain. Sharing a row
         /// would let renewal of one domain clear another domain's contents.
         fn validate(self: Layout, allocator: std.mem.Allocator) !void {
+            for (self.reference_regions, 0..) |region, index| {
+                if (region >= self.slots or (index != 0 and self.reference_regions[index - 1] >= region))
+                    return error.InvalidReferenceRegion;
+            }
             for (self.unknown_overlaps, 0..) |slot, index| {
                 if (slot >= self.slots or (index != 0 and self.unknown_overlaps[index - 1] >= slot))
                     return error.InvalidStorageOverlap;
@@ -295,7 +308,7 @@ pub const Slots = struct {
         copy_reference_to_candidates: struct { source: usize, destinations: []const usize },
         reference_post_states: []const ReferenceWrite,
         select: Selection,
-        require_observation: Selection,
+        require_reference_read: usize,
         require_initialized: usize,
         extract_opaque_element: struct { selection: Selection, domain: OpaqueRows, result_producer: usize },
         require_access: struct { slot: usize, mode: Access, concurrent: bool = false },
@@ -332,7 +345,8 @@ pub const Slots = struct {
                 .reference_post_states => |writes| for (writes) |write| {
                     if (!validWrite(layout, write)) break false;
                 } else true,
-                .select, .require_observation => |selection| validSelection(layout, selection),
+                .select => |selection| validSelection(layout, selection),
+                .require_reference_read => |slot| slot < layout.slots and layout.reference_regions.len != 0,
                 .extract_opaque_element => |op| hasDomain(layout, op.domain) and validSelection(layout, op.selection) and
                     op.selection.mode == .write and op.selection.region == op.domain.current and
                     op.result_producer < layout.producers and op.result_producer != op.domain.producer,
@@ -379,17 +393,21 @@ pub const Slots = struct {
 
         fn requiredSelection(self: Transfer) ?Selection {
             return switch (self) {
-                .select, .require_observation => |selected| selected,
+                .select => |selected| selected,
                 .extract_opaque_element => |extraction| extraction.selection,
                 else => null,
             };
         }
 
         fn requiresCheck(self: Transfer) bool {
-            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized;
+            return self.requiredSelection() != null or self == .relocate_backing or self == .move_owner_to_opaque or self == .establish_owner or self == .retain_relocated_opaque_contents or self == .end_lexical_slot or self == .require_access or self == .require_initialized or self == .require_reference_read;
         }
 
         pub fn apply(self: Transfer, state: Slots, allocator: std.mem.Allocator) !void {
+            if (self == .require_reference_read) {
+                if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
+                if (!state.canReadReference(self.require_reference_read)) return error.UnprovedObservation;
+            }
             if (self == .require_initialized) {
                 if (!self.valid(state.layout)) return error.InvalidFiniteOperand;
                 if (!state.initialization[self.require_initialized].definitelyInitialized()) return error.UnprovedObservation;
@@ -490,7 +508,7 @@ pub const Slots = struct {
                     for (write.destinations) |destination| state.writeReferenceValue(destination, value, false);
                 },
                 .reference_post_states => |writes| try state.applyReferencePostStates(allocator, writes),
-                .require_access, .require_observation, .require_initialized => {},
+                .require_access, .require_reference_read, .require_initialized => {},
                 .suspend_access => |loan| state.suspendLoan(loan.slot, loan.receipt_site, if (loan.exclusive) .write else .read, loan.concurrent),
                 .start_execution => |site| state.ageExecution(site),
                 .complete_execution => |site| state.completeCurrent(site),
@@ -503,6 +521,7 @@ pub const Slots = struct {
     layout: Layout,
     initialization: []Initialization,
     observations: []Observation,
+    targets: []usize,
     unobserved: []bool,
     custody: []Custody,
     restrictions: []Restriction,
@@ -523,13 +542,16 @@ pub const Slots = struct {
         const choices = try allocator.alloc(u2, layout.choice_tests);
         errdefer allocator.free(choices);
         @memset(choices, 0);
+        const targets = try allocator.alloc(usize, try std.math.mul(usize, layout.slots, layout.targetWords()));
+        errdefer allocator.free(targets);
+        @memset(targets, 0);
         const unobserved = try allocator.alloc(bool, layout.slots);
         @memset(unobserved, false);
         @memset(restrictions, .{});
         @memset(custody, .{});
         @memset(initialization, .{});
         @memset(observations, .{});
-        return .{ .layout = layout, .initialization = initialization, .observations = observations, .custody = custody, .restrictions = restrictions, .unobserved = unobserved, .choices = choices };
+        return .{ .layout = layout, .initialization = initialization, .observations = observations, .targets = targets, .custody = custody, .restrictions = restrictions, .unobserved = unobserved, .choices = choices };
     }
 
     /// Entry slots exist even when the first trip around a loop never
@@ -553,8 +575,10 @@ pub const Slots = struct {
         errdefer allocator.free(restrictions);
         const choices = try allocator.dupe(u2, self.choices);
         errdefer allocator.free(choices);
+        const targets = try allocator.dupe(usize, self.targets);
+        errdefer allocator.free(targets);
         const unobserved = try allocator.dupe(bool, self.unobserved);
-        return .{ .layout = self.layout, .initialization = initialization, .observations = observations, .custody = custody, .restrictions = restrictions, .unobserved = unobserved, .choices = choices };
+        return .{ .layout = self.layout, .initialization = initialization, .observations = observations, .targets = targets, .custody = custody, .restrictions = restrictions, .unobserved = unobserved, .choices = choices };
     }
 
     pub fn deinit(self: Slots, allocator: std.mem.Allocator) void {
@@ -562,6 +586,7 @@ pub const Slots = struct {
         allocator.free(self.unobserved);
         allocator.free(self.restrictions);
         allocator.free(self.custody);
+        allocator.free(self.targets);
         allocator.free(self.observations);
         allocator.free(self.initialization);
     }
@@ -588,7 +613,51 @@ pub const Slots = struct {
         return self.observations[slot * self.layout.producers ..][0..self.layout.producers];
     }
 
+    fn targetRow(self: Slots, slot: usize) []usize {
+        const width = self.layout.targetWords();
+        return self.targets[slot * width ..][0..width];
+    }
+
+    fn forgetTarget(self: Slots, slot: usize) void {
+        const row = self.targetRow(slot);
+        @memset(row, 0);
+        if (row.len != 0) row[0] = 1;
+    }
+
+    /// Publish an observation and its independently certified referent.
+    pub fn observeReference(self: Slots, slot: usize, producer: usize, region: usize) !void {
+        const regions = self.layout.reference_regions;
+        const index = std.sort.binarySearch(usize, regions, region, struct {
+            fn compare(wanted: usize, candidate: usize) std.math.Order {
+                return std.math.order(wanted, candidate);
+            }
+        }.compare) orelse return error.InvalidReferenceRegion;
+        self.observeCurrent(slot, producer);
+        const bits = self.targetRow(slot);
+        bits[0] = 0;
+        const bit = index + 1;
+        bits[bit / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(bit % @bitSizeOf(usize));
+    }
+
+    fn canReadReference(self: Slots, slot: usize) bool {
+        const bits = self.targetRow(slot);
+        if (bits.len == 0 or bits[0] & 1 != 0) return false;
+        var witnessed = false;
+        for (bits, 0..) |word, index| {
+            var remaining = word;
+            while (remaining != 0) {
+                const bit = index * @bitSizeOf(usize) + @ctz(remaining);
+                remaining &= remaining - 1;
+                const region = self.layout.reference_regions[bit - 1];
+                if (!self.canSelect(.{ .receiver = slot, .region = region, .destination = slot })) return false;
+                witnessed = true;
+            }
+        }
+        return witnessed;
+    }
+
     pub fn observeCurrent(self: Slots, destination: usize, producer: usize) void {
+        self.forgetTarget(destination);
         const row = self.observationRow(destination);
         @memset(row, .{});
         row[producer] = .{ .current_live = true };
@@ -599,6 +668,7 @@ pub const Slots = struct {
     /// An initialized pointer without a tracked observation cannot
     /// inherit evidence from a different incoming path.
     pub fn writeUnobservedReference(self: Slots, destination: usize) void {
+        self.forgetTarget(destination);
         @memset(self.observationRow(destination), .{});
         self.initialization[destination] = .{ .initialized = true };
         self.unobserved[destination] = true;
@@ -614,6 +684,7 @@ pub const Slots = struct {
 
     const ReferenceValue = struct {
         observations: []const Observation,
+        targets: []const usize,
         initialization: Initialization,
         unobserved: bool,
     };
@@ -621,6 +692,7 @@ pub const Slots = struct {
     fn referenceValue(self: Slots, source: usize) ReferenceValue {
         return .{
             .observations = self.observationRow(source),
+            .targets = self.targetRow(source),
             .initialization = self.initialization[source],
             .unobserved = self.unobserved[source],
         };
@@ -640,11 +712,17 @@ pub const Slots = struct {
         defer allocator.free(captures);
         const observations = try allocator.alloc(Observation, try std.math.mul(usize, writes.len, width));
         defer allocator.free(observations);
+        const target_width = self.layout.targetWords();
+        const targets = try allocator.alloc(usize, try std.math.mul(usize, writes.len, target_width));
+        defer allocator.free(targets);
         for (writes, captures, 0..) |write, *capture, index| {
             capture.* = self.referenceValue(write.source);
             const row = observations[index * width ..][0..width];
             @memcpy(row, capture.observations);
             capture.observations = row;
+            const target_row = targets[index * target_width ..][0..target_width];
+            @memcpy(target_row, capture.targets);
+            capture.targets = target_row;
         }
         // A definite write kills entry contents, but gives no order
         // between aliased post-values. Keep every possible final value.
@@ -663,10 +741,12 @@ pub const Slots = struct {
         const stored = self.observationRow(destination);
         if (definite) {
             @memcpy(stored, value.observations);
+            @memcpy(self.targetRow(destination), value.targets);
             self.initialization[destination] = value.initialization;
             self.unobserved[destination] = value.unobserved;
         } else {
             for (stored, value.observations) |*old, new| old.* = old.join(new);
+            for (self.targetRow(destination), value.targets) |*old, new| old.* |= new;
             self.initialization[destination] = self.initialization[destination].weakWrite(value.initialization);
             self.unobserved[destination] = self.unobserved[destination] or value.unobserved;
         }
@@ -692,9 +772,11 @@ pub const Slots = struct {
                 result.* = witness.join(dependency);
             self.initialization[selection.destination] = self.initialization[selection.receiver];
             self.unobserved[selection.destination] = self.unobserved[selection.receiver];
+            self.forgetTarget(selection.destination);
             return;
         }
         self.writeReference(selection.destination, selection.receiver, true);
+        self.forgetTarget(selection.destination);
     }
 
     fn canSelect(self: Slots, selection: Selection) bool {
@@ -853,6 +935,7 @@ pub const Slots = struct {
     }
 
     fn clearValue(self: Slots, slot: usize, initialization: Initialization) void {
+        if (initialization.initialized) self.forgetTarget(slot) else @memset(self.targetRow(slot), 0);
         @memset(self.observationRow(slot), .{});
         for (0..self.layout.producers) |producer| self.owner(slot, producer).* = .{};
         self.initialization[slot] = initialization;
@@ -926,6 +1009,8 @@ pub const Slots = struct {
             self.layout.producers == incoming.layout.producers and
             self.layout.receipt_sites == incoming.layout.receipt_sites and
             self.layout.choice_tests == incoming.layout.choice_tests and
+            self.layout.reference_regions.ptr == incoming.layout.reference_regions.ptr and
+            self.layout.reference_regions.len == incoming.layout.reference_regions.len and
             self.layout.unknown_overlaps.ptr == incoming.layout.unknown_overlaps.ptr and
             self.layout.unknown_overlaps.len == incoming.layout.unknown_overlaps.len and
             self.layout.overlaps.ptr == incoming.layout.overlaps.ptr and
@@ -939,6 +1024,7 @@ pub const Slots = struct {
         for (self.initialization, incoming.initialization) |a, b| if (!a.covers(b)) return false;
         for (self.observations, incoming.observations) |a, b| if (!a.covers(b)) return false;
         for (self.unobserved, incoming.unobserved) |a, b| if (!a and b) return false;
+        for (self.targets, incoming.targets) |a, b| if (a & b != b) return false;
         for (self.custody, incoming.custody) |a, b| if (!a.covers(b)) return false;
         for (self.restrictions, incoming.restrictions) |a, b| if (!a.covers(b)) return false;
         for (self.choices, incoming.choices) |a, b| if (a & b != b) return false;
@@ -950,6 +1036,7 @@ pub const Slots = struct {
         for (self.initialization, incoming.initialization) |*a, b| a.* = a.join(b);
         for (self.observations, incoming.observations) |*a, b| a.* = a.join(b);
         for (self.unobserved, incoming.unobserved) |*a, b| a.* = a.* or b;
+        for (self.targets, incoming.targets) |*a, b| a.* |= b;
         for (self.custody, incoming.custody) |*a, b| a.* = a.join(b);
         for (self.restrictions, incoming.restrictions) |*a, b| a.* = a.include(b);
         for (self.choices, incoming.choices) |*a, b| a.* |= b;
@@ -1749,4 +1836,40 @@ test "safety finite summary lowering copies both reference slots from entry" {
     posts[0].refreshes_storage_generation = false;
     posts[0].reference_targets = &.{second};
     try std.testing.expectError(error.UnsupportedFinitePostState, Slots.lowerReferencePostStates(a, &posts, Resolver{}));
+}
+
+test "safety finite reference targets cover both branch outcomes independently of observations" {
+    const a = std.testing.allocator;
+    const layout: Slots.Layout = .{ .slots = 4, .producers = 1, .receipt_sites = 1, .reference_regions = &.{ 2, 3 } };
+    const first = try Slots.initEntry(a, layout);
+    defer first.deinit(a);
+    const second = try Slots.initEntry(a, layout);
+    defer second.deinit(a);
+    try first.observeReference(0, 0, 2);
+    try second.observeReference(0, 0, 3);
+    try first.observeReference(1, 0, 2);
+    try second.observeReference(1, 0, 2);
+
+    const read: Slots.Transfer = .{ .require_reference_read = 0 };
+    const replace: Slots.Transfer = .{ .copy_reference = .{ .destination = 0, .source = 1, .definite = true } };
+    for ([_]?usize{ null, 2, 3 }) |loan| {
+        const joined = try first.clone(a);
+        defer joined.deinit(a);
+        try std.testing.expect(!joined.covers(second));
+        joined.include(second);
+        try std.testing.expect(joined.covers(first) and joined.covers(second));
+        if (loan) |region| {
+            joined.suspendAccess(region, 0, true);
+            try std.testing.expectError(error.UnprovedObservation, read.apply(joined, a));
+        } else try read.apply(joined, a);
+
+        try replace.apply(joined, a);
+        if (loan == 2) {
+            try std.testing.expectError(error.UnprovedObservation, read.apply(joined, a));
+        } else try read.apply(joined, a);
+    }
+
+    second.observeCurrent(0, 0);
+    first.include(second);
+    try std.testing.expectError(error.UnprovedObservation, read.apply(first, a));
 }
