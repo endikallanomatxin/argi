@@ -162,7 +162,7 @@ fn walkBlock(
             .function_call => if (isEmptyDestruction(graph, node, formal))
                 model.ReplacementSummary.lift(.destroy)
             else
-                (try walkBlock(graph, directReceiverCall(graph, node, formal) orelse return null, allocator, cache, direct, statements)) orelse return null,
+                (try walkBlock(graph, directForwardedCall(graph, node, formals) orelse return null, allocator, cache, direct, statements)) orelse return null,
             else => return null,
         };
         if (direct) |state| state.apply(step) else result = result.then(step);
@@ -193,7 +193,7 @@ fn isClosedInitialization(graph: *const Graph, node: graph_mod.GlobalNodeId, for
 }
 
 fn isEmptyDestruction(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) bool {
-    const id = directReceiverCall(graph, node, binding) orelse return false;
+    const id = directForwardedCall(graph, node, &.{binding}) orelse return false;
     const callee = graph.function(id);
     if (!callee.flags.is_deinit) return false;
     const formal = graph.fields.items[callee.input.start];
@@ -212,22 +212,39 @@ fn forwardedReceiver(graph: *const Graph, function: graph_mod.Function, body: gr
     const forwarded = graph.node_refs.items[body.nodes.start];
     if (body.ret_val != null and body.ret_val != forwarded) return null;
     const receiver = graph.binding_refs.items[function.input_bindings.start];
-    return directReceiverCall(graph, forwarded, receiver);
+    return directForwardedCall(graph, forwarded, &.{receiver});
 }
 
-fn directReceiverCall(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) ?graph_mod.GlobalFunctionId {
+fn directForwardedCall(
+    graph: *const Graph,
+    node: graph_mod.GlobalNodeId,
+    bindings: []const graph_mod.GlobalBindingId,
+) ?graph_mod.GlobalFunctionId {
     const content = graph.node(node).content;
     if (content != .function_call) return null;
     const call = content.function_call;
     if (call.callee_value != null) return null;
     const callee = graph.function(call.callee);
-    if (callee.flags.is_once or callee.input.len != 1 or callee.output.len != 0) return null;
+    if (callee.flags.is_once or callee.output.len != 0 or callee.input.len == 0 or
+        callee.input.len > bindings.len) return null;
     const arguments = graph.node(call.input).content;
-    if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1 or
+    if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != callee.input.len or
         arguments.struct_value_literal.assumed_fields.len != 0) return null;
-    const argument = graph.node(graph.value_fields.items[arguments.struct_value_literal.fields.start].value).content;
-    if (argument != .binding_use or argument.binding_use != binding) return null;
+    const values = arguments.struct_value_literal.fields;
+    const actuals = graph.value_fields.items[values.start..][0..values.len];
+    const formals = graph.fields.items[callee.input.start..][0..callee.input.len];
+    for (formals, bindings[0..formals.len]) |formal, binding| {
+        const argument = graph.node(namedActual(graph, actuals, formal.name) orelse return null).content;
+        if (argument != .binding_use or argument.binding_use != binding) return null;
+    }
     return call.callee;
+}
+
+pub fn namedActual(graph: *const Graph, actuals: []const graph_mod.ValueField, name: graph_mod.StringRange) ?graph_mod.GlobalNodeId {
+    for (actuals) |actual| {
+        if (std.mem.eql(u8, graph.text(actual.name), graph.text(name))) return actual.value;
+    }
+    return null;
 }
 
 /// Fresh literal values create a local owner without changing external storage.

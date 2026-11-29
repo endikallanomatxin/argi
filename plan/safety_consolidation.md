@@ -2134,3 +2134,12 @@ all three cases, and the reference checker rejects the unsafe call
 for observing storage after an aliased participant consumed it.
 The two-coordinate graph fragment supports one read-only scalar
 snapshot and still assumes entry validity, custody and write authority.
+
+The two-coordinate result also composes through a forwarding function
+whose formals have different names and whose call spells the arguments
+in reverse order. The lowerer resolves named actuals and verifies that
+each callee coordinate receives the corresponding caller coordinate
+before reusing the update. All three overlap controls give the same
+results through this wrapper. Mapping a callee coordinate to a
+different caller coordinate or to a computed projection is outside
+this graph fragment.

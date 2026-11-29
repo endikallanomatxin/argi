@@ -323,10 +323,10 @@ fn measureObservationCalls(
         const formals = semantic.function(invocation.callee).input;
         if (formals.len != fields.len) continue;
         const names = semantic.fields.items[formals.start..][0..formals.len];
-        const actual = replacementActual(semantic, actuals, names[0].name) orelse continue;
+        const actual = ordered.namedActual(semantic, actuals, names[0].name) orelse continue;
         const owner = try ordered.argumentPlace(semantic, actual, allocator) orelse continue;
         if (fields.len == 2) {
-            const snapshot_actual = replacementActual(semantic, actuals, names[1].name) orelse continue;
+            const snapshot_actual = ordered.namedActual(semantic, actuals, names[1].name) orelse continue;
             const snapshot = try ordered.argumentPlace(semantic, snapshot_actual, allocator) orelse continue;
             const overlap = replacementOverlap(semantic, owner, snapshot);
             const entry: observations.ReplacementState = .{
@@ -397,17 +397,6 @@ fn measureObservationCalls(
             }
         }
     }
-}
-
-fn replacementActual(
-    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
-    actuals: []const @import("4_semantics/global/graph.zig").ValueField,
-    name: @import("4_semantics/global/graph.zig").StringRange,
-) ?@import("4_semantics/global/graph.zig").GlobalNodeId {
-    for (actuals) |actual| {
-        if (std.mem.eql(u8, semantic.text(actual.name), semantic.text(name))) return actual.value;
-    }
-    return null;
 }
 
 fn replacementOverlap(
