@@ -577,21 +577,29 @@ const Domain = struct {
                 const allocator = self.context.allocator;
                 const mapping = try allocator.alloc(Slot, count + @intFromBool(result != null));
                 defer allocator.free(mapping);
+                var authority: decision.Formula = .yes;
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count]) |field, *out| {
                     const argument = self.semantic.node(field.value).content;
-                    if (argument == .binding_use and
-                        std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, argument.binding_use) != null)
-                    {
-                        const ty = self.semantic.semanticType(self.semantic.binding(argument.binding_use).ty);
-                        if (ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
-                        out.* = try self.coordinate(argument.binding_use);
-                        continue;
-                    }
-                    if (argument != .address_of) return error.UnsupportedTransformerNode;
-                    const referent = self.semantic.node(argument.address_of).content;
-                    if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
-                        return error.UnsupportedTransformerNode;
-                    out.* = try self.bindingSlot(referent.binding_use);
+                    out.* = switch (argument) {
+                        .binding_use => |binding| blk: {
+                            if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, binding) == null)
+                                return error.UnsupportedTransformerNode;
+                            const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
+                            if (ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
+                            break :blk try self.coordinate(binding);
+                        },
+                        .address_of => |id| blk: {
+                            const referent = self.semantic.node(id).content;
+                            if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
+                                return error.UnsupportedTransformerNode;
+                            break :blk try self.bindingSlot(referent.binding_use);
+                        },
+                        else => return error.UnsupportedTransformerNode,
+                    };
+                    // Effects do not yet carry a may-access footprint. A
+                    // mutable argument can be read or written before return.
+                    authority = try self.context.select(authority, try self.access(out.*, false), .no);
+                    authority = try self.context.select(authority, try self.access(out.*, true), .no);
                 }
                 if (result) |target| {
                     if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or
@@ -601,7 +609,8 @@ const Domain = struct {
                 }
                 const effect = try resolved.effect.instantiate(mapping, self.footprint, self.context);
                 // The successful result is stored only after the callee runs.
-                const returned = try state.then(effect, self.context);
+                const authorized_entry = try self.apply(state, authority, &.{});
+                const returned = try authorized_entry.then(effect, self.context);
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
@@ -1121,6 +1130,19 @@ test "safety graph choice assignments correlate canonical results with state cha
     var call: ResolvedCall = .{ .callee = callee, .effect = effect, .formal_count = 1, .result_type = choice };
     const called = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{call}, &context, .{})).?;
     try std.testing.expectEqualDeep(body, called);
+    const write_permission: Slot = @enumFromInt(4);
+    const guarded_call = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ flag, result, resident, saved },
+        &.{call},
+        .{ .extra_slots = 1, .authority = &.{.{ .binding = flag, .write = write_permission }} },
+        &context,
+        .{},
+    )).?;
+    const write_entry = try context.variable(decision.Relation.coordinate(write_permission, .input));
+    try std.testing.expectEqual(try context.select(write_entry, .no, .yes), guarded_call.violates);
+    try std.testing.expectEqual(write_entry, try guarded_call.returnDomain(&context));
     call.effect = try decision.Relation.fromTransformer(.{}, formal_scope, &context);
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithCalls(
         &semantic,

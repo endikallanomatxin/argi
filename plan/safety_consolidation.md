@@ -2383,3 +2383,12 @@ requires exact live references. Binding two formals to one cell is
 still rejected by relation instantiation. The Boolean control checks
 correlated memory effects without representing owning payloads or
 proving a collection contract.
+
+Exact call instantiation now checks caller authority before applying
+the callee effect. The graph regression supplies a write-authority
+coordinate and verifies that the call returns only when that bit is
+set and violates safety otherwise. This fragment conservatively
+requires read and write authority for every mutable formal because
+its relations do not yet carry intermediate may-access footprints.
+A framed final value cannot establish that the callee never accessed
+the cell. Result-store authority is checked after the callee returns.
