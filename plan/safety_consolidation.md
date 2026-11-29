@@ -1545,3 +1545,11 @@ and 393,376 nodes, with arena capacities of 349,108,232 and 88,743,380
 bytes. Pair rotation preserves separation and changes decision order.
 The measurements include permutation construction and instantiation. They
 exclude import, inverse checking, and alias analysis.
+
+Remapping now interns a decision directly when its renamed coordinate
+precedes both rewritten children. General reordering still handles
+permuted or coincident coordinates. In five runs of the pair-rotation
+benchmark, median totals were 186.976 ms and 63.809 ms. The deterministic
+arena dropped to 323,492,326 bytes and the correlated arena reached
+89,296,108 bytes. This shortcut leaves the cost of reordering the full
+relation largely intact for the tested rotations.

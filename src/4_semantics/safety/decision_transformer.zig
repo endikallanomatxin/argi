@@ -223,11 +223,23 @@ const Renaming = struct {
         return self.mapping[index];
     }
 
+    fn precedes(self: *const Renaming, slot: Slot, child: Formula) bool {
+        const node = self.context.node(child) orelse return true;
+        return @intFromEnum(slot) < @intFromEnum(node.slot);
+    }
+
     fn apply(self: *Renaming, formula: Formula) error{ OutOfMemory, MissingCoordinate }!Formula {
         const node = self.context.node(formula) orelse return formula;
         if (self.memo.get(formula)) |cached| return cached;
-        const variable = try self.context.variable(try self.resolve(node.slot));
-        const result = try self.context.select(variable, try self.apply(node.high), try self.apply(node.low));
+        const slot = try self.resolve(node.slot);
+        const high = try self.apply(node.high);
+        const low = try self.apply(node.low);
+        const result = if (high == low)
+            high
+        else if (self.precedes(slot, high) and self.precedes(slot, low))
+            try self.context.intern(.{ .slot = slot, .high = high, .low = low })
+        else
+            try self.context.select(try self.context.variable(slot), high, low);
         try self.memo.put(self.context.allocator, formula, result);
         return result;
     }
