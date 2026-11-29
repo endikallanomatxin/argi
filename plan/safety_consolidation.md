@@ -1952,43 +1952,27 @@ commit to one evaluated destination.
 
 #### Interprocedural replacement control
 
-Use this module as the negative baseline:
+The checked-in ownership fixtures
+`424_interprocedural_owner_replacement` and
+`424X_interprocedural_owner_replacement` provide the positive and
+negative controls. The positive program reads a view before the call,
+then checks that a disjoint view and the renewed selected access remain
+valid. The negative program reads a saved view of the replaced owner
+after the call and expects an ended-root diagnostic.
 
-```argi
-Owner := (.number: Int32)
-
-implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {})
-
-replace := (.target: $&Owner) -> () {
-    deinit(.self = target)
-    target&= Owner(.number = 2)
-}
-
-main := () -> () {
-    owner :: Owner = Owner(.number = 1)
-    other :: Owner = Owner(.number = 1)
-    target := $&owner
-    saved := &owner.number
-    replace(.target = target)
-    if saved& != 1 { abort }
-}
-```
-
-With one frontend worker, the installed baseline rejects the saved
-reference read with an ended-root diagnostic. Moving the read before
-the call or changing the borrow to `&other.number` yields a successful
-build and execution. This control crosses a function boundary, ends
-the old owner generation, and initializes the same destination again.
-It distinguishes a saved subobject observation from the selected
-reference used to replace the owner. The experimental algebra has
-yet to infer and apply the replacement from this graph.
+Use `-Dtest-filter=interprocedural_owner_replacement` with
+`zig build test-programs` to run both baseline checks. The experimental
+projection can be compared separately with
+`zig-out/bin/frontend-benchmark tests/feature_tests/ownership/424_interprocedural_owner_replacement --finite-graph 1`
+and the equivalent command on the negative fixture.
 
 The finite-graph benchmark also reports the observation projection of
 the replacement control. It extracts the callee's leading selected
 destruction, binds the actual argument and saved borrow through lexical
 storage resolution, then composes the relevant comparison read in
-source order. The projection agrees with the baseline on all three
-controls under the assumption that both entry observations are live.
+source order. The projection agrees with the baseline for the read
+before replacement, the disjoint view and the stale view, assuming
+that both entry observations are live.
 It does not verify intervening statements, the destructor body, or
 the replacement commit. It is a differential probe for invalidation,
 not an alternative acceptance decision.
