@@ -1929,3 +1929,23 @@ stays with the container on both edges. This exercises the target
 interpretation of an outcome-sensitive call summary. The test
 supplies the effects explicitly: graph-level inference and binding
 of those outcomes still need to connect the callee to these edges.
+
+#### Alias-sensitive normalization
+
+The observation oracle now checks a counterexample to late substitution
+of a relation normalized for distinct formal cells. Retiring the first
+cell and reading the second commutes on distinct cells, even when
+violations are part of the relation. The two orders differ when the
+cells coincide. The distinct-cell relation has already lost the
+information needed to distinguish them. A coordinate map applied only
+when evaluating that relation cannot recover it.
+
+The representation therefore needs either alias conditions retained
+during composition or specialization with an alias relation supplied
+before reduction. An injective coordinate permutation remains valid
+under the latter approach. The dense observation relation is an oracle
+for these alternatives. Its table grows exponentially with the number
+of observation coordinates, so the two-coordinate test establishes
+semantics only. Checked owner replacement is a candidate for the
+source-level comparison because the graph already ties cleanup and
+commit to one evaluated destination.

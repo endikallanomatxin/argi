@@ -280,3 +280,20 @@ test "safety observation relations preserve order under distinct and aliased for
         }
     }
 }
+
+test "safety distinct-frame normalization cannot recover ordered alias effects" {
+    const Separate = Relation(2);
+    const retire = Separate.liftAt(.retire, 0);
+    const read = Separate.liftAt(.use_current, 1);
+    // Both summaries have identical successful returns and violations on
+    // disjoint arguments. Any substitution of those rows alone must agree.
+    try std.testing.expectEqualDeep(retire.then(read), read.then(retire));
+
+    const aliased_retire = Transformer.lift(.retire);
+    const aliased_read = Transformer.lift(.use_current);
+    const current: Observation = .{ .current_live = true };
+    const before = aliased_read.then(aliased_retire).apply(current);
+    const after = aliased_retire.then(aliased_read).apply(current);
+    try std.testing.expect(!before.violation and before.returns != 0);
+    try std.testing.expect(after.violation and after.returns == 0);
+}
