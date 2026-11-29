@@ -1,0 +1,152 @@
+//! Experimental deterministic symbolic summaries. Decision nodes share
+//! predicates across writes. Overlapping distinct outcomes need a relation
+//! beyond this representation.
+const std = @import("std");
+const Slot = @import("guarded_transformer.zig").Slot;
+
+pub const Formula = enum(u32) { no, yes, _ };
+const Node = struct { slot: Slot, low: Formula, high: Formula };
+const Key = struct { condition: Formula, yes: Formula, no: Formula };
+pub const Write = struct { slot: Slot, value: Formula };
+
+pub const Context = struct {
+    allocator: std.mem.Allocator,
+    nodes: std.AutoArrayHashMapUnmanaged(Node, void) = .empty,
+    decisions: std.AutoHashMapUnmanaged(Key, Formula) = .empty,
+
+    pub fn deinit(self: *Context) void {
+        self.nodes.deinit(self.allocator);
+        self.decisions.deinit(self.allocator);
+    }
+
+    fn node(self: *const Context, id: Formula) ?Node {
+        const index = @intFromEnum(id);
+        return if (index < 2) null else self.nodes.keys()[index - 2];
+    }
+
+    fn intern(self: *Context, value: Node) !Formula {
+        if (value.low == value.high) return value.low;
+        const result = try self.nodes.getOrPut(self.allocator, value);
+        return @enumFromInt(result.index + 2);
+    }
+
+    pub fn variable(self: *Context, slot: Slot) !Formula {
+        return self.intern(.{ .slot = slot, .low = .no, .high = .yes });
+    }
+
+    fn child(self: *const Context, formula: Formula, slot: Slot, high: bool) Formula {
+        const value = self.node(formula) orelse return formula;
+        if (value.slot != slot) return formula;
+        return if (high) value.high else value.low;
+    }
+
+    pub fn select(self: *Context, condition: Formula, yes: Formula, no: Formula) error{OutOfMemory}!Formula {
+        if (condition == .yes or yes == no) return yes;
+        if (condition == .no) return no;
+        if (yes == .yes and no == .no) return condition;
+        const key: Key = .{ .condition = condition, .yes = yes, .no = no };
+        if (self.decisions.get(key)) |result| return result;
+        var slot = self.node(condition).?.slot;
+        for ([_]Formula{ yes, no }) |formula| if (self.node(formula)) |value| {
+            if (@intFromEnum(value.slot) < @intFromEnum(slot)) slot = value.slot;
+        };
+        const low = try self.select(self.child(condition, slot, false), self.child(yes, slot, false), self.child(no, slot, false));
+        const high = try self.select(self.child(condition, slot, true), self.child(yes, slot, true), self.child(no, slot, true));
+        const result = try self.intern(.{ .slot = slot, .low = low, .high = high });
+        try self.decisions.put(self.allocator, key, result);
+        return result;
+    }
+
+    pub fn evaluate(self: *const Context, formula: Formula, input: anytype) bool {
+        var current = formula;
+        while (self.node(current)) |value|
+            current = if (input.read(value.slot)) value.high else value.low;
+        return current == .yes;
+    }
+};
+
+pub const Transformer = struct {
+    returns: Formula = .yes,
+    violates: Formula = .no,
+    /// Sorted unique slots. All write formulas refer to the same entry.
+    writes: []const Write = &.{},
+
+    pub fn branch(condition: Formula, yes: Transformer, no: Transformer, context: *Context, allocator: std.mem.Allocator) !Transformer {
+        const returns = try context.select(condition, yes.returns, no.returns);
+        const violates = try context.select(condition, yes.violates, no.violates);
+        if (returns == .no) return .{ .returns = returns, .violates = violates };
+
+        // The output value matters only on returning paths.
+        const selects_yes = try context.select(condition, yes.returns, .no);
+        if (selects_yes == .no) return .{ .returns = returns, .violates = violates, .writes = no.writes };
+        if (selects_yes == returns) return .{ .returns = returns, .violates = violates, .writes = yes.writes };
+
+        var writes: std.ArrayList(Write) = .empty;
+        defer writes.deinit(allocator);
+        var left: usize = 0;
+        var right: usize = 0;
+        while (left < yes.writes.len or right < no.writes.len) {
+            const slot = if (right == no.writes.len or (left < yes.writes.len and @intFromEnum(yes.writes[left].slot) < @intFromEnum(no.writes[right].slot)))
+                yes.writes[left].slot
+            else
+                no.writes[right].slot;
+            const entry = try context.variable(slot);
+            const when_yes = if (left < yes.writes.len and yes.writes[left].slot == slot) value: {
+                defer left += 1;
+                break :value yes.writes[left].value;
+            } else entry;
+            const when_no = if (right < no.writes.len and no.writes[right].slot == slot) value: {
+                defer right += 1;
+                break :value no.writes[right].value;
+            } else entry;
+            const value = try context.select(condition, when_yes, when_no);
+            if (value != entry) try writes.append(allocator, .{ .slot = slot, .value = value });
+        }
+        return .{ .returns = returns, .violates = violates, .writes = try writes.toOwnedSlice(allocator) };
+    }
+
+    pub fn then(first: Transformer, second: Transformer, context: *Context, allocator: std.mem.Allocator) !Transformer {
+        var substitution: Substitution = .{ .context = context, .writes = first.writes };
+        defer substitution.memo.deinit(context.allocator);
+        const returns = try context.select(first.returns, try substitution.apply(second.returns), .no);
+        const violates = try context.select(first.violates, .yes, try context.select(first.returns, try substitution.apply(second.violates), .no));
+        if (returns == .no) return .{ .returns = returns, .violates = violates };
+
+        var writes: std.ArrayList(Write) = .empty;
+        defer writes.deinit(allocator);
+        var left: usize = 0;
+        var right: usize = 0;
+        while (left < first.writes.len or right < second.writes.len) {
+            if (right == second.writes.len or (left < first.writes.len and @intFromEnum(first.writes[left].slot) < @intFromEnum(second.writes[right].slot))) {
+                try writes.append(allocator, first.writes[left]);
+                left += 1;
+                continue;
+            }
+            const write = second.writes[right];
+            right += 1;
+            if (left < first.writes.len and first.writes[left].slot == write.slot) left += 1;
+            const value = try substitution.apply(write.value);
+            if (value != try context.variable(write.slot))
+                try writes.append(allocator, .{ .slot = write.slot, .value = value });
+        }
+        return .{ .returns = returns, .violates = violates, .writes = try writes.toOwnedSlice(allocator) };
+    }
+};
+
+const Substitution = struct {
+    context: *Context,
+    writes: []const Write,
+    memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty,
+
+    fn apply(self: *Substitution, formula: Formula) error{OutOfMemory}!Formula {
+        if (self.writes.len == 0) return formula;
+        const node = self.context.node(formula) orelse return formula;
+        if (self.memo.get(formula)) |existing| return existing;
+        const replacement = for (self.writes) |write| {
+            if (write.slot == node.slot) break write.value;
+        } else try self.context.variable(node.slot);
+        const result = try self.context.select(replacement, try self.apply(node.high), try self.apply(node.low));
+        try self.memo.put(self.context.allocator, formula, result);
+        return result;
+    }
+};

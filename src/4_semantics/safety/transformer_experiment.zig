@@ -365,3 +365,99 @@ test "safety transformer measures cross product of independent conditional write
         try std.testing.expectEqual(@as(usize, 1) << @intCast(index + 1), summary.alternatives.len);
     }
 }
+
+const decisions = @import("decision_transformer.zig");
+const DecisionInput = struct {
+    bits: Machine.Index,
+
+    pub fn read(self: @This(), slot: guarded.Slot) bool {
+        return entryBit(self.bits, slot);
+    }
+};
+
+fn fromDisjointGuards(transformer: guarded.Transformer, context: *decisions.Context, allocator: std.mem.Allocator) !decisions.Transformer {
+    var result: decisions.Transformer = .{ .returns = .no };
+    var covered: decisions.Formula = .no;
+    for (transformer.alternatives) |alternative| {
+        var predicate: decisions.Formula = .yes;
+        for (alternative.guard) |literal| {
+            const variable = try context.variable(literal.slot);
+            predicate = if (literal.value)
+                try context.select(variable, predicate, .no)
+            else
+                try context.select(variable, .no, predicate);
+        }
+        if (try context.select(covered, predicate, .no) != .no) return error.OverlappingAlternatives;
+        covered = try context.select(covered, .yes, predicate);
+        var row: decisions.Transformer = .{};
+        switch (alternative.result) {
+            .violation => row = .{ .returns = .no, .violates = .yes },
+            .returns => |writes| {
+                const resolved = try allocator.alloc(decisions.Write, writes.len);
+                for (writes, resolved) |write, *out| out.* = .{
+                    .slot = write.slot,
+                    .value = switch (write.value) {
+                        .constant => |value| if (value) .yes else .no,
+                        .entry => |entry| if (entry.value)
+                            try context.variable(entry.slot)
+                        else
+                            try context.select(try context.variable(entry.slot), .no, .yes),
+                    },
+                };
+                row.writes = resolved;
+            },
+        }
+        result = try decisions.Transformer.branch(predicate, row, result, context, allocator);
+    }
+    return result;
+}
+
+fn applyDecision(transformer: decisions.Transformer, context: *const decisions.Context, entry: Machine.Index) Machine.Summary.Row {
+    const input: DecisionInput = .{ .bits = entry };
+    const violation = context.evaluate(transformer.violates, input);
+    if (!context.evaluate(transformer.returns, input)) return .{ .violation = violation };
+    var output = entry;
+    for (transformer.writes) |write| {
+        const mask = @as(Machine.Index, 1) << @as(u3, @intCast(@intFromEnum(write.slot)));
+        output = if (context.evaluate(write.value, input)) output | mask else output & ~mask;
+    }
+    return .{ .exits = Machine.Summary.bit(output), .violation = violation };
+}
+
+test "safety transformer decision formulas match concrete execution" {
+    const operations = std.enums.values(Machine.Operation);
+    for (operations) |a| for (operations) |b| for (operations) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var context: decisions.Context = .{ .allocator = allocator };
+        defer context.deinit();
+        const first = try fromDisjointGuards(try symbolic(a, allocator), &context, allocator);
+        const second = try fromDisjointGuards(try symbolic(b, allocator), &context, allocator);
+        const third = try fromDisjointGuards(try symbolic(c, allocator), &context, allocator);
+        const composed = try (try first.then(second, &context, allocator)).then(third, &context, allocator);
+        for (0..32) |index| {
+            const entry: Machine.Index = @intCast(index);
+            try std.testing.expectEqualDeep(Machine.interpret(entry, &.{ a, b, c }), applyDecision(composed, &context, entry));
+        }
+    };
+}
+
+test "safety transformer decision formulas retain one row per independent conditional write" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decisions.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    var summary: decisions.Transformer = .{};
+    for (0..64) |index| {
+        const test_slot: guarded.Slot = @enumFromInt(index * 2);
+        const output: guarded.Slot = @enumFromInt(index * 2 + 1);
+        const yes = [_]decisions.Write{.{ .slot = output, .value = .yes }};
+        const no = [_]decisions.Write{.{ .slot = output, .value = .no }};
+        const branch = try decisions.Transformer.branch(try context.variable(test_slot), .{ .writes = &yes }, .{ .writes = &no }, &context, allocator);
+        summary = try summary.then(branch, &context, allocator);
+        try std.testing.expectEqual(index + 1, summary.writes.len);
+        try std.testing.expectEqual(try context.variable(test_slot), summary.writes[index].value);
+    }
+}
