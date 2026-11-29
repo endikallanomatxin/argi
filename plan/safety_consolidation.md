@@ -2185,3 +2185,12 @@ that a nonempty domain makes every projected slot live. Deriving this
 premise from bounds and initialization, and transporting hidden
 dependencies through the same transition, are separate integration
 requirements. The experiment does not model the entire collection.
+
+Resident-slot operations also lower to the guarded updates used by the
+replacement experiment. Both use the same encoding of observation
+requirements, retirement and renewal. The resident frame assigns its
+own meaning to the custody coordinates. All 512 entry states are
+checked against the independent resident model, including the
+symbolic relocation fixed point. This establishes reuse of the
+transfer algebra on a second frame. Collection graph lowering and
+the proof of its checked slot contracts remain open.

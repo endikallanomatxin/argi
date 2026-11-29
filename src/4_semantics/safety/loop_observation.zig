@@ -325,16 +325,16 @@ pub const ReplacementSummary = struct {
         read_snapshot,
     };
 
-    core: ReplacementTransfer = .{},
+    core: GuardedTransfer = .{},
     retires: bool = false,
     reads_snapshot: bool = false,
     requires_disjoint: bool = false,
 
     pub fn lift(step: Step) ReplacementSummary {
         return switch (step) {
-            .destroy => .{ .core = ReplacementTransfer.lower(.{ .destroy = null }), .retires = true },
-            .initialize => .{ .core = ReplacementTransfer.lower(.prepare).then(ReplacementTransfer.lower(.commit)) },
-            .read_snapshot => .{ .core = ReplacementTransfer.lower(.{ .read = false }), .reads_snapshot = true },
+            .destroy => .{ .core = GuardedTransfer.lower(.{ .destroy = null }), .retires = true },
+            .initialize => .{ .core = GuardedTransfer.lower(.prepare).then(GuardedTransfer.lower(.commit)) },
+            .read_snapshot => .{ .core = GuardedTransfer.lower(.{ .read = false }), .reads_snapshot = true },
         };
     }
 
@@ -348,11 +348,11 @@ pub const ReplacementSummary = struct {
         };
     }
 
-    fn instantiate(self: *const ReplacementSummary, overlap: Overlap) ReplacementTransfer {
+    fn instantiate(self: *const ReplacementSummary, overlap: Overlap) GuardedTransfer {
         if (self.requires_disjoint and overlap != .disjoint) return .{ .impossible = true };
         var replacement = self.core;
         if (self.retires and overlap != .disjoint)
-            replacement.retire(ReplacementTransfer.field("saved"), overlap == .covered);
+            replacement.retire(GuardedTransfer.field("saved"), overlap == .covered);
         return replacement;
     }
 
@@ -361,7 +361,7 @@ pub const ReplacementSummary = struct {
     }
 
     pub fn read(selected: bool, entry: ReplacementState) bool {
-        return ReplacementTransfer.lower(.{ .read = selected }).evaluate(entry) != null;
+        return GuardedTransfer.lower(.{ .read = selected }).evaluate(entry) != null;
     }
 
     pub fn allowsRead(
@@ -372,7 +372,7 @@ pub const ReplacementSummary = struct {
         entry: ReplacementState,
     ) bool {
         const replacement = self.instantiate(overlap);
-        const check = ReplacementTransfer.lower(.{ .read = selected });
+        const check = GuardedTransfer.lower(.{ .read = selected });
         const composed = if (read_after_call) replacement.then(check) else check.then(replacement);
         return composed.evaluate(entry) != null;
     }
@@ -483,8 +483,8 @@ test "safety replacement composition preserves custody and intermediate obligati
 /// positive requirements in this fragment only inspect coordinates
 /// whose updates are copies or constants. Negative requirements can
 /// cross disjunctive updates, such as retirement of an observation.
-const ReplacementTransfer = struct {
-    const Width = @bitSizeOf(ReplacementState);
+const GuardedTransfer = struct {
+    const Width = @bitSizeOf(u9);
     const Bit = u4;
     const Value = struct {
         inputs: u9 = 0,
@@ -510,7 +510,7 @@ const ReplacementTransfer = struct {
         return @bitOffsetOf(ReplacementState, name);
     }
 
-    fn require(self: *ReplacementTransfer, value: Value, expected: bool) void {
+    fn require(self: *GuardedTransfer, value: Value, expected: bool) void {
         if (value.set) {
             self.impossible = self.impossible or !expected;
         } else if (expected) {
@@ -524,7 +524,7 @@ const ReplacementTransfer = struct {
         }
     }
 
-    fn substitute(self: ReplacementTransfer, value: Value) Value {
+    fn substitute(self: GuardedTransfer, value: Value) Value {
         if (value.set) return .{ .set = true };
         var inputs = value.inputs;
         var result: u9 = 0;
@@ -537,7 +537,7 @@ const ReplacementTransfer = struct {
         return .{ .inputs = result };
     }
 
-    fn then(first: ReplacementTransfer, second: ReplacementTransfer) ReplacementTransfer {
+    fn then(first: GuardedTransfer, second: GuardedTransfer) GuardedTransfer {
         var result = first;
         result.impossible = first.impossible or second.impossible;
         for (&result.values, second.values, 0..) |*post, value, index| {
@@ -549,7 +549,7 @@ const ReplacementTransfer = struct {
         return result.normalized();
     }
 
-    fn normalized(transfer: ReplacementTransfer) ReplacementTransfer {
+    fn normalized(transfer: GuardedTransfer) GuardedTransfer {
         var result = transfer;
         if (result.impossible or result.positive & result.negative != 0) return .{ .impossible = true };
         for (&result.values) |*value| {
@@ -561,7 +561,7 @@ const ReplacementTransfer = struct {
         return result;
     }
 
-    fn retire(self: *ReplacementTransfer, base: Bit, definitely: bool) void {
+    fn retire(self: *GuardedTransfer, base: Bit, definitely: bool) void {
         const live = base + @bitOffsetOf(Observation, "current_live");
         const ended = base + @bitOffsetOf(Observation, "current_ended");
         const live_value = self.values[live];
@@ -570,11 +570,20 @@ const ReplacementTransfer = struct {
         if (definitely) self.values[live] = .{};
     }
 
-    fn lower(operation: Lifecycle) ReplacementTransfer {
-        var result: ReplacementTransfer = .{};
-        const live = @bitOffsetOf(Observation, "current_live");
-        const ended = @bitOffsetOf(Observation, "current_ended");
-        const historical = @bitOffsetOf(Observation, "historical");
+    fn requireCurrent(self: *GuardedTransfer, base: Bit) void {
+        self.positive |= mask(base + @bitOffsetOf(Observation, "current_live"));
+        self.negative |= mask(base + @bitOffsetOf(Observation, "current_ended")) |
+            mask(base + @bitOffsetOf(Observation, "historical"));
+    }
+
+    fn renew(self: *GuardedTransfer, base: Bit) void {
+        self.values[base + @bitOffsetOf(Observation, "current_live")] = .{ .set = true };
+        self.values[base + @bitOffsetOf(Observation, "current_ended")] = .{};
+        self.values[base + @bitOffsetOf(Observation, "historical")] = .{};
+    }
+
+    fn lower(operation: Lifecycle) GuardedTransfer {
+        var result: GuardedTransfer = .{};
         const selected = field("selected");
         const saved = field("saved");
         const destination = field("destination_owns");
@@ -582,17 +591,13 @@ const ReplacementTransfer = struct {
         if (operation != .read and operation != .prepare) result.positive |= mask(field("write_allowed"));
         switch (operation) {
             .destroy => |effect| {
-                result.positive |= mask(destination) | mask(selected + live);
-                result.negative |= mask(selected + ended) | mask(selected + historical);
+                result.positive |= mask(destination);
+                result.requireCurrent(selected);
                 result.values[destination] = .{};
                 result.retire(selected, true);
                 switch (effect orelse return result) {
                     .retire, .may_retire => result.retire(saved, effect == .retire),
-                    .observe_new => {
-                        result.values[saved + live] = .{ .set = true };
-                        result.values[saved + ended] = .{};
-                        result.values[saved + historical] = .{};
-                    },
+                    .observe_new => result.renew(saved),
                     .use_current => {},
                 }
             },
@@ -605,20 +610,14 @@ const ReplacementTransfer = struct {
                 result.negative |= mask(destination);
                 result.values[prepared] = .{};
                 result.values[destination] = .{ .set = true };
-                result.values[selected + live] = .{ .set = true };
-                result.values[selected + ended] = .{};
-                result.values[selected + historical] = .{};
+                result.renew(selected);
             },
-            .read => |of_selected| {
-                const base = if (of_selected) selected else saved;
-                result.positive |= mask(base + live);
-                result.negative |= mask(base + ended) | mask(base + historical);
-            },
+            .read => |of_selected| result.requireCurrent(if (of_selected) selected else saved),
         }
         return result;
     }
 
-    fn evaluate(self: ReplacementTransfer, entry: ReplacementState) ?ReplacementState {
+    fn evaluate(self: GuardedTransfer, entry: anytype) ?@TypeOf(entry) {
         const bits: u9 = @bitCast(entry);
         if (self.impossible or bits & self.positive != self.positive or bits & self.negative != 0) return null;
         var result: u9 = 0;
@@ -637,16 +636,16 @@ test "safety symbolic replacement agrees with every dense relation row" {
         const commit: Lifecycle = .commit;
         for ([_]bool{ false, true }) |selected| {
             const read: Lifecycle = .{ .read = selected };
-            const d = ReplacementTransfer.lower(destroy);
-            const c = ReplacementTransfer.lower(commit);
-            const r = ReplacementTransfer.lower(read);
+            const d = GuardedTransfer.lower(destroy);
+            const c = GuardedTransfer.lower(commit);
+            const r = GuardedTransfer.lower(read);
             const symbolic = d.then(c).then(r);
             const overlap: ?ReplacementSummary.Overlap = if (invalidation) |effect| switch (effect) {
                 .retire => .covered,
                 .may_retire => .possible,
                 else => null,
             } else .disjoint;
-            const prepare = ReplacementTransfer.lower(.prepare);
+            const prepare = GuardedTransfer.lower(.prepare);
             const regrouped = d.then(c.then(r));
             const dense = Dense.liftState(ReplacementState, destroy)
                 .then(Dense.liftState(ReplacementState, commit))
@@ -685,13 +684,13 @@ test "safety symbolic replacement agrees with every dense relation row" {
 /// The orbit is finite for a fixed frame, since guards and post-values
 /// consist of fixed-width masks. Repetition can still be expensive as
 /// the frame grows. This computes only finite outcomes.
-const ReplacementClosure = struct {
-    prefixes: std.ArrayList(ReplacementTransfer) = .empty,
+const GuardedClosure = struct {
+    prefixes: std.ArrayList(GuardedTransfer) = .empty,
     failures: std.ArrayList(Guard) = .empty,
 
     const Branch = struct {
         when: Guard = .{},
-        transfer: ReplacementTransfer,
+        transfer: GuardedTransfer,
     };
 
     const Guard = struct {
@@ -703,7 +702,7 @@ const ReplacementClosure = struct {
         }
     };
 
-    fn addFailure(self: *ReplacementClosure, allocator: std.mem.Allocator, guard: Guard) !void {
+    fn addFailure(self: *GuardedClosure, allocator: std.mem.Allocator, guard: Guard) !void {
         if (guard.positive & guard.negative != 0) return;
         for (self.failures.items) |known| {
             if (known.positive & guard.positive == known.positive and
@@ -712,11 +711,11 @@ const ReplacementClosure = struct {
         try self.failures.append(allocator, guard);
     }
 
-    fn recordFailures(self: *ReplacementClosure, allocator: std.mem.Allocator, prefix: ReplacementTransfer, step: ReplacementTransfer) !void {
+    fn recordFailures(self: *GuardedClosure, allocator: std.mem.Allocator, prefix: GuardedTransfer, step: GuardedTransfer) !void {
         const guard: Guard = .{ .positive = prefix.positive, .negative = prefix.negative };
         if (step.impossible) return self.addFailure(allocator, guard);
         for (prefix.values, 0..) |value, index| {
-            const bit = ReplacementTransfer.mask(@intCast(index));
+            const bit = GuardedTransfer.mask(@intCast(index));
             if (step.positive & bit != 0 and !value.set)
                 try self.addFailure(allocator, .{ .positive = guard.positive, .negative = guard.negative | value.inputs });
             if (step.negative & bit == 0) continue;
@@ -725,7 +724,7 @@ const ReplacementClosure = struct {
             } else {
                 var inputs = value.inputs;
                 while (inputs != 0) {
-                    const input = ReplacementTransfer.mask(@intCast(@ctz(inputs)));
+                    const input = GuardedTransfer.mask(@intCast(@ctz(inputs)));
                     try self.addFailure(allocator, .{ .positive = guard.positive | input, .negative = guard.negative });
                     inputs &= inputs - 1;
                 }
@@ -733,19 +732,19 @@ const ReplacementClosure = struct {
         }
     }
 
-    fn deinit(self: *ReplacementClosure, allocator: std.mem.Allocator) void {
+    fn deinit(self: *GuardedClosure, allocator: std.mem.Allocator) void {
         self.prefixes.deinit(allocator);
         self.failures.deinit(allocator);
     }
 
-    const Seen = std.AutoHashMapUnmanaged(ReplacementTransfer, void);
+    const Seen = std.AutoHashMapUnmanaged(GuardedTransfer, void);
 
     fn extend(
-        self: *ReplacementClosure,
+        self: *GuardedClosure,
         allocator: std.mem.Allocator,
         seen: *Seen,
-        prefix: ReplacementTransfer,
-        step: ReplacementTransfer,
+        prefix: GuardedTransfer,
+        step: GuardedTransfer,
         required: u9,
     ) std.mem.Allocator.Error!void {
         if (prefix.impossible) return;
@@ -767,7 +766,7 @@ const ReplacementClosure = struct {
         var remaining = prefix;
         var inputs = value.inputs;
         while (inputs != 0) {
-            const input = ReplacementTransfer.mask(@intCast(@ctz(inputs)));
+            const input = GuardedTransfer.mask(@intCast(@ctz(inputs)));
             var selected = remaining;
             selected.positive |= input;
             try self.extend(allocator, seen, selected.normalized(), step, rest);
@@ -776,12 +775,12 @@ const ReplacementClosure = struct {
         }
     }
 
-    fn init(allocator: std.mem.Allocator, branches: []const Branch) !ReplacementClosure {
+    fn init(allocator: std.mem.Allocator, branches: []const Branch) !GuardedClosure {
         var seen: Seen = .empty;
         defer seen.deinit(allocator);
-        var result: ReplacementClosure = .{};
+        var result: GuardedClosure = .{};
         errdefer result.deinit(allocator);
-        const identity: ReplacementTransfer = .{};
+        const identity: GuardedTransfer = .{};
         try seen.put(allocator, identity, {});
         try result.prefixes.append(allocator, identity);
         var next: usize = 0;
@@ -795,7 +794,7 @@ const ReplacementClosure = struct {
         return result;
     }
 
-    fn evaluate(self: ReplacementClosure, entry: ReplacementState) Relation(3).Row {
+    fn evaluate(self: GuardedClosure, entry: anytype) Relation(3).Row {
         var outcome: Relation(3).Row = .{};
         for (self.failures.items) |failure| {
             if (!failure.matches(@bitCast(entry))) continue;
@@ -815,20 +814,20 @@ test "safety symbolic closure matches dense fixed point including later violatio
     const prepare: Lifecycle = .prepare;
     const commit: Lifecycle = .commit;
     const read: Lifecycle = .{ .read = false };
-    const d = ReplacementTransfer.lower(destroy);
-    const p = ReplacementTransfer.lower(prepare);
-    const c = ReplacementTransfer.lower(commit);
-    const r = ReplacementTransfer.lower(read);
+    const d = GuardedTransfer.lower(destroy);
+    const p = GuardedTransfer.lower(prepare);
+    const c = GuardedTransfer.lower(commit);
+    const r = GuardedTransfer.lower(read);
     const dense_destroy = Dense.liftState(ReplacementState, destroy);
     const dense_prepare = Dense.liftState(ReplacementState, prepare);
     const dense_commit = Dense.liftState(ReplacementState, commit);
     const dense_read = Dense.liftState(ReplacementState, read);
-    for ([_]ReplacementTransfer{ d.then(p).then(c), r.then(d).then(p).then(c), d }, [_]Dense{
+    for ([_]GuardedTransfer{ d.then(p).then(c), r.then(d).then(p).then(c), d }, [_]Dense{
         dense_destroy.then(dense_prepare).then(dense_commit),
         dense_read.then(dense_destroy).then(dense_prepare).then(dense_commit),
         dense_destroy,
     }) |body, dense_body| {
-        var closure = try ReplacementClosure.init(std.testing.allocator, &.{.{ .transfer = body }});
+        var closure = try GuardedClosure.init(std.testing.allocator, &.{.{ .transfer = body }});
         defer closure.deinit(std.testing.allocator);
         const reference = dense_body.repeat();
         for (reference.rows, 0..) |expected, index| {
@@ -843,9 +842,9 @@ test "safety symbolic closure preserves mixed branch returns and violations" {
     const destroy: Lifecycle = .{ .destroy = .retire };
     const prepare: Lifecycle = .prepare;
     const commit: Lifecycle = .commit;
-    const d = ReplacementTransfer.lower(destroy);
-    const initialize = ReplacementTransfer.lower(prepare).then(ReplacementTransfer.lower(commit));
-    var closure = try ReplacementClosure.init(std.testing.allocator, &.{ .{ .transfer = d }, .{ .transfer = initialize }, .{ .transfer = d } });
+    const d = GuardedTransfer.lower(destroy);
+    const initialize = GuardedTransfer.lower(prepare).then(GuardedTransfer.lower(commit));
+    var closure = try GuardedClosure.init(std.testing.allocator, &.{ .{ .transfer = d }, .{ .transfer = initialize }, .{ .transfer = d } });
     defer closure.deinit(std.testing.allocator);
     const dense_init = Dense.liftState(ReplacementState, prepare).then(Dense.liftState(ReplacementState, commit));
     const reference = Dense.liftState(ReplacementState, destroy).join(dense_init).repeat();
@@ -870,10 +869,10 @@ test "safety symbolic closure preserves mixed branch returns and violations" {
 test "safety loop distinguishes disabled destruction from denied destruction" {
     const Dense = Relation(3);
     const operation: Lifecycle = .{ .destroy = .retire };
-    const owns = ReplacementTransfer.mask(ReplacementTransfer.field("destination_owns"));
-    var closure = try ReplacementClosure.init(std.testing.allocator, &.{.{
+    const owns = GuardedTransfer.mask(GuardedTransfer.field("destination_owns"));
+    var closure = try GuardedClosure.init(std.testing.allocator, &.{.{
         .when = .{ .positive = owns },
-        .transfer = ReplacementTransfer.lower(operation),
+        .transfer = GuardedTransfer.lower(operation),
     }});
     defer closure.deinit(std.testing.allocator);
     var dense = Dense.liftState(ReplacementState, operation);
@@ -892,10 +891,10 @@ test "safety loop pulls a positive retirement guard through a disjunctive post-v
     const Dense = Relation(3);
     const destroy: Lifecycle = .{ .destroy = .retire };
     const read: Lifecycle = .{ .read = false };
-    const ended = ReplacementTransfer.mask(ReplacementTransfer.field("saved") + @bitOffsetOf(Observation, "current_ended"));
-    var closure = try ReplacementClosure.init(std.testing.allocator, &.{
-        .{ .transfer = ReplacementTransfer.lower(destroy) },
-        .{ .when = .{ .positive = ended }, .transfer = ReplacementTransfer.lower(read) },
+    const ended = GuardedTransfer.mask(GuardedTransfer.field("saved") + @bitOffsetOf(Observation, "current_ended"));
+    var closure = try GuardedClosure.init(std.testing.allocator, &.{
+        .{ .transfer = GuardedTransfer.lower(destroy) },
+        .{ .when = .{ .positive = ended }, .transfer = GuardedTransfer.lower(read) },
     });
     defer closure.deinit(std.testing.allocator);
     var dense_read = Dense.liftState(ReplacementState, read);
@@ -961,6 +960,36 @@ const ResidentOperation = enum {
     read_saved,
     read_fresh,
 
+    fn transfer(self: ResidentOperation) GuardedTransfer {
+        const saved = @bitOffsetOf(ResidentFrame, "saved");
+        const fresh = @bitOffsetOf(ResidentFrame, "fresh");
+        const slot = @bitOffsetOf(ResidentFrame, "slot_owned");
+        const incoming = @bitOffsetOf(ResidentFrame, "incoming_owned");
+        const write = @bitOffsetOf(ResidentFrame, "write_allowed");
+        const mask = GuardedTransfer.mask;
+        var result: GuardedTransfer = .{};
+        switch (self) {
+            .insert => {
+                result.positive = mask(write) | mask(incoming);
+                result.negative = mask(slot);
+                result.values[incoming] = .{};
+                result.values[slot] = .{ .set = true };
+            },
+            .relocate => {
+                result.positive = mask(write);
+                result.retire(saved, true);
+                result.retire(fresh, true);
+            },
+            .observe => {
+                result.positive = mask(slot);
+                result.renew(fresh);
+            },
+            .read_saved => result.requireCurrent(saved),
+            .read_fresh => result.requireCurrent(fresh),
+        }
+        return result;
+    }
+
     fn evaluate(self: ResidentOperation, entry: ResidentFrame) ?ResidentFrame {
         var post = entry;
         switch (self) {
@@ -1012,4 +1041,19 @@ test "safety a resident owner survives arbitrary relocations while old observati
     try std.testing.expect(observe.rows[ready_index].violation);
     try std.testing.expect(!insert.then(repeated).then(observe).then(fresh_read).rows[ready_index].violation);
     try std.testing.expect(insert.then(insert).rows[ready_index].violation);
+}
+
+test "safety symbolic resident relocation agrees with the dense closure" {
+    const Dense = Relation(3);
+    const body: ResidentOperation = .relocate;
+    var symbolic = try GuardedClosure.init(std.testing.allocator, &.{.{ .transfer = body.transfer() }});
+    defer symbolic.deinit(std.testing.allocator);
+    const expected = Dense.liftState(ResidentFrame, body).repeat();
+    for (expected.rows, 0..) |row, index| {
+        const state: ResidentFrame = @bitCast(@as(u9, @intCast(index)));
+        try std.testing.expectEqualDeep(row, symbolic.evaluate(state));
+        for (std.enums.values(ResidentOperation)) |operation| {
+            try std.testing.expectEqual(operation.evaluate(state), operation.transfer().evaluate(state));
+        }
+    }
 }
