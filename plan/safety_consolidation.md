@@ -1481,3 +1481,14 @@ already constructed suffix. Five ReleaseFast runs at width 64 gave:
 These measurements show that frame construction accounted for much of
 the previous whole-frame cost. The full relation still pays for explicit
 identity across unrelated coordinates in this workload.
+
+The benchmark's final column now counts nonterminal nodes reachable from
+the final return, violation, and write formulas. Counting happens after
+the composition timer. At width 64, 320 of 23,434 interned nodes were
+reachable in the full deterministic relation. The full correlated
+relation had 192 reachable nodes out of 47,200 interned. Both correlated local
+modes also had 192 reachable nodes, out of 448 interned nodes each.
+Sparse decision writes had 64 reachable nodes out of 128. These counts
+describe formula storage only. They exclude rows, indexes, and caches.
+The full correlated representation has a compact final formula in this
+workload and incurs most of its memory cost while building that formula.

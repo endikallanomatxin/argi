@@ -15,19 +15,22 @@ pub fn main(init: std.process.Init) !void {
     defer arena.deinit();
     var context: decision.Context = .{ .allocator = arena.allocator() };
     defer context.deinit();
+    var roots: std.ArrayList(decision.Formula) = .empty;
+    defer roots.deinit(std.heap.page_allocator);
     const start = std.Io.Clock.awake.now(init.io);
     const rows = switch (mode) {
         .guarded_rows => try guardedRows(arena.allocator(), width),
-        .decision_writes => try decisionWrites(arena.allocator(), &context, width, false),
-        .decision_relation => try decisionWrites(arena.allocator(), &context, width, true),
-        .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full),
-        .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local),
-        .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product),
+        .decision_writes => try decisionWrites(arena.allocator(), &context, width, false, &roots),
+        .decision_relation => try decisionWrites(arena.allocator(), &context, width, true, &roots),
+        .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
+        .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local, &roots),
+        .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product, &roots),
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
-    std.debug.print("{s} {d} {d} {d} {d} {d} {d}\n", .{
+    const live = try reachableNodes(&context, roots.items);
+    std.debug.print("{s} {d} {d} {d} {d} {d} {d} {d}\n", .{
         @tagName(mode),        width,   rows, context.nodes.count(), context.decisions.count(),
-        arena.queryCapacity(), elapsed,
+        arena.queryCapacity(), elapsed, live,
     });
 }
 
@@ -51,7 +54,7 @@ fn guardedRows(allocator: std.mem.Allocator, width: usize) !usize {
     return summary.alternatives.len;
 }
 
-fn decisionWrites(allocator: std.mem.Allocator, context: *decision.Context, width: usize, relational: bool) !usize {
+fn decisionWrites(allocator: std.mem.Allocator, context: *decision.Context, width: usize, relational: bool, roots: *std.ArrayList(decision.Formula)) !usize {
     var summary: decision.Transformer = .{};
     const footprint = try allocator.alloc(guarded.Slot, if (relational) width * 2 else 0);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
@@ -70,12 +73,15 @@ fn decisionWrites(allocator: std.mem.Allocator, context: *decision.Context, widt
     }
     if (relational) {
         if (relation.returns == .no or relation.violates != .no) return error.UnexpectedBenchmarkResult;
+        try roots.appendSlice(std.heap.page_allocator, &.{ relation.returns, relation.violates });
         return 1; // A single relation root, measured separately from its nodes.
     }
+    try roots.appendSlice(std.heap.page_allocator, &.{ summary.returns, summary.violates });
+    for (summary.writes) |write| try roots.append(std.heap.page_allocator, write.value);
     return summary.writes.len;
 }
 
-fn correlatedRelations(allocator: std.mem.Allocator, context: *decision.Context, width: usize, mode: enum { full, local, product }) !usize {
+fn correlatedRelations(allocator: std.mem.Allocator, context: *decision.Context, width: usize, mode: enum { full, local, product }, roots: *std.ArrayList(decision.Formula)) !usize {
     const footprint = try allocator.alloc(guarded.Slot, width * 2);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const factors = try allocator.alloc(decision.Relation, switch (mode) {
@@ -102,5 +108,30 @@ fn correlatedRelations(allocator: std.mem.Allocator, context: *decision.Context,
         }
     }
     for (factors) |factor| if (factor.returns == .no or factor.violates != .no) return error.UnexpectedBenchmarkResult;
+    if (mode == .product) {
+        try roots.append(std.heap.page_allocator, product.violates);
+        for (product.factors.items) |factor|
+            try roots.append(std.heap.page_allocator, factor.relation.returns);
+    } else {
+        for (factors) |factor|
+            try roots.appendSlice(std.heap.page_allocator, &.{ factor.returns, factor.violates });
+    }
     return if (mode == .product) product.factors.items.len else factors.len;
+}
+
+fn reachableNodes(context: *const decision.Context, roots: []const decision.Formula) !usize {
+    const allocator = std.heap.page_allocator;
+    var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, context.nodes.count());
+    defer visited.deinit(allocator);
+    var pending: std.ArrayList(decision.Formula) = .empty;
+    defer pending.deinit(allocator);
+    try pending.appendSlice(allocator, roots);
+    while (pending.pop()) |formula| {
+        const raw = @intFromEnum(formula);
+        if (raw < 2 or visited.isSet(raw - 2)) continue;
+        visited.set(raw - 2);
+        const node = context.nodes.keys()[raw - 2];
+        try pending.appendSlice(allocator, &.{ node.low, node.high });
+    }
+    return visited.count();
 }
