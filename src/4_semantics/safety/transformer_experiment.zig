@@ -834,3 +834,33 @@ test "safety transformer relational instantiation permutes formal cells and fram
         try std.testing.expectEqual(Machine.Summary.bit(@bitCast(expected)), outcome.exits);
     }
 }
+
+test "safety transformer published roots survive discarding the work context" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work_allocator = arena.allocator();
+    var work: decisions.Context = .{ .allocator = work_allocator };
+    var published: decisions.Context = .{ .allocator = a };
+    defer published.deinit();
+    const capture = try decisionRelation(.capture, &work, work_allocator);
+    const write = try decisionRelation(.copy_indirect, &work, work_allocator);
+    const summary = try capture.then(write, &work);
+    var roots = [_]decisions.Formula{ summary.returns, summary.violates, summary.returns };
+    for (128..192) |index| _ = try work.variable(@enumFromInt(index));
+    const interned = work.nodes.count();
+    try work.copyRoots(&published, &roots);
+    try std.testing.expectEqual(roots[0], roots[2]);
+    try std.testing.expect(published.nodes.count() < interned);
+    try std.testing.expectEqual(@as(usize, 0), published.decisions.count());
+    _ = arena.reset(.free_all);
+
+    const retained: decisions.Relation = .{ .returns = roots[0], .violates = roots[1] };
+    for (0..32) |index| {
+        const entry: Machine.Index = @intCast(index);
+        try std.testing.expectEqualDeep(
+            Machine.interpret(entry, &.{ .capture, .copy_indirect }),
+            evaluateRelation(retained, &published, entry),
+        );
+    }
+}

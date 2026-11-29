@@ -30,6 +30,35 @@ pub const Context = struct {
         return @enumFromInt(result.index + 2);
     }
 
+    /// Copy a set of published roots into a separate decision context.
+    /// The destination shares common subgraphs across all copied roots.
+    /// Root IDs in the caller are replaced only after a successful copy.
+    pub fn copyRoots(self: *const Context, destination: *Context, roots: []Formula) !void {
+        std.debug.assert(self != destination);
+        var copy: RootCopy = .{ .source = self, .destination = destination };
+        defer copy.memo.deinit(destination.allocator);
+        const mapped = try destination.allocator.alloc(Formula, roots.len);
+        defer destination.allocator.free(mapped);
+        for (roots, mapped) |root, *out| out.* = try copy.formula(root);
+        @memcpy(roots, mapped);
+    }
+
+    const RootCopy = struct {
+        source: *const Context,
+        destination: *Context,
+        memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty,
+
+        fn formula(self: *RootCopy, root: Formula) error{OutOfMemory}!Formula {
+            const original = self.source.node(root) orelse return root;
+            if (self.memo.get(root)) |mapped| return mapped;
+            const low = try self.formula(original.low);
+            const high = try self.formula(original.high);
+            const mapped = try self.destination.intern(.{ .slot = original.slot, .low = low, .high = high });
+            try self.memo.put(self.destination.allocator, root, mapped);
+            return mapped;
+        }
+    };
+
     pub fn variable(self: *Context, slot: Slot) !Formula {
         return self.intern(.{ .slot = slot, .low = .no, .high = .yes });
     }
