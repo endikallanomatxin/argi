@@ -2059,3 +2059,14 @@ back to a single conjunction. The retirement regression exercises the
 case where an observation is ended on entry or becomes ended through
 destruction. This is an exact reference for the fixed frame. Multiple
 disjunctions can still multiply the number of feasible cases.
+
+The straight-line graph experiment now folds operations over the
+callee body in execution order. It lowers a selected empty destructor
+and a checked literal initialization separately. A direct call on the
+sole formal reuses the corresponding callee update in that coordinate.
+The fixtures call the same replacement twice from the forwarding
+function. The summary still has one normalized core update and one
+framed retirement flag. The fold currently supports a single formal
+and declines cycles or unmodeled graph operations. Initialization
+requires an empty destination in this fragment. Implicit cleanup of
+an occupied destination remains outside its model.

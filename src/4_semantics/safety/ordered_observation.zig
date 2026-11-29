@@ -80,38 +80,60 @@ pub const LoweredReplacement = struct {
 /// Lower a graph-proven straight-line fragment into callee coordinates.
 /// Entry authority, destination custody and observation validity remain
 /// requirements of the resulting transformer.
-pub fn lowerReplacement(graph: *const Graph, id: graph_mod.GlobalFunctionId) !?LoweredReplacement {
-    var current = id;
-    // A forwarding chain longer than the graph repeats a function.
-    // Such a cycle has no terminal replacement to lower here.
-    for (0..graph.functions.items.len) |_| {
-        const function = graph.function(current);
-        if (function.flags.is_deinit or function.flags.is_once or function.output.len != 0) return null;
-        const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
-        if (body.nodes.len != 1) return lowerReplacementBody(graph, function, body);
-        current = forwardedReceiver(graph, function, body) orelse return null;
-    }
-    return null;
+pub fn lowerReplacement(graph: *const Graph, id: graph_mod.GlobalFunctionId, allocator: std.mem.Allocator) !?LoweredReplacement {
+    var cache: ReplacementCache = .empty;
+    defer cache.deinit(allocator);
+    const transfer = try lowerBlock(graph, id, allocator, &cache) orelse return null;
+    return .{
+        .lifetime = if (transfer.retires) .{ .reads = &.{0}, .retires = &.{0} } else .{},
+        .transfer = transfer,
+    };
 }
 
-fn lowerReplacementBody(graph: *const Graph, function: graph_mod.Function, body: graph_mod.Block) !?LoweredReplacement {
-    if (function.input.len != 1 or function.input_bindings.len != 1 or body.nodes.len != 2) return null;
+// A null entry represents an active visit or an unsupported summary.
+const ReplacementCache = std.AutoHashMapUnmanaged(graph_mod.GlobalFunctionId, ?model.ReplacementSummary);
+
+fn lowerBlock(graph: *const Graph, id: graph_mod.GlobalFunctionId, allocator: std.mem.Allocator, cache: *ReplacementCache) !?model.ReplacementSummary {
+    const entry = try cache.getOrPut(allocator, id);
+    if (entry.found_existing) return entry.value_ptr.*;
+    entry.value_ptr.* = null;
+
+    const function = graph.function(id);
+    if (function.flags.is_deinit or function.flags.is_once or function.output.len != 0 or
+        function.input.len != 1 or function.input_bindings.len != 1) return null;
+    const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
     const formal = graph.binding_refs.items[function.input_bindings.start];
-    const nodes = graph.node_refs.items[body.nodes.start..][0..2];
-    if (body.ret_val != null and body.ret_val != nodes[1]) return null;
-    if (!isEmptyDestruction(graph, nodes[0], formal)) return null;
-    if (graph.node(nodes[1]).content != .replacement) return null;
-    const replacement = try @import("../global/replacement.zig").plan(graph, nodes[1]);
+    const nodes = graph.node_refs.items[body.nodes.start..][0..body.nodes.len];
+    if (body.ret_val) |value| {
+        if (nodes.len == 0 or value != nodes[nodes.len - 1]) return null;
+    }
+    var result: model.ReplacementSummary = .{};
+    for (nodes) |node| {
+        const step = switch (graph.node(node).content) {
+            .replacement => if (try isClosedInitialization(graph, node, formal))
+                model.ReplacementSummary.lift(.initialize)
+            else
+                return null,
+            .function_call => if (isEmptyDestruction(graph, node, formal))
+                model.ReplacementSummary.lift(.destroy)
+            else
+                (try lowerBlock(graph, directReceiverCall(graph, node, formal) orelse return null, allocator, cache)) orelse return null,
+            else => return null,
+        };
+        result = result.then(step);
+    }
+    cache.getPtr(id).?.* = result;
+    return result;
+}
+
+fn isClosedInitialization(graph: *const Graph, node: graph_mod.GlobalNodeId, formal: graph_mod.GlobalBindingId) !bool {
+    const replacement = try @import("../global/replacement.zig").plan(graph, node);
     const write = graph.node(replacement.write).content;
-    if (write != .pointer_assignment) return null;
+    if (write != .pointer_assignment) return false;
     const destination = graph.node(write.pointer_assignment.pointer).content;
-    if (destination != .binding_use or destination.binding_use != formal) return null;
-    const initializer = graph.binding(replacement.prepared).initialization orelse return null;
-    if (!isClosedPreparation(graph, initializer)) return null;
-    return .{
-        .lifetime = .{ .reads = &.{0}, .retires = &.{0} },
-        .transfer = model.ReplacementSummary.infer(),
-    };
+    if (destination != .binding_use or destination.binding_use != formal) return false;
+    const initializer = graph.binding(replacement.prepared).initialization orelse return false;
+    return isClosedPreparation(graph, initializer);
 }
 
 fn isEmptyDestruction(graph: *const Graph, node: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) bool {

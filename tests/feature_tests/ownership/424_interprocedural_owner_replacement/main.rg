@@ -9,6 +9,7 @@ replace := (.target: $&Owner) -> () {
 
 forward_replace := (.destination: $&Owner) -> () {
     replace(.target = destination)
+    replace(.target = destination)
 }
 
 main := () -> () {

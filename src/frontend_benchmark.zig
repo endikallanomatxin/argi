@@ -313,7 +313,7 @@ fn measureObservationCalls(
         const node = semantic.node(id).content;
         if (node != .function_call or node.function_call.callee_value != null) continue;
         const invocation = node.function_call;
-        const replacement = try ordered.lowerReplacement(semantic, invocation.callee) orelse continue;
+        const replacement = try ordered.lowerReplacement(semantic, invocation.callee, allocator) orelse continue;
         const destruction = replacement.lifetime;
         const arguments = semantic.node(invocation.input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1) continue;
