@@ -96,6 +96,43 @@ pub const Context = struct {
             current = if (input.read(value.slot)) value.high else value.low;
         return current == .yes;
     }
+    pub const Truth = enum { no, yes, either };
+
+    /// Evaluate a local condition without substituting or interning nodes.
+    /// Unknown predicates are independent possibilities, so any correlation
+    /// supplied only by the caller may make this answer less precise.
+    /// Scratch belongs to one evaluation and can be reused across calls.
+    pub fn evaluatePartial(
+        self: *const Context,
+        root: Formula,
+        input: anytype,
+        scratch: *std.AutoHashMapUnmanaged(Formula, Truth),
+        allocator: std.mem.Allocator,
+    ) !Truth {
+        scratch.clearRetainingCapacity();
+        return self.partial(root, input, scratch, allocator);
+    }
+
+    fn partial(
+        self: *const Context,
+        root: Formula,
+        input: anytype,
+        scratch: *std.AutoHashMapUnmanaged(Formula, Truth),
+        allocator: std.mem.Allocator,
+    ) error{OutOfMemory}!Truth {
+        const value = self.node(root) orelse return if (root == .yes) .yes else .no;
+        if (scratch.get(root)) |truth| return truth;
+        const truth: Truth = if (input.read(value.slot)) |known|
+            try self.partial(if (known) value.high else value.low, input, scratch, allocator)
+        else blk: {
+            const low = try self.partial(value.low, input, scratch, allocator);
+            if (low == .either) break :blk .either;
+            const high = try self.partial(value.high, input, scratch, allocator);
+            break :blk if (low == high) low else .either;
+        };
+        try scratch.put(allocator, root, truth);
+        return truth;
+    }
 };
 
 pub const Transformer = struct {

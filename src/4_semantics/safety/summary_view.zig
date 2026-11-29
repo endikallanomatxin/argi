@@ -1,6 +1,27 @@
 //! An experimental call view over a shared summary in callee coordinates.
 const std = @import("std");
 const facts = @import("facts.zig");
+const decision = @import("decision_transformer.zig");
+const Slot = @import("guarded_transformer.zig").Slot;
+
+/// Slots index a callee-local predicate table. Caller storage identities
+/// never enter the decision context.
+pub const EntryChoices = struct {
+    predicates: []const Predicate,
+    arguments: []const facts.ValueFacts,
+
+    pub const Predicate = struct {
+        input_index: u32,
+        variant: u32,
+    };
+
+    pub fn read(self: EntryChoices, slot: Slot) ?bool {
+        const predicate = self.predicates[@intFromEnum(slot)];
+        if (predicate.input_index >= self.arguments.len) return null;
+        const active = self.arguments[predicate.input_index].known_choice_variant orelse return null;
+        return active == predicate.variant;
+    }
+};
 
 pub const Call = struct {
     summary: *const facts.SafetySummary,
@@ -116,4 +137,38 @@ test "a may-write footprint does not become an exact target during substitution"
     try std.testing.expectEqualSlices(facts.Place, &candidates, value.mutation_places);
     try std.testing.expect(value.referenced_place == null);
     try std.testing.expect(value.reference_target_incomplete);
+}
+
+test "callee-local condition agrees with enumerated compatible argument choices" {
+    const allocator = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const left = try context.variable(@enumFromInt(0));
+    const right = try context.variable(@enumFromInt(1));
+    const condition = try context.select(left, try context.select(right, .no, .yes), right);
+    const nodes = context.nodes.count();
+
+    var scratch: std.AutoHashMapUnmanaged(decision.Formula, decision.Context.Truth) = .empty;
+    defer scratch.deinit(allocator);
+    const tags = [_]?u32{ null, 0, 1 };
+    for (tags) |first| {
+        for (tags) |second| {
+            const input: EntryChoices = .{
+                .predicates = &.{ .{ .input_index = 0, .variant = 1 }, .{ .input_index = 1, .variant = 1 } },
+                .arguments = &.{ .{ .known_choice_variant = first }, .{ .known_choice_variant = second } },
+            };
+            var may_be_true = false;
+            var may_be_false = false;
+            for ([_]u32{ 0, 1 }) |a| {
+                for ([_]u32{ 0, 1 }) |b| {
+                    if (first != null and first.? != a or second != null and second.? != b) continue;
+                    if (a != b) may_be_true = true else may_be_false = true;
+                }
+            }
+            const expected: decision.Context.Truth =
+                if (may_be_true and may_be_false) .either else if (may_be_true) .yes else .no;
+            try std.testing.expectEqual(expected, try context.evaluatePartial(condition, input, &scratch, allocator));
+        }
+    }
+    try std.testing.expectEqual(nodes, context.nodes.count());
 }

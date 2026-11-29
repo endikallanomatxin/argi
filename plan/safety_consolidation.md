@@ -1575,3 +1575,15 @@ still needs a strategy for sharing those predicates and comparing
 substituted effects. The access experiment establishes allocation-free
 lookup for its supported slice. It has no production timing or
 convergence result.
+
+An immutable local decision context can evaluate a condition against
+caller snapshots without any coordinate remapping. A separate predicate
+table maps decision slots to choice tests on formal inputs. Known tags
+select a branch. Missing tags retain both outcomes; per-evaluation
+scratch visits each reachable decision at most once and is reusable
+across calls. Enumerating two binary choice inputs verifies the result
+for every combination of known and unknown tags. This evaluation treats
+unknown predicates independently, which can retain infeasible effects
+when several tests concern one unknown choice. The result can establish
+that a guarded effect is impossible, but cannot establish guard coverage
+from incomplete information.
