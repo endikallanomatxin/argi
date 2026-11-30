@@ -3267,3 +3267,15 @@ and checks that its assignments occur only after the relocation
 call. This excludes mutation through the descriptor constructors
 or through an intervening local assignment. The audit still needs
 an inductive custody proof over all iterations.
+
+The relocation audit now checks an inductive custody step for an
+arbitrary in-range index. It composes the compiled move for the
+matching cursor with the compiled scalar assignment that advances
+the cursor. The invariant requires indices below the cursor to
+be owned by the destination and the remaining indices by the
+source. The benchmark proves preservation at target integer width
+and rejects advancing without the matching transfer. This is a
+projected induction step. The initial layout, stable range bound,
+candidate allocation admission, nonmatching slot effects and
+retirement after loop exit still need to be connected to the
+complete compiled growth body.

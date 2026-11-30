@@ -642,17 +642,24 @@ fn measureOpaqueRelocation(
             const callee_id = for (semantic.functions.items, 0..) |candidate, ordinal| {
                 if (candidate.body == body_id) break @as(graph.GlobalFunctionId, @enumFromInt(ordinal));
             } else continue;
-            try measureRelocationLoopIndices(semantic, callee_id, indices, allocator);
+            try measureRelocationLoopIndices(semantic, callee_id, indices, .{ .effect = effect.effect, .context = &context, .arena = arena });
         }
     }
 }
+
+const RelocationExperiment = struct {
+    effect: SafetyProduct,
+    context: *SafetyDecision.Context,
+    arena: std.mem.Allocator,
+};
 
 fn measureRelocationLoopIndices(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     callee: @import("4_semantics/global/graph.zig").GlobalFunctionId,
     indices: [2]@import("4_semantics/global/graph.zig").GlobalNodeId,
-    allocator: std.mem.Allocator,
+    experiment: RelocationExperiment,
 ) !void {
+    const allocator = experiment.context.allocator;
     const graph = @import("4_semantics/global/graph.zig");
     const flow_mod = @import("4_semantics/safety/structured_flow.zig");
     const formals = semantic.function(callee).input_bindings;
@@ -692,7 +699,7 @@ fn measureRelocationLoopIndices(
                     if (declaration != .binding_declaration or declaration.binding_declaration == cursor.binding_use) break;
                 } else {
                     if (ordinal != 0) {
-                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller);
+                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller, experiment);
                     }
                 }
             }
@@ -709,6 +716,7 @@ fn checkRelocationLoopOperands(
     statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
     cursor: @import("4_semantics/global/graph.zig").GlobalBindingId,
     caller: @import("4_semantics/global/graph.zig").Function,
+    experiment: RelocationExperiment,
 ) !void {
     const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
     const block = semantic.blocks.items[@intFromEnum(body)];
@@ -745,7 +753,72 @@ fn checkRelocationLoopOperands(
         std.debug.print("compiled_relocation_loop_indices function={s} source_and_destination_read_guard_cursor=true cursor_stable=true\n", .{
             semantic.text(semantic.declaration(caller.declaration).name),
         });
+        if (call_ordinal + 2 != statements.len) return;
+        try proveRelocationInduction(semantic, body, statements[call_ordinal + 1], cursor, caller, experiment);
     }
+}
+
+fn proveRelocationInduction(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    body: @import("4_semantics/global/graph.zig").GlobalBlockId,
+    advance: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    cursor: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    caller: @import("4_semantics/global/graph.zig").Function,
+    experiment: RelocationExperiment,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
+    const context = experiment.context;
+    const arena = experiment.arena;
+    const assignment = semantic.node(advance).content;
+    if (assignment != .assignment or assignment.assignment.binding != cursor) return;
+    const update = (inference.inferStatementSequence(semantic, body, &.{advance}, &.{cursor}, &.{}, .{
+        .unsigned_cells = &.{.{ .binding = cursor }},
+    }, context, arena) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.InvalidEvidenceCoordinate => return,
+        else => return err,
+    }) orelse return;
+    const width = @as(usize, semantic.target.pointerBytes()) * 8;
+    const mapping = try arena.alloc(Slot, update.width);
+    mapping[0] = @enumFromInt(8);
+    var equal: SafetyDecision.Formula = .yes;
+    var before: SafetyDecision.Formula = .no;
+    var guard: SafetyDecision.Formula = .no;
+    var in_range: SafetyDecision.Formula = .no;
+    for (0..width) |bit| {
+        mapping[1 + bit] = @enumFromInt(9 + 3 * bit);
+        const current = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .input));
+        const query = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(10 + 3 * bit), .input));
+        const limit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(11 + 3 * bit), .input));
+        const same = try context.select(current, query, try context.select(query, .no, .yes));
+        equal = try context.select(same, equal, .no);
+        before = try unsignedLessBit(context, query, current, before);
+        guard = try unsignedLessBit(context, current, limit, guard);
+        in_range = try unsignedLessBit(context, query, limit, in_range);
+    }
+    const source = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
+    const destination = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
+    const moved = try context.select(source, .no, destination);
+    const pending = try context.select(destination, .no, source);
+    const invariant = try context.select(before, moved, pending);
+    var pre = try context.select(guard, try context.select(in_range, invariant, .no), .no);
+    for (2..6) |index| {
+        const requirement = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
+        pre = try context.select(requirement, pre, .no);
+    }
+    const selected = try SafetyProduct.branch(equal, experiment.effect, .{}, context, arena);
+    const advance_effect = try update.effect.rebase(mapping, 9 + 3 * width, context, arena);
+    const iteration = try selected.then(advance_effect, context, arena);
+    if (!try iteration.establishes(pre, invariant, context) or
+        try advance_effect.establishes(pre, invariant, context))
+        return error.CompiledRelocationInvariantMismatch;
+    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name),
+    });
+}
+
+fn unsignedLessBit(context: *SafetyDecision.Context, lhs: SafetyDecision.Formula, rhs: SafetyDecision.Formula, lower_bits: SafetyDecision.Formula) !SafetyDecision.Formula {
+    return context.select(lhs, try context.select(rhs, lower_bits, .no), try context.select(rhs, .yes, lower_bits));
 }
 
 fn unaddressedNativeScalar(
