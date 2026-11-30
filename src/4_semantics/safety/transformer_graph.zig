@@ -616,6 +616,10 @@ fn inferProductFlow(
         for (domain.originClasses(payload.binding)) |origin|
             entry = try domain.apply(entry, .yes, &.{.{ .slot = origin, .value = .no }});
     }
+    // Published guarantees describe this invocation's checks.
+    for (evidence.reservation_checks) |check| {
+        entry = try domain.apply(entry, .yes, &.{.{ .slot = check.separated, .value = .no }});
+    }
     for (runtime_proof_start..width) |index| {
         entry = try domain.apply(entry, .yes, &.{.{ .slot = @enumFromInt(index), .value = .no }});
     }
@@ -5357,6 +5361,25 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(ready, try effect.returnDomain(&context));
     try std.testing.expectEqual(try context.select(ready, .no, .yes), effect.violates);
     try std.testing.expect(try effect.establishes(ready, separates, &context));
+
+    const boolean: graph.GlobalTypeId = @enumFromInt(2);
+    try semantic.types.append(a, .{ .builtin = .Bool });
+    const condition: graph.GlobalNodeId = @enumFromInt(4);
+    const branch: graph.GlobalNodeId = @enumFromInt(5);
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = boolean, .content = .{ .bool_literal = false } },
+        .{ .source = location, .ty = null, .content = .{ .if_statement = .{
+            .condition = condition,
+            .then_block = @enumFromInt(0),
+            .else_block = null,
+        } } },
+    });
+    try semantic.node_refs.append(a, branch);
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 1, .len = 1 } });
+    const skipped = (try inferProduct(&semantic, @enumFromInt(1), bindings, &.{}, evidence, &context, arena.allocator(), .{})).?.effect;
+    const unproved = try context.select(separates, .no, .yes);
+    try std.testing.expectEqual(decision.Formula.yes, try skipped.returnDomain(&context));
+    try std.testing.expect(try skipped.establishes(separates, unproved, &context));
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
