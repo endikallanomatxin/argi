@@ -107,6 +107,8 @@ pub const Evidence = struct {
     consumed_formals: []const graph.GlobalBindingId = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
+    reservation_checks: []const ReservationCheck = &.{},
+
     observed_backings: []const ObservedBacking = &.{},
     // Tests can inspect the inferred local observation bits on return.
     retain_local_observations: bool = false,
@@ -114,6 +116,13 @@ pub const Evidence = struct {
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
+
+    pub const ReservationCheck = struct {
+        statement: graph.GlobalNodeId,
+        /// Coordinate for the pair of entry observations, in call order.
+        bindings: [2]graph.GlobalBindingId,
+        separated: Slot,
+    };
 
     pub const UnsignedCell = struct {
         binding: graph.GlobalBindingId,
@@ -573,6 +582,7 @@ fn inferProductFlow(
         .relocations = evidence.relocations,
         .runtime_proof_start = runtime_proof_start,
         .observed_backings = evidence.observed_backings,
+        .reservation_checks = evidence.reservation_checks,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
@@ -1358,6 +1368,7 @@ const Domain = struct {
     relocations: []const Evidence.Relocation,
     runtime_proof_start: usize,
     observed_backings: []const Evidence.ObservedBacking,
+    reservation_checks: []const Evidence.ReservationCheck,
     explicit_custody_observations: usize,
 
     authority: []const Evidence.Authority,
@@ -2605,6 +2616,27 @@ const Domain = struct {
         return next;
     }
 
+    fn checkedReservationReturn(self: Domain, state: State, statement: graph.GlobalNodeId) !State {
+        const operands = checkedOperands(self.semantic, statement) orelse return error.UnsupportedTransformerNode;
+        if (operands != .allocations) return error.UnsupportedTransformerNode;
+        const proof = for (self.reservation_checks) |candidate| {
+            if (candidate.statement == statement) break candidate;
+        } else return error.UnrepresentedObservation;
+        try self.validateIndependentEvidenceSlot(proof.separated, &.{});
+        var ready: decision.Formula = .yes;
+        for (operands.allocations, proof.bindings) |operand, binding| {
+            const actual = self.semantic.node(operand).content;
+            if (actual != .binding_use or actual.binding_use != binding or self.semantic.binding(binding).mutability != .constant)
+                return error.UnrepresentedObservation;
+            const observation = try self.findObservedBacking(binding, null);
+            const readable = try self.access(try self.coordinate(binding), false);
+            ready = try self.context.select(try self.evidenceBit(observation.live), try self.context.select(readable, ready, .no), .no);
+        }
+        // Physical overlap aborts at runtime. Only the abstract normal
+        // outcome publishes this predicate on the evaluated observations.
+        return self.apply(state, ready, &.{.{ .slot = proof.separated, .value = .yes }});
+    }
+
     fn runtimeProof(self: Domain, consumer: graph.GlobalNodeId) ?Slot {
         var index = self.runtime_proof_start;
         for (self.relocations) |relocation| {
@@ -3151,7 +3183,7 @@ const Domain = struct {
                         const semantics = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
                         if (semantics.normal_return_check) |check| switch (check) {
                             .disjoint_byte_ranges => return try self.checkedRangeReturn(state, id),
-                            .disjoint_allocations => {}, // Compose through an available call summary.
+                            .disjoint_allocations => return try self.checkedReservationReturn(state, id),
                         };
                         switch (callee.safety_primitive) {
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
@@ -5280,6 +5312,45 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     });
     try std.testing.expectEqualDeep(CheckedOperands{ .allocations = .{ first, second } }, checkedOperands(&semantic, call).?);
     try std.testing.expect(checkedByteRanges(&semantic, call) == null);
+    const receipt: graph.GlobalTypeId = @enumFromInt(0);
+    const reference: graph.GlobalTypeId = @enumFromInt(1);
+    try semantic.types.appendSlice(a, &.{
+        .{ .builtin = .UIntNative },
+        .{ .pointer = .{ .child = receipt, .mutability = .read_only } },
+    });
+    for (0..2) |_| try semantic.bindings.append(a, .{
+        .name = name,
+        .source = location,
+        .ty = reference,
+        .mutability = .constant,
+    });
+    try semantic.node_refs.append(a, call);
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    const bindings: []const graph.GlobalBindingId = &.{ @enumFromInt(0), @enumFromInt(1) };
+    const left_live: Slot = @enumFromInt(2);
+    const right_live: Slot = @enumFromInt(3);
+    const separated: Slot = @enumFromInt(4);
+    const evidence: Evidence = .{
+        .extra_slots = 3,
+        .observed_backings = &.{
+            .{ .binding = bindings[0], .live = left_live },
+            .{ .binding = bindings[1], .live = right_live },
+        },
+        .reservation_checks = &.{.{ .statement = call, .bindings = .{ bindings[0], bindings[1] }, .separated = separated }},
+    };
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const effect = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?.effect;
+    const left = try context.variable(decision.Relation.coordinate(left_live, .input));
+    const right = try context.variable(decision.Relation.coordinate(right_live, .input));
+    const ready = try context.select(left, right, .no);
+    const separates = try context.variable(decision.Relation.coordinate(separated, .input));
+    try std.testing.expectEqual(ready, try effect.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(ready, .no, .yes), effect.violates);
+    try std.testing.expect(try effect.establishes(ready, separates, &context));
+
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
 }
