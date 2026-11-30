@@ -65,9 +65,9 @@ pub fn inferWithStorage(
 
 pub const Evidence = struct {
     extra_slots: usize = 0,
-    /// Immutable scalar inputs use exact bits appended after extra_slots.
+    /// Initialized scalar cells use exact bits appended after extra_slots.
     /// Coordinates are interleaved by significance across inputs.
-    unsigned_inputs: []const graph.GlobalBindingId = &.{},
+    unsigned_bindings: []const graph.GlobalBindingId = &.{},
     references: []const ReferenceInput = &.{},
     /// Explicitly bound live, exact referents. These bindings name their
     /// pointee cells in the frame, with no separately modeled handle slot.
@@ -164,11 +164,11 @@ pub fn inferProduct(
     try observations.appendSlice(allocator, evidence.custody_observations);
     const unsigned_start = try std.math.add(usize, bindings.len, evidence.extra_slots);
     var published_width = unsigned_start;
-    for (evidence.unsigned_inputs, 0..) |input, index| {
-        if (semantic.binding(input).mutability != .constant or semantic.binding(input).deferred_initialization or
+    for (evidence.unsigned_bindings, 0..) |input, index| {
+        if (semantic.binding(input).deferred_initialization or
             std.mem.indexOfScalar(graph.GlobalBindingId, evidence.custody, input) != null or
             std.mem.indexOfScalar(graph.GlobalBindingId, bindings, input) == null or
-            std.mem.indexOfScalar(graph.GlobalBindingId, evidence.unsigned_inputs[0..index], input) != null)
+            std.mem.indexOfScalar(graph.GlobalBindingId, evidence.unsigned_bindings[0..index], input) != null)
             return error.InvalidEvidenceCoordinate;
         published_width = try std.math.add(usize, published_width, try unsignedWidth(semantic, semantic.binding(input).ty));
     }
@@ -237,7 +237,7 @@ pub fn inferProduct(
         .context = context,
         .bindings = bindings,
         .footprint = footprint,
-        .unsigned_inputs = evidence.unsigned_inputs,
+        .unsigned_bindings = evidence.unsigned_bindings,
         .unsigned_start = unsigned_start,
         .calls = calls,
         .references = evidence.references,
@@ -503,7 +503,7 @@ const Domain = struct {
     context: *decision.Context,
     bindings: []const graph.GlobalBindingId,
     footprint: []const Slot,
-    unsigned_inputs: []const graph.GlobalBindingId,
+    unsigned_bindings: []const graph.GlobalBindingId,
     unsigned_start: usize,
     calls: []const ResolvedCall,
     references: []const ReferenceInput,
@@ -769,6 +769,17 @@ const Domain = struct {
         const destination = try self.coordinate(binding);
         const permission = try self.access(destination, true);
         const ty = self.semantic.semanticType(target.ty);
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_bindings, binding) != null) {
+            if (!types.equal(self.semantic, target.ty, self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode))
+                return error.UnsupportedTransformerNode;
+            const width = try unsignedWidth(self.semantic, target.ty);
+            const value = try self.unsigned(rhs, width);
+            const cells = try self.unsignedCells(binding, width);
+            var writes: [64]decision.Write = undefined;
+            for (writes[0..width], cells[0..width], value.bits[0..width]) |*write, slot, bit|
+                write.* = .{ .slot = slot, .value = bit };
+            return self.apply(state, try self.context.select(value.safe, permission, .no), writes[0..width]);
+        }
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
             return self.custodyMove(state, .{ .binding = binding }, rhs);
         for (self.custody_observations) |observation| {
@@ -890,7 +901,22 @@ const Domain = struct {
         safe: decision.Formula = .yes,
     };
 
-    fn unsigned(self: Domain, id: graph.GlobalNodeId, width: usize) !Unsigned {
+    fn unsignedCells(self: Domain, binding: graph.GlobalBindingId, width: usize) ![64]Slot {
+        const position = std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_bindings, binding) orelse
+            return error.UnsupportedTransformerNode;
+        var cursor = self.unsigned_start;
+        var cells: [64]Slot = undefined;
+        for (0..width) |index| {
+            for (self.unsigned_bindings, 0..) |input, ordinal| {
+                if (index >= try unsignedWidth(self.semantic, self.semantic.binding(input).ty)) continue;
+                if (position == ordinal) cells[index] = self.footprint[cursor];
+                cursor += 1;
+            }
+        }
+        return cells;
+    }
+
+    fn unsigned(self: Domain, id: graph.GlobalNodeId, width: usize) anyerror!Unsigned {
         const node = self.semantic.node(id);
         var result: Unsigned = .{};
         switch (node.content) {
@@ -901,23 +927,36 @@ const Domain = struct {
                     bit.* = if ((bits >> @as(u6, @intCast(index))) & 1 != 0) .yes else .no;
             },
             .binding_use => |binding| {
-                const position = std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_inputs, binding) orelse
-                    return error.UnsupportedTransformerNode;
                 if (!types.equal(self.semantic, self.semantic.binding(binding).ty, node.ty orelse return error.UnsupportedTransformerNode))
                     return error.UnsupportedTransformerNode;
                 result.safe = try self.access(try self.coordinate(binding), false);
-                var cursor = self.unsigned_start;
-                for (0..width) |index| {
-                    for (self.unsigned_inputs, 0..) |input, ordinal| {
-                        if (index >= try unsignedWidth(self.semantic, self.semantic.binding(input).ty)) continue;
-                        if (position == ordinal) result.bits[index] = try self.context.variable(self.footprint[cursor]);
-                        cursor += 1;
-                    }
+                const cells = try self.unsignedCells(binding, width);
+                for (result.bits[0..width], cells[0..width]) |*bit, cell|
+                    bit.* = try self.context.variable(cell);
+            },
+            .binary_operation => |op| {
+                const ty = node.ty orelse return error.UnsupportedTransformerNode;
+                if (op.operator != .addition or
+                    !types.equal(self.semantic, ty, self.semantic.node(op.left).ty orelse return error.UnsupportedTransformerNode) or
+                    !types.equal(self.semantic, ty, self.semantic.node(op.right).ty orelse return error.UnsupportedTransformerNode))
+                    return error.UnsupportedTransformerNode;
+                const left = try self.unsigned(op.left, width);
+                const right = try self.unsigned(op.right, width);
+                result.safe = try self.context.select(left.safe, right.safe, .no);
+                var carry: decision.Formula = .no;
+                for (result.bits[0..width], left.bits[0..width], right.bits[0..width]) |*bit, lhs, rhs| {
+                    const different = try self.xorBits(lhs, rhs);
+                    bit.* = try self.xorBits(different, carry);
+                    carry = try self.context.select(different, carry, lhs);
                 }
             },
             else => return error.UnsupportedTransformerNode,
         }
         return result;
+    }
+
+    fn xorBits(self: Domain, lhs: decision.Formula, rhs: decision.Formula) !decision.Formula {
+        return self.context.select(lhs, try self.context.select(rhs, .no, .yes), rhs);
     }
 
     fn comparison(self: Domain, op: @FieldType(graph.Node.Content, "comparison")) !Expression {
@@ -2270,7 +2309,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
         @enumFromInt(0),
         &.{ index, limit },
         &.{},
-        .{ .unsigned_inputs = &.{ index, limit } },
+        .{ .unsigned_bindings = &.{ index, limit } },
         &context,
         .{},
     )).?;
@@ -2290,5 +2329,33 @@ test "safety graph unsigned range guards constrain all normal returns" {
     };
     for (0..256) |i| for (0..256) |n| {
         try std.testing.expectEqual(i < n, context.evaluate(admitted, Entry{ .index = @intCast(i), .limit = @intCast(n) }));
+    };
+
+    semantic.bindings.items[@intFromEnum(index)].mutability = .variable;
+    try semantic.nodes.appendSlice(allocator, &.{
+        .{ .source = source, .ty = integer, .content = .{ .int_literal = 1 } },
+        .{ .source = source, .ty = integer, .content = .{ .binary_operation = .{
+            .operator = .addition,
+            .left = @enumFromInt(0),
+            .right = @enumFromInt(5),
+        } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = index, .value = @enumFromInt(6) } } },
+    });
+    try semantic.node_refs.appendSlice(allocator, &.{ @enumFromInt(7), @enumFromInt(4) });
+    semantic.blocks.items[0].nodes = .{ .start = 2, .len = 2 };
+    const updated = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        .{ .unsigned_bindings = &.{ index, limit } },
+        &context,
+        .{},
+    )).?;
+    try std.testing.expectEqual(.no, updated.violates);
+    const updated_domain = try updated.returnDomain(&context);
+    for (0..256) |i| for (0..256) |n| {
+        const input: Entry = .{ .index = @intCast(i), .limit = @intCast(n) };
+        try std.testing.expectEqual(input.index +% 1 < input.limit, context.evaluate(updated_domain, input));
     };
 }

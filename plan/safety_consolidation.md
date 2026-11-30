@@ -2826,3 +2826,13 @@ all 65,536 pairs of byte inputs. Only entries that satisfy the
 range check can return. The experiment does not yet model a
 mutable field load or arithmetic update, and an in-range
 coordinate still needs a separate occupancy proof.
+
+The same scalar coordinates now support assignment to explicitly
+modeled mutable bindings. Unsigned addition has the backend's
+wrapping semantics. The RHS reads the entry bits and commits all
+destination bits simultaneously, with separate read and write
+authority obligations. A second exhaustive run checks the normal
+return domain after updating the index before a range test,
+including wrap from 255 to zero. The scalar test still uses
+lexical cells. Aggregate field resolution and the connection
+between the index and opaque slot custody remain open.
