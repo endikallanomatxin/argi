@@ -93,6 +93,8 @@ pub const Evidence = struct {
     custody: []const graph.GlobalBindingId = &.{},
     custody_observations: []const CustodyObservation = &.{},
     choice_payloads: []const ChoicePayload = &.{},
+    /// Callee-owned result storage starts vacant, independently of its caller.
+    fresh_result: ?graph.GlobalBindingId = null,
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
     observed_backings: []const ObservedBacking = &.{},
@@ -530,6 +532,17 @@ fn inferProductFlow(
         }, scope, context);
         try entry.append(.{ .footprint = scope, .relation = clear }, context, domain.arena);
     }
+    if (evidence.fresh_result) |binding| {
+        const payload = for (evidence.choice_payloads) |candidate| {
+            if (candidate.binding == binding) break candidate;
+        } else return error.InvalidEvidenceCoordinate;
+        if (@intFromEnum(payload.initialized) >= @intFromEnum(payload.occupied)) return error.InvalidEvidenceCoordinate;
+        entry = try domain.apply(entry, .yes, &.{
+            .{ .slot = try domain.coordinate(binding), .value = .no },
+            .{ .slot = payload.initialized, .value = .no },
+            .{ .slot = payload.occupied, .value = .no },
+        });
+    }
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     const normal = headers[flow.normal_exit];
     const explicit = if (flow.return_exit) |exit| headers[exit] else null;
@@ -575,6 +588,10 @@ pub const GroupMember = struct {
     // When present, this is the last cell of the local frame.
     result: ?graph.GlobalBindingId = null,
     exact_referents: []const graph.GlobalBindingId = &.{},
+
+    fn owningResult(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) ?graph.GlobalVariantId {
+        return owningChoiceVariant(semantic, semantic.binding(self.result orelse return null).ty);
+    }
 };
 
 fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
@@ -604,7 +621,7 @@ pub fn inferGroup(
     const products = try storage.alloc(Product, results.len);
     try inferProductGroup(semantic, bindings, members, products, context, storage, cancellation);
     for (members, products, results) |member, product, *result| {
-        const width = (member.formals orelse bindings).len;
+        const width = (member.formals orelse bindings).len + @as(usize, if (member.owningResult(semantic) != null) 2 else 0);
         const footprint = try allocator.alloc(Slot, width);
         defer allocator.free(footprint);
         for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
@@ -697,15 +714,30 @@ pub fn inferProductGroup(
                     .factored_effect = current[callee],
                     .formal_count = if (member.formals) |formals| formals.len - @intFromBool(member.result != null) else null,
                     .result_type = if (member.result) |result| self.graph_ref.binding(result).ty else null,
+                    .result_payload = member.owningResult(self.graph_ref),
                 };
             }
             const member = self.group[index];
+            var result_payload: Evidence.ChoicePayload = undefined;
+            var evidence: Evidence = .{ .exact_referents = member.exact_referents };
+            if (member.owningResult(self.graph_ref)) |variant| {
+                const width = member.formals.?.len;
+                result_payload = .{
+                    .binding = member.result.?,
+                    .variant = variant,
+                    .initialized = @enumFromInt(width),
+                    .occupied = @enumFromInt(width + 1),
+                };
+                evidence.extra_slots = 2;
+                evidence.choice_payloads = &.{result_payload};
+                evidence.fresh_result = member.result;
+            }
             const inferred = (try inferProduct(
                 self.graph_ref,
                 member.body,
                 member.formals orelse self.ordered_bindings,
                 calls,
-                .{ .exact_referents = member.exact_referents },
+                evidence,
                 self.decision_context,
                 self.work,
                 self.token,
@@ -4402,6 +4434,16 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
         try std.testing.expectEqual(.no, try context.select(try forwarded_choice.effect.returnDomain(&context), .no, pre));
         try std.testing.expect(try forwarded_choice.effect.establishes(pre, post, &context));
     }
+    var callee_evidence = forwarding;
+    callee_evidence.fresh_result = destination;
+    const callee_choice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, callee_evidence, &context, arena.allocator(), .{})).?;
+    for ([_]Slot{ @enumFromInt(1), @enumFromInt(4), @enumFromInt(5) }) |cell| {
+        try std.testing.expect(!try callee_choice.effect.readsEntry(cell, &context, a));
+    }
+    const source_consistent = try context.select(entry_tag, old_occupied, try context.select(old_occupied, .no, .yes));
+    const callee_ready = try context.select(was_initialized, source_consistent, .no);
+    try std.testing.expectEqual(callee_ready, try callee_choice.effect.returnDomain(&context));
+
     semantic.blocks.items[0].nodes.len = 2;
     const forwarded_twice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, forwarding, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(.no, try forwarded_twice.effect.returnDomain(&context));
