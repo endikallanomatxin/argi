@@ -2064,25 +2064,38 @@ const Domain = struct {
         const width = try unsignedWidth(self.semantic, left_type);
         const left = try self.unsigned(op.left, width);
         const right = try self.unsigned(op.right, width);
-        var less: decision.Formula = .no;
-        var equal: decision.Formula = .yes;
-        for (left.bits[0..width], right.bits[0..width]) |a, b| {
-            less = try self.context.select(a, try self.context.select(b, less, .no), try self.context.select(b, .yes, less));
-            const same = try self.context.select(a, b, try self.context.select(b, .no, .yes));
-            equal = try self.context.select(same, equal, .no);
-        }
-        const at_most = try self.context.select(less, .yes, equal);
-        return .{
-            .safe = try self.context.select(left.safe, right.safe, .no),
-            .value = switch (op.operator) {
-                .equal => equal,
-                .not_equal => try self.context.select(equal, .no, .yes),
-                .less_than => less,
-                .less_than_or_equal => at_most,
-                .greater_than => try self.context.select(at_most, .no, .yes),
-                .greater_than_or_equal => try self.context.select(less, .no, .yes),
-            },
+        const lhs = left.bits[0..width];
+        const rhs = right.bits[0..width];
+        const value = switch (op.operator) {
+            .equal => try self.unsignedEqual(lhs, rhs),
+            .not_equal => try self.context.select(try self.unsignedEqual(lhs, rhs), .no, .yes),
+            .less_than => try self.unsignedOrdered(lhs, rhs, false),
+            .less_than_or_equal => try self.unsignedOrdered(lhs, rhs, true),
+            .greater_than => try self.unsignedOrdered(rhs, lhs, false),
+            .greater_than_or_equal => try self.unsignedOrdered(rhs, lhs, true),
         };
+        return .{ .safe = try self.context.select(left.safe, right.safe, .no), .value = value };
+    }
+
+    fn unsignedEqual(self: Domain, lhs: []const decision.Formula, rhs: []const decision.Formula) !decision.Formula {
+        var equal: decision.Formula = .yes;
+        var bit = lhs.len;
+        // Prepend low-order comparisons to the high-order suffix.
+        while (bit != 0) {
+            bit -= 1;
+            const a = lhs[bit];
+            const b = rhs[bit];
+            equal = try self.context.select(a, try self.context.select(b, equal, .no), try self.context.select(b, .no, equal));
+        }
+        return equal;
+    }
+
+    fn unsignedOrdered(self: Domain, lhs: []const decision.Formula, rhs: []const decision.Formula, inclusive: bool) !decision.Formula {
+        var ordered: decision.Formula = if (inclusive) .yes else .no;
+        // Each more significant differing bit overrides the lower bits.
+        for (lhs, rhs) |a, b|
+            ordered = try self.context.select(a, try self.context.select(b, ordered, .no), try self.context.select(b, .yes, ordered));
+        return ordered;
     }
 
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!Expression {
@@ -4135,17 +4148,6 @@ test "safety graph unsigned range guards constrain all normal returns" {
     });
     var context: decision.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const result = (try inferWithEvidence(
-        &semantic,
-        @enumFromInt(0),
-        &.{ index, limit },
-        &.{},
-        .{ .unsigned_cells = &.{ .{ .binding = index }, .{ .binding = limit } } },
-        &context,
-        .{},
-    )).?;
-    try std.testing.expectEqual(.no, result.violates);
-    const admitted = try result.returnDomain(&context);
     const Entry = struct {
         index: u8,
         limit: u8,
@@ -4158,9 +4160,35 @@ test "safety graph unsigned range guards constrain all normal returns" {
             return value & (@as(u8, 1) << @as(u3, @intCast(ordinal / 2))) != 0;
         }
     };
-    for (0..256) |i| for (0..256) |n| {
-        try std.testing.expectEqual(i < n, context.evaluate(admitted, Entry{ .index = @intCast(i), .limit = @intCast(n) }));
-    };
+    const Operator = @FieldType(@FieldType(graph.Node.Content, "comparison"), "operator");
+    var admitted: decision.Formula = .no;
+    for (std.enums.values(Operator)) |operator| {
+        semantic.nodes.items[2].content.comparison.operator = operator;
+        const result = (try inferWithEvidence(
+            &semantic,
+            @enumFromInt(0),
+            &.{ index, limit },
+            &.{},
+            .{ .unsigned_cells = &.{ .{ .binding = index }, .{ .binding = limit } } },
+            &context,
+            .{},
+        )).?;
+        try std.testing.expectEqual(.no, result.violates);
+        const returns = try result.returnDomain(&context);
+        if (operator == .greater_than_or_equal) admitted = returns;
+        for (0..256) |i| for (0..256) |n| {
+            const aborts = switch (operator) {
+                .equal => i == n,
+                .not_equal => i != n,
+                .less_than => i < n,
+                .less_than_or_equal => i <= n,
+                .greater_than => i > n,
+                .greater_than_or_equal => i >= n,
+            };
+            try std.testing.expectEqual(!aborts, context.evaluate(returns, Entry{ .index = @intCast(i), .limit = @intCast(n) }));
+        };
+    }
+    semantic.nodes.items[2].content.comparison.operator = .greater_than_or_equal;
 
     semantic.bindings.items[@intFromEnum(index)].mutability = .variable;
     try semantic.nodes.appendSlice(allocator, &.{

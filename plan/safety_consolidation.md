@@ -3680,3 +3680,13 @@ prove disjoint subranges, since those regions can share the same origin.
 The erased contract needs a guarantee that covers both implementations
 before its caller can discharge the relocation obligation. Counting
 acquisition origins alone cannot establish that guarantee.
+
+Three paired serial Debug runs of `array_owned_strings_straight` with
+`--finite-graph 1` compared building both equality and ordering at each
+unsigned comparison with building the requested predicate only. Median
+relocation proof time was 391388 µs before and 376363 µs after. The
+relocation proof interned 195878 and 189754 decision nodes respectively,
+with 6027 reachable iteration nodes in both. Median whole-process RSS
+was 215684 and 207240 KiB. The compiled relocation checks, including
+the assumed separation, agreed. These costs describe the conditional
+fragment and the full benchmark process, respectively.
