@@ -610,6 +610,30 @@ pub const Product = struct {
         return result;
     }
 
+    /// Project out private cells and compact the remaining coordinates.
+    /// The non-null mapping entries preserve relative order.
+    pub fn projectCoordinates(self: Product, mapping: []const ?Slot, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const projected = try (decision.Relation{ .violates = self.violates }).projectCoordinates(mapping, context);
+        var result: Product = .{ .violates = projected.violates };
+        var scope: std.ArrayList(Slot) = .empty;
+        defer scope.deinit(context.allocator);
+        for (self.factors.items) |factor| {
+            scope.clearRetainingCapacity();
+            for (factor.footprint) |slot| {
+                if (mapping[@intFromEnum(slot)]) |published|
+                    try scope.append(context.allocator, published);
+            }
+            const relation = try factor.relation.projectCoordinates(mapping, context);
+            if (scope.items.len == 0 and relation.returns == .yes) continue;
+            try result.factors.append(arena, .{
+                .footprint = try arena.dupe(Slot, scope.items),
+                .relation = relation,
+                .return_domain = try relation.returnDomain(context),
+            });
+        }
+        return result;
+    }
+
     /// Include identity for untouched coordinates in the requested footprint.
     pub fn materialize(self: Product, footprint: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !decision.Relation {
         var result: decision.Relation = .{ .returns = .yes, .violates = self.violates };

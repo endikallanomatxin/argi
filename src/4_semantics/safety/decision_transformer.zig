@@ -579,7 +579,16 @@ pub const Relation = struct {
         };
     }
 
-    const Rewrite = union(enum) { lift_input, exists_output, hide_locals: usize };
+    /// Quantify hidden cells while compacting retained, ordered coordinates.
+    pub fn projectCoordinates(self: Relation, mapping: []const ?Slot, context: *Context) !Relation {
+        const action: Rewrite = .{ .project = mapping };
+        return .{
+            .returns = try rewrite(context, self.returns, action),
+            .violates = try rewrite(context, self.violates, action),
+        };
+    }
+
+    const Rewrite = union(enum) { lift_input, exists_output, hide_locals: usize, project: []const ?Slot };
 
     fn rewrite(context: *Context, formula: Formula, action: Rewrite) !Formula {
         var memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty;
@@ -597,6 +606,7 @@ pub const Relation = struct {
             .lift_input => false,
             .exists_output => index % 3 == 2,
             .hide_locals => |boundary| index / 3 >= boundary,
+            .project => |mapping| mapping[index / 3] == null,
         };
         const result = if (hidden)
             try context.select(low, .yes, high)
@@ -604,6 +614,7 @@ pub const Relation = struct {
             const mapped: Slot = switch (action) {
                 .lift_input => coordinate(node.slot, .input),
                 .exists_output, .hide_locals => node.slot,
+                .project => |mapping| coordinate(mapping[index / 3].?, decodeCoordinate(node.slot).phase),
             };
             break :blk try context.select(try context.variable(mapped), high, low);
         };

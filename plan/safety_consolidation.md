@@ -2862,9 +2862,19 @@ The scalar graph experiment can capture an immutable local
 snapshot of a borrowed field before that field changes. The
 regression confirms that an update followed by a range test of
 the saved value admits exactly the original in-range entries.
-Publication eliminates the private snapshot cells. This mode
-is opt-in because its current variable order places the private
-bits after the public bits. Even equality between those blocks
-can have exponential decision size. This representation should
-not be enabled on native-width collection indices before that
-ordering issue is addressed.
+Publication eliminates the private snapshot cells. The first
+layout placed the private bits after the public bits and had an
+exponential equality relation. The opt-in experiment now interleaves
+public and private scalar bits by significance during inference.
+Publication existentially projects private coordinates from each
+factor and compacts the remaining coordinates, preserving the
+public layout used for calls.
+
+The graph regression covers a 64-bit saved field, a wrapping
+update and a comparison with a second 64-bit input. It checks
+the published guard at boundary values and keeps the published
+relation under 8,192 reachable decision nodes. The focused Debug
+test, including the exhaustive byte oracle, took 412 ms and used
+21 MiB peak RSS in one run. This measures a single graph fragment.
+It does not bound the cost of arbitrary arithmetic or a complete
+collection body.

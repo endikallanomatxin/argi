@@ -73,7 +73,6 @@ pub const Evidence = struct {
     /// Coordinates are interleaved by significance across inputs.
     unsigned_cells: []const UnsignedCell = &.{},
     /// Enable exact private unsigned cells for snapshot experiments.
-    /// Their current ordering can grow exponentially with bit width.
     model_unsigned_locals: bool = false,
     references: []const ReferenceInput = &.{},
     /// Explicitly bound live, exact referents. These bindings name their
@@ -264,6 +263,10 @@ pub fn inferProduct(
     const scratch = workspace.allocator();
     const footprint = try scratch.alloc(Slot, width);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    const unsigned_order = if (unsigned_locals.items.len == 0)
+        footprint
+    else
+        try interleaveUnsigned(semantic, evidence.unsigned_cells, unsigned_locals.items, unsigned_start, published_width, unsigned_local_start, footprint, scratch);
     const domain: Domain = .{
         .arena = scratch,
         .semantic = semantic,
@@ -272,6 +275,7 @@ pub fn inferProduct(
         .footprint = footprint,
         .unsigned_cells = evidence.unsigned_cells,
         .unsigned_start = unsigned_start,
+        .unsigned_order = unsigned_order,
         .unsigned_locals = unsigned_locals.items,
         .unsigned_local_start = unsigned_local_start,
         .calls = calls,
@@ -291,7 +295,7 @@ pub fn inferProduct(
     };
     try domain.validateEvidence();
     var entry: Product = .{};
-    for (footprint[published_width..]) |slot| {
+    for (unsigned_order[published_width..]) |slot| {
         const scope = footprint[@intFromEnum(slot)..][0..1];
         const clear = try decision.Relation.fromTransformer(.{
             .writes = &.{.{ .slot = slot, .value = .no }},
@@ -313,6 +317,13 @@ pub fn inferProduct(
     }
     if (returned == null and result.violates == .no) return null;
     const result_width = if (evidence.retain_local_observations) width else published_width;
+    if (!evidence.retain_local_observations and unsigned_locals.items.len != 0) {
+        const published = try scratch.alloc(?Slot, width);
+        @memset(published, null);
+        for (unsigned_order[0..published_width], 0..) |physical, logical|
+            published[@intFromEnum(physical)] = @enumFromInt(logical);
+        return .{ .effect = try result.projectCoordinates(published, context, arena), .width = result_width };
+    }
     return .{ .effect = try result.project(result_width, context, arena), .width = result_width };
 }
 
@@ -518,6 +529,46 @@ fn freshCustodyTarget(semantic: *const graph.GlobalSemanticGraph, custody: []con
     return binding;
 }
 
+/// Assign physical coordinates by significance while keeping the
+/// public coordinates in the same relative order for publication.
+fn interleaveUnsigned(
+    semantic: *const graph.GlobalSemanticGraph,
+    public_cells: []const Evidence.UnsignedCell,
+    locals: []const graph.GlobalBindingId,
+    public_start: usize,
+    public_end: usize,
+    local_start: usize,
+    footprint: []const Slot,
+    allocator: std.mem.Allocator,
+) ![]const Slot {
+    const ordered = try allocator.dupe(Slot, footprint);
+    const starts = try allocator.alloc(usize, locals.len);
+    var end = local_start;
+    for (locals, starts) |local, *start| {
+        start.* = end;
+        end += try unsignedWidth(semantic, semantic.binding(local).ty);
+    }
+    var public = public_start;
+    var position = public_start;
+    for (0..64) |bit| {
+        for (public_cells) |cell| {
+            if (bit >= try unsignedWidth(semantic, try unsignedCellType(semantic, cell))) continue;
+            if (position == public_end) position = local_start;
+            ordered[public] = footprint[position];
+            position += 1;
+            public += 1;
+        }
+        for (locals, starts) |local, start| {
+            if (bit >= try unsignedWidth(semantic, semantic.binding(local).ty)) continue;
+            if (position == public_end) position = local_start;
+            ordered[start + bit] = footprint[position];
+            position += 1;
+        }
+    }
+    std.debug.assert(public == public_end and position == end);
+    return ordered;
+}
+
 fn unsignedCellIndex(cells: []const Evidence.UnsignedCell, target: Evidence.UnsignedCell) ?usize {
     for (cells, 0..) |cell, index| {
         if (cell.binding == target.binding and cell.field == target.field) return index;
@@ -557,6 +608,7 @@ const Domain = struct {
     footprint: []const Slot,
     unsigned_cells: []const Evidence.UnsignedCell,
     unsigned_start: usize,
+    unsigned_order: []const Slot,
     unsigned_locals: []const graph.GlobalBindingId,
     unsigned_local_start: usize,
     calls: []const ResolvedCall,
@@ -958,7 +1010,7 @@ const Domain = struct {
             for (self.unsigned_locals) |binding| {
                 if (binding == cell.binding) {
                     var local: [64]Slot = undefined;
-                    @memcpy(local[0..width], self.footprint[start..][0..width]);
+                    @memcpy(local[0..width], self.unsigned_order[start..][0..width]);
                     return local;
                 }
                 start += try unsignedWidth(self.semantic, self.semantic.binding(binding).ty);
@@ -970,7 +1022,7 @@ const Domain = struct {
         for (0..width) |index| {
             for (self.unsigned_cells, 0..) |input, ordinal| {
                 if (index >= try unsignedWidth(self.semantic, try unsignedCellType(self.semantic, input))) continue;
-                if (position == ordinal) cells[index] = self.footprint[cursor];
+                if (position == ordinal) cells[index] = self.unsigned_order[cursor];
                 cursor += 1;
             }
         }
@@ -2668,4 +2720,41 @@ test "safety graph unsigned range guards constrain all normal returns" {
     )).?;
     try std.testing.expectEqual(admitted, try snapshot.returnDomain(&context));
     try std.testing.expect(snapshot.returns != updated.returns);
+
+    // Repeat at native word scale to exercise the private/public order.
+    semantic.types.items[0] = .{ .builtin = .UInt64 };
+    var wide_context: decision.Context = .{ .allocator = allocator };
+    defer wide_context.deinit();
+    const wide = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?;
+    try std.testing.expectEqual(.no, wide.violates);
+    const wide_domain = try wide.returnDomain(&wide_context);
+    const Wide = struct {
+        index: u64,
+        limit: u64,
+
+        pub fn read(self: @This(), encoded: Slot) bool {
+            const coordinate = decision.Relation.decodeCoordinate(encoded);
+            std.debug.assert(coordinate.phase == .input);
+            const ordinal = @intFromEnum(coordinate.slot) - 2;
+            const value = if (ordinal % 2 == 0) self.index else self.limit;
+            return (value >> @as(u6, @intCast(ordinal / 2))) & 1 != 0;
+        }
+    };
+    for ([_]Wide{
+        .{ .index = 0, .limit = 1 },
+        .{ .index = 1, .limit = 1 },
+        .{ .index = 1 << 63, .limit = std.math.maxInt(u64) },
+        .{ .index = std.math.maxInt(u64), .limit = 1 },
+    }) |valuation| {
+        try std.testing.expectEqual(valuation.index < valuation.limit, wide_context.evaluate(wide_domain, valuation));
+    }
+    try std.testing.expect(try wide.reachableNodeCount(&wide_context, allocator) < 8192);
 }
