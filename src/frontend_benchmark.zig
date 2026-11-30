@@ -480,20 +480,33 @@ fn measureIndexedTransfer(
         error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate, error.UnrepresentedObservation => return,
         else => return err,
     }) orelse return;
+    // Publish only the formal resource state of this matching-index
+    // projection. The constructor and position identity are premises
+    // of the cut point, so its scalar bits are private to this proof.
+    const products = @import("4_semantics/safety/relation_product.zig").Product;
+    const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
+    const arena = workspace.allocator();
+    const mapping = try arena.alloc(?Slot, inferred.width);
+    @memset(mapping, null);
+    mapping[0] = @enumFromInt(0);
+    mapping[2] = @enumFromInt(1);
+    mapping[3] = @enumFromInt(2);
+    mapping[4] = @enumFromInt(3);
+    const projected = try inferred.effect.projectCoordinates(mapping, &context, arena);
     const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
-    const backing = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
-    const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
-    const writable = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
-    const pre = try context.select(backing, try context.select(writable, try context.select(occupied, .no, owned), .no), .no);
-    const post = try context.select(owned, .no, occupied);
-    if (!try inferred.effect.establishes(pre, post, &context) or
-        inferred.effect.violates != try context.select(pre, .no, .yes)) return;
-    const scope = try workspace.allocator().alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, inferred.width);
-    for (scope, 0..) |*slot, ordinal| slot.* = @enumFromInt(ordinal);
-    const relation = try inferred.effect.materialize(scope, &context, workspace.allocator());
-    if (try relation.returnDomain(&context) != pre) return;
+    const entry_backing = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+    const entry_resident = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+    const entry_write = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const contract_pre = try context.select(entry_backing, try context.select(entry_write, try context.select(entry_resident, .no, owned), .no), .no);
+    const contract_post = try products.fromTransformer(.{ .writes = &.{
+        .{ .slot = @enumFromInt(0), .value = .no },
+        .{ .slot = @enumFromInt(2), .value = .yes },
+    } }, &context, arena);
+    const published = try projected.publishContract(contract_pre, contract_post, &context, arena);
+    if (!try published.covers(projected, &context) or !try projected.covers(published, &context))
+        return error.IndexedTransferContractMismatch;
     const name = semantic.text(semantic.declaration(function.declaration).name);
-    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_occupied_or_unauthorized_rejected=true\n", .{name});
+    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_occupied_or_unauthorized_rejected=true contract_published=true\n", .{name});
 }
 
 fn measureUnsignedFieldForwarding(

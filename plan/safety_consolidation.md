@@ -3152,3 +3152,13 @@ has a lexical binding. The graph regression checks denied authority
 on both index branches. It also supplies a fresh owner before
 repeating the same disjoint insertion and proves that the second
 move fails because the first consumed the destination's vacancy.
+
+The compiled matching-index transfer now publishes a checked
+four-coordinate contract after projecting out the descriptor
+and index. Admission requires source custody, live backing,
+write authority and vacancy. Normal outcomes transfer custody
+and frame the other coordinates. Bidirectional coverage checks
+that the published contract preserves exactly the normal effects
+and entry violations of this projected compiled call. Its cut
+point still assumes the evaluated destination is the tracked
+position. The constructor and caller must establish that premise.
