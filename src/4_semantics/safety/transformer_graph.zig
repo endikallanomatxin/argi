@@ -1802,14 +1802,22 @@ const Domain = struct {
             break :blk try self.retireCustodyObservations(moved, source_binding, payload.binding, .yes);
         } else blk: {
             const evaluated = if (choice.payload) |value| try self.evaluatePlainPayload(state, value) else state;
-            const occupied = try self.context.variable(payload.occupied);
-            break :blk try self.apply(evaluated, try self.context.select(occupied, .no, permission), &.{});
+            break :blk try self.apply(evaluated, try self.context.select(try self.choiceVacant(payload), permission, .no), &.{});
         };
         // Publish the tag only after transferring the payload. The moved
         // owner has no returning path when the destination was occupied.
         const tag = decision.Write{ .slot = destination, .value = variant };
         const initialized = decision.Write{ .slot = payload.initialized, .value = .yes };
         return self.apply(installed, .yes, &.{ tag, initialized });
+    }
+
+    fn choiceVacant(self: Domain, choice: Evidence.ChoicePayload) !decision.Formula {
+        const occupied = try self.context.variable(choice.occupied);
+        var vacant = try self.context.select(occupied, .no, .yes);
+        for (self.originClasses(choice.binding)) |origin| {
+            vacant = try self.context.select(try self.context.variable(origin), .no, vacant);
+        }
+        return vacant;
     }
 
     fn choiceResultReady(self: Domain, choice: Evidence.ChoicePayload) !decision.Formula {
@@ -1819,10 +1827,7 @@ const Domain = struct {
         const occupied = try self.context.variable(choice.occupied);
         const initialized = try self.context.variable(choice.initialized);
         const expects_owner = if (owner_tag == .yes) tag else try self.context.select(tag, .no, .yes);
-        var vacant = try self.context.select(occupied, .no, .yes);
-        for (self.originClasses(choice.binding)) |origin| {
-            vacant = try self.context.select(try self.context.variable(origin), .no, vacant);
-        }
+        const vacant = try self.choiceVacant(choice);
         const consistent = try self.context.select(expects_owner, occupied, vacant);
         return self.context.select(initialized, consistent, .no);
     }
@@ -1842,8 +1847,7 @@ const Domain = struct {
         const checked = try self.apply(state, ready, &.{});
 
         const owner_effect = try self.custodyTransfer(source.binding, source.occupied, destination.binding, destination.occupied, .yes);
-        const destination_vacant = try self.context.select(try self.context.variable(destination.occupied), .no, .yes);
-        const empty = try self.context.select(try self.context.variable(source.occupied), .no, destination_vacant);
+        const empty = try self.context.select(try self.choiceVacant(source), try self.choiceVacant(destination), .no);
         const non_owner = try Product.fromTransformer(.{
             .returns = empty,
             .violates = try self.context.select(empty, .no, .yes),
@@ -2782,7 +2786,8 @@ const Domain = struct {
                         return error.UnsupportedTransformerNode;
                     const source = try self.coordinate(payload.binding);
                     const initialized = decision.Write{ .slot = payload.initialized, .value = .no };
-                    const bound = try self.apply(next, try self.access(source, true), &.{initialized});
+                    const ready = try self.context.select(try self.choiceVacant(payload), try self.access(source, true), .no);
+                    const bound = try self.apply(next, ready, &.{initialized});
                     return try self.apply(bound, .yes, &.{.{ .slot = try self.coordinate(target), .value = .yes }});
                 }
                 if (scrutinee.owner) |payload| {
