@@ -1907,6 +1907,11 @@ fn measureDecisionOutcomes(
     if (inputs.len != function.input.len or outputs.len != function.output.len) return;
     const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
     const outgoing = semantic.binding_refs.items[outputs.start..][0..outputs.len];
+    const owning_result = outgoing.len == 1 and inference.owningChoiceVariant(semantic, semantic.binding(outgoing[0]).ty) != null;
+    var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer custody.deinit(allocator);
+    var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer referents.deinit(allocator);
     var reference_inputs = true;
     var boolean_inputs = true;
     for (incoming) |binding| {
@@ -1917,9 +1922,12 @@ fn measureDecisionOutcomes(
             const child = semantic.semanticType(ty.pointer.child);
             if (child != .builtin or child.builtin != .Bool) return;
             boolean_inputs = false;
+            try referents.append(allocator, binding);
+        } else if (owning_result and types.hasDestructor(semantic, semantic.binding(binding).ty)) {
+            boolean_inputs = false;
+            try custody.append(allocator, binding);
         } else return;
     }
-    const owning_result = outgoing.len == 1 and inference.owningChoiceVariant(semantic, semantic.binding(outgoing[0]).ty) != null;
     var has_choice = owning_result;
     if (!owning_result) for (outgoing) |binding| {
         const ty = semantic.binding(binding).ty;
@@ -1942,7 +1950,8 @@ fn measureDecisionOutcomes(
             .body = function.body.?,
             .formals = cells,
             .result = outgoing[0],
-            .exact_referents = incoming,
+            .exact_referents = try frame_allocator.dupe(graph.GlobalBindingId, referents.items),
+            .custody = try frame_allocator.dupe(graph.GlobalBindingId, custody.items),
         });
         return;
     }

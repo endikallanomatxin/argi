@@ -37,6 +37,20 @@ forward_allocation_error := () -> (.result: Errable#(Allocation, (..out_of_memor
     result = allocation_error().result
 }
 
+OwnedCounter := (.count: UIntNative)
+
+implement Deinit#(OwnedCounter) (
+    .deinit = (.self: $&OwnedCounter) -> () {}
+)
+
+counter_success := (.counter: OwnedCounter) -> (.result: Errable#(OwnedCounter, (..out_of_memory))) {
+    result = ..ok ~counter
+}
+
+forward_counter_success := (.counter: OwnedCounter) -> (.result: Errable#(OwnedCounter, (..out_of_memory))) {
+    result = counter_success(.counter = ~counter).result
+}
+
 main := (.system: System) -> () {
     if is(.value = forward_allocation_error().result, .variant = ..ok) { abort }
     provider ::= PageAllocator(.memory = system.memory)
@@ -50,4 +64,8 @@ main := (.system: System) -> () {
     deinit($&second)
     third ::= unwrap_or_abort(allocate_moved(.provider = $&provider, .count = 1))
     deinit($&third)
+    counter ::= OwnedCounter(.count = 7)
+    forwarded ::= unwrap_or_abort(forward_counter_success(.counter = ~counter))
+    if forwarded.count != 7 { abort }
+    deinit($&forwarded)
 }

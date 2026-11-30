@@ -38,6 +38,7 @@ pub const ResolvedCall = struct {
     result_type: ?graph.GlobalTypeId = null,
     /// If present, initializedness and payload custody follow the tag.
     result_payload: ?graph.GlobalVariantId = null,
+    owning_arguments: []const usize = &.{},
     pub const Observation = struct {
         argument: usize,
         field: ?u32 = null,
@@ -588,6 +589,7 @@ pub const GroupMember = struct {
     // When present, this is the last cell of the local frame.
     result: ?graph.GlobalBindingId = null,
     exact_referents: []const graph.GlobalBindingId = &.{},
+    custody: []const graph.GlobalBindingId = &.{},
 
     pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
         return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 2 else 0);
@@ -714,12 +716,19 @@ pub fn inferProductGroup(
 
         pub fn evaluate(self: @This(), index: usize, current: []const Product) !Product {
             const allocator_inner = self.decision_context.allocator;
-            const calls = try allocator_inner.alloc(ResolvedCall, self.deps[index].items.len);
-            defer allocator_inner.free(calls);
+            var evaluation = std.heap.ArenaAllocator.init(allocator_inner);
+            defer evaluation.deinit();
+            const scratch = evaluation.allocator();
+            const calls = try scratch.alloc(ResolvedCall, self.deps[index].items.len);
             for (self.deps[index].items, calls) |callee, *resolved| {
                 const member = self.group[callee];
+                const owning = try scratch.alloc(usize, member.custody.len);
+                for (member.custody, owning) |binding, *ordinal| {
+                    ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, member.formals orelse return error.InvalidRecursiveGroup, binding) orelse return error.InvalidRecursiveGroup;
+                }
                 resolved.* = .{
                     .callee = member.function,
+                    .owning_arguments = owning,
                     .factored_effect = current[callee],
                     .formal_count = if (member.formals) |formals| formals.len - @intFromBool(member.result != null) else null,
                     .result_type = if (member.result) |result| self.graph_ref.binding(result).ty else null,
@@ -728,7 +737,7 @@ pub fn inferProductGroup(
             }
             const member = self.group[index];
             var result_payload: Evidence.ChoicePayload = undefined;
-            var evidence: Evidence = .{ .exact_referents = member.exact_referents };
+            var evidence: Evidence = .{ .exact_referents = member.exact_referents, .custody = member.custody };
             if (member.owningResult(self.graph_ref)) |variant| {
                 const width = member.formals.?.len;
                 result_payload = .{
@@ -1935,6 +1944,17 @@ const Domain = struct {
                 var authority: decision.Formula = .yes;
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
                     const argument = self.semantic.node(field.value).content;
+                    if (std.mem.indexOfScalar(usize, resolved.owning_arguments, argument_index) != null) {
+                        if (argument != .move_value) return error.UnsupportedTransformerNode;
+                        const moved = self.semantic.node(argument.move_value).content;
+                        if (moved != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, moved.binding_use) == null)
+                            return error.UnsupportedTransformerNode;
+                        out.* = try self.coordinate(moved.binding_use);
+                        authority = try self.context.select(authority, try self.context.variable(out.*), .no);
+                        authority = try self.context.select(authority, try self.access(out.*, false), .no);
+                        authority = try self.context.select(authority, try self.access(out.*, true), .no);
+                        continue;
+                    }
                     const by_value = for (resolved.unsigned_fields) |projection| {
                         if (projection.argument == argument_index and projection.by_value) break true;
                     } else false;
@@ -2078,8 +2098,17 @@ const Domain = struct {
                     const rebased = try product.rebase(mapping, self.footprint.len, self.context, self.arena);
                     break :blk try authorized_entry.then(rebased, self.context, self.arena);
                 } else try self.composeRelation(authorized_entry, try resolved.effect.instantiate(mapping, self.footprint, self.context), self.footprint);
-                if (result) |target| return self.apply(returned, target.permission, &.{});
-                return returned;
+                var completed = returned;
+                for (resolved.owning_arguments) |index| {
+                    if (index >= count) return error.InvalidEvidenceCoordinate;
+                    const vacant = try self.context.select(try self.context.variable(mapping[index]), .no, .yes);
+                    completed = try self.apply(completed, vacant, &.{});
+                    const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
+                    const binding = self.semantic.node(moved).content.binding_use;
+                    completed = try self.retireCustodyObservations(completed, binding, binding, .yes);
+                }
+                if (result) |target| return self.apply(completed, target.permission, &.{});
+                return completed;
             }
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
             if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
