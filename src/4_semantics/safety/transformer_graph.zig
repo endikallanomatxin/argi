@@ -991,29 +991,49 @@ pub const CheckedByteRange = struct {
     length: graph.GlobalNodeId,
 };
 
-/// Resolve the operands of the registered runtime check. The result
-/// describes the evaluated call, and only its normal edge certifies separation.
-pub fn checkedByteRanges(semantic: *const graph.GlobalSemanticGraph, statement: graph.GlobalNodeId) ?[2]CheckedByteRange {
+pub const CheckedOperands = union(enum) {
+    byte_ranges: [2]CheckedByteRange,
+    allocations: [2]graph.GlobalNodeId,
+};
+
+/// Describe the evaluated operands of a registered check. The call's
+/// normal edge is the only edge on which these operands are certified.
+pub fn checkedOperands(semantic: *const graph.GlobalSemanticGraph, statement: graph.GlobalNodeId) ?CheckedOperands {
     const node = semantic.node(statement).content;
     if (node != .function_call or node.function_call.callee_value != null) return null;
     const call = node.function_call;
+    if (@intFromEnum(call.callee) >= semantic.functions.items.len) return null;
     const callee = semantic.function(call.callee);
     const registry = @import("../primitives/registry.zig");
     const check = registry.forPrimitive(callee.safety_primitive).normal_return_check orelse return null;
-    if (check != .disjoint_byte_ranges) return null;
     const input = semantic.node(call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
     const fields = input.struct_value_literal.fields;
     if (fields.len != callee.input.len) return null;
-    var result: [2]CheckedByteRange = undefined;
-    for (check.disjoint_byte_ranges, &result) |range, *out| {
-        if (range.address_input >= fields.len or range.length_input >= fields.len) return null;
-        out.* = .{
-            .address = semantic.value_fields.items[fields.start + range.address_input].value,
-            .length = semantic.value_fields.items[fields.start + range.length_input].value,
-        };
-    }
-    return result;
+    const arguments = semantic.value_fields.items[fields.start..][0..fields.len];
+    return switch (check) {
+        .disjoint_byte_ranges => |roles| blk: {
+            var result: [2]CheckedByteRange = undefined;
+            for (roles, &result) |range, *out| {
+                if (range.address_input >= arguments.len or range.length_input >= arguments.len) return null;
+                out.* = .{ .address = arguments[range.address_input].value, .length = arguments[range.length_input].value };
+            }
+            break :blk .{ .byte_ranges = result };
+        },
+        .disjoint_allocations => |roles| blk: {
+            var result: [2]graph.GlobalNodeId = undefined;
+            for (roles, &result) |role, *out| {
+                if (role >= arguments.len) return null;
+                out.* = arguments[role].value;
+            }
+            break :blk .{ .allocations = result };
+        },
+    };
+}
+
+pub fn checkedByteRanges(semantic: *const graph.GlobalSemanticGraph, statement: graph.GlobalNodeId) ?[2]CheckedByteRange {
+    const operands = checkedOperands(semantic, statement) orelse return null;
+    return if (operands == .byte_ranges) operands.byte_ranges else null;
 }
 
 pub const EstablishedSlot = struct {
@@ -5234,4 +5254,32 @@ test "safety checked indices prove separation only within the same backing snaps
     interrupted.uninterrupted = false;
     second.uninterrupted = false;
     try std.testing.expectError(error.UnprovedSeparation, domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ interrupted, second }));
+}
+
+test "safety registered allocation separation resolves both evaluated receipts" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const location: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 2 },
+        .output = .{ .start = 0, .len = 0 },
+        .safety_primitive = .require_disjoint_allocations,
+    });
+    const first: graph.GlobalNodeId = @enumFromInt(0);
+    const second: graph.GlobalNodeId = @enumFromInt(1);
+    const call: graph.GlobalNodeId = @enumFromInt(3);
+    const name: @FieldType(graph.ValueField, "name") = .{ .start = 0, .len = 0 };
+    try semantic.value_fields.appendSlice(a, &.{ .{ .name = name, .value = first }, .{ .name = name, .value = second } });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = null, .content = .{ .binding_use = @enumFromInt(0) } },
+        .{ .source = location, .ty = null, .content = .{ .binding_use = @enumFromInt(1) } },
+        .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 2 } } } },
+        .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = @enumFromInt(0), .input = @enumFromInt(2) } } },
+    });
+    try std.testing.expectEqualDeep(CheckedOperands{ .allocations = .{ first, second } }, checkedOperands(&semantic, call).?);
+    try std.testing.expect(checkedByteRanges(&semantic, call) == null);
+    semantic.functions.items[0].safety_primitive = .none;
+    try std.testing.expect(checkedOperands(&semantic, call) == null);
 }
