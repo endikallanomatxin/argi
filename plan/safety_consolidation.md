@@ -3599,3 +3599,36 @@ in observations of the backing. An owner root alone therefore
 cannot supply the physical separation premise needed to frame an
 opaque write. A compositional region effect must use acquisition
 identity or a verified separation relation at the actual call.
+
+#### Whole-program validation boundary
+
+A serial Debug rerun with `frontend-benchmark <case> --finite-graph 1`
+gave the following results. Reference safety time comes from the
+frontend and the peak covers the full process.
+
+| Case | Reference checker | Reference safety (ms) | Relocation proof (ms) | Peak (KiB) |
+| --- | --- | ---: | ---: | ---: |
+| `array_owned_strings_straight` | accepted | 131 | 379 | 215948 |
+| `array_owned_strings_stale` | ended root | 130 | 378 | 216076 |
+| `array_owned_strings_loop_refreshed` | did not converge | 153 | 379 | 220300 |
+| `array_owned_strings_loop_saved` | did not converge | 157 | 382 | 221068 |
+| `30_dynamic_array_owning_growth_failure_atomic` | accepted | 133 | 377 | 217484 |
+
+All five runs produced the same 195817 interned nodes during the
+relocation proof and 6021 reachable iteration nodes. They also
+reported the same compiled error-arm property. The shared library
+fragment gives the same evidence in every caller. It cannot
+distinguish the caller's saved view from a view renewed per iteration.
+Neither loop diagnostic establishes whether its caller is safe. The
+failure-atomic case establishes an unchanged collection inside the
+error arm at the post-call cut point. It gives no compositional
+guarantee over the allocation call itself.
+
+The first composition boundary to close is the complete allocation
+call. Its outcome relation must carry the acquisition's origin,
+authority to prepare the returned backing and the provider's memory
+footprint. The successful relocation and failure continuations can
+then consume the same published effect. Report whole-collection
+coverage only when that effect is inferred or contract-verified and
+the caller loop closes using the resulting summary. The table
+compares costs of different amounts of analysis.
