@@ -242,6 +242,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         }
         if (function.body == null) continue;
         try measureProjectedLifecycle(semantic, id, function, allocator);
+        try measureOpaqueRelocation(semantic, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
         {
@@ -561,6 +562,72 @@ fn measureUnsignedFieldForwarding(
                     name, input_index, output_index, semantic.text(field.name),
                 });
             }
+        }
+    }
+}
+
+fn measureOpaqueRelocation(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    allocator: std.mem.Allocator,
+) !void {
+    const graph = @import("4_semantics/global/graph.zig");
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const body_id = function.body orelse return;
+    const body = semantic.blocks.items[@intFromEnum(body_id)];
+    for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |statement| {
+        const node = semantic.node(statement).content;
+        if (node != .function_call or node.function_call.callee_value != null or
+            semantic.function(node.function_call.callee).safety_primitive != .trusted_opaque_relocate) continue;
+        const input = semantic.node(node.function_call.input).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2) continue;
+        const actuals = semantic.value_fields.items[input.struct_value_literal.fields.start..][0..2];
+        var backings: [2]inference.Evidence.ObservedBacking = undefined;
+        for (actuals, &backings, 0..) |actual, *backing, index| {
+            const acquired = inference.slotAcquisition(semantic, body_id, statement, actual.value) orelse break;
+            const base = semantic.node(acquired.allocation).content;
+            if (base != .binding_use) break;
+            backing.* = .{ .binding = base.binding_use, .live = @enumFromInt(index + 4) };
+        } else {
+            if (backings[0].binding == backings[1].binding) continue;
+            var context: SafetyDecision.Context = .{ .allocator = allocator };
+            defer context.deinit();
+            var workspace = std.heap.ArenaAllocator.init(allocator);
+            defer workspace.deinit();
+            const arena = workspace.allocator();
+            const effect = (inference.inferCallEffect(semantic, body_id, statement, &[_]graph.GlobalBindingId{}, &.{}, .{
+                .extra_slots = 6,
+                .observed_backings = &backings,
+                .relocations = &.{.{
+                    .statement = statement,
+                    .source = @enumFromInt(0),
+                    .destination = @enumFromInt(1),
+                    .authority = @enumFromInt(2),
+                    .relocatable = @enumFromInt(3),
+                }},
+            }, &context, arena) catch |err| switch (err) {
+                error.UnrepresentedObservation, error.UnresolvedReferenceTarget, error.UnsupportedTransformerNode => continue,
+                else => return err,
+            }) orelse continue;
+            const source_live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
+            const destination_live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
+            var admitted = try context.select(destination_live, .no, source_live);
+            for (2..6) |index| {
+                const required = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
+                admitted = try context.select(required, admitted, .no);
+            }
+            const post = try context.select(source_live, .no, destination_live);
+            if (!try effect.effect.establishes(admitted, post, &context) or
+                effect.effect.violates != try context.select(admitted, .no, .yes))
+                return error.CompiledRelocationMismatch;
+            const scope: []const @import("4_semantics/safety/guarded_transformer.zig").Slot = &.{
+                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5),
+            };
+            const relation = try effect.effect.materialize(scope, &context, arena);
+            if (try relation.returnDomain(&context) != admitted) return error.CompiledRelocationMismatch;
+            std.debug.print("compiled_opaque_relocation function={s} custody_transferred=true backing_and_admission_checked=true\n", .{
+                semantic.text(semantic.declaration(function.declaration).name),
+            });
         }
     }
 }

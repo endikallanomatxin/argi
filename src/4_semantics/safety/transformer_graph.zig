@@ -91,6 +91,7 @@ pub const Evidence = struct {
     custody: []const graph.GlobalBindingId = &.{},
     custody_observations: []const CustodyObservation = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
+    relocations: []const Relocation = &.{},
     observed_backings: []const ObservedBacking = &.{},
     // Tests can inspect the inferred local observation bits on return.
     retain_local_observations: bool = false,
@@ -131,6 +132,17 @@ pub const Evidence = struct {
             /// Omit to recover the validated index from allocation-slot establishment.
             written: ?graph.GlobalNodeId = null,
         };
+    };
+
+    /// Exact cells for the two evaluated slots of an opaque relocation.
+    /// Admission must establish separation and that the value can
+    /// outlive retirement of its source backing.
+    pub const Relocation = struct {
+        statement: graph.GlobalNodeId,
+        source: Slot,
+        destination: Slot,
+        authority: Slot,
+        relocatable: Slot,
     };
 
     /// A saved generation carried by an allocation reference.
@@ -380,6 +392,7 @@ fn inferProductFlow(
         .scalar_locals = scalar_locals.items,
         .custody_observations = observations.items,
         .opaque_retention = evidence.opaque_retention,
+        .relocations = evidence.relocations,
         .observed_backings = evidence.observed_backings,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
@@ -846,6 +859,7 @@ const Domain = struct {
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
     opaque_retention: []const Evidence.OpaqueRetention,
+    relocations: []const Evidence.Relocation,
     observed_backings: []const Evidence.ObservedBacking,
     explicit_custody_observations: usize,
 
@@ -1651,6 +1665,37 @@ const Domain = struct {
 
     /// The two-argument primitive has no storage-domain effect. A
     /// storage-aware move needs a domain contract before it can lower here.
+    fn relocateOpaqueSlots(self: Domain, state: State, statement: graph.GlobalNodeId, input_id: graph.GlobalNodeId) !State {
+        const evidence = for (self.relocations) |candidate| {
+            if (candidate.statement == statement) break candidate;
+        } else return error.UnrepresentedObservation;
+        const input = self.semantic.node(input_id).content;
+        if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0 or
+            input.struct_value_literal.fields.len != 2) return error.UnsupportedTransformerNode;
+        const fields = input.struct_value_literal.fields;
+        const actuals = self.semantic.value_fields.items[fields.start..][0..2];
+        var ready = try self.context.select(try self.evidenceBit(evidence.authority), try self.evidenceBit(evidence.relocatable), .no);
+        const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable };
+        for (coordinates, 0..) |cell, index| {
+            try self.validateDependencySlot(cell);
+            if (std.mem.indexOfScalar(Slot, coordinates[0..index], cell) != null) return error.UnprovedSeparation;
+            for (self.observed_backings) |backing| {
+                if (cell == backing.live or cell == backing.initialized) return error.InvalidEvidenceCoordinate;
+            }
+        }
+        for (actuals) |argument| {
+            const acquisition = slotAcquisition(self.semantic, self.body, statement, argument.value) orelse return error.UnresolvedReferenceTarget;
+            const allocation = self.semantic.node(acquisition.allocation).content;
+            if (allocation != .binding_use or self.semantic.binding(allocation.binding_use).mutability != .constant)
+                return error.UnresolvedReferenceTarget;
+            const backing = try self.findObservedBacking(allocation.binding_use, null);
+            ready = try self.context.select(ready, try self.evidenceBit(backing.live), .no);
+        }
+        var writes: [2]decision.Write = undefined;
+        const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
+        return self.applyEffect(state, move);
+    }
+
     fn exactOpaqueMove(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
         const input = self.semantic.node(input_id).content;
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or
@@ -2014,6 +2059,7 @@ const Domain = struct {
                         const callee = self.semantic.function(call.callee);
                         switch (callee.safety_primitive) {
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
+                            .trusted_opaque_relocate => return try self.relocateOpaqueSlots(state, id, call.input),
                             .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
                             else => {},
                         }

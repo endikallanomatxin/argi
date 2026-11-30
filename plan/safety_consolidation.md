@@ -3222,3 +3222,15 @@ so a mutable local descriptor is not read again after acquisition.
 This certifies the selection and read-only conversion path. The
 continuation still supplies the occupancy and backing obligations
 explicitly and does not infer the public getter or relocation.
+
+The graph interpreter now handles the registered opaque relocation
+at a cut point with two exact storage coordinates. It resolves
+both operands through checked slot acquisition and requires both
+observed backings, authority, relocatability, occupied source and
+vacant destination. The compiled owning String reproducer checks
+the normal-return domain, entry violations and custody transfer
+of the actual `_trusted_uninit_relocate` call. Slot separation
+and the binding of the custody and relocatability coordinates are
+explicit premises. This local effect does not yet transport hidden
+dependency sets or prove the `ensure_capacity` loop, the disposal
+of its old allocation or the publication of the new one.
