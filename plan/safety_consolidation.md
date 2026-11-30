@@ -3461,3 +3461,11 @@ have no metadata preparation effect because that operation is reached
 only from the successful allocation arm. This motivates keeping
 footprints tied to composed outcomes and preserving intermediate
 violations on the paths that produce them.
+
+The compiled error-arm audit now follows the switch scrutinee's
+result projection back to its call. Its producer ID matches the
+typed `allocate` summary in the footprint audit on the same owning
+String reproducer. That exact summary reports unknown access. The
+forwarding proof establishes preservation within the arm, while the
+allocator call still requires outcome-specific evidence before the
+preservation proof can cross the call.

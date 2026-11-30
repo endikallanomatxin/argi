@@ -135,8 +135,8 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
                 writes += @intFromBool(access.mode == .write);
                 indirect_or_backing += @intFromBool(access.backing or access.virtual_method != null or access.target.storage_domain != null);
             }
-            std.debug.print("allocation_access_footprint function={s} unknown={} input_writes={d} indirect_or_backing={d} globals={d}\n", .{
-                name, summary.unknown_access, writes, indirect_or_backing, summary.global_accesses.len,
+            std.debug.print("allocation_access_footprint function={s} function_id={d} unknown={} input_writes={d} indirect_or_backing={d} globals={d}\n", .{
+                name, @intFromEnum(row.key_ptr.*), summary.unknown_access, writes, indirect_or_backing, summary.global_accesses.len,
             });
         }
         counts.summaries += 1;
@@ -742,8 +742,25 @@ fn measureRelocationErrorBranch(
         const selected = semantic.node(selection.expression).content;
         if (selected != .binding_use) continue;
         const initializer = semantic.binding(selected.binding_use).initialization orelse continue;
-        const initialized = semantic.node(initializer).content;
-        if (initialized != .function_call and initialized != .virtual_call and initialized != .struct_field_access) continue;
+        // A call returning a record can feed the switch through its result
+        // field. Follow that projection to the producer, never a field read
+        // of unrelated storage.
+        const producer = switch (semantic.node(initializer).content) {
+            .struct_field_access => |field| semantic.node(field.value).content,
+            else => |content| content,
+        };
+        const producer_id: ?u32 = if (producer == .function_call and producer.function_call.callee_value == null)
+            @intFromEnum(producer.function_call.callee)
+        else
+            null;
+        const producer_name = switch (producer) {
+            .function_call => |call| if (call.callee_value == null)
+                semantic.text(semantic.declaration(semantic.function(call.callee).declaration).name)
+            else
+                "<indirect>",
+            .virtual_call => "<virtual>",
+            else => continue,
+        };
         const cases = semantic.switch_cases.items[selection.cases.start..][0..2];
         var success_contains_loop = false;
         var failure_forwards = false;
@@ -772,8 +789,8 @@ fn measureRelocationErrorBranch(
             }
         }
         if (success_contains_loop and failure_forwards) {
-            std.debug.print("compiled_growth_error_arm function={s} error_forwarded=true collection_untouched_in_arm=true\n", .{
-                semantic.text(semantic.declaration(caller.declaration).name),
+            std.debug.print("compiled_growth_error_arm function={s} producer={s} producer_id={?d} error_forwarded=true collection_untouched_in_arm=true\n", .{
+                semantic.text(semantic.declaration(caller.declaration).name), producer_name, producer_id,
             });
             return;
         }
