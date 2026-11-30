@@ -3534,3 +3534,22 @@ ordinary output visitor merges a returning branch's value into its
 fallthrough approximation. A subsequent match can carry that
 approximation into every arm. The reproducer isolates this boundary
 without requiring a change to the allocator contract.
+
+Temporary instrumentation at output publication distinguishes the two
+flows on this reproducer. The capability flow, which accounts for
+early returns separately from fallthrough, reports exact backing
+ownership on the repacked success outcome. Its singleton root
+matches the root in the ordinary output approximation exactly.
+The discrepancy is therefore in control-flow handling, rather than
+allocation-site rebasing or generation identity. The instrumentation
+was removed after measurement.
+
+Do not promote backing evidence from the capability overlay merely
+because the root matches. That analysis tracks capability uses and
+can include non-returning paths in its exit accumulator. It is not
+a proof of the complete returned value after arbitrary effects.
+The compositional interpretation should join returning relations
+at the function boundary while branches and loop backedges compose
+only with their reachable fallthrough relations. This retains the
+success payload relation without turning any possible acquisition
+into definite backing ownership.
