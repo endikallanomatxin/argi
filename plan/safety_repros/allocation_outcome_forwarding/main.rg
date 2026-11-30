@@ -29,7 +29,16 @@ allocate_moved := (.provider: $&PageAllocator, .count: UIntNative) -> (
     result = ~allocated
 }
 
+allocation_error := () -> (.result: Errable#(Allocation, (..out_of_memory))) {
+    result = ..error(.reason = ..out_of_memory)
+}
+
+forward_allocation_error := () -> (.result: Errable#(Allocation, (..out_of_memory))) {
+    result = allocation_error().result
+}
+
 main := (.system: System) -> () {
+    if is(.value = forward_allocation_error().result, .variant = ..ok) { abort }
     provider ::= PageAllocator(.memory = system.memory)
     forwarded_zero ::= allocate_forwarded(.provider = $&provider, .count = 0)
     if is(.value = forwarded_zero, .variant = ..ok) { abort }

@@ -589,7 +589,7 @@ pub const GroupMember = struct {
     result: ?graph.GlobalBindingId = null,
     exact_referents: []const graph.GlobalBindingId = &.{},
 
-    fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
+    pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
         return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 2 else 0);
     }
 

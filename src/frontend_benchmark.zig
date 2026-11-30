@@ -600,8 +600,11 @@ fn measureDecisionOutcomeGroup(
     for (members, relations) |member, relation| {
         const function = semantic.function(member.function);
         const name = semantic.text(semantic.declaration(function.declaration).name);
-        const cells = member.formals.?.len;
-        const reads_old_output = try relation.readsEntry(@enumFromInt(cells - 1), &context, allocator);
+        const cells = member.publishedWidth(semantic, &.{});
+        var reads_old_output = false;
+        for (member.formals.?.len - 1..cells) |slot| {
+            reads_old_output = reads_old_output or try relation.readsEntry(@enumFromInt(slot), &context, allocator);
+        }
         std.debug.print("decision_outcome_group function={s} possible_violation={} reads_old_output={} retained_decision_nodes={d}\n", .{
             name, relation.violates != .no, reads_old_output, try relation.reachableNodeCount(&context, allocator),
         });
@@ -1916,8 +1919,9 @@ fn measureDecisionOutcomes(
             boolean_inputs = false;
         } else return;
     }
-    var has_choice = false;
-    for (outgoing) |binding| {
+    const owning_result = outgoing.len == 1 and inference.owningChoiceVariant(semantic, semantic.binding(outgoing[0]).ty) != null;
+    var has_choice = owning_result;
+    if (!owning_result) for (outgoing) |binding| {
         const ty = semantic.binding(binding).ty;
         if (types.variants(semantic, ty)) |variants| {
             if (variants.len != 2) return;
@@ -1929,7 +1933,7 @@ fn measureDecisionOutcomes(
             const shape = semantic.semanticType(ty);
             if (shape != .builtin or shape.builtin != .Bool) return;
         }
-    }
+    };
     if (!has_choice) return;
     if (reference_inputs and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
         const cells = try std.mem.concat(frame_allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
