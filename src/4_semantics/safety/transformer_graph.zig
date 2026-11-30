@@ -123,6 +123,8 @@ pub const Evidence = struct {
             /// Pointwise custody cell when the selected position has
             /// no lexical binding in the semantic graph.
             resident: ?Slot = null,
+            /// Write authority for the evaluated indexed destination.
+            write: ?Slot = null,
             /// Omit to recover the validated index from allocation-slot establishment.
             written: ?graph.GlobalNodeId = null,
         };
@@ -1671,6 +1673,17 @@ const Domain = struct {
             const ready = try self.apply(state, try self.evidenceBit(backing.live), &.{});
             const abstract = indices.resident;
             if ((destination == null) != (abstract != null)) return error.InvalidEvidenceCoordinate;
+            if (abstract != null and indices.write == null) return error.InvalidEvidenceCoordinate;
+            if (indices.write) |permission| {
+                try self.validateDependencySlot(permission);
+                if (permission == abstract) return error.InvalidEvidenceCoordinate;
+                for (self.observed_backings) |observation| {
+                    if (permission == observation.live or permission == observation.initialized) return error.InvalidEvidenceCoordinate;
+                }
+                for (retention.dependencies) |dependency| {
+                    if (permission == dependency.value or permission == dependency.domain) return error.InvalidEvidenceCoordinate;
+                }
+            }
             if (abstract) |cell| {
                 try self.validateDependencySlot(cell);
                 for (self.observed_backings) |observation| {
@@ -1680,7 +1693,8 @@ const Domain = struct {
                     if (cell == dependency.value or cell == dependency.domain) return error.InvalidEvidenceCoordinate;
                 }
             }
-            break :blk try self.moveIntoProjectedSlot(ready, destination, abstract, actuals[2].value, source.binding_use, indices.queried, written);
+            const authorized_entry = try self.apply(ready, try self.evidenceBit(indices.write), &.{});
+            break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, actuals[2].value, source.binding_use, indices.queried, written);
         } else try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);

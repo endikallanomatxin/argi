@@ -3129,3 +3129,10 @@ allocation observation, the pointwise slot and an empty hidden
 dependency projection as input evidence. It checks the move at
 its call site, before composing the constructor and append caller
 as a whole.
+
+The compiled indexed transfer also requires explicit write authority
+for the evaluated destination. The authority coordinate is distinct
+from backing validity, occupancy and retained dependencies. It is
+checked before selecting the projected branch. The compiled
+`_trusted_uninit_write` witness now proves that an otherwise live,
+vacant destination with no write authority yields a violation.

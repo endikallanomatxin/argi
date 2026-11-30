@@ -466,7 +466,7 @@ fn measureIndexedTransfer(
     var workspace = std.heap.ArenaAllocator.init(allocator);
     defer workspace.deinit();
     const inferred = (inference.inferCallEffect(semantic, function.body.?, call, &.{ source, record }, &.{}, .{
-        .extra_slots = 2,
+        .extra_slots = 3,
         .custody = &.{source},
         .observed_backings = &.{.{ .binding = allocation, .live = @enumFromInt(2) }},
         .unsigned_cells = &.{.{ .binding = record, .field = field }},
@@ -474,7 +474,7 @@ fn measureIndexedTransfer(
             .anchor = allocation,
             .source = source,
             .dependencies = &.{},
-            .index = .{ .queried = index, .resident = @enumFromInt(3) },
+            .index = .{ .queried = index, .resident = @enumFromInt(3), .write = @enumFromInt(4) },
         }},
     }, &context, workspace.allocator()) catch |err| switch (err) {
         error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate, error.UnrepresentedObservation => return,
@@ -483,7 +483,8 @@ fn measureIndexedTransfer(
     const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
     const backing = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
     const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
-    const pre = try context.select(backing, try context.select(occupied, .no, owned), .no);
+    const writable = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+    const pre = try context.select(backing, try context.select(writable, try context.select(occupied, .no, owned), .no), .no);
     const post = try context.select(owned, .no, occupied);
     if (!try inferred.effect.establishes(pre, post, &context) or
         inferred.effect.violates != try context.select(pre, .no, .yes)) return;
@@ -492,7 +493,7 @@ fn measureIndexedTransfer(
     const relation = try inferred.effect.materialize(scope, &context, workspace.allocator());
     if (try relation.returnDomain(&context) != pre) return;
     const name = semantic.text(semantic.declaration(function.declaration).name);
-    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_or_occupied_rejected=true\n", .{name});
+    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_occupied_or_unauthorized_rejected=true\n", .{name});
 }
 
 fn measureUnsignedFieldForwarding(
