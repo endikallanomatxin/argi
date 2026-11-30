@@ -2793,3 +2793,12 @@ result correlation and rejected entries. The opaque slot test also
 checks that the published effect agrees with the primitive
 composition and that a body that bypasses insertion cannot publish
 the contract.
+
+A checked exact slot can now supply read-only custody observations.
+The graph interprets the registered read_reference operation as a
+copy of its input observation, retaining its target and validity.
+Resource moves, replacement and destruction still require a
+writable target. A fresh read-only observation of a refilled slot
+succeeds, while converting a stale mutable observation of the same
+slot fails. This covers the conversion used by the owning array
+element accessor once the slot selection itself is proved.

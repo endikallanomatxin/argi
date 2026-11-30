@@ -433,16 +433,37 @@ pub fn inferProductGroup(
     }
 }
 
+/// Read-only conversion preserves the observation of its evaluated
+/// argument. Match the registered operation and its sole result field.
+fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?graph.GlobalNodeId {
+    const field = semantic.node(expression).content;
+    if (field != .struct_field_access or field.struct_field_access.field_index != 0) return null;
+    const call = semantic.node(field.struct_field_access.value).content;
+    if (call != .function_call or call.function_call.callee_value != null or
+        @intFromEnum(call.function_call.callee) >= semantic.functions.items.len or
+        semantic.function(call.function_call.callee).safety_primitive != .read_reference) return null;
+    const input = semantic.node(call.function_call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0 or
+        input.struct_value_literal.fields.len != 1) return null;
+    const argument = semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+    const result_type = semantic.semanticType(semantic.node(expression).ty orelse return null);
+    const argument_type = semantic.semanticType(semantic.node(argument).ty orelse return null);
+    if (result_type != .pointer or result_type.pointer.mutability != .read_only or
+        argument_type != .pointer or argument_type.pointer.mutability != .read_write or
+        !types.equal(semantic, result_type.pointer.child, argument_type.pointer.child)) return null;
+    return argument;
+}
+
 /// A fresh address has no saved observation to revalidate. Stored
 /// reference values need separate temporal evidence before use here.
 fn freshCustodyTarget(semantic: *const graph.GlobalSemanticGraph, custody: []const graph.GlobalBindingId, pointer: graph.GlobalNodeId) ?graph.GlobalBindingId {
-    const node = semantic.node(pointer);
+    const node = semantic.node(readReferenceBase(semantic, pointer) orelse pointer);
     const ty = semantic.semanticType(node.ty orelse return null);
-    if (ty != .pointer or ty.pointer.mutability != .read_write or node.content != .address_of) return null;
+    if (ty != .pointer or node.content != .address_of) return null;
     const addressed = semantic.node(node.content.address_of).content;
     if (addressed != .binding_use) return null;
     const binding = addressed.binding_use;
-    if (semantic.binding(binding).mutability == .constant or
+    if ((ty.pointer.mutability == .read_write and semantic.binding(binding).mutability == .constant) or
         std.mem.indexOfScalar(graph.GlobalBindingId, custody, binding) == null or
         !types.equal(semantic, semantic.binding(binding).ty, ty.pointer.child)) return null;
     return binding;
@@ -476,7 +497,7 @@ const Domain = struct {
             if (index < self.explicit_custody_observations) _ = try self.coordinate(observation.binding);
             try self.validateEvidenceSlot(observation.live);
             const ty = self.semantic.semanticType(self.semantic.binding(observation.binding).ty);
-            if (ty != .pointer or ty.pointer.mutability != .read_write or
+            if (ty != .pointer or
                 std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, observation.target) == null or
                 !types.equal(self.semantic, ty.pointer.child, self.semantic.binding(observation.target).ty))
                 return error.InvalidEvidenceCoordinate;
@@ -628,9 +649,11 @@ const Domain = struct {
         observation: ?Slot = null,
     };
 
-    fn indirectCustodyTarget(self: Domain, pointer: graph.GlobalNodeId) !?CustodyTarget {
+    fn indirectCustodyTarget(self: Domain, pointer: graph.GlobalNodeId, required: @import("../primitives/schema.zig").PointerMutability) !?CustodyTarget {
+        const ty = self.semantic.semanticType(self.semantic.node(pointer).ty orelse return null);
+        if (ty != .pointer or !required.accepts(ty.pointer.mutability)) return null;
         if (freshCustodyTarget(self.semantic, self.custody, pointer)) |binding| return .{ .binding = binding };
-        const node = self.semantic.node(pointer).content;
+        const node = self.semantic.node(readReferenceBase(self.semantic, pointer) orelse pointer).content;
         if (node != .binding_use) return null;
         for (self.custody_observations) |observation| {
             if (observation.binding != node.binding_use) continue;
@@ -656,7 +679,7 @@ const Domain = struct {
         if (move != .move_value) return error.UnsupportedTransformerNode;
         const source_target: CustodyTarget = switch (self.semantic.node(move.move_value).content) {
             .binding_use => |source| .{ .binding = source },
-            .dereference => |read| try self.indirectCustodyTarget(read.pointer) orelse return error.UnsupportedTransformerNode,
+            .dereference => |read| try self.indirectCustodyTarget(read.pointer, .read_write) orelse return error.UnsupportedTransformerNode,
             else => return error.UnsupportedTransformerNode,
         };
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, source_target.binding) == null or
@@ -699,7 +722,8 @@ const Domain = struct {
         rhs: graph.GlobalNodeId,
         permission: decision.Formula,
     ) !State {
-        const target = try self.indirectCustodyTarget(rhs) orelse return error.UnsupportedTransformerNode;
+        const ty = self.semantic.semanticType(self.semantic.binding(observation.binding).ty).pointer;
+        const target = try self.indirectCustodyTarget(rhs, ty.mutability) orelse return error.UnsupportedTransformerNode;
         if (target.binding != observation.target) return error.UnsupportedTransformerNode;
         const owner = try self.coordinate(target.binding);
         const occupied = try self.context.variable(owner);
@@ -978,7 +1002,7 @@ const Domain = struct {
             input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
         const fields = input.struct_value_literal.fields;
         const actuals = self.semantic.value_fields.items[fields.start..][0..fields.len];
-        const destination = (try self.indirectCustodyTarget(actuals[0].value)) orelse return error.UnsupportedTransformerNode;
+        const destination = (try self.indirectCustodyTarget(actuals[0].value, .read_write)) orelse return error.UnsupportedTransformerNode;
         return self.custodyMove(state, destination, actuals[1].value);
     }
 
@@ -993,7 +1017,7 @@ const Domain = struct {
         if (anchor != .binding_use or moved != .move_value) return error.UnsupportedTransformerNode;
         const source = self.semantic.node(moved.move_value).content;
         if (source != .binding_use) return error.UnsupportedTransformerNode;
-        const destination = (try self.indirectCustodyTarget(actuals[1].value)) orelse return error.UnsupportedTransformerNode;
+        const destination = (try self.indirectCustodyTarget(actuals[1].value, .read_write)) orelse return error.UnsupportedTransformerNode;
         var projection: ?Evidence.OpaqueRetention = null;
         for (self.opaque_retention) |item| {
             if (item.anchor != anchor.binding_use or item.source != source.binding_use or
@@ -1038,7 +1062,7 @@ const Domain = struct {
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
             input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
         const receiver = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
-        return (try self.indirectCustodyTarget(receiver)) orelse error.UnsupportedTransformerNode;
+        return (try self.indirectCustodyTarget(receiver, .read_write)) orelse error.UnsupportedTransformerNode;
     }
 
     fn destroyCustody(self: Domain, state: State, target: CustodyTarget, conditional: bool) !State {
@@ -1076,7 +1100,7 @@ const Domain = struct {
         const write = self.semantic.node(plan.write).content;
         const destination: CustodyTarget = switch (write) {
             .assignment => |assign| .{ .binding = assign.binding },
-            .pointer_assignment => |assign| try self.indirectCustodyTarget(assign.pointer) orelse return error.UnsupportedTransformerNode,
+            .pointer_assignment => |assign| try self.indirectCustodyTarget(assign.pointer, .read_write) orelse return error.UnsupportedTransformerNode,
             else => return error.UnsupportedTransformerNode,
         };
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, destination.binding) == null or
@@ -1171,7 +1195,7 @@ const Domain = struct {
                 },
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
-                    if (try self.indirectCustodyTarget(assign.pointer)) |target|
+                    if (try self.indirectCustodyTarget(assign.pointer, .read_write)) |target|
                         return try self.custodyMove(state, target, assign.value);
                     // A cleanup target is metadata for this Boolean store.
                     // A checked replacement node is still unsupported.
@@ -1907,6 +1931,63 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(owned_and_vacant, try refreshed.returnDomain(&context));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(4), &context, a));
+
+    // Observing the same resident resource through a read-only handle
+    // needs live custody but grants no authority to move the owner.
+    const read_only: graph.GlobalTypeId = @enumFromInt(semantic.types.items.len);
+    try semantic.types.append(a, .{ .pointer = .{ .child = owner_type, .mutability = .read_only } });
+    semantic.bindings.items[@intFromEnum(fresh)].ty = read_only;
+    semantic.nodes.items[@intFromEnum(fresh_use)].ty = read_only;
+    try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        bindings,
+        &.{},
+        both,
+        &context,
+        .{},
+    ));
+    semantic.blocks.items[0].nodes.len = 3;
+    const ro_input: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    const ro_call: graph.GlobalNodeId = @enumFromInt(@intFromEnum(ro_input) + 1);
+    const ro_result: graph.GlobalNodeId = @enumFromInt(@intFromEnum(ro_input) + 2);
+    const ro_function: graph.GlobalFunctionId = @enumFromInt(semantic.functions.items.len);
+    const ro_field: u32 = @intCast(semantic.value_fields.items.len);
+    try semantic.value_fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(5) });
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 1 },
+        .output = .{ .start = 0, .len = 1 },
+        .safety_primitive = .read_reference,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = ro_field, .len = 1 } } } },
+        .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = ro_function, .input = ro_input } } },
+        .{ .source = location, .ty = read_only, .content = .{ .struct_field_access = .{ .value = ro_call, .field_index = 0, .field_name = .{ .start = 0, .len = 0 } } } },
+    });
+    semantic.bindings.items[@intFromEnum(fresh)].initialization = ro_result;
+    const observed_read_only = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, inspect, &context, .{})).?;
+    try std.testing.expectEqualDeep(rebound, observed_read_only);
+
+    semantic.value_fields.items[ro_field].value = @enumFromInt(11);
+    const copied_observations: Evidence = .{
+        .extra_slots = 2,
+        .custody = both.custody,
+        .custody_observations = &.{
+            .{ .binding = saved, .target = source, .live = @enumFromInt(4) },
+            .{ .binding = fresh, .target = source, .live = @enumFromInt(5) },
+        },
+    };
+    const copied_stale = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved, fresh }, &.{}, copied_observations, &context, .{})).?;
+    try std.testing.expectEqual(.no, copied_stale.returns);
+    try std.testing.expectEqual(.yes, copied_stale.violates);
+
+    _ = semantic.functions.pop();
+    _ = semantic.value_fields.pop();
+    semantic.bindings.items[@intFromEnum(fresh)].initialization = @enumFromInt(5);
+    semantic.bindings.items[@intFromEnum(fresh)].ty = reference_type;
+    semantic.nodes.items[@intFromEnum(fresh_use)].ty = reference_type;
+    semantic.blocks.items[0].nodes.len = 4;
 
     const inner: graph.GlobalBlockId = @enumFromInt(semantic.blocks.items.len);
     const inner_start: u32 = @intCast(semantic.node_refs.items.len);
