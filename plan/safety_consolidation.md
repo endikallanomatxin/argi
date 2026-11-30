@@ -2857,3 +2857,14 @@ effects, and overlapping coordinate mappings are rejected. This
 path uses an explicit exported field layout and currently supports
 calls without a result tag. It does not yet transport occupancy
 predicates for dynamic indices.
+
+The scalar graph experiment can capture an immutable local
+snapshot of a borrowed field before that field changes. The
+regression confirms that an update followed by a range test of
+the saved value admits exactly the original in-range entries.
+Publication eliminates the private snapshot cells. This mode
+is opt-in because its current variable order places the private
+bits after the public bits. Even equality between those blocks
+can have exponential decision size. This representation should
+not be enabled on native-width collection indices before that
+ordering issue is addressed.

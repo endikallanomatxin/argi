@@ -72,6 +72,9 @@ pub const Evidence = struct {
     /// Initialized scalar cells use exact bits appended after extra_slots.
     /// Coordinates are interleaved by significance across inputs.
     unsigned_cells: []const UnsignedCell = &.{},
+    /// Enable exact private unsigned cells for snapshot experiments.
+    /// Their current ordering can grow exponentially with bit width.
+    model_unsigned_locals: bool = false,
     references: []const ReferenceInput = &.{},
     /// Explicitly bound live, exact referents. These bindings name their
     /// pointee cells in the frame, with no separately modeled handle slot.
@@ -193,6 +196,8 @@ pub fn inferProduct(
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer custody.deinit(allocator);
     try custody.appendSlice(allocator, evidence.custody);
+    var unsigned_locals: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer unsigned_locals.deinit(allocator);
     var scalar_locals: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer scalar_locals.deinit(allocator);
     {
@@ -213,6 +218,13 @@ pub fn inferProduct(
                     try scalar_locals.append(allocator, id);
                 continue;
             }
+            if (node == .binding_declaration and local.mutability == .constant and evidence.model_unsigned_locals) {
+                if (unsignedWidth(semantic, local.ty)) |_| {
+                    if (std.mem.indexOfScalar(graph.GlobalBindingId, unsigned_locals.items, id) == null)
+                        try unsigned_locals.append(allocator, id);
+                    continue;
+                } else |err| if (err != error.UnsupportedTransformerNode) return err;
+            }
             if (evidence.custody.len == 0) continue;
             const initializer = semantic.node(local.initialization orelse continue).content;
             if (initializer != .move_value) continue;
@@ -226,6 +238,9 @@ pub fn inferProduct(
     const local_owners = custody.items[evidence.custody.len..];
     const scalar_start = try std.math.add(usize, published_width, local_owners.len);
     var width = try std.math.add(usize, scalar_start, scalar_locals.items.len);
+    const unsigned_local_start = width;
+    for (unsigned_locals.items) |binding|
+        width = try std.math.add(usize, width, try unsignedWidth(semantic, semantic.binding(binding).ty));
     if (evidence.custody.len != 0) {
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
@@ -257,6 +272,8 @@ pub fn inferProduct(
         .footprint = footprint,
         .unsigned_cells = evidence.unsigned_cells,
         .unsigned_start = unsigned_start,
+        .unsigned_locals = unsigned_locals.items,
+        .unsigned_local_start = unsigned_local_start,
         .calls = calls,
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
@@ -540,6 +557,8 @@ const Domain = struct {
     footprint: []const Slot,
     unsigned_cells: []const Evidence.UnsignedCell,
     unsigned_start: usize,
+    unsigned_locals: []const graph.GlobalBindingId,
+    unsigned_local_start: usize,
     calls: []const ResolvedCall,
     references: []const ReferenceInput,
     exact_referents: []const graph.GlobalBindingId,
@@ -933,8 +952,19 @@ const Domain = struct {
     };
 
     fn unsignedCells(self: Domain, cell: Evidence.UnsignedCell, width: usize) ![64]Slot {
-        const position = unsignedCellIndex(self.unsigned_cells, cell) orelse
+        const position = unsignedCellIndex(self.unsigned_cells, cell) orelse {
+            if (cell.field != null) return error.UnsupportedTransformerNode;
+            var start = self.unsigned_local_start;
+            for (self.unsigned_locals) |binding| {
+                if (binding == cell.binding) {
+                    var local: [64]Slot = undefined;
+                    @memcpy(local[0..width], self.footprint[start..][0..width]);
+                    return local;
+                }
+                start += try unsignedWidth(self.semantic, self.semantic.binding(binding).ty);
+            }
             return error.UnsupportedTransformerNode;
+        };
         var cursor = self.unsigned_start;
         var cells: [64]Slot = undefined;
         for (0..width) |index| {
@@ -961,7 +991,11 @@ const Domain = struct {
 
     fn loadUnsigned(self: Domain, cell: Evidence.UnsignedCell, ty: graph.GlobalTypeId, width: usize) !Unsigned {
         if (!types.equal(self.semantic, ty, try unsignedCellType(self.semantic, cell))) return error.UnsupportedTransformerNode;
-        var result: Unsigned = .{ .safe = try self.access(try self.coordinate(cell.binding), false) };
+        const allowed = if (cell.field == null and std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, cell.binding) != null)
+            .yes
+        else
+            try self.access(try self.coordinate(cell.binding), false);
+        var result: Unsigned = .{ .safe = allowed };
         const cells = try self.unsignedCells(cell, width);
         for (result.bits[0..width], cells[0..width]) |*bit, slot| bit.* = try self.context.variable(slot);
         return result;
@@ -1416,6 +1450,8 @@ const Domain = struct {
                     const initializer = declaration.initialization orelse return error.UnsupportedTransformerNode;
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) != null)
                         return try self.custodyMove(state, .{ .binding = binding }, initializer);
+                    if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
+                        return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
                         const value = try self.expression(initializer);
                         return try self.apply(state, value.safe, &.{.{ .slot = try self.coordinate(binding), .value = value.value }});
@@ -2597,4 +2633,39 @@ test "safety graph unsigned range guards constrain all normal returns" {
         arena.allocator(),
         .{},
     ));
+
+    // Capture the field before it is updated. The subsequent branch
+    // reads the saved value, and the exported effect hides its cells.
+    const saved: graph.GlobalBindingId = @enumFromInt(semantic.bindings.items.len);
+    try semantic.bindings.append(allocator, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = source,
+        .ty = integer,
+        .mutability = .constant,
+        .initialization = @enumFromInt(0),
+    });
+    const saved_use: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    const declaration: graph.GlobalNodeId = @enumFromInt(@intFromEnum(saved_use) + 1);
+    try semantic.nodes.appendSlice(allocator, &.{
+        .{ .source = source, .ty = integer, .content = .{ .binding_use = saved } },
+        .{ .source = source, .ty = null, .content = .{ .binding_declaration = saved } },
+    });
+    semantic.nodes.items[2].content.comparison.left = saved_use;
+    const snapshot_start: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.appendSlice(allocator, &.{ declaration, @enumFromInt(7), @enumFromInt(4) });
+    semantic.blocks.items[0].nodes = .{ .start = snapshot_start, .len = 3 };
+    semantic.nodes.items[1].content = .{ .binding_use = limit };
+    field_evidence.unsigned_cells = &.{ .{ .binding = index, .field = 0 }, .{ .binding = limit } };
+    field_evidence.model_unsigned_locals = true;
+    const snapshot = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &context,
+        .{},
+    )).?;
+    try std.testing.expectEqual(admitted, try snapshot.returnDomain(&context));
+    try std.testing.expect(snapshot.returns != updated.returns);
 }
