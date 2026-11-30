@@ -2684,3 +2684,13 @@ into three copies or materializing their conjunction. The graph
 call path still uses monolithic relations. The product regression
 compares rebasing and subsequent composition against monolithic
 instantiation and rejects a noninjective mapping.
+
+Direct graph calls can consume a supplied factored summary. They
+rebase its factors and apply them individually to the symbolic
+caller, evaluating the callee's violation predicate against the
+original call entry. The graph regression checks exact equality
+with a monolithic choice-result call. The product regression also
+checks the case with simultaneous possible returns and failures.
+The caller still stores a monolithic relation, so intermediate or
+final caller relations can grow. Inference does not yet publish
+products for the collection bodies automatically.

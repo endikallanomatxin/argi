@@ -244,6 +244,31 @@ pub const Product = struct {
         return result;
     }
 
+    /// Compose with a symbolic caller without constructing a complete
+    /// callee relation. Call failures are evaluated on the original
+    /// entry, independently of which factor has a normal return.
+    pub fn applySymbolic(self: Product, prefix: decision.Relation, footprint: []const Slot, context: *decision.Context) !decision.Relation {
+        const allocator = context.allocator;
+        var result = prefix;
+        const failed = try prefix.then(.{ .violates = self.violates }, context);
+        for (self.factors.items) |factor| {
+            const untouched = try merge(allocator, footprint, factor.footprint, .difference);
+            defer allocator.free(untouched);
+            const framed = try factor.relation.frame(untouched, context);
+            result = try result.then(framed, context);
+        }
+        return result.join(failed, context);
+    }
+
+    pub fn readsEntry(self: Product, slot: Slot, context: *const decision.Context, allocator: std.mem.Allocator) !bool {
+        if (try (decision.Relation{ .violates = self.violates }).readsEntry(slot, context, allocator)) return true;
+        for (self.factors.items) |factor| {
+            if (std.mem.indexOfScalar(Slot, factor.footprint, slot) != null)
+                return factor.relation.readsEntry(slot, context, allocator);
+        }
+        return true; // An implicit frame preserves the previous value.
+    }
+
     pub const Bound = struct {
         product: Product,
         context: *const decision.Context,
@@ -436,4 +461,11 @@ test "safety factored retention preserves a split-order dependency relation" {
     ));
     const subsequent = try merged.then(rebound, &context, allocator);
     try std.testing.expectEqualDeep(try expected.then(expected_rebound, &context), try subsequent.materialize(cells, &context, allocator));
+    try std.testing.expectEqualDeep(try expected.then(expected_rebound, &context), try rebound.applySymbolic(expected, cells, &context));
+    var may_fail = rebound;
+    may_fail.violates = try context.variable(decision.Relation.coordinate(cells[1], .input));
+    const full = try may_fail.materialize(cells, &context, allocator);
+    const applied = try may_fail.applySymbolic(expected, cells, &context);
+    try std.testing.expect(applied.violates != .no and applied.returns != .no);
+    try std.testing.expectEqualDeep(try expected.then(full, &context), applied);
 }

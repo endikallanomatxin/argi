@@ -7,6 +7,7 @@ const replacement_plan = @import("../global/replacement.zig");
 const types = @import("../global/types.zig");
 const flow_mod = @import("structured_flow.zig");
 const decision = @import("decision_transformer.zig");
+const Product = @import("relation_product.zig").Product;
 const Slot = @import("guarded_transformer.zig").Slot;
 const Cancellation = @import("finite_dataflow.zig").Cancellation;
 
@@ -24,7 +25,8 @@ pub fn infer(
 /// Otherwise the effect uses densely indexed formal Boolean cells.
 pub const ResolvedCall = struct {
     callee: graph.GlobalFunctionId,
-    effect: decision.Relation,
+    effect: decision.Relation = .{},
+    factored_effect: ?Product = null,
     formal_count: ?usize = null,
     /// The last formal cell is a fresh coordinate for the sole result tag.
     result_type: ?graph.GlobalTypeId = null,
@@ -852,19 +854,27 @@ const Domain = struct {
                     authority = try self.context.select(authority, try self.access(out.*, true), .no);
                 }
                 if (result) |target| {
-                    if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or
-                        try resolved.effect.readsEntry(@enumFromInt(count), self.context, allocator))
+                    const result_slot: Slot = @enumFromInt(count);
+                    const reads_old_result = if (resolved.factored_effect) |product|
+                        try product.readsEntry(result_slot, self.context, allocator)
+                    else
+                        try resolved.effect.readsEntry(result_slot, self.context, allocator);
+                    if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or reads_old_result)
                         return error.UnsupportedTransformerNode;
                     mapping[count] = target.slot;
                 }
-                const effect = try resolved.effect.instantiate(mapping, self.footprint, self.context);
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
-                const returned = try authorized_entry.then(effect, self.context);
+                const returned = if (resolved.factored_effect) |product| blk: {
+                    var arena = std.heap.ArenaAllocator.init(allocator);
+                    defer arena.deinit();
+                    const rebased = try product.rebase(mapping, self.footprint.len, self.context, arena.allocator());
+                    break :blk try rebased.applySymbolic(authorized_entry, self.footprint, self.context);
+                } else try authorized_entry.then(try resolved.effect.instantiate(mapping, self.footprint, self.context), self.context);
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
-            if (fields.len != 0 or result != null) return error.UnsupportedTransformerNode;
+            if (fields.len != 0 or result != null or resolved.factored_effect != null) return error.UnsupportedTransformerNode;
             return state.then(resolved.effect, self.context);
         }
         return error.MissingCallTransformer;
@@ -1572,6 +1582,16 @@ test "safety graph choice assignments correlate canonical results with state cha
     var call: ResolvedCall = .{ .callee = callee, .effect = effect, .formal_count = 1, .result_type = choice };
     const called = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{call}, &context, .{})).?;
     try std.testing.expectEqualDeep(body, called);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var product: Product = .{};
+    try product.append(.{ .footprint = formal_scope, .relation = effect }, &context, arena.allocator());
+    var factored_call = call;
+    factored_call.effect = .{};
+    factored_call.factored_effect = product;
+    const factored = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
+    try std.testing.expectEqualDeep(called, factored);
+
     const write_permission: Slot = @enumFromInt(4);
     const guarded_call = (try inferWithEvidence(
         &semantic,
