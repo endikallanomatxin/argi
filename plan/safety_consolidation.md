@@ -3368,3 +3368,12 @@ proof took 379.3–381.9 ms, down from 453.8–457.1 ms, with 193,782
 new decisions instead of 204,650. The iteration relation still
 retains 6,021 nodes. Whole-process peak RSS was 206,312–206,692 KiB
 and includes the production checker and reporting materialization.
+
+The compiled growth exit also links the relocation destination to
+the published allocation. The verified replacement plan writes to
+the same borrowed record that supplied the source allocation. Its
+prepared record moves the relocation's destination owner into that
+same field after the release call and an intervening call. This
+checks the storage identities and ownership operand of publication.
+The release, intervening invalidation and whole-record replacement
+still need to be composed as effects to verify the complete exit.
