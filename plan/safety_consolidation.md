@@ -3574,3 +3574,19 @@ effects retain the violation for an occupied output slot. The measured
 producer is `allocate_bytes`. Its modeled result is a premise, and this
 composition makes no claim about accesses, freshness, or violations
 inside the allocator itself.
+
+The outcome benchmark measures product inference before materializing
+relations for display. Three serial Debug runs measured 647–682 µs,
+81,133 requested bytes and 49 interned decision nodes for the six
+members of `decision_outcome`. The four members of
+`allocation_outcome_forwarding` took 1,197–1,241 µs, requested
+57,744 bytes and interned 102 nodes. These bytes are cumulative
+successful allocation requests during inference. They include
+temporary work and are distinct from retained summaries.
+
+Whole-process peak RSS was 93,512–93,824 KiB and 112,000–112,064 KiB
+respectively, including the reference frontend and other experiments.
+The owning String array reproducer peaked at 215,872 KiB in each
+run and produced no outcome-group inference measurement. Its
+fragment experiments and reference acceptance do not establish
+whole-collection coverage or a comparable inference cost.

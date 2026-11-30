@@ -291,7 +291,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             try measureForwardedSlotCalls(semantic, function, indexed_inputs, allocator);
         }
     }
-    try measureDecisionOutcomeGroup(semantic, allocator, outcome_group.items);
+    try measureDecisionOutcomeGroup(io, semantic, allocator, outcome_group.items);
     while (pending.count() != 0) {
         const previous = proofs.count();
         for (semantic.functions.items, 0..) |function, index| {
@@ -579,6 +579,7 @@ fn abstractOwningReturn(tag: @import("4_semantics/safety/guarded_transformer.zig
 // Compare the observation projection only. The benchmark keeps the
 // baseline diagnostic and the finite graph verdict separate.
 fn measureDecisionOutcomeGroup(
+    io: std.Io,
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     allocator: std.mem.Allocator,
     members: []const @import("4_semantics/safety/transformer_graph.zig").GroupMember,
@@ -586,21 +587,39 @@ fn measureDecisionOutcomeGroup(
     if (members.len == 0) return;
     const decision = @import("4_semantics/safety/decision_transformer.zig");
     const inference = @import("4_semantics/safety/transformer_graph.zig");
-    var context: decision.Context = .{ .allocator = allocator };
+    var allocated_bytes: u64 = 0;
+    var counter: @import("1_base/profile.zig").AllocationCounter = .{
+        .child = allocator,
+        .requested_bytes = &allocated_bytes,
+    };
+    const measured = counter.allocator();
+    var context: decision.Context = .{ .allocator = measured };
     defer context.deinit();
-    const relations = try allocator.alloc(decision.Relation, members.len);
-    defer allocator.free(relations);
-    inference.inferGroup(semantic, &.{}, members, relations, &context, .{}) catch |err| switch (err) {
+    var workspace = std.heap.ArenaAllocator.init(measured);
+    defer workspace.deinit();
+    const arena = workspace.allocator();
+    const products = try arena.alloc(SafetyProduct, members.len);
+    const started = std.Io.Clock.awake.now(io);
+    inference.inferProductGroup(semantic, &.{}, members, products, &context, arena, .{}) catch |err| switch (err) {
         error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver => {
             std.debug.print("decision_outcome_group unsupported={s}\n", .{@errorName(err)});
             return;
         },
         else => return err,
     };
-    for (members, relations) |member, relation| {
+    std.debug.print("decision_outcome_inference members={d} elapsed_us={d} allocated_bytes={d} interned_nodes={d}\n", .{
+        members.len,
+        @divTrunc(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000),
+        allocated_bytes,
+        context.nodes.count(),
+    });
+    for (members, products) |member, product| {
         const function = semantic.function(member.function);
         const name = semantic.text(semantic.declaration(function.declaration).name);
         const cells = member.publishedWidth(semantic, &.{});
+        const slots = try arena.alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, cells);
+        for (slots, 0..) |*slot, i| slot.* = @enumFromInt(i);
+        const relation = try product.materialize(slots, &context, arena);
         var reads_old_output = false;
         for (member.formals.?.len - 1..cells) |slot| {
             reads_old_output = reads_old_output or try relation.readsEntry(@enumFromInt(slot), &context, allocator);
