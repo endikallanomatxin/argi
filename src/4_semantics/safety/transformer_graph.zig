@@ -34,7 +34,7 @@ pub const ResolvedCall = struct {
     /// coordinates immediately after the formal bindings.
     observations: []const Observation = &.{},
 
-    /// The last formal cell is a fresh coordinate for the sole result tag.
+    /// The result tag follows the argument, observation and field cells.
     result_type: ?graph.GlobalTypeId = null,
     pub const Observation = struct {
         argument: usize,
@@ -1543,7 +1543,6 @@ const Domain = struct {
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
-                if ((resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) and result != null) return error.UnsupportedTransformerNode;
                 var scalar_start = count;
                 for (resolved.observations) |observation| {
                     if (observation.argument >= count) return error.InvalidEvidenceCoordinate;
@@ -1675,14 +1674,14 @@ const Domain = struct {
                     }
                 }
                 if (result) |target| {
-                    const result_slot: Slot = @enumFromInt(count);
+                    const result_slot: Slot = @enumFromInt(mapping_width - 1);
                     const reads_old_result = if (resolved.factored_effect) |product|
                         try product.readsEntry(result_slot, self.context, allocator)
                     else
                         try resolved.effect.readsEntry(result_slot, self.context, allocator);
                     if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or reads_old_result)
                         return error.UnsupportedTransformerNode;
-                    mapping[count] = target.slot;
+                    mapping[mapping_width - 1] = target.slot;
                 }
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
@@ -2678,6 +2677,48 @@ test "safety graph choice assignments correlate canonical results with state cha
     const impossible_return = try contracted_caller.selectOutcome(try context.select(saved_tag, .no, .yes), &context, arena.allocator());
     try std.testing.expectEqual(.no, try impossible_return.returnDomain(&context));
     try std.testing.expectEqual(contracted.violates, impossible_return.violates);
+
+    // The result coordinate follows temporal inputs, and the caller's
+    // saved tag keeps the effect correlated with the same backing snapshot.
+    const formal_backing: Slot = @enumFromInt(1);
+    const formal_result: Slot = @enumFromInt(2);
+    const pointer_type: graph.GlobalTypeId = @enumFromInt(semantic.types.items.len);
+    try semantic.types.append(a, .{ .pointer = .{ .child = bool_type, .mutability = .read_write } });
+    const pointer: graph.GlobalBindingId = @enumFromInt(semantic.bindings.items.len);
+    try semantic.bindings.append(a, .{ .name = name, .source = source, .ty = pointer_type, .mutability = .constant });
+    const original_argument = semantic.nodes.items[13];
+    semantic.nodes.items[13].content = .{ .binding_use = pointer };
+    semantic.nodes.items[13].ty = pointer_type;
+    const caller_backing: Slot = @enumFromInt(5);
+    const formal_live = try context.variable(formal_backing);
+    var observing_call = factored_call;
+    observing_call.observations = &.{.{ .argument = 0 }};
+    observing_call.factored_effect = try Product.fromTransformer(.{
+        .returns = formal_live,
+        .violates = try context.select(formal_live, .no, .yes),
+        .writes = &.{.{ .slot = formal_result, .value = flag_value }},
+    }, &context, arena.allocator());
+    const observed = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ flag, result, resident, saved, pointer },
+        &.{observing_call},
+        .{
+            .extra_slots = 1,
+            .exact_referents = &.{pointer},
+            .observed_backings = &.{.{ .binding = pointer, .live = caller_backing }},
+        },
+        &context,
+        .{},
+    )).?;
+    semantic.nodes.items[13] = original_argument;
+    const caller_live = try context.variable(decision.Relation.coordinate(caller_backing, .input));
+    try std.testing.expectEqual(caller_live, try observed.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(caller_live, .no, .yes), observed.violates);
+    const pointee = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+    const returned_tag = try context.variable(decision.Relation.coordinate(caller_scope[3], .output));
+    const wrong_tag = try context.select(pointee, try context.select(returned_tag, .no, .yes), returned_tag);
+    try std.testing.expectEqual(.no, try context.select(wrong_tag, observed.returns, .no));
 
     const write_permission: Slot = @enumFromInt(4);
     const guarded_call = (try inferWithEvidence(
