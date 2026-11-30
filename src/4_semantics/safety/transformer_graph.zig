@@ -1694,6 +1694,17 @@ const Domain = struct {
         return self.apply(installed, .yes, &.{ tag, initialized });
     }
 
+    fn choiceResultReady(self: Domain, choice: Evidence.ChoicePayload) !decision.Formula {
+        const ty = self.semantic.binding(choice.binding).ty;
+        const owner_tag = try variantBit(types.variants(self.semantic, ty).?, choice.variant);
+        const tag = try self.context.variable(try self.coordinate(choice.binding));
+        const occupied = try self.context.variable(choice.occupied);
+        const initialized = try self.context.variable(choice.initialized);
+        const expects_owner = if (owner_tag == .yes) tag else try self.context.select(tag, .no, .yes);
+        const consistent = try self.context.select(expects_owner, occupied, try self.context.select(occupied, .no, .yes));
+        return self.context.select(initialized, consistent, .no);
+    }
+
     fn moveChoice(self: Domain, state: State, source: Evidence.ChoicePayload, destination: Evidence.ChoicePayload, permission: decision.Formula) !State {
         const ty = self.semantic.binding(source.binding).ty;
         if (!types.equal(self.semantic, ty, self.semantic.binding(destination.binding).ty) or source.variant != destination.variant)
@@ -2230,7 +2241,13 @@ const Domain = struct {
                     const binding = self.semantic.node(moved).content.binding_use;
                     completed = try self.retireCustodyObservations(completed, binding, binding, .yes);
                 }
-                if (result) |target| return self.apply(completed, target.permission, &.{});
+                if (result) |target| {
+                    const ready = if (target.payload) |payload|
+                        try self.context.select(try self.choiceResultReady(payload), target.permission, .no)
+                    else
+                        target.permission;
+                    return self.apply(completed, ready, &.{});
+                }
                 return completed;
             }
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
@@ -4565,6 +4582,15 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     );
     try std.testing.expectEqual(empty_entry, try selected_result.returnDomain(&context));
     try std.testing.expect(try selected_result.establishes(empty_entry, try context.variable(decision.Relation.coordinate(scope[3], .input)), &context));
+    var inconsistent_call = call;
+    inconsistent_call.factored_effect = try Product.fromTransformer(.{ .writes = &.{
+        .{ .slot = @enumFromInt(0), .value = .yes },
+        .{ .slot = @enumFromInt(1), .value = .no },
+        .{ .slot = @enumFromInt(2), .value = .yes },
+    } }, &context, arena.allocator());
+    const invalid_result = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{inconsistent_call}, evidence, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(.no, try invalid_result.effect.returnDomain(&context));
+    try std.testing.expectEqual(.yes, invalid_result.effect.violates);
 
     // The other alternative can carry ordinary data without acquiring
     // custody. Move its binding once and reconstruct the same choice.
