@@ -695,11 +695,39 @@ pub fn inferProductGroup(
             try dependencies[caller].append(allocator, callee);
         }
     }
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const work = workspace.allocator();
+    const recipes = try work.alloc(ResolvedCall, members.len);
+    for (members, recipes) |member, *recipe| {
+        const formals = member.formals orelse &.{};
+        const arity = formals.len - @intFromBool(member.result != null);
+        const owning = try work.alloc(usize, member.custody.len);
+        for (member.custody, owning, 0..) |binding, *ordinal, index| {
+            ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
+            if (std.mem.indexOfScalar(usize, owning[0..index], ordinal.*) != null) return error.InvalidRecursiveGroup;
+        }
+        recipe.* = .{
+            .callee = member.function,
+            .owning_arguments = owning,
+            .formal_count = if (member.formals != null) arity else null,
+            .result_type = if (member.result) |result| semantic.binding(result).ty else null,
+            .result_payload = member.owningResult(semantic),
+        };
+    }
+    const call_frames = try work.alloc([]ResolvedCall, members.len);
+    for (dependencies, call_frames) |deps, *frame| {
+        frame.* = try work.alloc(ResolvedCall, deps.items.len);
+        for (deps.items, frame.*) |callee, *call| call.* = recipes[callee];
+    }
+
     const Evaluator = struct {
         graph_ref: *const graph.GlobalSemanticGraph,
         ordered_bindings: []const graph.GlobalBindingId,
         group: []const GroupMember,
         deps: []const Lists,
+        call_frames: []const []ResolvedCall,
+        recipes: []const ResolvedCall,
         flows: []const flow_mod.Flow,
         decision_context: *decision.Context,
         token: Cancellation,
@@ -715,30 +743,12 @@ pub fn inferProductGroup(
         }
 
         pub fn evaluate(self: @This(), index: usize, current: []const Product) !Product {
-            const allocator_inner = self.decision_context.allocator;
-            var evaluation = std.heap.ArenaAllocator.init(allocator_inner);
-            defer evaluation.deinit();
-            const scratch = evaluation.allocator();
-            const calls = try scratch.alloc(ResolvedCall, self.deps[index].items.len);
-            for (self.deps[index].items, calls) |callee, *resolved| {
-                const member = self.group[callee];
-                const owning = try scratch.alloc(usize, member.custody.len);
-                for (member.custody, owning) |binding, *ordinal| {
-                    ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, member.formals orelse return error.InvalidRecursiveGroup, binding) orelse return error.InvalidRecursiveGroup;
-                }
-                resolved.* = .{
-                    .callee = member.function,
-                    .owning_arguments = owning,
-                    .factored_effect = current[callee],
-                    .formal_count = if (member.formals) |formals| formals.len - @intFromBool(member.result != null) else null,
-                    .result_type = if (member.result) |result| self.graph_ref.binding(result).ty else null,
-                    .result_payload = member.owningResult(self.graph_ref),
-                };
-            }
+            const calls = self.call_frames[index];
+            for (self.deps[index].items, calls) |callee, *call| call.factored_effect = current[callee];
             const member = self.group[index];
             var result_payload: Evidence.ChoicePayload = undefined;
             var evidence: Evidence = .{ .exact_referents = member.exact_referents, .custody = member.custody };
-            if (member.owningResult(self.graph_ref)) |variant| {
+            if (self.recipes[index].result_payload) |variant| {
                 const width = member.formals.?.len;
                 result_payload = .{
                     .binding = member.result.?,
@@ -765,9 +775,6 @@ pub fn inferProductGroup(
             return inferred.effect;
         }
     };
-    var workspace = std.heap.ArenaAllocator.init(allocator);
-    defer workspace.deinit();
-    const work = workspace.allocator();
     const current = try work.alloc(Product, members.len);
     const initial = try Product.fromRelation(.{}, &.{}, context, work);
     try @import("recursive_transformer.zig").solveWorklist(callers, current, allocator, cancellation, Evaluator{
@@ -775,6 +782,8 @@ pub fn inferProductGroup(
         .ordered_bindings = bindings,
         .group = members,
         .deps = dependencies,
+        .call_frames = call_frames,
+        .recipes = recipes,
         .flows = flows,
         .decision_context = context,
         .token = cancellation,
