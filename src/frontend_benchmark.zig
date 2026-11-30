@@ -415,10 +415,10 @@ fn measureEstablishedSlotIndex(
         const args = semantic.value_fields.items[input.struct_value_literal.fields.start..][0..3];
         const allocation = semantic.node(args[0].value).content;
         if (allocation != .binding_use) continue;
-        const index = inference.establishedSlotIndex(semantic, function.body.?, id, args[1].value, allocation.binding_use) orelse continue;
+        const slot = inference.establishedSlot(semantic, function.body.?, id, args[1].value, allocation.binding_use) orelse continue;
         const name = semantic.text(semantic.declaration(function.declaration).name);
-        std.debug.print("established_slot_index function={s} expression={s}\n", .{ name, @tagName(semantic.node(index).content) });
-        const field = semantic.node(index).content;
+        std.debug.print("established_slot_index function={s} expression={s} uninterrupted={}\n", .{ name, @tagName(semantic.node(slot.index).content), slot.uninterrupted });
+        const field = semantic.node(slot.index).content;
         if (field != .struct_field_access) continue;
         const origin = semantic.node(field.struct_field_access.value).content;
         if (origin != .binding_use) continue;

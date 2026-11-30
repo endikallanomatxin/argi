@@ -514,17 +514,23 @@ fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.Globa
     return @import("lexical_forwarding.zig").initializerBeforeUse(semantic, body, consumer, node.binding_use) orelse value;
 }
 
+pub const EstablishedSlot = struct {
+    index: graph.GlobalNodeId,
+    /// No other statement can execute between acquisition and use.
+    uninterrupted: bool,
+};
+
 /// Recover the index validated by a registered checked allocation-slot
 /// establishment. The allocation reference must be the same stable
 /// binding used by the consumer. The result is a value identity fact,
 /// independent of whether the resulting observation is still live.
-pub fn establishedSlotIndex(
+pub fn establishedSlot(
     semantic: *const graph.GlobalSemanticGraph,
     body: graph.GlobalBlockId,
     consumer: graph.GlobalNodeId,
     pointer: graph.GlobalNodeId,
     allocation: graph.GlobalBindingId,
-) ?graph.GlobalNodeId {
+) ?EstablishedSlot {
     if (semantic.binding(allocation).mutability != .constant) return null;
     const value = semantic.node(slotInitializer(semantic, body, consumer, pointer)).content;
     const call = switch (value) {
@@ -579,7 +585,10 @@ pub fn establishedSlotIndex(
         },
         else => return null,
     }
-    return result;
+    return .{
+        .index = result,
+        .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
+    };
 }
 
 /// Read-only conversion preserves the observation of its evaluated
@@ -1473,8 +1482,12 @@ const Domain = struct {
         }
 
         const transferred = if (retention.index) |indices| blk: {
-            const written = indices.written orelse establishedSlotIndex(self.semantic, self.body, consumer, actuals[1].value, anchor.binding_use) orelse
-                return error.UnresolvedReferenceTarget;
+            const written = indices.written orelse capture: {
+                const slot = establishedSlot(self.semantic, self.body, consumer, actuals[1].value, anchor.binding_use) orelse
+                    return error.UnresolvedReferenceTarget;
+                if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
+                break :capture slot.index;
+            };
             break :blk try self.moveIntoProjectedSlot(state, destination, actuals[2].value, source.binding_use, indices.queried, written);
         } else try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;

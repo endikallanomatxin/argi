@@ -138,6 +138,20 @@ pub fn provesUnsignedField(
     return assigned;
 }
 
+/// Adjacency is a cheap certificate that no independent statement
+/// effect needs to be composed between two sequential operations.
+pub fn consecutiveStatements(
+    graph: *const graph_mod.GlobalSemanticGraph,
+    body: graph_mod.GlobalBlockId,
+    first: graph_mod.GlobalNodeId,
+    second: graph_mod.GlobalNodeId,
+) bool {
+    const block = graph.blocks.items[@intFromEnum(body)];
+    const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    const index = std.mem.indexOfScalar(graph_mod.GlobalNodeId, statements, first) orelse return false;
+    return index + 1 < statements.len and statements[index + 1] == second;
+}
+
 /// Recover a local initializer when the binding cannot be rewritten or
 /// escape between its declaration and the consuming statement.
 pub fn initializerBeforeUse(
@@ -447,9 +461,11 @@ test "safety unsigned field forwarding distinguishes a copied input from a repla
     });
     try graph.node_refs.appendSlice(a, &.{ @enumFromInt(3), @enumFromInt(2), @enumFromInt(4), @enumFromInt(2) });
     graph.blocks.items[0].nodes = .{ .start = 1, .len = 2 };
+    try std.testing.expect(consecutiveStatements(&graph, @enumFromInt(0), @enumFromInt(3), @enumFromInt(2)));
     try std.testing.expectEqual(@as(?graph_mod.GlobalNodeId, @enumFromInt(0)), initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
     graph.node_refs.items[2] = @enumFromInt(4);
     graph.node_refs.items[3] = @enumFromInt(2);
     graph.blocks.items[0].nodes.len = 3;
+    try std.testing.expect(!consecutiveStatements(&graph, @enumFromInt(0), @enumFromInt(3), @enumFromInt(2)));
     try std.testing.expectEqual(null, initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
 }

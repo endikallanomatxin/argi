@@ -2971,3 +2971,13 @@ constructor with that scalar. The stale-view companion still
 reports an ended root in the production checker. A complete
 collection proof still has to compose the allocation-generation,
 vacancy and custody obligations across these calls.
+
+The established-slot witness now separates the recovered index
+from the absence of intervening statement effects. The latter is
+certified by adjacency in the same semantic block. It holds in
+the compiled `_trusted_uninit_write`. Automatic projected
+insertion requires this certificate while still checking the
+destination's observation separately. A nonadjacent use may
+carry the same index, but needs explicit temporal evidence until
+the intervening effects can be analyzed. This is a graph proof
+shortcut rather than a restriction on Argi programs.
