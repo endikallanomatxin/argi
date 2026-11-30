@@ -859,7 +859,7 @@ fn measureOpaqueRelocation(
                     .destination = @enumFromInt(1),
                     .authority = @enumFromInt(2),
                     .relocatable = @enumFromInt(3),
-                    .separated = @enumFromInt(8),
+                    .separation = .{ .obligation = @enumFromInt(8) },
                     .dependencies = &.{.{ .value = @enumFromInt(6), .domain = @enumFromInt(7) }},
                 }},
             }, &context, arena) catch |err| switch (err) {

@@ -66,6 +66,29 @@ pub const Product = struct {
         destination: Slot,
     };
 
+    pub const RangeMembership = struct {
+        source: Slot,
+        destination: Slot,
+    };
+
+    /// Each pair describes possible membership in the same partition cell.
+    /// The caller must supply a complete partition of both represented ranges.
+    /// An empty membership set denotes missing evidence.
+    pub fn separatedRanges(partition: []const RangeMembership, context: *decision.Context) !decision.Formula {
+        var source_known: decision.Formula = .no;
+        var destination_known: decision.Formula = .no;
+        var disjoint: decision.Formula = .yes;
+        for (partition) |cell| {
+            const source = try context.variable(cell.source);
+            const destination = try context.variable(cell.destination);
+            source_known = try context.select(source, .yes, source_known);
+            destination_known = try context.select(destination, .yes, destination_known);
+            const shared = try context.select(source, destination, .no);
+            disjoint = try context.select(shared, .no, disjoint);
+        }
+        return context.select(source_known, try context.select(destination_known, disjoint, .no), .no);
+    }
+
     /// Transfer provenance alongside custody. Corresponding coordinates
     /// describe membership in the same origin class at both places.
     /// Occupancy and access must be proved independently of provenance.
@@ -1200,4 +1223,53 @@ test "safety summary projection removes independent implicit frames" {
         try std.testing.expect(try write.covers(bound, &context));
         try std.testing.expect(try bound.covers(write, &context));
     }
+}
+
+test "safety range separation rejects incomplete and shared partition memberships" {
+    const a = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    const partition: []const Product.RangeMembership = &.{
+        .{ .source = @enumFromInt(0), .destination = @enumFromInt(2) },
+        .{ .source = @enumFromInt(1), .destination = @enumFromInt(3) },
+    };
+    const separate = try Product.separatedRanges(partition, &context);
+    const Valuation = struct {
+        bits: u4,
+
+        pub fn read(self: @This(), slot: Slot) bool {
+            return self.bits & (@as(u4, 1) << @as(u2, @intCast(@intFromEnum(slot)))) != 0;
+        }
+    };
+    for (0..16) |bits| {
+        const source = bits & 3;
+        const destination = bits >> 2;
+        const expected = source != 0 and destination != 0 and source & destination == 0;
+        try std.testing.expectEqual(expected, context.evaluate(separate, Valuation{ .bits = @intCast(bits) }));
+    }
+    try std.testing.expectEqual(decision.Formula.no, try Product.separatedRanges(&.{}, &context));
+
+    var work = std.heap.ArenaAllocator.init(a);
+    defer work.deinit();
+    const arena = work.allocator();
+    // A producer can return a certified region or an alias of the old
+    // region. The caller checks the evaluated result.
+    const check = try Product.fromTransformer(.{
+        .returns = separate,
+        .violates = try context.select(separate, .no, .yes),
+    }, &context, arena);
+    const old = try context.variable(partition[0].source);
+    const other = try context.variable(partition[1].source);
+    const entry = try context.select(old, try context.select(other, .no, .yes), .no);
+    const admitted = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+    const choice = try context.variable(@enumFromInt(4));
+    const producer = try Product.fromTransformer(.{ .writes = &.{
+        .{ .slot = partition[0].destination, .value = try context.select(choice, .no, old) },
+        .{ .slot = partition[1].destination, .value = choice },
+    } }, &context, arena);
+    const composed = try producer.then(check, &context, arena);
+    const entry_relation = try decision.Relation.fromTransformer(.{ .returns = entry }, &.{}, &context);
+    const expected = try context.select(entry_relation.returns, admitted, .no);
+    try std.testing.expectEqual(expected, try context.select(entry_relation.returns, try composed.returnDomain(&context), .no));
+    try std.testing.expectEqual(try context.select(entry_relation.returns, try context.select(admitted, .no, .yes), .no), try context.select(entry_relation.returns, composed.violates, .no));
 }

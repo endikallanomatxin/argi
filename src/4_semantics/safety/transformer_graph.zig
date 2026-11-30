@@ -160,7 +160,12 @@ pub const Evidence = struct {
         relocatable: Slot,
         /// Disjointness of the evaluated storage ranges, independent of
         /// whether their symbolic coordinates or observed generations differ.
-        separated: Slot,
+        separation: union(enum) {
+            obligation: Slot,
+            /// Coordinates from a certified partition of the evaluated
+            /// ranges. An origin label alone cannot certify this partition.
+            partition: []const Product.RangeMembership,
+        },
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
         /// keeps its may-dependencies until certified empty.
@@ -2464,8 +2469,21 @@ const Domain = struct {
         const fields = input.struct_value_literal.fields;
         const actuals = self.semantic.value_fields.items[fields.start..][0..2];
         var ready = try self.context.select(try self.evidenceBit(evidence.authority), try self.evidenceBit(evidence.relocatable), .no);
-        ready = try self.context.select(try self.evidenceBit(evidence.separated), ready, .no);
-        const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable, evidence.separated };
+        const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable };
+        const separation = switch (evidence.separation) {
+            .obligation => |cell| blk: {
+                try self.validateIndependentEvidenceSlot(cell, &coordinates);
+                break :blk try self.evidenceBit(cell);
+            },
+            .partition => |cells| blk: {
+                for (cells) |cell| {
+                    try self.validateIndependentEvidenceSlot(cell.source, &coordinates);
+                    try self.validateIndependentEvidenceSlot(cell.destination, &coordinates);
+                }
+                break :blk try Product.separatedRanges(cells, self.context);
+            },
+        };
+        ready = try self.context.select(separation, ready, .no);
         for (coordinates, 0..) |cell, index| {
             try self.validateDependencySlot(cell);
             if (std.mem.indexOfScalar(Slot, coordinates[0..index], cell) != null) return error.UnprovedSeparation;
@@ -2593,18 +2611,18 @@ const Domain = struct {
         return into_slot.join(retired, self.context, self.arena);
     }
 
+    fn validateIndependentEvidenceSlot(self: Domain, slot: Slot, reserved: []const Slot) !void {
+        if (std.mem.indexOfScalar(Slot, reserved, slot) != null) return error.InvalidEvidenceCoordinate;
+        for (self.observed_backings) |backing| {
+            if (slot == backing.live or slot == backing.initialized) return error.InvalidEvidenceCoordinate;
+        }
+        try self.validateDependencySlot(slot);
+    }
+
     fn validateRetention(self: Domain, dependencies: []const decision.Relation.Dependency, reserved: []const Slot) !void {
         for (dependencies) |dependency| {
-            for (reserved) |cell| {
-                if (dependency.value == cell or dependency.domain == cell) return error.InvalidEvidenceCoordinate;
-            }
-            for (self.observed_backings) |backing| {
-                if (dependency.value == backing.live or dependency.domain == backing.live or
-                    dependency.value == backing.initialized or dependency.domain == backing.initialized)
-                    return error.InvalidEvidenceCoordinate;
-            }
-            try self.validateDependencySlot(dependency.value);
-            try self.validateDependencySlot(dependency.domain);
+            try self.validateIndependentEvidenceSlot(dependency.value, reserved);
+            try self.validateIndependentEvidenceSlot(dependency.domain, reserved);
             for (dependencies) |other| {
                 if (dependency.value == other.domain) return error.InvalidEvidenceCoordinate;
             }
