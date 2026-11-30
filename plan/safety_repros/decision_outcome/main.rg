@@ -30,8 +30,8 @@ forward_claim := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
 }
 
 claim_via_match := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
-    result = claim(.cell = cell).result
-    match result {
+    outcome ::= claim(.cell = cell).result
+    match outcome {
         ..accepted { result = ..accepted }
         ..declined { result = ..declined }
     }

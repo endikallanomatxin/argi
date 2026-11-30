@@ -343,7 +343,8 @@ fn inferProductFlow(
                 std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, id) != null) continue;
             const local = semantic.binding(id);
             if (local.deferred_initialization) continue;
-            if (semantic.semanticType(local.ty) == .builtin and semantic.semanticType(local.ty).builtin == .Bool) {
+            const local_type = semantic.semanticType(local.ty);
+            if ((local_type == .builtin and local_type.builtin == .Bool) or binaryChoiceRange(semantic, local.ty) != null) {
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
                     try scalar_locals.append(allocator, id);
                 continue;
@@ -552,6 +553,7 @@ pub fn inferProductGroup(
             const call = switch (node) {
                 .function_call => |call| call,
                 .assignment => |assignment| resultCall(semantic, assignment.value) orelse continue,
+                .binding_declaration => |binding| resultCall(semantic, semantic.binding(binding).initialization orelse continue) orelse continue,
                 else => continue,
             };
             if (call.callee_value != null) continue;
@@ -862,6 +864,15 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
         .UIntNative => @as(usize, semantic.target.pointerBytes()) * 8,
         else => error.UnsupportedTransformerNode,
     };
+}
+
+fn binaryChoiceRange(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {
+    const variants = types.variants(semantic, ty) orelse return null;
+    if (variants.len != 2) return null;
+    for (semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
+        if (alternative.payload_type != null) return null;
+    }
+    return variants;
 }
 
 const Domain = struct {
@@ -1188,17 +1199,8 @@ const Domain = struct {
             if (observation.binding == binding)
                 return self.bindCustodyObservation(state, observation, rhs, permission);
         }
-        if (types.variants(self.semantic, target.ty) != null) {
-            if (resultCall(self.semantic, rhs)) |call| {
-                const ty_result = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
-                if (!types.equal(self.semantic, target.ty, ty_result)) return error.UnsupportedTransformerNode;
-                _ = try self.binaryChoice(target.ty);
-                return self.directCall(state, call, .{ .slot = destination, .ty = target.ty, .permission = permission });
-            }
-            const value = try self.choiceValue(rhs, target.ty);
-            const safe = try self.context.select(value.safe, permission, .no);
-            return self.apply(state, safe, &.{.{ .slot = destination, .value = value.value }});
-        }
+        if (types.variants(self.semantic, target.ty) != null)
+            return self.storeChoice(state, destination, target.ty, rhs, permission);
         if (ty != .pointer) {
             _ = try self.bindingSlot(binding);
             const value = try self.expression(rhs);
@@ -1254,12 +1256,19 @@ const Domain = struct {
     const Expression = struct { value: decision.Formula, safe: decision.Formula = .yes };
 
     fn binaryChoice(self: Domain, ty: graph.GlobalTypeId) !graph.VariantRange {
-        const variants = types.variants(self.semantic, ty) orelse return error.UnsupportedTransformerNode;
-        if (variants.len != 2) return error.UnsupportedTransformerNode;
-        for (self.semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
-            if (alternative.payload_type != null) return error.UnsupportedTransformerNode;
+        return binaryChoiceRange(self.semantic, ty) orelse error.UnsupportedTransformerNode;
+    }
+
+    fn storeChoice(self: Domain, state: State, destination: Slot, ty: graph.GlobalTypeId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+        if (resultCall(self.semantic, rhs)) |call| {
+            const rhs_ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
+            if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
+            _ = try self.binaryChoice(ty);
+            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission });
         }
-        return variants;
+        const value = try self.choiceValue(rhs, ty);
+        const safe = try self.context.select(value.safe, permission, .no);
+        return self.apply(state, safe, &.{.{ .slot = destination, .value = value.value }});
     }
 
     fn variantBit(variants: graph.VariantRange, variant: graph.GlobalVariantId) !decision.Formula {
@@ -2068,6 +2077,8 @@ const Domain = struct {
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
+                        if (binaryChoiceRange(self.semantic, declaration.ty) != null)
+                            return try self.storeChoice(state, try self.coordinate(binding), declaration.ty, initializer, .yes);
                         const value = try self.expression(initializer);
                         return try self.apply(state, value.safe, &.{.{ .slot = try self.coordinate(binding), .value = value.value }});
                     }
