@@ -882,20 +882,27 @@ fn measureCheckedReservation(
         defer workspace.deinit();
         const bindings = [_]graph.GlobalBindingId{ preserved.binding_use, owner.binding_use };
         const summary = (try inference.inferCallEffect(semantic, block_id, statement, &bindings, &.{}, .{
-            .extra_slots = 2,
+            .extra_slots = 4,
             .custody = bindings[1..],
             .observed_backings = &.{.{ .binding = bindings[0], .live = @enumFromInt(2) }},
+            .authority = &.{
+                .{ .binding = bindings[0], .read = @enumFromInt(4) },
+                .{ .binding = bindings[1], .read = @enumFromInt(5) },
+            },
             .reservation_checks = &.{.{ .statement = statement, .separated = @enumFromInt(3) }},
         }, &context, workspace.allocator())) orelse return error.CompiledReservationMismatch;
         const live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(2), .input));
         const occupied = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
-        const ready = try context.select(live, occupied, .no);
+        const read_preserved = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(4), .input));
+        const read_acquired = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(5), .input));
+        const authorized = try context.select(read_preserved, read_acquired, .no);
+        const ready = try context.select(live, try context.select(occupied, authorized, .no), .no);
         const separated = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(3), .input));
         if (try summary.effect.returnDomain(&context) != ready or
             summary.effect.violates != try context.select(ready, .no, .yes) or
             !try summary.effect.establishes(ready, separated, &context))
             return error.CompiledReservationMismatch;
-        std.debug.print("compiled_reservation_check function={s} live_receipt_and_custody_required=true separates_on_normal_return=true\n", .{
+        std.debug.print("compiled_reservation_check function={s} live_receipt_and_custody_required=true read_authority_required=true separates_on_normal_return=true\n", .{
             semantic.text(semantic.declaration(function.declaration).name),
         });
     }
