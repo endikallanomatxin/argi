@@ -3606,7 +3606,9 @@ test "safety graph moves consume custody through the decision relation" {
     const after = try context.variable(decision.Relation.coordinate(target_origin, .output));
     const differs = try context.select(before, try context.select(after, .no, .yes), after);
     try std.testing.expectEqual(.no, try context.select(differs, tracked.returns, .no));
-    try std.testing.expectEqual(try expected.returnDomain(&context), try tracked.returnDomain(&context));
+    const target_origin_at_entry = try context.variable(decision.Relation.coordinate(target_origin, .input));
+    const permitted = try context.select(target_origin_at_entry, .no, try expected.returnDomain(&context));
+    try std.testing.expectEqual(permitted, try tracked.returnDomain(&context));
     semantic.blocks.items[0].nodes.len = 2;
     const twice = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
     try std.testing.expectEqual(.no, twice.returns);
@@ -4719,7 +4721,11 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const after = try context.variable(decision.Relation.coordinate(packed_origin, .output));
     const changed = try context.select(before, try context.select(after, .no, .yes), after);
     try std.testing.expectEqual(.no, try context.select(changed, with_origin.returns, .no));
-    try std.testing.expectEqual(try direct.returnDomain(&context), try with_origin.returnDomain(&context));
+    const temporary_origin = try context.variable(decision.Relation.coordinate(unpacked_origin, .input));
+    const selected_tag = try context.variable(decision.Relation.coordinate(scope[0], .input));
+    const residual = try context.select(selected_tag, temporary_origin, .no);
+    const permitted_origins = try context.select(residual, .no, try direct.returnDomain(&context));
+    try std.testing.expectEqual(permitted_origins, try with_origin.returnDomain(&context));
 
     const private_binding_evidence: Evidence = .{
         .extra_slots = 2,

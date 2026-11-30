@@ -78,7 +78,11 @@ pub const Product = struct {
         arena: std.mem.Allocator,
     ) !Product {
         var custody: [2]decision.Write = undefined;
-        var effect = try decision.Relation.custodyMoveEffect(source, destination, authority, &custody, context);
+        var permitted = authority;
+        for (provenance) |origin| {
+            permitted = try context.select(try context.variable(origin.destination), .no, permitted);
+        }
+        var effect = try decision.Relation.custodyMoveEffect(source, destination, permitted, &custody, context);
         if (provenance.len == 0) return fromTransformer(effect, context, arena);
 
         const scratch = context.allocator;
@@ -1102,9 +1106,9 @@ test "safety custody movement transports provenance without minting an origin" {
     }}, &context, arena);
     const initialized = try context.variable(decision.Relation.coordinate(source, .input));
     const target = try context.variable(decision.Relation.coordinate(destination, .input));
-    const ready = try context.select(target, .no, initialized);
     const old_origin = try context.variable(decision.Relation.coordinate(source_origin, .input));
     const new_origin = try context.variable(decision.Relation.coordinate(destination_origin, .input));
+    const ready = try context.select(target, .no, try context.select(new_origin, .no, initialized));
     const source_empty = try context.select(old_origin, .no, .yes);
     for ([_]bool{ false, true }) |witness| {
         const entry_origin = if (witness) old_origin else try context.select(old_origin, .no, .yes);
