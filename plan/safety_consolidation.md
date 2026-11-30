@@ -3259,3 +3259,11 @@ assumed arguments are present. This identifies the two operand
 expressions. A loop proof must still establish cursor stability
 between captures, bounds at the relocation call and conservation
 of custody across the complete range.
+
+The compiled relocation audit now checks stability from the loop
+guard through both index captures. It uses the reachable local
+body nodes to check that the native scalar cursor has no address
+and checks that its assignments occur only after the relocation
+call. This excludes mutation through the descriptor constructors
+or through an intervening local assignment. The audit still needs
+an inductive custody proof over all iterations.

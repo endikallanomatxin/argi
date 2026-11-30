@@ -655,7 +655,6 @@ fn measureRelocationLoopIndices(
 ) !void {
     const graph = @import("4_semantics/global/graph.zig");
     const flow_mod = @import("4_semantics/safety/structured_flow.zig");
-    const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
     const formals = semantic.function(callee).input_bindings;
     const bindings = semantic.binding_refs.items[formals.start..][0..formals.len];
     var paths: [2]IndexedInput = undefined;
@@ -680,36 +679,93 @@ fn measureRelocationLoopIndices(
             const condition = semantic.node(loop.while_statement.condition).content;
             if (condition != .comparison or condition.comparison.operator != .less_than) continue;
             const cursor = semantic.node(condition.comparison.left).content;
-            if (cursor != .binding_use) continue;
+            if (cursor != .binding_use or !try unaddressedNativeScalar(semantic, allocator, body, cursor.binding_use)) continue;
             const scope = semantic.blocks.items[@intFromEnum(loop.while_statement.body)];
-            for (semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len]) |statement| {
+            const statements = semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len];
+            for (statements, 0..) |statement, ordinal| {
                 const node = semantic.node(statement).content;
                 if (node != .function_call or node.function_call.callee_value != null or node.function_call.callee != callee) continue;
-                const input = semantic.node(node.function_call.input).content;
-                if (input != .struct_value_literal) continue;
-                const fields = input.struct_value_literal.fields;
-                const actuals = semantic.value_fields.items[fields.start..][0..fields.len];
-                for (paths) |path| {
-                    const name = semantic.binding(bindings[path.argument]).name;
-                    const actual = @import("4_semantics/safety/ordered_observation.zig").namedActual(semantic, actuals, name) orelse break;
-                    const forwarded = (try forwarding.forwardedUnsignedArgument(
-                        allocator,
-                        semantic,
-                        loop.while_statement.body,
-                        statement,
-                        actual,
-                        path.field,
-                    )) orelse break;
-                    const origin = semantic.node(forwarded).content;
-                    if (origin != .binding_use or origin.binding_use != cursor.binding_use) break;
+                // Both descriptors are initialized in a straight-line prefix.
+                // Since the scalar has no address, their calls cannot rebind it.
+                for (statements[0..ordinal]) |prior| {
+                    const declaration = semantic.node(prior).content;
+                    if (declaration != .binding_declaration or declaration.binding_declaration == cursor.binding_use) break;
                 } else {
-                    std.debug.print("compiled_relocation_loop_indices function={s} source_and_destination_read_guard_cursor=true\n", .{
-                        semantic.text(semantic.declaration(caller.declaration).name),
-                    });
+                    if (ordinal != 0) {
+                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller);
+                    }
                 }
             }
         }
     }
+}
+
+fn checkRelocationLoopOperands(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    allocator: std.mem.Allocator,
+    bindings: []const @import("4_semantics/global/graph.zig").GlobalBindingId,
+    paths: [2]IndexedInput,
+    body: @import("4_semantics/global/graph.zig").GlobalBlockId,
+    statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    cursor: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    caller: @import("4_semantics/global/graph.zig").Function,
+) !void {
+    const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
+    const block = semantic.blocks.items[@intFromEnum(body)];
+    const statements = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    const call_ordinal = std.mem.indexOfScalar(@TypeOf(statement), statements, statement) orelse return;
+    var nodes = try @import("4_semantics/global/reachability.zig").localBodyNodes(allocator, semantic, body);
+    defer nodes.deinit();
+    var iter = nodes.keyIterator();
+    while (iter.next()) |id| {
+        const action = semantic.node(id.*).content;
+        if (action == .assignment and action.assignment.binding == cursor and
+            std.mem.indexOfScalar(@TypeOf(statement), statements[call_ordinal + 1 ..], id.*) == null)
+            return;
+    }
+    const node = semantic.node(statement).content;
+    const input = semantic.node(node.function_call.input).content;
+    if (input != .struct_value_literal) return;
+    const fields = input.struct_value_literal.fields;
+    const actuals = semantic.value_fields.items[fields.start..][0..fields.len];
+    for (paths) |path| {
+        const name = semantic.binding(bindings[path.argument]).name;
+        const actual = @import("4_semantics/safety/ordered_observation.zig").namedActual(semantic, actuals, name) orelse break;
+        const forwarded = (try forwarding.forwardedUnsignedArgument(
+            allocator,
+            semantic,
+            body,
+            statement,
+            actual,
+            path.field,
+        )) orelse break;
+        const origin = semantic.node(forwarded).content;
+        if (origin != .binding_use or origin.binding_use != cursor) break;
+    } else {
+        std.debug.print("compiled_relocation_loop_indices function={s} source_and_destination_read_guard_cursor=true cursor_stable=true\n", .{
+            semantic.text(semantic.declaration(caller.declaration).name),
+        });
+    }
+}
+
+fn unaddressedNativeScalar(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    allocator: std.mem.Allocator,
+    body: @import("4_semantics/global/graph.zig").GlobalBlockId,
+    binding: @import("4_semantics/global/graph.zig").GlobalBindingId,
+) !bool {
+    const types = @import("4_semantics/global/types.zig");
+    if (!types.isBuiltin(semantic, semantic.binding(binding).ty, .UIntNative)) return false;
+    var nodes = try @import("4_semantics/global/reachability.zig").localBodyNodes(allocator, semantic, body);
+    defer nodes.deinit();
+    var iter = nodes.keyIterator();
+    while (iter.next()) |id| {
+        const node = semantic.node(id.*);
+        if (node.content != .address_of) continue;
+        const target = semantic.node(node.content.address_of).content;
+        if (target == .binding_use and target.binding_use == binding) return false;
+    }
+    return true;
 }
 
 fn measureRelocationContinuation(
