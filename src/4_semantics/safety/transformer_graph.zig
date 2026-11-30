@@ -32,10 +32,16 @@ pub const ResolvedCall = struct {
     unsigned_fields: []const UnsignedField = &.{},
     /// Argument ordinals whose observed generations occupy extra
     /// coordinates immediately after the formal bindings.
-    backing_arguments: []const usize = &.{},
+    observations: []const Observation = &.{},
 
     /// The last formal cell is a fresh coordinate for the sole result tag.
     result_type: ?graph.GlobalTypeId = null,
+    pub const Observation = struct {
+        argument: usize,
+        field: ?u32 = null,
+        initialized: bool = false,
+    };
+
     pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
 };
 
@@ -862,9 +868,9 @@ const Domain = struct {
         if (index < self.bindings.len or index >= self.footprint.len) return error.InvalidEvidenceCoordinate;
     }
 
-    fn observedBacking(self: Domain, binding: graph.GlobalBindingId, field: ?u32) !Slot {
+    fn findObservedBacking(self: Domain, binding: graph.GlobalBindingId, field: ?u32) !Evidence.ObservedBacking {
         for (self.observed_backings) |backing| {
-            if (backing.binding == binding and backing.field == field) return backing.live;
+            if (backing.binding == binding and backing.field == field) return backing;
         }
         return error.UnrepresentedObservation;
     }
@@ -1395,8 +1401,12 @@ const Domain = struct {
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
-                if ((resolved.unsigned_fields.len != 0 or resolved.backing_arguments.len != 0) and result != null) return error.UnsupportedTransformerNode;
-                const scalar_start = try std.math.add(usize, count, resolved.backing_arguments.len);
+                if ((resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) and result != null) return error.UnsupportedTransformerNode;
+                var scalar_start = count;
+                for (resolved.observations) |observation| {
+                    if (observation.argument >= count) return error.InvalidEvidenceCoordinate;
+                    scalar_start = try std.math.add(usize, scalar_start, 1 + @as(usize, @intFromBool(observation.initialized)));
+                }
                 var mapping_width = scalar_start + @intFromBool(result != null);
                 for (resolved.unsigned_fields) |field| {
                     if (field.argument >= count) return error.InvalidEvidenceCoordinate;
@@ -1410,6 +1420,14 @@ const Domain = struct {
                     const by_value = for (resolved.unsigned_fields) |projection| {
                         if (projection.argument == argument_index and projection.by_value) break true;
                     } else false;
+                    const temporal_only = for (resolved.observations) |observation| {
+                        if (observation.argument == argument_index and observation.field != null) break true;
+                    } else false;
+                    if (temporal_only) {
+                        const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                        if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                            return error.UnsupportedTransformerNode;
+                    }
                     out.* = switch (argument) {
                         .binding_use => |binding| blk: {
                             if (!by_value and std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, binding) == null)
@@ -1419,7 +1437,7 @@ const Domain = struct {
                                 const exported = for (resolved.unsigned_fields) |projection| {
                                     if (projection.argument == argument_index and projection.field == cell.field) break true;
                                 } else false;
-                                if (!exported) return error.UnsupportedTransformerNode;
+                                if (!exported and !temporal_only) return error.UnsupportedTransformerNode;
                             }
                             const record = self.semantic.binding(binding);
                             const ty = self.semantic.semanticType(record.ty);
@@ -1434,8 +1452,10 @@ const Domain = struct {
                         .address_of => |id| blk: {
                             if (by_value) return error.UnsupportedTransformerNode;
                             if (borrowedField(self.semantic, field.value)) |projection| {
-                                if (std.mem.indexOfScalar(usize, resolved.backing_arguments, argument_index) == null)
-                                    return error.UnsupportedTransformerNode;
+                                const observes_argument = for (resolved.observations) |observation| {
+                                    if (observation.argument == argument_index and observation.field == null) break true;
+                                } else false;
+                                if (!observes_argument) return error.UnsupportedTransformerNode;
                                 for (resolved.unsigned_fields) |scalar| {
                                     if (scalar.argument == argument_index) return error.UnsupportedTransformerNode;
                                 }
@@ -1459,18 +1479,25 @@ const Domain = struct {
                     authority = try self.context.select(authority, try self.access(out.*, false), .no);
                     if (!by_value) authority = try self.context.select(authority, try self.access(out.*, true), .no);
                 }
-                for (resolved.backing_arguments, mapping[count..scalar_start], count..) |ordinal, *output, coordinate_index| {
-                    if (ordinal >= count) return error.InvalidEvidenceCoordinate;
-                    const actual = self.semantic.value_fields.items[fields.start + ordinal].value;
+                var observation_index = count;
+                for (resolved.observations) |observation| {
+                    const actual = self.semantic.value_fields.items[fields.start + observation.argument].value;
                     const argument = self.semantic.node(actual).content;
                     const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                    if (!try product.cannotRenewCell(@enumFromInt(coordinate_index), self.context))
+                    if (!try product.cannotRenewCell(@enumFromInt(observation_index), self.context))
                         return error.InvalidEvidenceCoordinate;
-                    if (borrowedField(self.semantic, actual)) |projection| {
-                        output.* = try self.observedBacking(projection.binding, projection.field);
-                    } else {
+                    const backing = if (borrowedField(self.semantic, actual)) |projection| blk: {
+                        if (observation.field != null) return error.UnsupportedTransformerNode;
+                        break :blk try self.findObservedBacking(projection.binding, projection.field);
+                    } else blk: {
                         if (argument != .binding_use) return error.UnsupportedTransformerNode;
-                        output.* = try self.observedBacking(argument.binding_use, null);
+                        break :blk try self.findObservedBacking(argument.binding_use, observation.field);
+                    };
+                    mapping[observation_index] = backing.live;
+                    observation_index += 1;
+                    if (observation.initialized) {
+                        mapping[observation_index] = backing.initialized orelse return error.UnrepresentedObservation;
+                        observation_index += 1;
                     }
                 }
                 if (resolved.unsigned_fields.len != 0) {
@@ -1524,7 +1551,7 @@ const Domain = struct {
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
-            if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.backing_arguments.len != 0) return error.UnsupportedTransformerNode;
+            if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
             if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
             return self.composeRelation(state, resolved.effect, self.footprint);
         }
@@ -1583,8 +1610,8 @@ const Domain = struct {
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
                 break :capture slot.index;
             };
-            const backing = try self.observedBacking(anchor.binding_use, null);
-            const ready = try self.apply(state, try self.evidenceBit(backing), &.{});
+            const backing = try self.findObservedBacking(anchor.binding_use, null);
+            const ready = try self.apply(state, try self.evidenceBit(backing.live), &.{});
             break :blk try self.moveIntoProjectedSlot(ready, destination, actuals[2].value, source.binding_use, indices.queried, written);
         } else try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
@@ -3297,7 +3324,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
         .violates = try wide_context.select(live_generation, .no, .yes),
     }, &wide_context, arena.allocator());
     var checked_call = copy_resolved;
-    checked_call.backing_arguments = &.{0};
+    checked_call.observations = &.{.{ .argument = 0 }};
     checked_call.factored_effect = try admission_effect.then(backing_callee.effect, &wide_context, arena.allocator());
     const backing_caller = (try inferProduct(
         &semantic,
@@ -3400,4 +3427,33 @@ test "safety graph unsigned range guards constrain all normal returns" {
         arena.allocator(),
         .{},
     ));
+
+    // A whole borrowed record can carry a projected lifecycle effect.
+    // The validity cell can retire while initialization is restored.
+    semantic.value_fields.items[0].value = @enumFromInt(8);
+    semantic.blocks.items[@intFromEnum(caller_body)].nodes = .{ .start = sequence + 1, .len = 1 };
+    const initialized: Slot = @enumFromInt(3);
+    field_evidence.extra_slots = 2;
+    field_evidence.observed_backings = &.{.{ .binding = index, .field = 0, .live = backing_slot, .initialized = initialized }};
+    const was_initialized = try wide_context.variable(initialized);
+    checked_call.observations = &.{.{ .argument = 0, .field = 0, .initialized = true }};
+    checked_call.factored_effect = try Product.fromTransformer(.{
+        .returns = was_initialized,
+        .violates = try wide_context.select(was_initialized, .no, .yes),
+        .writes = &.{ .{ .slot = backing_slot, .value = .no }, .{ .slot = initialized, .value = .yes } },
+    }, &wide_context, arena.allocator());
+    const replaced = (try inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{checked_call},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    const current = try wide_context.variable(decision.Relation.coordinate(initialized, .input));
+    const post = try wide_context.select(entry_live, .no, current);
+    try std.testing.expect(try replaced.effect.establishes(current, post, &wide_context));
+    try std.testing.expect(!try replaced.effect.establishes(.yes, post, &wide_context));
 }

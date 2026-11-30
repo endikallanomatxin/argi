@@ -3072,3 +3072,14 @@ the field initialized and its old generation retired. The entry
 projection is still supplied explicitly. This proves the two
 invalidation helper bodies, while composition with the complete
 insertion and growth path remains pending.
+
+Direct calls can now bind the complete lifecycle effect of a
+projected field on a borrowed record. The mapping treats saved
+validity and current initialization as separate coordinates.
+The callee may retire the saved validity and reinitialize storage.
+It may not read or write the placeholder coordinate for the
+record as a whole when using a projected lifecycle layout. The
+call regression proves the retirement and reinitialization on
+normal return and rejects an uninitialized entry. The compiled
+helper summaries can use this layout. The benchmark does not yet
+compose the full compiled append body.
