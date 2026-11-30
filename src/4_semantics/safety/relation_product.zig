@@ -20,6 +20,81 @@ pub const Product = struct {
     factors: std.ArrayList(StoredFactor) = .empty,
     violates: decision.Formula = .no,
 
+    /// Build each connected dependency component once. Contributions
+    /// remain simultaneous even when a destination is also a source.
+    pub fn retention(dependencies: []const decision.Relation.Dependency, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const scratch = context.allocator;
+        const parents = try scratch.alloc(usize, dependencies.len);
+        defer scratch.free(parents);
+        var by_slot: std.AutoHashMapUnmanaged(Slot, usize) = .empty;
+        defer by_slot.deinit(scratch);
+        for (dependencies, 0..) |dependency, index| {
+            parents[index] = index;
+            for ([_]Slot{ dependency.value, dependency.domain }) |slot| {
+                const entry = try by_slot.getOrPut(scratch, slot);
+                if (entry.found_existing) {
+                    const existing = componentRoot(parents, entry.value_ptr.*);
+                    const current = componentRoot(parents, index);
+                    parents[@max(existing, current)] = @min(existing, current);
+                } else entry.value_ptr.* = index;
+            }
+        }
+
+        const Member = struct {
+            root: usize,
+            index: usize,
+            fn lessThan(_: void, left: @This(), right: @This()) bool {
+                return left.root < right.root;
+            }
+        };
+        const members = try scratch.alloc(Member, dependencies.len);
+        defer scratch.free(members);
+        for (members, 0..) |*member, index| member.* = .{ .root = componentRoot(parents, index), .index = index };
+        std.mem.sortUnstable(Member, members, {}, Member.lessThan);
+
+        var result: Product = .{};
+        var group: std.ArrayList(decision.Relation.Dependency) = .empty;
+        defer group.deinit(scratch);
+        var slots: std.ArrayList(Slot) = .empty;
+        defer slots.deinit(scratch);
+        var start: usize = 0;
+        while (start < members.len) {
+            group.clearRetainingCapacity();
+            slots.clearRetainingCapacity();
+            var end = start;
+            while (end < members.len and members[end].root == members[start].root) : (end += 1) {
+                const dependency = dependencies[members[end].index];
+                try group.append(scratch, dependency);
+                try slots.appendSlice(scratch, &.{ dependency.value, dependency.domain });
+            }
+            std.mem.sortUnstable(Slot, slots.items, {}, struct {
+                fn lessThan(_: void, left: Slot, right: Slot) bool {
+                    return @intFromEnum(left) < @intFromEnum(right);
+                }
+            }.lessThan);
+            var unique: usize = 0;
+            for (slots.items) |slot| {
+                if (unique != 0 and slots.items[unique - 1] == slot) continue;
+                slots.items[unique] = slot;
+                unique += 1;
+            }
+            const scope = try arena.dupe(Slot, slots.items[0..unique]);
+            const effect = try decision.Relation.retainDependencies(group.items, scope, context);
+            try result.factors.append(arena, .{ .footprint = scope, .relation = effect, .return_domain = .yes });
+            start = end;
+        }
+        return result;
+    }
+
+    fn componentRoot(parents: []usize, index: usize) usize {
+        var current = index;
+        while (parents[current] != current) {
+            parents[current] = parents[parents[current]];
+            current = parents[current];
+        }
+        return current;
+    }
+
     /// Footprints stored in the product belong to the caller's arena.
     pub fn append(self: *Product, incoming: Factor, context: *decision.Context, arena: std.mem.Allocator) !void {
         var affected: std.ArrayList(usize) = .empty;
@@ -300,13 +375,20 @@ test "safety factored retention preserves a split-order dependency relation" {
         .{ .value = cells[0], .domain = cells[2] },
         .{ .value = cells[1], .domain = cells[3] },
     };
-    var product: Product = .{};
-    for (dependencies) |dependency| {
-        const scope = try allocator.dupe(Slot, &.{ dependency.value, dependency.domain });
-        const effect = try decision.Relation.retainDependencies(&.{dependency}, scope, &context);
-        try product.append(.{ .footprint = scope, .relation = effect }, &context, allocator);
-    }
+    const product = try Product.retention(dependencies, &context, allocator);
     try std.testing.expectEqual(@as(usize, 2), product.factors.items.len);
     const direct = try decision.Relation.retainDependencies(dependencies, cells, &context);
     try std.testing.expectEqualDeep(direct, try product.materialize(cells, &context, allocator));
+
+    // This bridge writes one coordinate read by another contribution.
+    // Both must use entry values even though their footprints overlap.
+    const connected = [_]decision.Relation.Dependency{
+        dependencies[0],
+        dependencies[1],
+        .{ .value = cells[2], .domain = cells[1] },
+    };
+    const merged = try Product.retention(&connected, &context, allocator);
+    try std.testing.expectEqual(@as(usize, 1), merged.factors.items.len);
+    const expected = try decision.Relation.retainDependencies(&connected, cells, &context);
+    try std.testing.expectEqualDeep(expected, try merged.materialize(cells, &context, allocator));
 }

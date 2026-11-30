@@ -2665,3 +2665,14 @@ working arena capacity. These runs establish that the representation
 can avoid the ordering penalty for proved-disjoint pairs. The
 benchmark supplies independence explicitly; graph lowering has
 yet to derive or preserve these factors through collection calls.
+
+The factored retention constructor now derives components from
+shared source and destination coordinates. It builds each component
+as one simultaneous update. A shared coordinate can connect two
+previously independent groups, and even then all contributions
+use entry values. Tests materialize both disconnected and connected
+examples and compare them with the full simultaneous relation.
+The revised 64-pair benchmark derived 64 factors and retained
+384 nodes in 0.278 ms with 192,288 B of working arena capacity
+in one ReleaseFast run. The graph still needs to carry the
+components across calls without materializing the product.

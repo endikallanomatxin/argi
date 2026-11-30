@@ -73,15 +73,7 @@ fn retentionRelations(
             .{ .value = footprint[index * 2], .domain = footprint[index * 2 + 1] };
     }
     if (mode == .retention_factored) {
-        var product: Product = .{};
-        defer product.factors.deinit(allocator);
-        const scopes = try allocator.alloc([2]guarded.Slot, dependencies.len);
-        defer allocator.free(scopes);
-        for (dependencies, scopes) |dependency, *scope| {
-            scope.* = .{ dependency.value, dependency.domain };
-            const effect = try decision.Relation.retainDependencies(&.{dependency}, scope, context);
-            try product.append(.{ .footprint = scope, .relation = effect }, context, allocator);
-        }
+        const product = try Product.retention(dependencies, context, allocator);
         try roots.append(std.heap.page_allocator, product.violates);
         for (product.factors.items) |factor| try roots.append(std.heap.page_allocator, factor.relation.returns);
         return product.factors.items.len;
