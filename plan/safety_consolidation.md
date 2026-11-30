@@ -3469,3 +3469,25 @@ String reproducer. That exact summary reports unknown access. The
 forwarding proof establishes preservation within the arm, while the
 allocator call still requires outcome-specific evidence before the
 preservation proof can cross the call.
+
+A concrete page allocator provides a real bounded-dispatch control.
+In a copied core, the owning String reproducer constructs
+`PageAllocator(.memory = system.memory)` and erases its borrow as
+`Virtual#(Allocator)`. The concrete method has known read-only input
+access, but `writes(self)` fails conformance because the method
+follows the receiver's stored Memory reference. A named region
+mapped to `region(self.memory)`, with separate `reads(self)` and
+`reads(self.pages)` clauses, passes conformance and the compiled
+growth audit. The other bundled implementations require mappings
+syntactically and used `region(self)` in this control. The run
+exercises the PageAllocator implementation.
+
+The byte wrapper retains the two declared reads and no writes.
+The typed String wrapper retains those reads and unknown access.
+Removing only metadata preparation from the copied core makes
+the typed wrapper's access known with those same two reads. This
+ablation confirms the boundary on a provider that can return a
+real allocation, in addition to the earlier always-failing
+provider control. The copied edits were restored. The footprint
+is about memory access. Its read-only bound alone cannot prove
+preservation of custody or freshness of an allocation on return.
