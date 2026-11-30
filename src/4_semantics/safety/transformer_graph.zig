@@ -1230,6 +1230,9 @@ const Domain = struct {
             if (observation.binding == binding)
                 return self.bindCustodyObservation(state, observation, rhs, permission);
         }
+        for (self.choice_payloads) |payload| {
+            if (payload.binding == binding) return self.packChoice(state, payload, rhs, permission);
+        }
         if (types.variants(self.semantic, target.ty) != null)
             return self.storeChoice(state, destination, target.ty, rhs, permission);
         if (ty != .pointer) {
@@ -1354,6 +1357,44 @@ const Domain = struct {
             }
         }
         return .{ .tag = try self.choiceValue(expression_id, ty), .variants = try self.binaryChoice(ty) };
+    }
+
+    fn packChoice(self: Domain, state: State, payload: Evidence.ChoicePayload, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+        const literal = self.semantic.node(rhs).content;
+        const ty = self.semantic.binding(payload.binding).ty;
+        if (literal != .choice_literal or !types.equal(self.semantic, ty, literal.choice_literal.choice_type))
+            return error.UnsupportedTransformerNode;
+        const choice = literal.choice_literal;
+        const variant = try variantBit(types.variants(self.semantic, ty).?, choice.variant);
+        const destination = try self.coordinate(payload.binding);
+        const installed = if (choice.payload) |value| blk: {
+            if (choice.variant != payload.variant) return error.UnsupportedTransformerNode;
+            const move = self.semantic.node(value).content;
+            if (move != .move_value) return error.UnsupportedTransformerNode;
+            const selected = self.semantic.node(move.move_value).content;
+            if (selected != .binding_use) return error.UnsupportedTransformerNode;
+            const source_binding = selected.binding_use;
+            const payload_ty = self.semantic.variants.items[@intFromEnum(payload.variant)].payload_type.?;
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, source_binding) == null or
+                !types.equal(self.semantic, payload_ty, self.semantic.binding(source_binding).ty))
+                return error.UnsupportedTransformerNode;
+            const source = try self.coordinate(source_binding);
+            var authority = try self.context.select(permission, try self.access(source, false), .no);
+            authority = try self.context.select(authority, try self.access(source, true), .no);
+            var writes: [2]decision.Write = undefined;
+            const effect = try decision.Relation.custodyMoveEffect(source, payload.occupied, authority, &writes, self.context);
+            const moved = try self.applyEffect(state, effect);
+            break :blk try self.retireCustodyObservations(moved, source_binding, payload.binding, .yes);
+        } else blk: {
+            if (choice.variant == payload.variant) return error.UnsupportedTransformerNode;
+            const occupied = try self.evidenceBit(payload.occupied);
+            break :blk try self.apply(state, try self.context.select(occupied, .no, permission), &.{});
+        };
+        // Publish the tag only after transferring the payload. The moved
+        // owner has no returning path when the destination was occupied.
+        const tag = decision.Write{ .slot = destination, .value = variant };
+        const initialized = decision.Write{ .slot = payload.initialized, .value = .yes };
+        return self.apply(installed, .yes, &.{ tag, initialized });
     }
 
     fn moveChoicePayload(self: Domain, state: State, payload: Evidence.ChoicePayload, target: graph.GlobalBindingId) !State {
@@ -3959,4 +4000,27 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const entry_tag = try context.variable(decision.Relation.coordinate(scope[0], .input));
     try std.testing.expectEqual(.no, try context.select(entry_tag, try twice.effect.returnDomain(&context), .no));
     try std.testing.expectEqual(.no, try context.select(entry_tag, try context.select(twice.effect.violates, .no, .yes), .no));
+
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = owner_type, .content = .{ .binding_use = owner } },
+        .{ .source = source, .ty = owner_type, .content = .{ .move_value = @enumFromInt(2) } },
+        .{ .source = source, .ty = choice_type, .content = .{ .choice_literal = .{
+            .choice_type = choice_type,
+            .variant = @enumFromInt(1),
+            .payload = @enumFromInt(3),
+        } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = choice, .value = @enumFromInt(4) } } },
+    });
+    try semantic.node_refs.append(a, @enumFromInt(5));
+    semantic.blocks.items[0].nodes.len = 1;
+    semantic.blocks.items[1].nodes = .{ .start = 2, .len = 1 };
+    const repacked = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{}, evidence, &context, arena.allocator(), .{})).?;
+    const owner_ready = try context.select(try context.variable(scope[1]), .no, try context.variable(scope[3]));
+    const ready = try context.select(initialized, try context.select(tag, owner_ready, .yes), .no);
+    const direct = try Product.fromTransformer(.{
+        .returns = ready,
+        .violates = try context.select(ready, .no, .yes),
+    }, &context, arena.allocator());
+    try std.testing.expect(try direct.covers(repacked.effect, &context));
+    try std.testing.expect(try repacked.effect.covers(direct, &context));
 }
