@@ -36,6 +36,8 @@ pub const ResolvedCall = struct {
 
     /// The result tag follows the argument, observation and field cells.
     result_type: ?graph.GlobalTypeId = null,
+    /// If present, initializedness and payload custody follow the tag.
+    result_payload: ?graph.GlobalVariantId = null,
     pub const Observation = struct {
         argument: usize,
         field: ?u32 = null,
@@ -1360,13 +1362,18 @@ const Domain = struct {
     }
 
     fn packChoice(self: Domain, state: State, payload: Evidence.ChoicePayload, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
-        const literal = self.semantic.node(rhs).content;
         const ty = self.semantic.binding(payload.binding).ty;
+        const destination = try self.coordinate(payload.binding);
+        if (resultCall(self.semantic, rhs)) |call| {
+            const rhs_ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
+            if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
+            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission, .payload = payload });
+        }
+        const literal = self.semantic.node(rhs).content;
         if (literal != .choice_literal or !types.equal(self.semantic, ty, literal.choice_literal.choice_type))
             return error.UnsupportedTransformerNode;
         const choice = literal.choice_literal;
         const variant = try variantBit(types.variants(self.semantic, ty).?, choice.variant);
-        const destination = try self.coordinate(payload.binding);
         const installed = if (choice.payload) |value| blk: {
             if (choice.variant != payload.variant) return error.UnsupportedTransformerNode;
             const move = self.semantic.node(value).content;
@@ -1645,7 +1652,12 @@ const Domain = struct {
         return self.composeRelation(with_receiver, try promised.instantiate(mapping, self.footprint, self.context), self.footprint);
     }
 
-    const ResultTarget = struct { slot: Slot, ty: graph.GlobalTypeId, permission: decision.Formula };
+    const ResultTarget = struct {
+        slot: Slot,
+        ty: graph.GlobalTypeId,
+        permission: decision.Formula,
+        payload: ?Evidence.ChoicePayload = null,
+    };
 
     fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
         if (call.callee_value != null) return error.UnsupportedTransformerNode;
@@ -1664,12 +1676,13 @@ const Domain = struct {
                     if (observation.argument >= count) return error.InvalidEvidenceCoordinate;
                     scalar_start = try std.math.add(usize, scalar_start, 1 + @as(usize, @intFromBool(observation.initialized)));
                 }
-                var mapping_width = scalar_start + @intFromBool(result != null);
+                var argument_width = scalar_start;
                 for (resolved.unsigned_fields) |field| {
                     if (field.argument >= count) return error.InvalidEvidenceCoordinate;
-                    mapping_width = try std.math.add(usize, mapping_width, try unsignedWidth(self.semantic, field.ty));
+                    argument_width = try std.math.add(usize, argument_width, try unsignedWidth(self.semantic, field.ty));
                 }
-                const mapping = try allocator.alloc(Slot, mapping_width);
+                const result_width: usize = if (result) |target| (if (target.payload != null) 3 else 1) else 0;
+                const mapping = try allocator.alloc(Slot, try std.math.add(usize, argument_width, result_width));
                 defer allocator.free(mapping);
                 var authority: decision.Formula = .yes;
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
@@ -1790,15 +1803,27 @@ const Domain = struct {
                     }
                 }
                 if (result) |target| {
-                    const result_slot: Slot = @enumFromInt(mapping_width - 1);
-                    const reads_old_result = if (resolved.factored_effect) |product|
-                        try product.readsEntry(result_slot, self.context, allocator)
-                    else
-                        try resolved.effect.readsEntry(result_slot, self.context, allocator);
-                    if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or reads_old_result)
+                    const variant = if (target.payload) |payload| payload.variant else null;
+                    if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or resolved.result_payload != variant)
                         return error.UnsupportedTransformerNode;
-                    mapping[mapping_width - 1] = target.slot;
-                }
+                    mapping[argument_width] = target.slot;
+                    if (target.payload) |payload| {
+                        // A direct result store cannot implicitly destroy an
+                        // existing owner. The projected destination must be
+                        // vacant before the call can bind its result cells.
+                        authority = try self.context.select(try self.evidenceBit(payload.occupied), .no, authority);
+                        mapping[argument_width + 1] = payload.initialized;
+                        mapping[argument_width + 2] = payload.occupied;
+                    }
+                    for (argument_width..mapping.len) |index| {
+                        const slot: Slot = @enumFromInt(index);
+                        const reads_old_result = if (resolved.factored_effect) |product|
+                            try product.readsEntry(slot, self.context, allocator)
+                        else
+                            try resolved.effect.readsEntry(slot, self.context, allocator);
+                        if (reads_old_result) return error.UnsupportedTransformerNode;
+                    }
+                } else if (resolved.result_payload != null) return error.UnsupportedTransformerNode;
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
                 const returned = if (resolved.factored_effect) |product| blk: {
@@ -4023,4 +4048,41 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     }, &context, arena.allocator());
     try std.testing.expect(try direct.covers(repacked.effect, &context));
     try std.testing.expect(try repacked.effect.covers(direct, &context));
+
+    const callee: graph.GlobalFunctionId = @enumFromInt(0);
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 0 } } } },
+        .{ .source = source, .ty = choice_type, .content = .{ .function_call = .{ .callee = callee, .input = @enumFromInt(6) } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = choice, .value = @enumFromInt(7) } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(8), @enumFromInt(1) });
+    semantic.blocks.items[0].nodes = .{ .start = 3, .len = 2 };
+    const returns_owner = try Product.fromTransformer(.{ .writes = &.{
+        .{ .slot = @enumFromInt(0), .value = .yes },
+        .{ .slot = @enumFromInt(1), .value = .yes },
+        .{ .slot = @enumFromInt(2), .value = .yes },
+    } }, &context, arena.allocator());
+    const returns_empty = try Product.fromTransformer(.{ .writes = &.{
+        .{ .slot = @enumFromInt(0), .value = .no },
+        .{ .slot = @enumFromInt(1), .value = .yes },
+        .{ .slot = @enumFromInt(2), .value = .no },
+    } }, &context, arena.allocator());
+    const call: ResolvedCall = .{
+        .callee = callee,
+        .formal_count = 0,
+        .factored_effect = try returns_owner.join(returns_empty, &context, arena.allocator()),
+        .result_type = choice_type,
+        .result_payload = @enumFromInt(1),
+    };
+    const called = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{call}, evidence, &context, arena.allocator(), .{})).?;
+    const selected_result = try called.effect.selectOutcome(entry_tag, &context, arena.allocator());
+    const old_occupied = try context.variable(decision.Relation.coordinate(scope[3], .input));
+    try std.testing.expect(!try selected_result.establishes(old_occupied, .yes, &context));
+    const empty_entry = try context.select(
+        try context.variable(decision.Relation.coordinate(scope[3], .input)),
+        .no,
+        try context.select(try context.variable(decision.Relation.coordinate(scope[1], .input)), .no, .yes),
+    );
+    try std.testing.expectEqual(empty_entry, try selected_result.returnDomain(&context));
+    try std.testing.expect(try selected_result.establishes(empty_entry, try context.variable(decision.Relation.coordinate(scope[3], .input)), &context));
 }
