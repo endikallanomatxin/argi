@@ -61,6 +61,18 @@ pub const Product = struct {
         return product;
     }
 
+    /// Forget the post-values of a bounded write footprint. Each cell can
+    /// change independently. Callers must establish the footprint and its
+    /// access obligations before using this as a normal-return effect.
+    /// The result borrows the footprint slice.
+    pub fn forgetWrites(scope: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        var result: Product = .{};
+        for (scope) |*cell| {
+            try result.append(.{ .footprint = cell[0..1], .relation = .{ .returns = .yes } }, context, arena);
+        }
+        return result;
+    }
+
     /// Build each connected dependency component once. Contributions
     /// remain simultaneous even when a destination is also a source.
     pub fn retention(dependencies: []const decision.Relation.Dependency, context: *decision.Context, arena: std.mem.Allocator) !Product {
@@ -897,4 +909,33 @@ test "safety selecting an outcome preserves its frame and earlier violations" {
     const with_violation = try call.selectOutcome(exit_error, &context, allocator);
     try std.testing.expectEqual(entry_backing, with_violation.violates);
     try std.testing.expect(!try with_violation.establishes(.yes, .yes, &context));
+}
+
+test "safety failure frames distinguish bounded writes before and after the split" {
+    var work = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer work.deinit();
+    const arena = work.allocator();
+    var context: decision.Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+
+    const tag: Slot = @enumFromInt(0);
+    const receipt: Slot = @enumFromInt(1);
+    const backing: Slot = @enumFromInt(2);
+    const mutates = try Product.forgetWrites(&.{backing}, &context, arena);
+    const fail = try Product.fromTransformer(.{ .writes = &.{.{ .slot = tag, .value = .no }} }, &context, arena);
+    const succeed = try Product.fromTransformer(.{ .writes = &.{.{ .slot = tag, .value = .yes }} }, &context, arena);
+    const tag_is_success = try context.variable(decision.Relation.coordinate(tag, .input));
+    const tag_is_error = try context.select(tag_is_success, .no, .yes);
+
+    const conditional = try fail.join(try succeed.then(mutates, &context, arena), &context, arena);
+    const on_error = try conditional.selectOutcome(tag_is_error, &context, arena);
+    const on_success = try conditional.selectOutcome(tag_is_success, &context, arena);
+    try std.testing.expect(try on_error.preservesCell(backing, &context));
+    try std.testing.expect(!try on_success.preservesCell(backing, &context));
+    try std.testing.expect(try on_success.preservesCell(receipt, &context));
+
+    const before_split = try mutates.then(conditional, &context, arena);
+    const after_error = try before_split.selectOutcome(tag_is_error, &context, arena);
+    try std.testing.expect(!try after_error.preservesCell(backing, &context));
+    try std.testing.expect(try after_error.preservesCell(receipt, &context));
 }
