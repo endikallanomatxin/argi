@@ -285,6 +285,20 @@ pub const Product = struct {
         return true;
     }
 
+    /// Select an effect using the entry predicate, preserving both
+    /// branch-dependent returns and violations.
+    pub fn branch(
+        predicate: decision.Formula,
+        yes: Product,
+        no: Product,
+        context: *decision.Context,
+        arena: std.mem.Allocator,
+    ) !Product {
+        const taken = try entryFilter(predicate, context, arena);
+        const skipped = try entryFilter(try context.select(predicate, .no, .yes), context, arena);
+        return (try taken.then(yes, context, arena)).join(try skipped.then(no, context, arena), context, arena);
+    }
+
     /// Prove safety on the admitted entries and a predicate on every
     /// normal exit. Both predicates use the same input-coordinate
     /// convention. Composition pulls the exit check back through the

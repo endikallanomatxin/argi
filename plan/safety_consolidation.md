@@ -2878,3 +2878,17 @@ test, including the exhaustive byte oracle, took 412 ms and used
 21 MiB peak RSS in one run. This measures a single graph fragment.
 It does not bound the cost of arbitrary arithmetic or a complete
 collection body.
+
+The scalar graph experiment now proves an inductive occupancy
+step for an arbitrary fixed 64-bit query. The comparison nodes
+supply both the visibility guard and equality with the write
+index. The field store supplies the wrapping length update. An
+explicit projected storage effect transfers custody to the tracked
+slot when the indices agree and to untracked storage otherwise.
+With an available incoming owner and a nonwrapping increment,
+composition proves that the query is below the new limit exactly
+when its selected slot is occupied. The graph test also rejects
+increasing the limit without insertion and observing during that
+gap. This is an induction step, not a closure that enumerates
+counter values. The remaining bridge is to derive the projected
+storage effect from the real allocation-slot calls in DynamicArray.

@@ -2757,4 +2757,73 @@ test "safety graph unsigned range guards constrain all normal returns" {
         try std.testing.expectEqual(valuation.index < valuation.limit, wide_context.evaluate(wide_domain, valuation));
     }
     try std.testing.expect(try wide.reachableNodeCount(&wide_context, allocator) < 8192);
+
+    // Interpret the graph's comparison and field store over a selected
+    // position. The position is arbitrary and stays fixed across the step.
+    field_evidence.extra_slots = 2;
+    field_evidence.model_unsigned_locals = false;
+    const incoming: Slot = @enumFromInt(2);
+    const resident: Slot = @enumFromInt(3);
+    const live = try wide_context.variable(decision.Relation.coordinate(resident, .input));
+    const has_incoming = try wide_context.variable(decision.Relation.coordinate(incoming, .input));
+    semantic.blocks.items[0].nodes = .{ .start = snapshot_start + 2, .len = 1 };
+    semantic.nodes.items[2].content.comparison.left = @enumFromInt(0);
+    semantic.nodes.items[2].content.comparison.operator = .less_than_or_equal;
+    const visible = try ((try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?).returnDomain(&wide_context);
+    semantic.nodes.items[2].content.comparison.operator = .not_equal;
+    const selected = try ((try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?).returnDomain(&wide_context);
+    semantic.nodes.items[2].content.comparison.operator = .equal;
+    semantic.nodes.items[1].content = .{ .int_literal = std.math.maxInt(u64) };
+    const room = try ((try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?).returnDomain(&wide_context);
+
+    semantic.blocks.items[0].nodes = .{ .start = snapshot_start + 1, .len = 1 };
+    const grow = (try inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    var move_writes: [2]decision.Write = undefined;
+    const move = try decision.Relation.custodyMoveEffect(incoming, resident, .yes, &move_writes, &wide_context);
+    const insert = try Product.fromTransformer(move, &wide_context, arena.allocator());
+    // The complementary case transfers custody to a different slot.
+    // Projecting that slot out preserves only the consumed input.
+    const elsewhere = try Product.fromTransformer(.{ .writes = &.{.{ .slot = incoming, .value = .no }} }, &wide_context, arena.allocator());
+    const transfer = try Product.branch(selected, insert, elsewhere, &wide_context, arena.allocator());
+    const invariant = try wide_context.select(visible, live, try wide_context.select(live, .no, .yes));
+    const pre = try wide_context.select(invariant, try wide_context.select(room, has_incoming, .no), .no);
+    const append = try transfer.then(grow.effect, &wide_context, arena.allocator());
+    try std.testing.expect(try append.establishes(pre, invariant, &wide_context));
+    try std.testing.expect(!try grow.effect.establishes(pre, invariant, &wide_context));
+    const observe: Product = .{ .violates = try wide_context.select(visible, try wide_context.select(live, .no, .yes), .no) };
+    const premature = try grow.effect.then(observe, &wide_context, arena.allocator());
+    try std.testing.expect(!try premature.establishes(pre, .yes, &wide_context));
 }
