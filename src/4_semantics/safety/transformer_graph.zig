@@ -194,9 +194,49 @@ pub fn inferProduct(
     arena: std.mem.Allocator,
     cancellation: Cancellation,
 ) !?InferredProduct {
+    const flow = try flow_mod.Flow.lower(context.allocator, semantic, body);
+    defer flow.deinit(context.allocator);
+    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, cancellation);
+}
+
+/// Interpret an actual call statement at a cut point. Entry evidence
+/// describes that point; a result proves only the selected statement.
+pub fn inferCallEffect(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    statement: graph.GlobalNodeId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+) !?InferredProduct {
+    if (semantic.node(statement).content != .function_call) return error.UnsupportedTransformerNode;
+    const block = semantic.blocks.items[@intFromEnum(body)];
+    if (std.mem.indexOfScalar(graph.GlobalNodeId, semantic.node_refs.items[block.nodes.start..][0..block.nodes.len], statement) == null)
+        return error.UnsupportedTransformerNode;
+    const flow: flow_mod.Flow = .{
+        .blocks = &.{
+            .{ .action = .none, .successors = .{ null, null } },
+            .{ .action = .{ .statement = statement }, .successors = .{ 0, null } },
+        },
+        .entry = 1,
+    };
+    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{});
+}
+
+fn inferProductFlow(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    flow: flow_mod.Flow,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+    cancellation: Cancellation,
+) !?InferredProduct {
     const allocator = context.allocator;
-    const flow = try flow_mod.Flow.lower(allocator, semantic, body);
-    defer flow.deinit(allocator);
     const headers = try allocator.alloc(?Product, flow.blocks.len);
     defer allocator.free(headers);
     @memset(headers, null);

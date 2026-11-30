@@ -3083,3 +3083,14 @@ call regression proves the retirement and reinitialization on
 normal return and rejects an uninitialized entry. The compiled
 helper summaries can use this layout. The benchmark does not yet
 compose the full compiled append body.
+
+The benchmark applies each inferred lifecycle summary at the
+actual compiled call statement. The call experiment uses the
+same graph transfer and worklist, with explicit state at that
+point and a different caller coordinate layout. It verifies
+`push_assume_capacity` calling `_invalidate_dynamic_array_shape`
+and `_string_set_byte` calling `_invalidate_string`. Both calls
+retire the old observation and restore current initialization.
+This establishes real interprocedural composition of the
+invalidation effects. The earlier insertion and subsequent
+length update are outside this call-site measurement.
