@@ -287,6 +287,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         if (function.body == null) continue;
         try measureOwningChoiceTransfers(semantic, function, allocator);
         try measureProjectedLifecycle(semantic, id, function, allocator);
+        try measureCheckedReservation(semantic, function, allocator);
         try measureOpaqueRelocation(io, semantic, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
@@ -846,6 +847,57 @@ fn measureUnsignedFieldForwarding(
                 });
             }
         }
+    }
+}
+
+fn measureCheckedReservation(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    allocator: std.mem.Allocator,
+) !void {
+    const graph = @import("4_semantics/global/graph.zig");
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const body = function.body orelse return;
+    var nodes = try @import("4_semantics/global/reachability.zig").localBodyNodes(allocator, semantic, body);
+    defer nodes.deinit();
+    var iter = nodes.keyIterator();
+    while (iter.next()) |node| {
+        const statement = node.*;
+        const checked = inference.checkedOperands(semantic, statement) orelse continue;
+        if (checked != .allocations) continue;
+        const preserved = semantic.node(checked.allocations[0]).content;
+        const acquired = semantic.node(checked.allocations[1]).content;
+        if (preserved != .binding_use or acquired != .address_of) continue;
+        const owner = semantic.node(acquired.address_of).content;
+        if (owner != .binding_use or owner.binding_use == preserved.binding_use) continue;
+        const block_id: graph.GlobalBlockId = for (semantic.blocks.items, 0..) |block, index| {
+            const statements = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+            if (std.mem.indexOfScalar(graph.GlobalNodeId, statements, statement) != null)
+                break @enumFromInt(index);
+        } else continue;
+
+        var context: SafetyDecision.Context = .{ .allocator = allocator };
+        defer context.deinit();
+        var workspace = std.heap.ArenaAllocator.init(allocator);
+        defer workspace.deinit();
+        const bindings = [_]graph.GlobalBindingId{ preserved.binding_use, owner.binding_use };
+        const summary = (try inference.inferCallEffect(semantic, block_id, statement, &bindings, &.{}, .{
+            .extra_slots = 2,
+            .custody = bindings[1..],
+            .observed_backings = &.{.{ .binding = bindings[0], .live = @enumFromInt(2) }},
+            .reservation_checks = &.{.{ .statement = statement, .separated = @enumFromInt(3) }},
+        }, &context, workspace.allocator())) orelse return error.CompiledReservationMismatch;
+        const live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(2), .input));
+        const occupied = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
+        const ready = try context.select(live, occupied, .no);
+        const separated = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(3), .input));
+        if (try summary.effect.returnDomain(&context) != ready or
+            summary.effect.violates != try context.select(ready, .no, .yes) or
+            !try summary.effect.establishes(ready, separated, &context))
+            return error.CompiledReservationMismatch;
+        std.debug.print("compiled_reservation_check function={s} live_receipt_and_custody_required=true separates_on_normal_return=true\n", .{
+            semantic.text(semantic.declaration(function.declaration).name),
+        });
     }
 }
 

@@ -128,7 +128,10 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
         ..error ~failure { result = ..error ~failure }
         ..ok ~allocation {
             match preserve {
-                ..some existing { _require_disjoint_allocations(.first = existing.value, .second = &allocation) }
+                ..some existing {
+                    preserved: &Allocation = existing.value
+                    _require_disjoint_allocations(.first = preserved, .second = &allocation)
+                }
                 ..none {}
             }
             if prefix != 0 {
