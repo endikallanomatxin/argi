@@ -3204,3 +3204,11 @@ A read through the saved shape-dependent view fails on every normal
 outcome of append. These are observation predicates in the composed
 frame. The public getter and relocation paths are still outside
 this experiment.
+
+The fresh-read continuation now uses the range guard inferred from
+the compiled read-only element accessor. The benchmark substitutes
+the captured index and updated length into that effect and checks
+that the guard forwards every normal append outcome. It then checks
+resident custody and backing validity as explicit observation
+obligations. The accessor's address construction, slot acquisition
+and returned reference remain outside this continuation.

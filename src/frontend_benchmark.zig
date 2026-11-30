@@ -887,10 +887,25 @@ fn measureScalarCapacityGuard(
         try full_relation.returnDomain(context) != try context.select(less, ready, .no) or
         try context.select(full_post, .no, full_relation.returns) != .no)
         return error.CompiledAppendCompositionMismatch;
-    const fresh_read = try context.select(saved_index_in_range, try context.select(entry_backing, entry_resident, .no), .no);
+    const read_guard = try inferElementRangeGuard(semantic, reference, counter_field, context, arena) orelse return;
+    const read_mapping = try arena.alloc(@TypeOf(storage[0]), read_guard.width);
+    @memcpy(read_mapping[0..2], footprint[0..2]);
+    for (0..width) |bit| {
+        read_mapping[2 + 2 * bit] = footprint[4 + 3 * bit];
+        read_mapping[3 + 2 * bit] = footprint[6 + 3 * bit];
+    }
+    const range_check = try read_guard.effect.rebase(read_mapping, full_scope.len, context, arena);
+    const range_relation = try range_check.materialize(full_scope, context, arena);
+    if (range_relation.violates != .no or try range_relation.returnDomain(context) != saved_index_in_range)
+        return error.CompiledAppendCompositionMismatch;
+
+    const fresh_read = try context.select(entry_backing, entry_resident, .no);
     const fresh_probe: SafetyProduct = .{ .violates = try context.select(fresh_read, .no, .yes) };
-    const with_fresh_read = try full.then(fresh_probe, context, arena);
-    if (with_fresh_read.violates != failure) return error.CompiledAppendCompositionMismatch;
+    const with_range_check = try full.then(range_check, context, arena);
+    const with_fresh_read = try with_range_check.then(fresh_probe, context, arena);
+    const read_relation = try with_fresh_read.materialize(full_scope, context, arena);
+    if (with_fresh_read.violates != failure or try read_relation.returnDomain(context) != try full_relation.returnDomain(context))
+        return error.CompiledAppendCompositionMismatch;
 
     const saved_view = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
     const saved_probe: SafetyProduct = .{ .violates = try context.select(saved_view, .no, .yes) };
@@ -899,6 +914,55 @@ fn measureScalarCapacityGuard(
     std.debug.print("compiled_append_composition function={s} backing_field={d} custody_transferred=true length_incremented=true saved_view_retired=true fresh_read_proved=true saved_read_rejected=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), backing_projection.field,
     });
+}
+
+fn inferElementRangeGuard(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    reference: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    counter_field: u32,
+    context: *SafetyDecision.Context,
+    arena: std.mem.Allocator,
+) !?@import("4_semantics/safety/transformer_graph.zig").InferredProduct {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const types = @import("4_semantics/global/types.zig");
+    const expected = semantic.semanticType(semantic.binding(reference).ty);
+    if (expected != .pointer) return null;
+    for (semantic.functions.items) |function| {
+        const body_id = function.body orelse continue;
+        if (function.input_bindings.len != 2 or function.output_bindings.len != 1) continue;
+        const output = semantic.binding_refs.items[function.output_bindings.start];
+        if (semantic.semanticType(semantic.binding(output).ty) != .pointer) continue;
+        const bindings = semantic.binding_refs.items[function.input_bindings.start..][0..2];
+        const base = semantic.semanticType(semantic.binding(bindings[0]).ty);
+        if (base != .pointer or base.pointer.mutability != .read_only or
+            !types.equal(semantic, base.pointer.child, expected.pointer.child) or
+            !types.isBuiltin(semantic, semantic.binding(bindings[1]).ty, .UIntNative)) continue;
+        const body = semantic.blocks.items[@intFromEnum(body_id)];
+        if (body.nodes.len == 0) continue;
+        const statement = semantic.node_refs.items[body.nodes.start];
+        const guard = semantic.node(statement).content;
+        if (guard != .if_statement or guard.if_statement.else_block != null) continue;
+        const test_node = semantic.node(guard.if_statement.condition).content;
+        if (test_node != .comparison or test_node.comparison.operator != .greater_than_or_equal) continue;
+        const query = semantic.node(test_node.comparison.left).content;
+        const bound = semantic.node(test_node.comparison.right).content;
+        if (query != .binding_use or query.binding_use != bindings[1] or
+            bound != .struct_field_access or bound.struct_field_access.field_index != counter_field) continue;
+        const record = semantic.node(bound.struct_field_access.value).content;
+        if (record != .dereference) continue;
+        const pointer = semantic.node(record.dereference.pointer).content;
+        if (pointer != .binding_use or pointer.binding_use != bindings[0]) continue;
+        const result = (inference.inferStatementSequence(semantic, body_id, &.{statement}, bindings, &.{}, .{
+            .exact_referents = bindings[0..1],
+            .unsigned_cells = &.{ .{ .binding = bindings[0], .field = counter_field }, .{ .binding = bindings[1] } },
+        }, context, arena) catch |err| switch (err) {
+            error.UnsupportedTransformerNode, error.InvalidEvidenceCoordinate, error.UnresolvedReferenceTarget => continue,
+            else => return err,
+        }) orelse continue;
+        std.debug.print("compiled_element_range_guard function={s}\n", .{semantic.text(semantic.declaration(function.declaration).name)});
+        return result;
+    }
+    return null;
 }
 
 fn measureDecisionCustody(
