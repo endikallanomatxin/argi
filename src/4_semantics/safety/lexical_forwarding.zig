@@ -138,6 +138,31 @@ pub fn provesUnsignedField(
     return assigned;
 }
 
+/// Recover a local initializer when the binding cannot be rewritten or
+/// escape between its declaration and the consuming statement.
+pub fn initializerBeforeUse(
+    graph: *const graph_mod.GlobalSemanticGraph,
+    body: graph_mod.GlobalBlockId,
+    consumer: graph_mod.GlobalNodeId,
+    binding: graph_mod.GlobalBindingId,
+) ?graph_mod.GlobalNodeId {
+    const local = graph.binding(binding);
+    if (local.deferred_initialization) return null;
+    const initializer = local.initialization orelse return null;
+    const block = graph.blocks.items[@intFromEnum(body)];
+    var declared = false;
+    for (graph.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+        if (id == consumer) return if (declared) initializer else null;
+        const node = graph.node(id).content;
+        if (!declared) {
+            declared = node == .binding_declaration and node.binding_declaration == binding;
+            continue;
+        }
+        if (!independentExpression(graph, id, &.{}, binding, 0)) return null;
+    }
+    return null;
+}
+
 fn branchMovesToOutput(graph: *const graph_mod.GlobalSemanticGraph, id: graph_mod.GlobalBlockId, output: graph_mod.GlobalBindingId, links: []const graph_mod.GlobalBindingId, calls: []const ForwardedCall) bool {
     const block = graph.blocks.items[@intFromEnum(id)];
     if (block.nodes.len != 1) return false;
@@ -366,4 +391,26 @@ test "safety unsigned field forwarding distinguishes a copied input from a repla
     try std.testing.expect(try provesUnsignedField(a, &graph, function, 0, 0, 0));
     graph.nodes.items[0].content = .{ .int_literal = 0 };
     try std.testing.expect(!try provesUnsignedField(a, &graph, function, 0, 0, 0));
+
+    // A mutable local can stand for the evaluated initializer until
+    // another statement can rebind it or expose its storage.
+    const local: graph_mod.GlobalBindingId = @enumFromInt(graph.bindings.items.len);
+    try graph.bindings.append(a, .{
+        .name = name,
+        .source = source,
+        .ty = @enumFromInt(0),
+        .mutability = .variable,
+        .initialization = @enumFromInt(0),
+    });
+    try graph.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = null, .content = .{ .binding_declaration = local } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = local, .value = @enumFromInt(0) } } },
+    });
+    try graph.node_refs.appendSlice(a, &.{ @enumFromInt(3), @enumFromInt(2), @enumFromInt(4), @enumFromInt(2) });
+    graph.blocks.items[0].nodes = .{ .start = 1, .len = 2 };
+    try std.testing.expectEqual(@as(?graph_mod.GlobalNodeId, @enumFromInt(0)), initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
+    graph.node_refs.items[2] = @enumFromInt(4);
+    graph.node_refs.items[3] = @enumFromInt(2);
+    graph.blocks.items[0].nodes.len = 3;
+    try std.testing.expectEqual(null, initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
 }

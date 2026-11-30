@@ -2920,3 +2920,18 @@ constant and the proof fails. These are scalar identity facts.
 They can transport an index through a by-value slot handle, while
 the association of that index with the raw address and allocation
 generation still needs its own checked evidence.
+
+The opaque-move projection can recover its written index from a
+checked allocation-slot establishment. It follows the destination
+initializer only when the lexical interval proves the binding
+cannot be rewritten or exposed. It resolves the optional index at
+the establishment site, where it was evaluated, and requires the
+same allocation binding at the consumer. The primitive's runtime
+validation supplies the address-to-index relation on normal return.
+The benchmark recovers the `slot._index` field expression in the
+compiled `_trusted_uninit_write` of the owning String reproducer.
+
+The recovered expression states the selected position. It grants
+no liveness or occupancy. The experiment still needs to bind the
+by-value input field to caller coordinates and track the resulting
+allocation observation through the graph's primitive declaration.

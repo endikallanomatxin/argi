@@ -109,7 +109,11 @@ pub const Evidence = struct {
         /// and separate from the source in this domain.
         index: ?IndexProjection = null,
 
-        pub const IndexProjection = struct { queried: graph.GlobalNodeId, written: graph.GlobalNodeId };
+        pub const IndexProjection = struct {
+            queried: graph.GlobalNodeId,
+            /// Omit to recover the validated index from allocation-slot establishment.
+            written: ?graph.GlobalNodeId = null,
+        };
     };
 
     pub const CustodyObservation = struct {
@@ -277,6 +281,7 @@ pub fn inferProduct(
     const domain: Domain = .{
         .arena = scratch,
         .semantic = semantic,
+        .body = body,
         .context = context,
         .bindings = bindings,
         .footprint = footprint,
@@ -500,6 +505,80 @@ pub fn inferProductGroup(
     }
 }
 
+fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, consumer: graph.GlobalNodeId, value: graph.GlobalNodeId) graph.GlobalNodeId {
+    const node = semantic.node(value).content;
+    if (node != .binding_use) return value;
+    return @import("lexical_forwarding.zig").initializerBeforeUse(semantic, body, consumer, node.binding_use) orelse value;
+}
+
+/// Recover the index validated by a registered checked allocation-slot
+/// establishment. The allocation reference must be the same stable
+/// binding used by the consumer. The result is a value identity fact,
+/// independent of whether the resulting observation is still live.
+pub fn establishedSlotIndex(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    consumer: graph.GlobalNodeId,
+    pointer: graph.GlobalNodeId,
+    allocation: graph.GlobalBindingId,
+) ?graph.GlobalNodeId {
+    if (semantic.binding(allocation).mutability != .constant) return null;
+    const value = semantic.node(slotInitializer(semantic, body, consumer, pointer)).content;
+    const call = switch (value) {
+        .function_call => value,
+        .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,
+        else => return null,
+    };
+    if (call != .function_call or call.function_call.callee_value != null or
+        @intFromEnum(call.function_call.callee) >= semantic.functions.items.len) return null;
+    const callee = semantic.function(call.function_call.callee);
+    if (callee.safety_primitive != .establish_allocation_slot or callee.output.len != 1) return null;
+    const input = semantic.node(call.function_call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
+    const fields = input.struct_value_literal.fields;
+    const actual = semantic.value_fields.items[fields.start..][0..fields.len];
+    var same_allocation = false;
+    var index: ?graph.GlobalNodeId = null;
+    for (actual) |argument| {
+        const name = semantic.text(argument.name);
+        if (std.mem.eql(u8, name, "allocation")) {
+            const selected = semantic.node(argument.value).content;
+            same_allocation = selected == .binding_use and selected.binding_use == allocation;
+        }
+        if (std.mem.eql(u8, name, "index")) index = argument.value;
+    }
+    if (!same_allocation) return null;
+    const pointer_node = semantic.node(pointer).content;
+    const evaluation = if (pointer_node == .binding_use) blk: {
+        const block = semantic.blocks.items[@intFromEnum(body)];
+        for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+            const statement = semantic.node(id).content;
+            if (statement == .binding_declaration and statement.binding_declaration == pointer_node.binding_use)
+                break :blk id;
+        }
+        return null;
+    } else consumer;
+    const choice = semantic.node(slotInitializer(semantic, body, evaluation, index orelse return null)).content;
+    if (choice != .choice_literal) return null;
+    const payload = semantic.node(choice.choice_literal.payload orelse return null).content;
+    if (payload != .struct_value_literal or payload.struct_value_literal.assumed_fields.len != 0 or payload.struct_value_literal.fields.len != 1)
+        return null;
+    const result = semantic.value_fields.items[payload.struct_value_literal.fields.start].value;
+    if (!types.isBuiltin(semantic, semantic.node(result).ty orelse return null, .UIntNative)) return null;
+    const snapshot = semantic.node(result).content;
+    switch (snapshot) {
+        .int_literal => {},
+        .binding_use => |binding| if (semantic.binding(binding).mutability != .constant) return null,
+        .struct_field_access => |field| {
+            const base = semantic.node(field.value).content;
+            if (base != .binding_use or semantic.binding(base.binding_use).mutability != .constant or
+                semantic.semanticType(semantic.binding(base.binding_use).ty) == .pointer) return null;
+        },
+        else => return null,
+    }
+    return result;
+}
+
 /// Read-only conversion preserves the observation of its evaluated
 /// argument. Match the registered operation and its sole result field.
 fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?graph.GlobalNodeId {
@@ -610,6 +689,7 @@ const Domain = struct {
     pub const State = Product;
     arena: std.mem.Allocator,
     semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
     context: *decision.Context,
     bindings: []const graph.GlobalBindingId,
     footprint: []const Slot,
@@ -1332,7 +1412,7 @@ const Domain = struct {
         return self.custodyMove(state, destination, actuals[1].value);
     }
 
-    fn opaqueMoveIntoDomain(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
+    fn opaqueMoveIntoDomain(self: Domain, state: State, consumer: graph.GlobalNodeId, input_id: graph.GlobalNodeId) !State {
         const input = self.semantic.node(input_id).content;
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 3 or
             input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
@@ -1360,10 +1440,11 @@ const Domain = struct {
             }
         }
 
-        const transferred = if (retention.index) |indices|
-            try self.moveIntoProjectedSlot(state, destination, actuals[2].value, source.binding_use, indices)
-        else
-            try self.custodyMove(state, destination, actuals[2].value);
+        const transferred = if (retention.index) |indices| blk: {
+            const written = indices.written orelse establishedSlotIndex(self.semantic, self.body, consumer, actuals[1].value, anchor.binding_use) orelse
+                return error.UnresolvedReferenceTarget;
+            break :blk try self.moveIntoProjectedSlot(state, destination, actuals[2].value, source.binding_use, indices.queried, written);
+        } else try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
         return transferred.then(retain, self.context, self.arena);
@@ -1375,9 +1456,10 @@ const Domain = struct {
         destination: CustodyTarget,
         moved: graph.GlobalNodeId,
         source: graph.GlobalBindingId,
-        indices: Evidence.OpaqueRetention.IndexProjection,
+        queried: graph.GlobalNodeId,
+        written: graph.GlobalNodeId,
     ) !State {
-        const comparison_result = try self.comparison(.{ .operator = .equal, .left = indices.queried, .right = indices.written });
+        const comparison_result = try self.comparison(.{ .operator = .equal, .left = queried, .right = written });
         const checked = try self.apply(state, comparison_result.safe, &.{});
         const matching = try self.applyEffect(checked, .{ .returns = comparison_result.value });
         const into_slot = try self.custodyMove(matching, destination, moved);
@@ -1578,7 +1660,7 @@ const Domain = struct {
                         const callee = self.semantic.function(call.callee);
                         switch (callee.safety_primitive) {
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
-                            .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, call.input),
+                            .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
                             else => {},
                         }
                         if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))

@@ -236,6 +236,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         if (function.body == null) continue;
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
+        measureEstablishedSlotIndex(semantic, function);
         try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group, outcome_frames.allocator());
         pending.set(index);
         counts.bodies += 1;
@@ -355,6 +356,27 @@ fn measureDecisionOutcomeGroup(
             name, relation.violates != .no, reads_old_output, try relation.reachableNodeCount(&context, allocator),
         });
         printDecisionRows(relation, &context, name, cells);
+    }
+}
+
+fn measureEstablishedSlotIndex(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+) void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const body = semantic.blocks.items[@intFromEnum(function.body orelse return)];
+    for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |id| {
+        const node = semantic.node(id).content;
+        if (node != .function_call or node.function_call.callee_value != null or
+            semantic.function(node.function_call.callee).safety_primitive != .trusted_opaque_move_in) continue;
+        const input = semantic.node(node.function_call.input).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 3) continue;
+        const args = semantic.value_fields.items[input.struct_value_literal.fields.start..][0..3];
+        const allocation = semantic.node(args[0].value).content;
+        if (allocation != .binding_use) continue;
+        const index = inference.establishedSlotIndex(semantic, function.body.?, id, args[1].value, allocation.binding_use) orelse continue;
+        const name = semantic.text(semantic.declaration(function.declaration).name);
+        std.debug.print("established_slot_index function={s} expression={s}\n", .{ name, @tagName(semantic.node(index).content) });
     }
 }
 
