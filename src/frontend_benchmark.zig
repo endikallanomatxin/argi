@@ -1053,8 +1053,8 @@ fn measureCheckedReservation(
                 const variants = @import("4_semantics/global/types.zig").variants(semantic, semantic.binding(output).ty).?;
                 const tag = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(7), .input));
                 const owning_tag = if (@intFromEnum(variant) == variants.start) try context.select(tag, .no, .yes) else tag;
-                const packed = try context.select(owning_tag, try context.select(result_initialized, result_occupied, .no), .no);
-                const installed = try context.select(occupied, .no, packed);
+                const packed_result = try context.select(owning_tag, try context.select(result_initialized, result_occupied, .no), .no);
+                const installed = try context.select(occupied, .no, packed_result);
                 if (try composed.returnDomain(&context) != admitted or
                     !try composed.establishes(admitted, try context.select(installed, separated, .no), &context))
                     return error.CompiledReservationMismatch;
