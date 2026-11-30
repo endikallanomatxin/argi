@@ -3433,3 +3433,26 @@ or backing access, and no recorded global access. The typed
 `allocate` wrapper also retained unknown access. This gives
 two distinct boundaries to resolve before using a frame rule
 across allocation failure. The experiment did not change core.
+
+An always-failing provider separates concrete effects from the
+wrapper's conservative approximation. In the copied core with
+`writes(self)`, the provider summary has no unknown access or writes.
+Passing the provider directly preserves known access through
+`allocate_bytes`; passing it through a borrowed Virtual leaves
+`allocate_bytes` unknown. Changing the copied declaration to
+`no_access()` still leaves the Virtual wrapper unknown. The typed
+`allocate#(String)` summary is unknown with either binding.
+As a diagnostic ablation, removing the metadata preparation call in
+the copied core leaves these results unchanged. The metadata call is
+therefore insufficient to explain the loss of precision. The
+ablation was restored and cannot serve as a model of successful
+allocation.
+
+The native metadata primitive reads the receipt and initializes its
+reserved backing prefix. Any future footprint for it must describe
+that backing write independently of a write to the receipt's own
+slot. A proof that composes only the allocator's error outcome should
+have no metadata preparation effect because that operation is reached
+only from the successful allocation arm. This motivates keeping
+footprints tied to composed outcomes and preserving intermediate
+violations on the paths that produce them.
