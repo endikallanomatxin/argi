@@ -2038,10 +2038,20 @@ const Domain = struct {
         return self.context.select(lhs, try self.context.select(rhs, .no, .yes), rhs);
     }
 
-    fn comparison(self: Domain, op: @FieldType(graph.Node.Content, "comparison")) !Expression {
+    fn comparison(self: Domain, op: @FieldType(graph.Node.Content, "comparison")) anyerror!Expression {
         const left_type = self.semantic.node(op.left).ty orelse return error.UnsupportedTransformerNode;
         const right_type = self.semantic.node(op.right).ty orelse return error.UnsupportedTransformerNode;
         if (!types.equal(self.semantic, left_type, right_type)) return error.UnsupportedTransformerNode;
+        if (types.isBuiltin(self.semantic, left_type, .Bool)) {
+            if (op.operator != .equal and op.operator != .not_equal) return error.UnsupportedTransformerNode;
+            const left = try self.expression(op.left);
+            const right = try self.expression(op.right);
+            const equal = try self.context.select(left.value, right.value, try self.context.select(right.value, .no, .yes));
+            return .{
+                .safe = try self.context.select(left.safe, right.safe, .no),
+                .value = if (op.operator == .equal) equal else try self.context.select(equal, .no, .yes),
+            };
+        }
         const width = try unsignedWidth(self.semantic, left_type);
         const left = try self.unsigned(op.left, width);
         const right = try self.unsigned(op.right, width);

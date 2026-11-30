@@ -38,7 +38,7 @@ claim_via_match := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
 }
 
 claim_if_ready := (.cell: $&Bool, .ready: Bool) -> (.result: (..accepted, ..declined)) {
-    if ready {
+    if ready == true {
         result = claim(.cell = cell).result
         return
     }
