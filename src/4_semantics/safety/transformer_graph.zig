@@ -102,6 +102,9 @@ pub const Evidence = struct {
     custody_origins: []const CustodyOrigins = &.{},
     custody_observations: []const CustodyObservation = &.{},
     choice_payloads: []const ChoicePayload = &.{},
+    /// Materialized plain values at a fragment entry. Their binding
+    /// coordinates describe initialization rather than payload bits.
+    plain_payload_inputs: []const graph.GlobalBindingId = &.{},
     /// Callee-owned result storage starts vacant, independently of its caller.
     fresh_result: ?graph.GlobalBindingId = null,
     consumed_formals: []const graph.GlobalBindingId = &.{},
@@ -451,6 +454,13 @@ fn inferProductFlow(
     }
     var plain_payloads: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer plain_payloads.deinit(allocator);
+    for (evidence.plain_payload_inputs) |binding| {
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, binding) == null or
+            std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, binding) != null or
+            !plainPayloadType(semantic, semantic.binding(binding).ty))
+            return error.InvalidEvidenceCoordinate;
+        try plain_payloads.append(allocator, binding);
+    }
     var case_owners: std.ArrayList(graph.GlobalSwitchCaseId) = .empty;
     defer case_owners.deinit(allocator);
     for (flow.blocks) |block| {

@@ -1110,24 +1110,39 @@ fn measureCheckedReservation(
                             if (assignment != .assignment or assignment.assignment.binding != output) continue;
                             const value = semantic.node(assignment.assignment.value).content;
                             if (value != .choice_literal or value.choice_literal.variant == variant) continue;
+                            const payload = semantic.node(value.choice_literal.payload orelse continue).content;
+                            if (payload != .move_value) continue;
+                            const source = semantic.node(payload.move_value).content;
+                            if (source != .binding_use) continue;
                             const error_block: graph.GlobalBlockId = for (semantic.blocks.items, 0..) |block, index| {
                                 const statements = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
                                 if (std.mem.indexOfScalar(graph.GlobalNodeId, statements, error_node.*) != null)
                                     break @enumFromInt(index);
                             } else continue;
-                            const failed = (inference.inferStatementSequence(semantic, error_block, &.{error_node.*}, &.{output}, &.{}, .{
+                            const is_matched_payload = for (semantic.switch_cases.items) |case| {
+                                if (case.body == error_block and case.payload_binding == source.binding_use and case.payload_mode == .move)
+                                    break true;
+                            } else false;
+                            if (!is_matched_payload) continue;
+                            const failed = (inference.inferStatementSequence(semantic, error_block, &.{error_node.*}, &.{ output, source.binding_use }, &.{}, .{
                                 .extra_slots = 2,
-                                .choice_payloads = &.{.{ .binding = output, .variant = variant, .initialized = @enumFromInt(1), .occupied = @enumFromInt(2) }},
+                                .plain_payload_inputs = &.{source.binding_use},
+                                .choice_payloads = &.{.{ .binding = output, .variant = variant, .initialized = @enumFromInt(2), .occupied = @enumFromInt(3) }},
                             }, &context, arena) catch |err| switch (err) {
                                 error.UnsupportedTransformerNode, error.MissingCoordinate => continue,
                                 else => return err,
                             }) orelse continue;
-                            const error_effect = try failed.effect.rebase(&.{ @enumFromInt(7), @enumFromInt(8), @enumFromInt(9) }, 10, &context, arena);
+                            const error_effect = try failed.effect.rebase(&.{ @enumFromInt(7), @enumFromInt(10), @enumFromInt(8), @enumFromInt(9) }, 11, &context, arena);
                             const reset = try SafetyProduct.fromTransformer(.{ .writes = &.{
                                 .{ .slot = @enumFromInt(3), .value = .no },
                                 .{ .slot = @enumFromInt(9), .value = .no },
+                                .{ .slot = @enumFromInt(10), .value = .yes },
                             } }, &context, arena);
-                            const failed_result = try reset.then(error_effect, &context, arena);
+                            const forwarded = try reset.then(error_effect, &context, arena);
+                            const payload_live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(10), .input));
+                            if (!try forwarded.establishes(.yes, try context.select(payload_live, .no, .yes), &context))
+                                return error.CompiledReservationMismatch;
+                            const failed_result = try forwarded.project(10, &context, arena);
                             const alternatives = try instantiated.join(failed_result, &context, arena);
                             const error_result = try context.select(owning_tag, .no, try context.select(result_initialized, try context.select(result_occupied, .no, .yes), .no));
                             const expected = try context.select(separated, packed_result, error_result);
@@ -1135,7 +1150,7 @@ fn measureCheckedReservation(
                                 !try failed_result.establishes(.yes, try context.select(separated, .no, error_result), &context) or
                                 !try alternatives.establishes(caller_ready, expected, &context))
                                 return error.CompiledReservationMismatch;
-                            std.debug.print("compiled_reservation_outcomes function={s} checked_success_and_early_error_joined=true\n", .{
+                            std.debug.print("compiled_reservation_outcomes function={s} checked_success_and_matched_error_joined=true\n", .{
                                 semantic.text(semantic.declaration(function.declaration).name),
                             });
                             break;
