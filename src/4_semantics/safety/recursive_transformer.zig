@@ -84,7 +84,7 @@ pub fn solveWorklist(
     @memset(queued, true);
     const pending = try allocator.alloc(usize, results.len);
     defer allocator.free(pending);
-    for (pending, 0..) |*index, value| index.* = value;
+    try seedWorklist(callers, pending, allocator, cancellation);
     var count = pending.len;
     while (count != 0) {
         try cancellation.check();
@@ -106,4 +106,78 @@ pub fn solveWorklist(
             queued[caller] = true;
         }
     }
+}
+
+// Drain dependencies first where possible. Cycles and their dependents
+// remain in the ordinary monotone worklist.
+fn seedWorklist(
+    callers: []const std.ArrayList(usize),
+    pending: []usize,
+    allocator: std.mem.Allocator,
+    cancellation: Cancellation,
+) !void {
+    const dependencies = try allocator.alloc(usize, callers.len);
+    defer allocator.free(dependencies);
+    @memset(dependencies, 0);
+    for (callers) |uses| {
+        try cancellation.check();
+        for (uses.items) |caller| dependencies[caller] += 1;
+    }
+
+    var count: usize = 0;
+    for (dependencies, 0..) |degree, index| {
+        if (degree != 0) continue;
+        pending[count] = index;
+        count += 1;
+    }
+    var head: usize = 0;
+    while (head < count) : (head += 1) {
+        try cancellation.check();
+        for (callers[pending[head]].items) |caller| {
+            dependencies[caller] -= 1;
+            if (dependencies[caller] != 0) continue;
+            pending[count] = caller;
+            count += 1;
+        }
+    }
+    for (dependencies, 0..) |degree, index| {
+        if (degree == 0) continue;
+        pending[count] = index;
+        count += 1;
+    }
+    std.debug.assert(count == pending.len);
+    std.mem.reverse(usize, pending);
+}
+
+test "acyclic transformer summaries evaluate once in dependency order" {
+    const a = std.testing.allocator;
+    var callers: [4]std.ArrayList(usize) = @splat(.empty);
+    defer for (&callers) |*uses| uses.deinit(a);
+    try callers[0].append(a, 2);
+    try callers[2].append(a, 1);
+    try callers[1].append(a, 3);
+    var evaluations: [4]usize = @splat(0);
+    const Evaluator = struct {
+        counts: *[4]usize,
+
+        pub fn bottom(_: @This()) !?u8 {
+            return null;
+        }
+
+        pub fn evaluate(self: @This(), index: usize, current: []const ?u8) !?u8 {
+            self.counts[index] += 1;
+            const dependency: usize = switch (index) {
+                0 => return 1,
+                2 => 0,
+                1 => 2,
+                3 => 1,
+                else => unreachable,
+            };
+            return if (current[dependency]) |value| value + 1 else null;
+        }
+    };
+    var results: [4]?u8 = undefined;
+    try solveWorklist(&callers, results[0..], a, .{}, Evaluator{ .counts = &evaluations });
+    try std.testing.expectEqual([4]?u8{ 1, 3, 2, 4 }, results);
+    try std.testing.expectEqual([4]usize{ 1, 1, 1, 1 }, evaluations);
 }
