@@ -6248,6 +6248,13 @@ pub const Infer = struct {
                 sink.unknown = true;
                 continue;
             }
+            if (access.backing) {
+                // A local receipt locates the receipt slot, not the backing.
+                // Keep the write unknown until the backing itself has a route
+                // to the caller or a proved private acquisition.
+                sink.unknown = true;
+                continue;
+            }
             const argument = arguments[access.target.input_index].value;
             const targets = try self.localAddressTargets(argument);
             for (targets) |target| try self.recordAddressedAccess(function, target, &.{}, access.mode);
