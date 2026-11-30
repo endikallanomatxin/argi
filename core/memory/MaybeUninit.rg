@@ -142,5 +142,10 @@ _trusted_uninit_relocate := #(.t: Type) (
         .index      = destination_index
         .anchor     = destination_allocation&.anchor
     ).reference
+    size ::= size_of(.type = t)
+    _require_disjoint_byte_ranges(
+        .first = source._raw.address, .first_size = size,
+        .second = destination._raw.address, .second_size = size
+    )
     trusted_opaque_relocate(.source = source_ref, .destination = destination_ref)
 }

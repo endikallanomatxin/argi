@@ -3690,3 +3690,34 @@ with 6027 reachable iteration nodes in both. Median whole-process RSS
 was 215684 and 207240 KiB. The compiled relocation checks, including
 the assumed separation, agreed. These costs describe the conditional
 fragment and the full benchmark process, respectively.
+
+#### Checked byte ranges as a composition boundary
+
+Opaque slot relocation now checks disjointness of the already bounded byte
+ranges at runtime. The shared check orders the two starts and compares
+the distance with the length of the earlier range. It uses no end-address
+addition. This covers partial overlap as well as equal addresses and works
+for slots in the same reservation. Empty byte ranges establish no
+separation of logical slots. The existing occupancy, generation, authority
+and owner-dependency obligations still apply.
+
+The useful summary of such a check is separation on normal return for the
+two evaluated range snapshots. The failure path aborts and carries no
+separation guarantee. The certificate should remain attached to those
+snapshots across forwarding and joins and require their generations to
+be live at the consumer. It establishes separation of the selected bytes.
+Releasing a complete reservation still needs evidence about that whole
+reservation and its live dependants. A checked slot range supplies neither
+initialization nor ownership.
+
+Static bit-vector inference can correlate arbitrary numeric predicates but
+allocates decisions for the width and arrangement of the operands. The
+existing conditional relocation benchmark still interns 189754 nodes
+during the proof and retains 6027 reachable iteration nodes. The new
+runtime check uses a bounded number of native comparisons and one
+subtraction on any nonempty path. A summary that carries the checked
+predicate can avoid encoding the address bits. Its precision is limited
+to the certified snapshots, and it may abort on invalid arguments. The
+benchmark still assumes separation, so the two costs do not measure
+equivalent complete verification. The checker has yet to consume the
+runtime guarantee compositionally.

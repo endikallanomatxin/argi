@@ -49,6 +49,21 @@ _reference_offset_address := (
     if result < address { abort }
 }
 
+-- Check two already bounded byte ranges. Subtract the ordered starts
+-- so the check never needs to construct an overflowing end address.
+-- Empty byte ranges do not establish separation of logical slots.
+_require_disjoint_byte_ranges := (
+    .first: UIntNative, .first_size: UIntNative,
+    .second: UIntNative, .second_size: UIntNative
+) -> () {
+    if first_size == 0 or second_size == 0 { return }
+    if first <= second {
+        if first_size > second - first { abort }
+    } else {
+        if second_size > first - second { abort }
+    }
+}
+
 trusted_reference_offset := #(.t: Type) (.base: &t, .elements: UIntNative) -> (.reference: &t) {
     -- Address conversion is infallible. Keep this policy local so the helper
     -- also works inside compile-time execution without runtime globals.
