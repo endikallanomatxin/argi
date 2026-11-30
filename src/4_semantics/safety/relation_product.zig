@@ -523,7 +523,8 @@ pub const Product = struct {
     }
 
     /// Rebase explicitly retained cells. A missing actual is permitted
-    /// only for a formal outside the normal and violation supports.
+    /// only for a formal outside the violation support whose normal
+    /// behavior is an independent identity frame.
     pub fn rebaseSparse(self: Product, mapping: []const ?Slot, caller_width: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
         const scratch = context.allocator;
         const dense = try scratch.alloc(Slot, mapping.len);
@@ -540,17 +541,37 @@ pub const Product = struct {
             if (used[index]) return error.UnprovedSeparation;
             used[index] = true;
         }
+        var retained: ?[]?Slot = null;
+        defer if (retained) |slots| scratch.free(slots);
+        var omitted: std.ArrayList(Slot) = .empty;
+        defer omitted.deinit(scratch);
         for (self.factors.items) |factor| {
+            omitted.clearRetainingCapacity();
             for (factor.footprint) |slot| {
                 const index = @intFromEnum(slot);
-                if (index >= mapping.len or mapping[index] == null) return error.MissingCoordinate;
+                if (index >= mapping.len) return error.MissingCoordinate;
+                if (mapping[index] == null) try omitted.append(scratch, slot);
             }
+            if (omitted.items.len == 0) continue;
+            if (retained == null) {
+                const slots = try scratch.alloc(?Slot, mapping.len);
+                for (mapping, slots, 0..) |actual, *slot, index|
+                    slot.* = if (actual != null) @enumFromInt(index) else null;
+                retained = slots;
+            }
+            const projected = try factor.relation.projectCoordinates(retained.?, context);
+            const restored = try projected.frame(omitted.items, context);
+            if (restored.returns != factor.relation.returns) return error.MissingCoordinate;
         }
         const failures = try decision.Relation.entrySupport(self.violates, context, scratch);
         defer scratch.free(failures);
         for (failures) |slot| {
             const index = @intFromEnum(slot);
             if (index >= mapping.len or mapping[index] == null) return error.MissingCoordinate;
+        }
+        if (retained) |slots| {
+            const projected = try self.projectCoordinates(slots, context, arena);
+            return projected.rename(dense, context, arena);
         }
         return self.rename(dense, context, arena);
     }
@@ -1141,6 +1162,15 @@ test "safety summary projection removes independent implicit frames" {
     const arena = work.allocator();
     const framed: Slot = @enumFromInt(0);
     const changed: Slot = @enumFromInt(1);
+    const compound = try decision.Relation.fromTransformer(
+        .{ .writes = &.{.{ .slot = changed, .value = .yes }} },
+        &.{ framed, changed },
+        &context,
+    );
+    const joined_frame = try Product.fromRelation(compound, &.{ framed, changed }, &context, arena);
+    const bound_frame = try joined_frame.rebaseSparse(&.{ null, changed }, 2, &context, arena);
+    try std.testing.expect(try joined_frame.covers(bound_frame, &context));
+    try std.testing.expect(try bound_frame.covers(joined_frame, &context));
     const identity = try (decision.Relation{ .returns = .yes }).frame(&.{framed}, &context);
     var effect = try Product.fromRelation(identity, &.{framed}, &context, arena);
     const write = try Product.fromTransformer(.{ .writes = &.{.{ .slot = changed, .value = .yes }} }, &context, arena);
