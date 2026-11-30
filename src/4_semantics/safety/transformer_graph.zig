@@ -38,6 +38,8 @@ pub const ResolvedCall = struct {
     result_type: ?graph.GlobalTypeId = null,
     /// If present, initializedness and payload custody follow the tag.
     result_payload: ?graph.GlobalVariantId = null,
+    /// Provenance coordinates follow the ordinary result payload cells.
+    result_origin_count: usize = 0,
     owning_arguments: []const usize = &.{},
     boolean_arguments: []const usize = &.{},
     pub const Observation = struct {
@@ -535,7 +537,7 @@ fn inferProductFlow(
     };
     try domain.validateEvidence();
     if (evidence.custody_origins.len != 0 and
-        (calls.len != 0 or evidence.virtual_methods.len != 0 or evidence.opaque_retention.len != 0 or
+        (evidence.virtual_methods.len != 0 or evidence.opaque_retention.len != 0 or
             evidence.relocations.len != 0))
         return error.UnrepresentedObservation;
     var entry: Product = .{};
@@ -2086,7 +2088,15 @@ const Domain = struct {
                     if (field.argument >= count) return error.InvalidEvidenceCoordinate;
                     argument_width = try std.math.add(usize, argument_width, try unsignedWidth(self.semantic, field.ty));
                 }
-                const result_width: usize = if (result) |target| (if (target.payload != null) 3 else 1) else 0;
+                const result_origins = if (result) |target|
+                    if (target.payload) |payload| self.originClasses(payload.binding) else &.{}
+                else
+                    &.{};
+                if (resolved.result_origin_count != result_origins.len) return error.UnrepresentedObservation;
+                const result_width: usize = if (result) |target|
+                    (if (target.payload != null) try std.math.add(usize, 3, result_origins.len) else 1)
+                else
+                    0;
                 const mapping = try allocator.alloc(?Slot, try std.math.add(usize, argument_width, result_width));
                 defer allocator.free(mapping);
                 var authority: decision.Formula = .yes;
@@ -2099,6 +2109,7 @@ const Domain = struct {
                         const moved = self.semantic.node(argument.move_value).content;
                         if (moved != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, moved.binding_use) == null)
                             return error.UnsupportedTransformerNode;
+                        if (self.originClasses(moved.binding_use).len != 0) return error.UnrepresentedObservation;
                         out.* = try self.coordinate(moved.binding_use);
                         authority = try self.context.select(authority, try self.context.variable(out.*.?), .no);
                         authority = try self.context.select(authority, try self.access(out.*.?, false), .no);
@@ -2265,6 +2276,7 @@ const Domain = struct {
                         authority = try self.context.select(try self.context.variable(payload.occupied), .no, authority);
                         mapping[argument_width + 1] = payload.initialized;
                         mapping[argument_width + 2] = payload.occupied;
+                        for (result_origins, mapping[argument_width + 3 ..]) |origin, *mapped| mapped.* = origin;
                     }
                     for (argument_width..mapping.len) |index| {
                         const slot: Slot = @enumFromInt(index);
@@ -2313,6 +2325,7 @@ const Domain = struct {
                 }
                 return completed;
             }
+            if (self.custody_origins.len != 0 or resolved.result_origin_count != 0) return error.UnrepresentedObservation;
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
             if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
             return self.composeRelation(state, resolved.effect, self.footprint);
@@ -4669,6 +4682,35 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
         .result_payload = @enumFromInt(1),
     };
     const called = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{call}, evidence, &context, arena.allocator(), .{})).?;
+    var origin_call = call;
+    origin_call.result_origin_count = 1;
+    const produce_origin = try Product.fromTransformer(.{ .writes = &.{.{
+        .slot = @enumFromInt(3),
+        .value = .yes,
+    }} }, &context, arena.allocator());
+    const clear_origin = try Product.fromTransformer(.{ .writes = &.{.{
+        .slot = @enumFromInt(3),
+        .value = .no,
+    }} }, &context, arena.allocator());
+    const origin_owner = try returns_owner.then(produce_origin, &context, arena.allocator());
+    const origin_empty = try returns_empty.then(clear_origin, &context, arena.allocator());
+    origin_call.factored_effect = try origin_owner.join(origin_empty, &context, arena.allocator());
+    const origin_result = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{origin_call}, tracked_evidence, &context, arena.allocator(), .{})).?;
+    const tagged_result = try origin_result.effect.selectOutcome(entry_tag, &context, arena.allocator());
+    const output_origin = try context.variable(decision.Relation.coordinate(packed_origin, .input));
+    const returning = try tagged_result.returnDomain(&context);
+    try std.testing.expect(returning != .no);
+    try std.testing.expect(try tagged_result.establishes(returning, output_origin, &context));
+    try std.testing.expectError(error.UnrepresentedObservation, inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ choice, owner },
+        &.{origin_call},
+        evidence,
+        &context,
+        arena.allocator(),
+        .{},
+    ));
     const selected_result = try called.effect.selectOutcome(entry_tag, &context, arena.allocator());
     const old_occupied = try context.variable(decision.Relation.coordinate(scope[3], .input));
     try std.testing.expect(!try selected_result.establishes(old_occupied, .yes, &context));
