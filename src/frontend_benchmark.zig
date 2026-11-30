@@ -519,7 +519,8 @@ fn measureProjectedLifecycle(
     for (semantic.functions.items) |caller| {
         const caller_body = caller.body orelse continue;
         const scope = semantic.blocks.items[@intFromEnum(caller_body)];
-        for (semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len]) |id| {
+        const statements = semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len];
+        for (statements, 0..) |id, ordinal| {
             const node = semantic.node(id).content;
             if (node != .function_call or node.function_call.callee_value != null or node.function_call.callee != function_id) continue;
             const input = semantic.node(node.function_call.input).content;
@@ -546,8 +547,79 @@ fn measureProjectedLifecycle(
             std.debug.print("projected_lifecycle_call caller={s} callee={s} saved_generation_retired=true current_initialized=true\n", .{
                 semantic.text(semantic.declaration(caller.declaration).name), name,
             });
+            if (ordinal + 2 == statements.len)
+                try measureLifecycleThenScalarStore(semantic, caller, statements[ordinal..], reference, field, resolved, &context, call_workspace.allocator());
         }
     }
+}
+
+fn measureLifecycleThenScalarStore(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    caller: @import("4_semantics/global/graph.zig").Function,
+    statements: []const @import("4_semantics/global/graph.zig").GlobalNodeId,
+    reference: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    lifecycle_field: u32,
+    resolved: @import("4_semantics/safety/transformer_graph.zig").ResolvedCall,
+    context: *@import("4_semantics/safety/decision_transformer.zig").Context,
+    arena: std.mem.Allocator,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    const types = @import("4_semantics/global/types.zig");
+    const store = semantic.node(statements[1]).content;
+    const field, const rhs = switch (store) {
+        .pointer_assignment => |write| blk: {
+            const projected = inference.borrowedField(semantic, write.pointer) orelse return;
+            if (projected.binding != reference) return;
+            break :blk .{ projected.field, write.value };
+        },
+        .struct_field_store => |write| blk: {
+            const base = semantic.node(write.struct_ptr).content;
+            if (base != .binding_use or base.binding_use != reference) return;
+            break :blk .{ write.field_index, write.value };
+        },
+        else => return,
+    };
+    if (field == lifecycle_field) return;
+    const expression = semantic.node(rhs);
+    if (!types.isBuiltin(semantic, expression.ty orelse return, .UIntNative) or expression.content != .binary_operation) return;
+    const add = expression.content.binary_operation;
+    const lhs = semantic.node(add.left).content;
+    const rhs_value = semantic.node(add.right).content;
+    if (add.operator != .addition or lhs != .binding_use or rhs_value != .int_literal or rhs_value.int_literal != 1) return;
+    const snapshot = lhs.binding_use;
+    if (snapshot == reference) return;
+    const inferred = (inference.inferStatementSequence(semantic, caller.body.?, statements, &.{ reference, snapshot }, &.{resolved}, .{
+        .extra_slots = 2,
+        .exact_referents = &.{reference},
+        .observed_backings = &.{.{ .binding = reference, .field = lifecycle_field, .live = @enumFromInt(2), .initialized = @enumFromInt(3) }},
+        .unsigned_cells = &.{ .{ .binding = reference, .field = field }, .{ .binding = snapshot } },
+    }, context, arena) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate => return,
+        else => return err,
+    }) orelse return;
+    const footprint = try arena.alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, inferred.width);
+    for (footprint, 0..) |*slot, i| slot.* = @enumFromInt(i);
+    const relation = try inferred.effect.materialize(footprint, context, arena);
+    const initialized = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const saved = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .output));
+    const current = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .output));
+    if (try relation.returnDomain(context) != initialized) return;
+    var expected = try context.select(saved, .no, current);
+    var carry: decision.Formula = .yes;
+    const width = @as(usize, semantic.target.pointerBytes()) * 8;
+    for (0..width) |bit| {
+        const entry = try context.variable(decision.Relation.coordinate(@enumFromInt(5 + 2 * bit), .input));
+        const output = try context.variable(decision.Relation.coordinate(@enumFromInt(4 + 2 * bit), .output));
+        const sum = try context.select(entry, try context.select(carry, .no, .yes), carry);
+        const matches = try context.select(output, sum, try context.select(sum, .no, .yes));
+        expected = try context.select(matches, expected, .no);
+        carry = try context.select(entry, carry, .no);
+    }
+    if (try context.select(expected, .no, relation.returns) != .no) return;
+    std.debug.print("projected_lifecycle_then_scalar_store function={s} field={d} saved_generation_retired=true updated_from_snapshot=true\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name), field,
+    });
 }
 
 fn measureDecisionCustody(

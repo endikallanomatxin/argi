@@ -3094,3 +3094,14 @@ retire the old observation and restore current initialization.
 This establishes real interprocedural composition of the
 invalidation effects. The earlier insertion and subsequent
 length update are outside this call-site measurement.
+
+The compiled caller audit now composes the invalidation call
+with the following pointer assignment to the scalar field.
+The same transfer machinery interprets the consecutive effects.
+For `push_assume_capacity`, the resulting relation proves that
+the saved shape observation is invalid and that the length
+equals the captured offset plus one for all normal returns.
+The benchmark checks the output bits against an independent
+increment expression. The captured offset is supplied at the
+start of this suffix. Earlier capacity proof, constructor and
+opaque insertion still need to establish the suffix's entry.

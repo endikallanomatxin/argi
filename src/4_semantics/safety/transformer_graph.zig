@@ -212,16 +212,36 @@ pub fn inferCallEffect(
     arena: std.mem.Allocator,
 ) !?InferredProduct {
     if (semantic.node(statement).content != .function_call) return error.UnsupportedTransformerNode;
+    return inferStatementSequence(semantic, body, &.{statement}, bindings, calls, evidence, context, arena);
+}
+
+/// Interpret a consecutive sequence of ordinary statements with explicit
+/// entry evidence at the cut point.
+pub fn inferStatementSequence(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    statements: []const graph.GlobalNodeId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+) !?InferredProduct {
     const block = semantic.blocks.items[@intFromEnum(body)];
-    if (std.mem.indexOfScalar(graph.GlobalNodeId, semantic.node_refs.items[block.nodes.start..][0..block.nodes.len], statement) == null)
+    const nodes = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    if (statements.len == 0 or std.mem.indexOf(graph.GlobalNodeId, nodes, statements) == null)
         return error.UnsupportedTransformerNode;
-    const flow: flow_mod.Flow = .{
-        .blocks = &.{
-            .{ .action = .none, .successors = .{ null, null } },
-            .{ .action = .{ .statement = statement }, .successors = .{ 0, null } },
-        },
-        .entry = 1,
-    };
+    const blocks = try context.allocator.alloc(flow_mod.Flow.Block, statements.len + 1);
+    defer context.allocator.free(blocks);
+    blocks[0] = .{ .action = .none, .successors = .{ null, null } };
+    for (statements, 0..) |statement, index| {
+        switch (semantic.node(statement).content) {
+            .function_call, .pointer_assignment, .struct_field_store, .binding_declaration, .assignment => {},
+            else => return error.UnsupportedTransformerNode,
+        }
+        blocks[statements.len - index] = .{ .action = .{ .statement = statement }, .successors = .{ statements.len - index - 1, null } };
+    }
+    const flow: flow_mod.Flow = .{ .blocks = blocks, .entry = statements.len };
     return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{});
 }
 
@@ -1889,6 +1909,16 @@ const Domain = struct {
                 },
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
+                    if (borrowedField(self.semantic, assign.pointer)) |field| {
+                        const reference = self.semantic.semanticType(self.semantic.node(assign.pointer).ty orelse return error.UnsupportedTransformerNode);
+                        if (reference != .pointer or reference.pointer.mutability != .read_write)
+                            return error.UnsupportedTransformerNode;
+                        const cell: Evidence.UnsignedCell = .{ .binding = field.binding, .field = field.field };
+                        if (unsignedCellIndex(self.unsigned_cells, cell) == null) return error.UnresolvedReferenceTarget;
+                        const root = try self.coordinate(field.binding);
+                        const permission = try self.context.select(try self.access(root, false), try self.access(root, true), .no);
+                        return try self.storeUnsigned(state, cell, assign.value, permission);
+                    }
                     if (try self.indirectCustodyTarget(assign.pointer, .read_write)) |target|
                         return try self.custodyMove(state, target, assign.value);
                     // A cleanup target is metadata for this Boolean store.
