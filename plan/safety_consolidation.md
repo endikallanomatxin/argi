@@ -3753,3 +3753,21 @@ matching the checked addition on the VM path. These checks certify the
 geometry inside one reservation. Publishing a bounded write effect
 still requires evidence that the reservation is live and writable,
 including separation from any caller storage that must be framed.
+
+The typed allocation guard runs on the successful outcome after the
+provider returns and before companion metadata is prepared. To exercise
+that boundary, a copy of the installed core passed the new nonempty
+receipt twice to the guard. The `28_dynamic_array_owning_growth` fixture
+compiled and aborted inside `_require_disjoint_byte_ranges`. The unmodified
+bundle ran the same fixture successfully. With the injected guard still
+present, `30_dynamic_array_owning_growth_failure_atomic` ran successfully:
+the failed request reached the error continuation without invoking the
+success-only guard. These runs used one frontend worker.
+
+The guard certifies the union of each receipt's authenticated storage and
+declared release extents. A provider can still perform effects before
+returning or release a larger physical range, such as a page-rounded
+mapping. Its call and cleanup effects need independent bounds. Keep this
+separation guarantee on the successful result relative to the evaluated
+preserved receipt, and consume it before framing metadata writes or a
+subsequent release.
