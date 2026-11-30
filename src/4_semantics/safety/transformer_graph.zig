@@ -232,7 +232,34 @@ pub fn inferProduct(
 ) !?InferredProduct {
     const flow = try flow_mod.Flow.lower(context.allocator, semantic, body);
     defer flow.deinit(context.allocator);
-    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, cancellation);
+    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, cancellation, null);
+}
+
+pub const ExitProducts = struct {
+    fallthrough: ?Product = null,
+    returned: ?Product = null,
+};
+
+/// The exit products expose normal control transfers. Prefix violations
+/// remain in the aggregate result, including violations before divergence.
+pub fn inferStatementExits(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    statements: []const graph.GlobalNodeId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+    exits: ?*ExitProducts,
+) !?InferredProduct {
+    const block = semantic.blocks.items[@intFromEnum(body)];
+    const nodes = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    if (statements.len == 0 or std.mem.indexOf(graph.GlobalNodeId, nodes, statements) == null)
+        return error.UnsupportedTransformerNode;
+    const flow = try flow_mod.Flow.lowerStatements(context.allocator, semantic, statements);
+    defer flow.deinit(context.allocator);
+    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{}, exits);
 }
 
 /// Interpret an actual call statement at a cut point. Entry evidence
@@ -263,13 +290,7 @@ pub fn inferStatementSequence(
     context: *decision.Context,
     arena: std.mem.Allocator,
 ) !?InferredProduct {
-    const block = semantic.blocks.items[@intFromEnum(body)];
-    const nodes = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    if (statements.len == 0 or std.mem.indexOf(graph.GlobalNodeId, nodes, statements) == null)
-        return error.UnsupportedTransformerNode;
-    const flow = try flow_mod.Flow.lowerStatements(context.allocator, semantic, statements);
-    defer flow.deinit(context.allocator);
-    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{});
+    return inferStatementExits(semantic, body, statements, bindings, calls, evidence, context, arena, null);
 }
 
 /// Interpret the taken edge of an ordinary loop condition at its header.
@@ -293,7 +314,7 @@ pub fn inferWhileGuard(
         },
         .entry = 1,
     };
-    return inferProductFlow(semantic, loop.while_statement.body, flow, bindings, &.{}, evidence, context, arena, .{});
+    return inferProductFlow(semantic, loop.while_statement.body, flow, bindings, &.{}, evidence, context, arena, .{}, null);
 }
 
 fn inferProductFlow(
@@ -306,6 +327,7 @@ fn inferProductFlow(
     context: *decision.Context,
     arena: std.mem.Allocator,
     cancellation: Cancellation,
+    exits: ?*ExitProducts,
 ) !?InferredProduct {
     const allocator = context.allocator;
     const headers = try allocator.alloc(?Product, flow.blocks.len);
@@ -523,14 +545,25 @@ fn inferProductFlow(
     }
     if (returned == null and result.violates == .no) return null;
     const result_width = if (evidence.retain_local_observations) width else published_width;
-    if (!evidence.retain_local_observations and unsigned_locals.items.len != 0) {
+    const mapping = if (!evidence.retain_local_observations and unsigned_locals.items.len != 0) blk: {
         const published = try scratch.alloc(?Slot, width);
         @memset(published, null);
         for (unsigned_order[0..published_width], 0..) |physical, logical|
             published[@intFromEnum(physical)] = @enumFromInt(logical);
-        return .{ .effect = try result.projectCoordinates(published, context, arena), .width = result_width };
+        break :blk published;
+    } else null;
+    if (exits) |out| {
+        out.* = .{
+            .fallthrough = if (normal) |effect| try publishFlowExit(effect, mapping, result_width, context, arena) else null,
+            .returned = if (explicit) |effect| try publishFlowExit(effect, mapping, result_width, context, arena) else null,
+        };
     }
-    return .{ .effect = try result.project(result_width, context, arena), .width = result_width };
+    return .{ .effect = try publishFlowExit(result, mapping, result_width, context, arena), .width = result_width };
+}
+
+fn publishFlowExit(effect: Product, mapping: ?[]const ?Slot, width: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
+    if (mapping) |coordinates| return effect.projectCoordinates(coordinates, context, arena);
+    return effect.project(width, context, arena);
 }
 
 pub const GroupMember = struct {

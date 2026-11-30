@@ -523,11 +523,12 @@ fn measureOwningEarlyReturn(
     const arena = workspace.allocator();
     var context: SafetyDecision.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const proof = (inference.inferStatementSequence(semantic, body, &.{statement}, &.{ count, output }, &.{}, .{
+    var exits: inference.ExitProducts = .{};
+    const proof = (inference.inferStatementExits(semantic, body, &.{statement}, &.{ count, output }, &.{}, .{
         .extra_slots = 2,
         .unsigned_cells = &.{.{ .binding = count }},
         .choice_payloads = &.{.{ .binding = output, .variant = owner, .initialized = @enumFromInt(2), .occupied = @enumFromInt(3) }},
-    }, &context, arena) catch |err| switch (err) {
+    }, &context, arena, &exits) catch |err| switch (err) {
         error.UnsupportedTransformerNode, error.MissingCoordinate, error.MissingCallTransformer => return,
         else => return err,
     }) orelse return;
@@ -544,13 +545,12 @@ fn measureOwningEarlyReturn(
     const variants = types.variants(semantic, semantic.binding(output).ty).?;
     const error_tag = if (@intFromEnum(owner) == variants.start) tag else try context.select(tag, .no, .yes);
     const post = try context.select(error_tag, try context.select(initialized, vacant, .no), .no);
-    const returned = try proof.effect.returnDomain(&context);
-    if (try context.select(returned, .no, pre) != .no or !try proof.effect.establishes(pre, post, &context)) return;
+    const early = exits.returned orelse return;
+    const continued = exits.fallthrough orelse return;
+    const returned = try early.returnDomain(&context);
+    if (try context.select(returned, .no, pre) != .no or !try early.establishes(pre, post, &context)) return;
 
     const nonzero = try context.select(zero, .no, .yes);
-    const unreachable_exit = try SafetyProduct.fromRelation(.{ .returns = .no }, &.{}, &context, arena);
-    const identity = try SafetyProduct.branch(zero, unreachable_exit, .{}, &context, arena);
-    const continued = try identity.then(proof.effect, &context, arena);
     if (continued.violates != .no or try continued.returnDomain(&context) != nonzero) return;
     for (0..proof.width) |index| {
         if (!try continued.preservesCell(@enumFromInt(index), &context)) return;
