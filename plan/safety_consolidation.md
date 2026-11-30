@@ -3170,3 +3170,12 @@ the exact entry violation predicate. Binding source and destination
 to the same caller coordinate fails the separation check. This
 experiment supplies the caller mapping and observation rather than
 deriving them from the complete append call site.
+
+The compiled capacity and snapshot prefix now composes with the
+invalidation and field-update suffix over shared coordinates.
+The result proves that normal returns increment the entry length
+and retire the saved shape observation. It also preserves the
+abort guard and the initialization requirement at invalidation.
+The benchmark composes these two intervals directly. This checks
+the bookkeeping around the insertion. The intervening constructor
+and ownership transfer remain outside this composed effect.

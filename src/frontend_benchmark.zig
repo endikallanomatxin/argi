@@ -710,7 +710,7 @@ fn measureLifecycleThenScalarStore(
     std.debug.print("projected_lifecycle_then_scalar_store function={s} field={d} saved_generation_retired=true updated_from_snapshot=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), field,
     });
-    try measureScalarCapacityGuard(semantic, caller, reference, field, snapshot, context, arena);
+    try measureScalarCapacityGuard(semantic, caller, reference, field, snapshot, inferred, context, arena);
 }
 
 fn measureScalarCapacityGuard(
@@ -719,6 +719,7 @@ fn measureScalarCapacityGuard(
     reference: @import("4_semantics/global/graph.zig").GlobalBindingId,
     counter_field: u32,
     snapshot: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    suffix: @import("4_semantics/safety/transformer_graph.zig").InferredProduct,
     context: *@import("4_semantics/safety/decision_transformer.zig").Context,
     arena: std.mem.Allocator,
 ) !void {
@@ -746,6 +747,7 @@ fn measureScalarCapacityGuard(
     const bound = rhs.struct_field_access.field_index;
     if (bound == counter_field) return;
     const inferred = (inference.inferStatementSequence(semantic, caller.body.?, prefix, &.{ reference, snapshot }, &.{}, .{
+        .extra_slots = 2,
         .exact_referents = &.{reference},
         .unsigned_cells = &.{ .{ .binding = reference, .field = counter_field }, .{ .binding = reference, .field = bound }, .{ .binding = snapshot } },
     }, context, arena) catch |err| switch (err) {
@@ -758,11 +760,24 @@ fn measureScalarCapacityGuard(
     var less: decision.Formula = .no;
     var all_ones: decision.Formula = .yes;
     var same_snapshot: decision.Formula = .yes;
+    var incremented: decision.Formula = .yes;
+    var carry: decision.Formula = .yes;
+    const mapping = try arena.alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, suffix.width);
+    @memcpy(mapping[0..4], footprint[0..4]);
     const width = @as(usize, semantic.target.pointerBytes()) * 8;
     for (0..width) |bit| {
-        const count = try context.variable(decision.Relation.coordinate(@enumFromInt(2 + 3 * bit), .input));
-        const capacity = try context.variable(decision.Relation.coordinate(@enumFromInt(3 + 3 * bit), .input));
-        const saved = try context.variable(decision.Relation.coordinate(@enumFromInt(4 + 3 * bit), .output));
+        const counter = footprint[4 + 3 * bit];
+        const snapshot_slot = footprint[6 + 3 * bit];
+        mapping[4 + 2 * bit] = counter;
+        mapping[5 + 2 * bit] = snapshot_slot;
+        const count = try context.variable(decision.Relation.coordinate(counter, .input));
+        const capacity = try context.variable(decision.Relation.coordinate(footprint[5 + 3 * bit], .input));
+        const saved = try context.variable(decision.Relation.coordinate(snapshot_slot, .output));
+        const output = try context.variable(decision.Relation.coordinate(counter, .output));
+        const sum = try context.select(count, try context.select(carry, .no, .yes), carry);
+        const correct = try context.select(output, sum, try context.select(sum, .no, .yes));
+        incremented = try context.select(correct, incremented, .no);
+        carry = try context.select(count, carry, .no);
         const same = try context.select(count, saved, try context.select(saved, .no, .yes));
         same_snapshot = try context.select(same, same_snapshot, .no);
         less = try context.select(count, try context.select(capacity, less, .no), try context.select(capacity, .yes, less));
@@ -773,6 +788,21 @@ fn measureScalarCapacityGuard(
         try context.select(same_snapshot, .no, relation.returns) != .no) return;
     std.debug.print("scalar_capacity_guard function={s} counter={d} bound={d} increment_nonwrapping=true snapshot_captured=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), counter_field, bound,
+    });
+
+    const suffix_effect = try suffix.effect.rebase(mapping, inferred.width, context, arena);
+    const combined = try inferred.effect.then(suffix_effect, context, arena);
+    const result = try combined.materialize(footprint, context, arena);
+    const initialized = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .output));
+    const current_initialized = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .output));
+    const pre = try context.select(less, initialized, .no);
+    const faults = try context.select(less, try context.select(initialized, .no, .yes), .no);
+    const post = try context.select(old_live, .no, try context.select(current_initialized, incremented, .no));
+    if (try result.returnDomain(context) != pre or result.violates != faults or
+        try context.select(post, .no, result.returns) != .no) return error.CompiledBookkeepingCompositionMismatch;
+    std.debug.print("compiled_bookkeeping_composition function={s} increments_entry_counter=true retires_saved_observation=true\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name),
     });
 }
 
