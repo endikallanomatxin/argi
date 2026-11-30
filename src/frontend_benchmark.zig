@@ -877,6 +877,7 @@ fn verifyCheckedBranchOrder(
     guard_body: @TypeOf(body),
     guard: @import("4_semantics/global/graph.zig").GlobalNodeId,
     access: @TypeOf(guard),
+    earlier_access: ?@TypeOf(guard),
     allocator: std.mem.Allocator,
 ) !bool {
     const flow = try @import("4_semantics/safety/structured_flow.zig").Flow.lower(allocator, semantic, body);
@@ -884,6 +885,7 @@ fn verifyCheckedBranchOrder(
     var selected_entry: ?usize = null;
     var check: ?usize = null;
     var preparation: ?usize = null;
+    var earlier: ?usize = null;
     for (flow.blocks, 0..) |block, index| switch (block.action) {
         .switch_case => |case| {
             if (semantic.switch_cases.items[@intFromEnum(case.case)].body == guard_body)
@@ -896,6 +898,12 @@ fn verifyCheckedBranchOrder(
             }
             var evaluated = try @import("4_semantics/global/reachability.zig").localStatementNodes(allocator, semantic, statement);
             defer evaluated.deinit();
+            if (earlier_access) |previous| {
+                if (evaluated.contains(previous)) {
+                    if (earlier != null) return false;
+                    earlier = index;
+                }
+            }
             if (evaluated.contains(access)) {
                 if (preparation != null) return false;
                 preparation = index;
@@ -906,8 +914,14 @@ fn verifyCheckedBranchOrder(
     const entry = selected_entry orelse return false;
     const target = preparation orelse return false;
     const excluded = check orelse return false;
-    return try reachesBefore(flow, entry, target, null, allocator) and
-        !try reachesBefore(flow, entry, target, excluded, allocator);
+    if (!try reachesBefore(flow, entry, target, null, allocator) or
+        try reachesBefore(flow, entry, target, excluded, allocator)) return false;
+    if (earlier_access != null) {
+        const previous = earlier orelse return false;
+        if (!try reachesBefore(flow, previous, target, null, allocator) or
+            try reachesBefore(flow, target, previous, null, allocator)) return false;
+    }
+    return true;
 }
 
 fn returnsMovedBinding(
@@ -979,6 +993,7 @@ fn measureCheckedReservation(
             summary.effect.violates != try context.select(ready, .no, .yes) or
             !try summary.effect.establishes(ready, separated, &context))
             return error.CompiledReservationMismatch;
+        var checked_metadata: ?struct { node: graph.GlobalNodeId, effect: SafetyProduct } = null;
         var candidates = nodes.keyIterator();
         while (candidates.next()) |candidate| {
             const node_value = semantic.node(candidate.*).content;
@@ -1020,7 +1035,8 @@ fn measureCheckedReservation(
                 guarded.violates != try context.select(admitted, .no, .yes) or
                 !try guarded.establishes(admitted, separated, &context))
                 return error.CompiledReservationMismatch;
-            const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, allocator);
+            const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, null, allocator);
+            if (ordered) checked_metadata = .{ .node = candidate.*, .effect = guarded };
             std.debug.print("compiled_reservation_metadata_access function={s} checked_receipt_matches_write=true guard_then_access_verified=true checked_branch_order_verified={}\n", .{
                 semantic.text(semantic.declaration(function.declaration).name), ordered,
             });
@@ -1031,7 +1047,7 @@ fn measureCheckedReservation(
             var returns = nodes.keyIterator();
             while (returns.next()) |candidate| {
                 if (!returnsMovedBinding(semantic, candidate.*, output, owner.binding_use)) continue;
-                const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, allocator);
+                const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, null, allocator);
                 if (!ordered) continue;
                 const variant = inference.owningChoiceVariant(semantic, semantic.binding(output).ty) orelse continue;
                 const result_block: graph.GlobalBlockId = for (semantic.blocks.items, 0..) |block, index| {
@@ -1058,6 +1074,19 @@ fn measureCheckedReservation(
                 if (try composed.returnDomain(&context) != admitted or
                     !try composed.establishes(admitted, try context.select(installed, separated, .no), &context))
                     return error.CompiledReservationMismatch;
+                if (checked_metadata) |metadata| {
+                    if (try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, metadata.node, allocator)) {
+                        const complete_fragment = try metadata.effect.then(result_effect, &context, arena);
+                        const backing_writable = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(6), .input));
+                        const metadata_entry = try context.select(admitted, backing_writable, .no);
+                        if (try complete_fragment.returnDomain(&context) != metadata_entry or
+                            !try complete_fragment.establishes(metadata_entry, try context.select(installed, separated, .no), &context))
+                            return error.CompiledReservationMismatch;
+                        std.debug.print("compiled_reservation_prepared_result function={s} checked_metadata_path_composed=true\n", .{
+                            semantic.text(semantic.declaration(function.declaration).name),
+                        });
+                    }
+                }
                 std.debug.print("compiled_reservation_result function={s} checked_receipt_moved_into_result=true guard_and_payload_move_composed=true\n", .{
                     semantic.text(semantic.declaration(function.declaration).name),
                 });
