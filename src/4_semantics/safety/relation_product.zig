@@ -312,6 +312,12 @@ pub const Product = struct {
         return (try taken.then(yes, context, arena)).join(try skipped.then(no, context, arena), context, arena);
     }
 
+    /// Select normal exits by a predicate on the returned state. Earlier
+    /// violations remain observable even if they produce no selected exit.
+    pub fn selectOutcome(self: Product, predicate: decision.Formula, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        return self.then(try entryFilter(predicate, context, arena), context, arena);
+    }
+
     /// Prove safety on the admitted entries and a predicate on every
     /// normal exit. Both predicates use the same input-coordinate
     /// convention. Composition pulls the exit check back through the
@@ -861,4 +867,34 @@ test "safety a factored loop stops at semantic coverage across partitions" {
     failing.violates = try context.variable(decision.Relation.coordinate(slots[0], .input));
     try std.testing.expect(try failing.readsEntry(slots[0], &context, allocator));
     try std.testing.expect(!try failing.readsEntry(slots[1], &context, allocator));
+}
+
+test "safety selecting an outcome preserves its frame and earlier violations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decision.Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+
+    const succeeded: Slot = @enumFromInt(0);
+    const backing: Slot = @enumFromInt(1);
+    const entry_backing = try context.variable(decision.Relation.coordinate(backing, .input));
+    const exit_success = try context.variable(decision.Relation.coordinate(succeeded, .input));
+    const exit_error = try context.select(exit_success, .no, .yes);
+    const failure = try Product.fromTransformer(.{ .writes = &.{.{ .slot = succeeded, .value = .no }} }, &context, allocator);
+    const success = try Product.fromTransformer(.{ .writes = &.{
+        .{ .slot = succeeded, .value = .yes },
+        .{ .slot = backing, .value = .yes },
+    } }, &context, allocator);
+    var call = try failure.join(success, &context, allocator);
+    const error_exit = try call.selectOutcome(exit_error, &context, allocator);
+    try std.testing.expect(try error_exit.covers(failure, &context));
+    try std.testing.expect(try failure.covers(error_exit, &context));
+    const success_exit = try call.selectOutcome(exit_success, &context, allocator);
+    try std.testing.expect(!try success_exit.preservesCell(backing, &context));
+
+    call.violates = entry_backing;
+    const with_violation = try call.selectOutcome(exit_error, &context, allocator);
+    try std.testing.expectEqual(entry_backing, with_violation.violates);
+    try std.testing.expect(!try with_violation.establishes(.yes, .yes, &context));
 }
