@@ -704,9 +704,64 @@ fn measureRelocationLoopIndices(
                     if (ordinal != 0) {
                         const release = inspectRelocationExit(semantic, flow, block.successors[1], node.function_call.input, allocation_formals);
                         try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller, experiment, block.action.condition.statement, release);
+                        measureRelocationErrorBranch(semantic, caller, &flow, block.action.condition.statement);
                     }
                 }
             }
+        }
+    }
+}
+
+fn measureRelocationErrorBranch(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    caller: @import("4_semantics/global/graph.zig").Function,
+    flow: *const @import("4_semantics/safety/structured_flow.zig").Flow,
+    loop: @import("4_semantics/global/graph.zig").GlobalNodeId,
+) void {
+    const graph = @import("4_semantics/global/graph.zig");
+    if (caller.output_bindings.len != 1) return;
+    const output = semantic.binding_refs.items[caller.output_bindings.start];
+    for (flow.blocks) |block| {
+        if (block.action != .switch_value) continue;
+        const selection = semantic.switches.items[@intFromEnum(block.action.switch_value)];
+        if (!selection.exhaustive or selection.default_block != null or selection.cases.len != 2) continue;
+        const selected = semantic.node(selection.expression).content;
+        if (selected != .binding_use) continue;
+        const initializer = semantic.binding(selected.binding_use).initialization orelse continue;
+        const initialized = semantic.node(initializer).content;
+        if (initialized != .function_call and initialized != .virtual_call and initialized != .struct_field_access) continue;
+        const cases = semantic.switch_cases.items[selection.cases.start..][0..2];
+        var success_contains_loop = false;
+        var failure_forwards = false;
+        for (cases) |case| {
+            const variant = semantic.variants.items[@intFromEnum(case.variant)];
+            const body = semantic.blocks.items[@intFromEnum(case.body)];
+            const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];
+            const name = semantic.text(variant.name);
+            if (std.mem.eql(u8, name, "ok")) {
+                success_contains_loop = std.mem.indexOfScalar(graph.GlobalNodeId, statements, loop) != null;
+            } else if (std.mem.eql(u8, name, "error")) {
+                if (statements.len != 1 or (body.ret_val != null and body.ret_val.? != statements[0])) continue;
+                const statement = semantic.node(statements[0]).content;
+                if (statement != .assignment or statement.assignment.binding != output) continue;
+                const assigned = semantic.node(statement.assignment.value).content;
+                if (assigned != .choice_literal) continue;
+                const returned = semantic.variants.items[@intFromEnum(assigned.choice_literal.variant)];
+                const input_type = variant.payload_type orelse continue;
+                const output_type = returned.payload_type orelse continue;
+                if (!std.mem.eql(u8, semantic.text(returned.name), name) or
+                    !@import("4_semantics/global/types.zig").equal(semantic, input_type, output_type)) continue;
+                const moved = semantic.node(assigned.choice_literal.payload orelse continue).content;
+                if (moved != .move_value) continue;
+                const payload = semantic.node(moved.move_value).content;
+                failure_forwards = payload == .binding_use and payload.binding_use == case.payload_binding;
+            }
+        }
+        if (success_contains_loop and failure_forwards) {
+            std.debug.print("compiled_growth_error_arm function={s} error_forwarded=true collection_untouched_in_arm=true\n", .{
+                semantic.text(semantic.declaration(caller.declaration).name),
+            });
+            return;
         }
     }
 }

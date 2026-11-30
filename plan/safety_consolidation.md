@@ -3401,3 +3401,12 @@ the allocation authority and owner coordinates and models only
 the ownership-bearing field of the replacement. It leaves
 allocator dispatch, the other field effects and the error path
 outside this proof.
+
+The compiled growth audit now inspects the allocation-result
+switch. The success arm contains the relocation loop. The error
+arm consists of one assignment forwarding the moved error payload
+to the function result, with matching payload type across the
+two distinct choice types. There are no collection mutations
+inside that arm. This establishes the arm-local effect. Preserving
+the collection across the allocator invocation that precedes the
+switch still requires its contract and the caller binding.
