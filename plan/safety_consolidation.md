@@ -3037,3 +3037,15 @@ with the straight-line case accepted. The refreshed and stale loop
 companions both hit that limit. The experimental body counts are
 the same for the owning array controls and do not justify using
 the experimental timing as a replacement cost or verdict.
+
+Backing observations can now be keyed by a field of an exact
+borrowed record. Direct calls resolve a passed field address to
+that projection and substitute its observed generation. They
+require access to the borrowed base and reject a callee that
+interprets the placeholder whole-argument coordinate as a cell.
+The graph regression rejects supplying a whole-record observation
+for a field address. In the compiled owning String reproducer,
+the benchmark identifies the projected backing as field zero of
+the `self` borrow in `push_assume_capacity`, alongside the
+forwarded `offset`. It does not yet infer the observed generation
+or the collection-wide custody invariant from that path.

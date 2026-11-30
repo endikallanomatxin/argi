@@ -120,7 +120,11 @@ pub const Evidence = struct {
     };
 
     /// A saved generation carried by an allocation reference.
-    pub const ObservedBacking = struct { binding: graph.GlobalBindingId, live: Slot };
+    pub const ObservedBacking = struct {
+        binding: graph.GlobalBindingId,
+        live: Slot,
+        field: ?u32 = null,
+    };
 
     pub const CustodyObservation = struct {
         binding: graph.GlobalBindingId,
@@ -515,6 +519,21 @@ pub fn inferProductGroup(
     }
 }
 
+pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
+
+/// Resolve a direct field address relative to the reference it traverses.
+pub fn borrowedField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
+    const address = semantic.node(expression).content;
+    if (address != .address_of) return null;
+    const projection = semantic.node(address.address_of).content;
+    if (projection != .struct_field_access) return null;
+    const base = semantic.node(projection.struct_field_access.value).content;
+    if (base != .dereference) return null;
+    const reference = semantic.node(base.dereference.pointer).content;
+    if (reference != .binding_use or semantic.binding(reference.binding_use).mutability != .constant) return null;
+    return .{ .binding = reference.binding_use, .field = projection.struct_field_access.field_index };
+}
+
 fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, consumer: graph.GlobalNodeId, value: graph.GlobalNodeId) graph.GlobalNodeId {
     const node = semantic.node(value).content;
     if (node != .binding_use) return value;
@@ -740,8 +759,15 @@ const Domain = struct {
             try self.validateDependencySlot(backing.live);
             if (self.semantic.semanticType(self.semantic.binding(backing.binding).ty) != .pointer)
                 return error.InvalidEvidenceCoordinate;
+            if (backing.field) |field| {
+                const base = self.semantic.semanticType(self.semantic.binding(backing.binding).ty).pointer.child;
+                const fields = types.fields(self.semantic, base) orelse return error.InvalidEvidenceCoordinate;
+                if (field >= fields.len or types.isCUnion(self.semantic, base) or
+                    std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, backing.binding) == null)
+                    return error.InvalidEvidenceCoordinate;
+            }
             for (self.observed_backings[0..index]) |previous| {
-                if (previous.binding == backing.binding or previous.live == backing.live)
+                if ((previous.binding == backing.binding and previous.field == backing.field) or previous.live == backing.live)
                     return error.InvalidEvidenceCoordinate;
             }
         }
@@ -786,7 +812,10 @@ const Domain = struct {
             const has_unsigned_fields = for (self.unsigned_cells) |cell| {
                 if (cell.binding == binding and cell.field != null) break true;
             } else false;
-            if (!has_unsigned_fields and (referent != .builtin or referent.builtin != .Bool))
+            const has_backing_fields = for (self.observed_backings) |backing| {
+                if (backing.binding == binding and backing.field != null) break true;
+            } else false;
+            if (!has_unsigned_fields and !has_backing_fields and (referent != .builtin or referent.builtin != .Bool))
                 return error.InvalidEvidenceCoordinate;
             if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents[0..index], binding) != null)
                 return error.InvalidEvidenceCoordinate;
@@ -825,9 +854,9 @@ const Domain = struct {
         if (index < self.bindings.len or index >= self.footprint.len) return error.InvalidEvidenceCoordinate;
     }
 
-    fn observedBacking(self: Domain, binding: graph.GlobalBindingId) !Slot {
+    fn observedBacking(self: Domain, binding: graph.GlobalBindingId, field: ?u32) !Slot {
         for (self.observed_backings) |backing| {
-            if (backing.binding == binding) return backing.live;
+            if (backing.binding == binding and backing.field == field) return backing.live;
         }
         return error.UnrepresentedObservation;
     }
@@ -1396,6 +1425,20 @@ const Domain = struct {
                         },
                         .address_of => |id| blk: {
                             if (by_value) return error.UnsupportedTransformerNode;
+                            if (borrowedField(self.semantic, field.value)) |projection| {
+                                if (std.mem.indexOfScalar(usize, resolved.backing_arguments, argument_index) == null)
+                                    return error.UnsupportedTransformerNode;
+                                for (resolved.unsigned_fields) |scalar| {
+                                    if (scalar.argument == argument_index) return error.UnsupportedTransformerNode;
+                                }
+                                const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                                if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                                    return error.UnsupportedTransformerNode;
+                                const ty = self.semantic.semanticType(self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode);
+                                if (ty != .pointer or ty.pointer.mutability != .read_write)
+                                    return error.UnsupportedTransformerNode;
+                                break :blk try self.coordinate(projection.binding);
+                            }
                             const referent = self.semantic.node(id).content;
                             if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
                                 return error.UnsupportedTransformerNode;
@@ -1410,12 +1453,17 @@ const Domain = struct {
                 }
                 for (resolved.backing_arguments, mapping[count..scalar_start], count..) |ordinal, *output, coordinate_index| {
                     if (ordinal >= count) return error.InvalidEvidenceCoordinate;
-                    const argument = self.semantic.node(self.semantic.value_fields.items[fields.start + ordinal].value).content;
-                    if (argument != .binding_use) return error.UnsupportedTransformerNode;
+                    const actual = self.semantic.value_fields.items[fields.start + ordinal].value;
+                    const argument = self.semantic.node(actual).content;
                     const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
                     if (!try product.preservesCell(@enumFromInt(coordinate_index), self.context))
                         return error.InvalidEvidenceCoordinate;
-                    output.* = try self.observedBacking(argument.binding_use);
+                    if (borrowedField(self.semantic, actual)) |projection| {
+                        output.* = try self.observedBacking(projection.binding, projection.field);
+                    } else {
+                        if (argument != .binding_use) return error.UnsupportedTransformerNode;
+                        output.* = try self.observedBacking(argument.binding_use, null);
+                    }
                 }
                 if (resolved.unsigned_fields.len != 0) {
                     const actual_fields = try allocator.alloc([64]Slot, resolved.unsigned_fields.len);
@@ -1526,7 +1574,7 @@ const Domain = struct {
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
                 break :capture slot.index;
             };
-            const backing = try self.observedBacking(anchor.binding_use);
+            const backing = try self.observedBacking(anchor.binding_use, null);
             const ready = try self.apply(state, try self.evidenceBit(backing), &.{});
             break :blk try self.moveIntoProjectedSlot(ready, destination, actuals[2].value, source.binding_use, indices.queried, written);
         } else try self.custodyMove(state, destination, actuals[2].value);
@@ -3203,6 +3251,40 @@ test "safety graph unsigned range guards constrain all normal returns" {
     const entry_live = try wide_context.variable(decision.Relation.coordinate(backing_slot, .input));
     try std.testing.expectEqual(try wide_context.select(entry_live, .no, .yes), backing_caller.effect.violates);
     field_evidence.observed_backings = &.{};
+    try std.testing.expectError(error.UnrepresentedObservation, inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{checked_call},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    ));
+
+    // Passing a field address uses the observation for that exact
+    // projection, not a generic observation of the enclosing record.
+    const address_type: graph.GlobalTypeId = @enumFromInt(semantic.types.items.len);
+    try semantic.types.append(allocator, .{ .pointer = .{ .child = integer, .mutability = .read_write } });
+    const field_address: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(allocator, .{ .source = source, .ty = address_type, .content = .{ .address_of = @enumFromInt(0) } });
+    semantic.value_fields.items[0].value = field_address;
+    field_evidence.observed_backings = &.{.{ .binding = index, .live = backing_slot, .field = 0 }};
+    checked_call.unsigned_fields = copy_resolved.unsigned_fields[1..];
+    checked_call.factored_effect = admission_effect;
+    const projected_backing = (try inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{checked_call},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    try std.testing.expectEqual(try wide_context.select(entry_live, .no, .yes), projected_backing.effect.violates);
+
+    field_evidence.observed_backings = &.{.{ .binding = index, .live = backing_slot }};
     try std.testing.expectError(error.UnrepresentedObservation, inferProduct(
         &semantic,
         caller_body,

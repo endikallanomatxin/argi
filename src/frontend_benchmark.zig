@@ -400,6 +400,13 @@ fn measureForwardedSlotCalls(
             const expression = semantic.node(origin).content;
             const label = if (expression == .binding_use) semantic.text(semantic.binding(expression.binding_use).name) else @tagName(expression);
             std.debug.print("forwarded_slot_index function={s} source={s}\n", .{ owner, label });
+            for (semantic.value_fields.items[fields.start..][0..fields.len]) |argument| {
+                if (!std.mem.eql(u8, semantic.text(argument.name), "allocation")) continue;
+                const projected = @import("4_semantics/safety/transformer_graph.zig").borrowedField(semantic, argument.value) orelse continue;
+                std.debug.print("forwarded_slot_backing function={s} base={s} field={d}\n", .{
+                    owner, semantic.text(semantic.binding(projected.binding).name), projected.field,
+                });
+            }
             break;
         }
     }

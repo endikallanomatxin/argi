@@ -482,6 +482,15 @@ pub const Product = struct {
         return result.join(failed, context);
     }
 
+    /// Whether a cell occurs in any explicit normal factor or fault
+    /// predicate. Implicit identity does not count as an access.
+    pub fn referencesCell(self: Product, slot: Slot, context: *const decision.Context, allocator: std.mem.Allocator) !bool {
+        for (self.factors.items) |factor| {
+            if (std.mem.indexOfScalar(Slot, factor.footprint, slot) != null) return true;
+        }
+        return (decision.Relation{ .violates = self.violates }).readsEntry(slot, context, allocator);
+    }
+
     /// Test a frame obligation without combining independent factors.
     pub fn preservesCell(self: Product, slot: Slot, context: *decision.Context) !bool {
         if (!self.hasNormalReturn()) return true;
