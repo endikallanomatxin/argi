@@ -3291,3 +3291,12 @@ fails at initialization for a nonempty range. This proof uses a
 stable bound and supplies the initial occupancy and the exact
 slot mapping. The compiled allocation and release operations
 still need to establish and consume those premises.
+
+The pointwise relocation check now interprets the actual compiled
+loop guard with the same graph transfer semantics used for other
+condition edges. It binds its borrowed limit to the invariant's
+coordinate, checks the exact admission relation, and composes the
+taken edge before custody transfer and cursor advancement. This
+checks the bound at the header. Preservation of the corresponding
+borrowed field across the complete loop and actual allocation
+release still require separate evidence.

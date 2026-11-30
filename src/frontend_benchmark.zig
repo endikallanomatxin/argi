@@ -699,7 +699,7 @@ fn measureRelocationLoopIndices(
                     if (declaration != .binding_declaration or declaration.binding_declaration == cursor.binding_use) break;
                 } else {
                     if (ordinal != 0) {
-                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller, experiment);
+                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller, experiment, block.action.condition.statement);
                     }
                 }
             }
@@ -717,6 +717,7 @@ fn checkRelocationLoopOperands(
     cursor: @import("4_semantics/global/graph.zig").GlobalBindingId,
     caller: @import("4_semantics/global/graph.zig").Function,
     experiment: RelocationExperiment,
+    loop_statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
 ) !void {
     const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
     const block = semantic.blocks.items[@intFromEnum(body)];
@@ -754,7 +755,7 @@ fn checkRelocationLoopOperands(
             semantic.text(semantic.declaration(caller.declaration).name),
         });
         if (call_ordinal + 2 != statements.len) return;
-        try proveRelocationInduction(semantic, body, statements[call_ordinal + 1], cursor, caller, experiment);
+        try proveRelocationInduction(semantic, body, statements[call_ordinal + 1], cursor, caller, experiment, loop_statement);
     }
 }
 
@@ -765,6 +766,7 @@ fn proveRelocationInduction(
     cursor: @import("4_semantics/global/graph.zig").GlobalBindingId,
     caller: @import("4_semantics/global/graph.zig").Function,
     experiment: RelocationExperiment,
+    loop_statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
 ) !void {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
@@ -780,9 +782,30 @@ fn proveRelocationInduction(
     }) orelse return;
     const initializer = semantic.node(semantic.binding(cursor).initialization orelse return).content;
     if (initializer != .int_literal or initializer.int_literal != 0) return;
+    const condition = semantic.node(semantic.node(loop_statement).content.while_statement.condition).content.comparison;
+    const bound = semantic.node(condition.right).content;
+    if (bound != .struct_field_access) return;
+    const receiver = semantic.node(bound.struct_field_access.value).content;
+    if (receiver != .dereference) return;
+    const pointer = semantic.node(receiver.dereference.pointer).content;
+    if (pointer != .binding_use) return;
+    const reference = pointer.binding_use;
+    const compiled_guard = (inference.inferWhileGuard(semantic, loop_statement, &.{ cursor, reference }, .{
+        .exact_referents = &.{reference},
+        .unsigned_cells = &.{ .{ .binding = cursor }, .{ .binding = reference, .field = bound.struct_field_access.field_index } },
+    }, context, arena) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.InvalidEvidenceCoordinate => return,
+        else => return err,
+    }) orelse return;
     const width = @as(usize, semantic.target.pointerBytes()) * 8;
     const mapping = try arena.alloc(Slot, update.width);
     mapping[0] = @enumFromInt(8);
+    const guard_mapping = try arena.alloc(Slot, compiled_guard.width);
+    guard_mapping[0] = @enumFromInt(8);
+    guard_mapping[1] = @enumFromInt(9 + 3 * width);
+    const frame_width = 10 + 3 * width;
+    const frame = try arena.alloc(Slot, frame_width);
+    for (frame, 0..) |*slot, index| slot.* = @enumFromInt(index);
     var equal: SafetyDecision.Formula = .yes;
     var before: SafetyDecision.Formula = .no;
     var guard: SafetyDecision.Formula = .no;
@@ -791,6 +814,8 @@ fn proveRelocationInduction(
     var within_limit: SafetyDecision.Formula = .yes;
     for (0..width) |bit| {
         mapping[1 + bit] = @enumFromInt(9 + 3 * bit);
+        guard_mapping[2 + 2 * bit] = mapping[1 + bit];
+        guard_mapping[3 + 2 * bit] = @enumFromInt(11 + 3 * bit);
         const current = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .input));
         const query = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(10 + 3 * bit), .input));
         const limit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(11 + 3 * bit), .input));
@@ -803,6 +828,10 @@ fn proveRelocationInduction(
         zero = try context.select(current, .no, zero);
         in_range = try unsignedLessBit(context, query, limit, in_range);
     }
+    const guard_effect = try compiled_guard.effect.rebase(guard_mapping, frame_width, context, arena);
+    const guard_relation = try guard_effect.materialize(frame, context, arena);
+    if (guard_relation.violates != .no or try guard_relation.returnDomain(context) != guard)
+        return error.CompiledRelocationInvariantMismatch;
     const source = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
     const destination = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
     const moved = try context.select(source, .no, destination);
@@ -814,8 +843,8 @@ fn proveRelocationInduction(
         pre = try context.select(requirement, pre, .no);
     }
     const selected = try SafetyProduct.branch(equal, experiment.effect, .{}, context, arena);
-    const advance_effect = try update.effect.rebase(mapping, 9 + 3 * width, context, arena);
-    const iteration = try selected.then(advance_effect, context, arena);
+    const advance_effect = try update.effect.rebase(mapping, frame_width, context, arena);
+    const iteration = try (try guard_effect.then(selected, context, arena)).then(advance_effect, context, arena);
     if (!try iteration.establishes(pre, invariant, context) or
         try advance_effect.establishes(pre, invariant, context))
         return error.CompiledRelocationInvariantMismatch;
@@ -826,12 +855,10 @@ fn proveRelocationInduction(
     const retire: SafetyProduct = .{ .violates = source };
     if (!try retire.establishes(exit, moved, context) or try retire.establishes(initial, moved, context))
         return error.CompiledRelocationInvariantMismatch;
-    const return_scope = try arena.alloc(Slot, 9 + 3 * width);
-    for (return_scope, 0..) |*slot, index| slot.* = @enumFromInt(index);
-    const update_relation = try advance_effect.materialize(return_scope, context, arena);
+    const update_relation = try advance_effect.materialize(frame, context, arena);
     if (try context.select(guard, try context.select(within_limit, .no, update_relation.returns), .no) != .no)
         return error.CompiledRelocationInvariantMismatch;
-    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true\n", .{
+    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name),
     });
 }

@@ -260,6 +260,30 @@ pub fn inferStatementSequence(
     return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{});
 }
 
+/// Interpret the taken edge of an ordinary loop condition at its header.
+pub fn inferWhileGuard(
+    semantic: *const graph.GlobalSemanticGraph,
+    statement: graph.GlobalNodeId,
+    bindings: []const graph.GlobalBindingId,
+    evidence: Evidence,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+) !?InferredProduct {
+    const loop = semantic.node(statement).content;
+    if (loop != .while_statement) return error.UnsupportedTransformerNode;
+    const flow: flow_mod.Flow = .{
+        .blocks = &.{
+            .{ .action = .none, .successors = .{ null, null } },
+            .{
+                .action = .{ .condition = .{ .expression = loop.while_statement.condition, .statement = statement } },
+                .successors = .{ 0, null },
+            },
+        },
+        .entry = 1,
+    };
+    return inferProductFlow(semantic, loop.while_statement.body, flow, bindings, &.{}, evidence, context, arena, .{});
+}
+
 fn inferProductFlow(
     semantic: *const graph.GlobalSemanticGraph,
     body: graph.GlobalBlockId,
