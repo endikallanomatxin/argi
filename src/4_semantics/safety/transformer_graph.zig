@@ -2635,13 +2635,20 @@ const Domain = struct {
         var ready: decision.Formula = .yes;
         for (operands.allocations) |operand| {
             const actual = self.semantic.node(operand).content;
-            if (actual != .binding_use) return error.UnrepresentedObservation;
-            const binding = actual.binding_use;
-            if (self.semantic.binding(binding).mutability != .constant)
-                return error.UnrepresentedObservation;
-            const observation = try self.findObservedBacking(binding, null);
-            const readable = try self.access(try self.coordinate(binding), false);
-            ready = try self.context.select(try self.evidenceBit(observation.live), try self.context.select(readable, ready, .no), .no);
+            const observation = if (actual == .binding_use) blk: {
+                const binding = actual.binding_use;
+                if (self.semantic.binding(binding).mutability != .constant)
+                    return error.UnrepresentedObservation;
+                const backing = try self.findObservedBacking(binding, null);
+                break :blk .{ binding, try self.evidenceBit(backing.live) };
+            } else blk: {
+                const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse return error.UnrepresentedObservation;
+                // Taking a fresh address observes the current value. An
+                // empty owner has no receipt that the runtime can read.
+                break :blk .{ binding, try self.context.variable(try self.coordinate(binding)) };
+            };
+            const readable = try self.access(try self.coordinate(observation[0]), false);
+            ready = try self.context.select(observation[1], try self.context.select(readable, ready, .no), .no);
         }
         // Physical overlap aborts at runtime. Only the abstract normal
         // outcome publishes this predicate on the evaluated observations.
@@ -5380,6 +5387,21 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const unproved = try context.select(separates, .no, .yes);
     try std.testing.expectEqual(decision.Formula.yes, try skipped.returnDomain(&context));
     try std.testing.expect(try skipped.establishes(separates, unproved, &context));
+
+    const address: graph.GlobalNodeId = @enumFromInt(6);
+    try semantic.nodes.append(a, .{ .source = location, .ty = reference, .content = .{ .address_of = second } });
+    semantic.bindings.items[1].ty = receipt;
+    semantic.nodes.items[@intFromEnum(second)].ty = receipt;
+    semantic.value_fields.items[1].value = address;
+    var lexical = evidence;
+    lexical.observed_backings = evidence.observed_backings[0..1];
+    lexical.custody = bindings[1..];
+    const current_owner = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+    const lexical_ready = try context.select(left, current_owner, .no);
+    const lexical_effect = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, lexical, &context, arena.allocator())).?.effect;
+    try std.testing.expectEqual(lexical_ready, try lexical_effect.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(lexical_ready, .no, .yes), lexical_effect.violates);
+    try std.testing.expect(try lexical_effect.establishes(lexical_ready, separates, &context));
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
