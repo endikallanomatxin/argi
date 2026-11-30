@@ -589,6 +589,10 @@ pub const GroupMember = struct {
     result: ?graph.GlobalBindingId = null,
     exact_referents: []const graph.GlobalBindingId = &.{},
 
+    fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
+        return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 2 else 0);
+    }
+
     fn owningResult(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) ?graph.GlobalVariantId {
         return owningChoiceVariant(semantic, semantic.binding(self.result orelse return null).ty);
     }
@@ -621,7 +625,7 @@ pub fn inferGroup(
     const products = try storage.alloc(Product, results.len);
     try inferProductGroup(semantic, bindings, members, products, context, storage, cancellation);
     for (members, products, results) |member, product, *result| {
-        const width = (member.formals orelse bindings).len + @as(usize, if (member.owningResult(semantic) != null) 2 else 0);
+        const width = member.publishedWidth(semantic, bindings);
         const footprint = try allocator.alloc(Slot, width);
         defer allocator.free(footprint);
         for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
@@ -664,10 +668,14 @@ pub fn inferProductGroup(
         if (slot.found_existing) return error.InvalidRecursiveGroup;
         slot.value_ptr.* = index;
     }
-    for (members, 0..) |member, caller| {
+    const flows = try allocator.alloc(flow_mod.Flow, members.len);
+    defer allocator.free(flows);
+    var lowered: usize = 0;
+    defer for (flows[0..lowered]) |flow| flow.deinit(allocator);
+    for (members, flows, 0..) |member, *flow, caller| {
         try cancellation.check();
-        const flow = try flow_mod.Flow.lower(allocator, semantic, member.body);
-        defer flow.deinit(allocator);
+        flow.* = try flow_mod.Flow.lower(allocator, semantic, member.body);
+        lowered += 1;
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
             const node = semantic.node(block.action.statement).content;
@@ -690,6 +698,7 @@ pub fn inferProductGroup(
         ordered_bindings: []const graph.GlobalBindingId,
         group: []const GroupMember,
         deps: []const Lists,
+        flows: []const flow_mod.Flow,
         decision_context: *decision.Context,
         token: Cancellation,
         work: std.mem.Allocator,
@@ -732,15 +741,17 @@ pub fn inferProductGroup(
                 evidence.choice_payloads = &.{result_payload};
                 evidence.fresh_result = member.result;
             }
-            const inferred = (try inferProduct(
+            const inferred = (try inferProductFlow(
                 self.graph_ref,
                 member.body,
+                self.flows[index],
                 member.formals orelse self.ordered_bindings,
                 calls,
                 evidence,
                 self.decision_context,
                 self.work,
                 self.token,
+                null,
             )) orelse return self.initial;
             return inferred.effect;
         }
@@ -755,13 +766,14 @@ pub fn inferProductGroup(
         .ordered_bindings = bindings,
         .group = members,
         .deps = dependencies,
+        .flows = flows,
         .decision_context = context,
         .token = cancellation,
         .work = work,
         .initial = initial,
     });
     for (members, current, results) |member, product, *result| {
-        result.* = try product.project((member.formals orelse bindings).len, context, arena);
+        result.* = try product.project(member.publishedWidth(semantic, bindings), context, arena);
     }
 }
 
