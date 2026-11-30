@@ -2946,3 +2946,15 @@ by-value record bindings are rejected by this fragment. This
 gives the recovered index expression a representation in the
 callee, while substituting it from the caller's record
 construction and validating allocation custody are still open.
+
+A direct call can now bind an immutable by-value record's
+unsigned fields to the caller's entry values. The call checks
+read authority for the argument and proves that the callee
+preserves the copied field coordinates before substituting them.
+The graph test reuses a factored callee with both a mutable
+borrow and a 64-bit by-value index. Its effect equals the
+inlined graph relation, and an inconsistent effect that writes
+to the copied index is rejected. The current call layout binds
+existing immutable arguments. Substitution from a freshly
+constructed result record still needs the checked forwarding
+fact to be carried at that call site.

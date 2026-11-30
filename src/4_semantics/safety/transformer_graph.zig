@@ -33,7 +33,7 @@ pub const ResolvedCall = struct {
 
     /// The last formal cell is a fresh coordinate for the sole result tag.
     result_type: ?graph.GlobalTypeId = null,
-    pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId };
+    pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
 };
 
 pub fn inferWithCalls(
@@ -1336,9 +1336,12 @@ const Domain = struct {
                 var authority: decision.Formula = .yes;
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
                     const argument = self.semantic.node(field.value).content;
+                    const by_value = for (resolved.unsigned_fields) |projection| {
+                        if (projection.argument == argument_index and projection.by_value) break true;
+                    } else false;
                     out.* = switch (argument) {
                         .binding_use => |binding| blk: {
-                            if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, binding) == null)
+                            if (!by_value and std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, binding) == null)
                                 return error.UnsupportedTransformerNode;
                             for (self.unsigned_cells) |cell| {
                                 if (cell.binding != binding) continue;
@@ -1347,11 +1350,18 @@ const Domain = struct {
                                 } else false;
                                 if (!exported) return error.UnsupportedTransformerNode;
                             }
-                            const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
-                            if (ty != .pointer or ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
+                            const record = self.semantic.binding(binding);
+                            const ty = self.semantic.semanticType(record.ty);
+                            if (by_value) {
+                                if (record.mutability != .constant or ty == .pointer) return error.UnsupportedTransformerNode;
+                                const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                                if (!try product.preservesCell(@enumFromInt(argument_index), self.context))
+                                    return error.InvalidEvidenceCoordinate;
+                            } else if (ty != .pointer or ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
                             break :blk try self.coordinate(binding);
                         },
                         .address_of => |id| blk: {
+                            if (by_value) return error.UnsupportedTransformerNode;
                             const referent = self.semantic.node(id).content;
                             if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
                                 return error.UnsupportedTransformerNode;
@@ -1362,7 +1372,7 @@ const Domain = struct {
                     // Effects do not yet carry a may-access footprint. A
                     // mutable argument can be read or written before return.
                     authority = try self.context.select(authority, try self.access(out.*, false), .no);
-                    authority = try self.context.select(authority, try self.access(out.*, true), .no);
+                    if (!by_value) authority = try self.context.select(authority, try self.access(out.*, true), .no);
                 }
                 if (resolved.unsigned_fields.len != 0) {
                     const actual_fields = try allocator.alloc([64]Slot, resolved.unsigned_fields.len);
@@ -1372,7 +1382,10 @@ const Domain = struct {
                     var max_width: usize = 0;
                     for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, *width| {
                         const argument = self.semantic.value_fields.items[fields.start + formal.argument].value;
-                        const cell = try self.fieldCell(argument, formal.field, true);
+                        const cell: Evidence.UnsignedCell = if (formal.by_value)
+                            .{ .binding = self.semantic.node(argument).content.binding_use, .field = formal.field }
+                        else
+                            try self.fieldCell(argument, formal.field, true);
                         if (!types.equal(self.semantic, formal.ty, try unsignedCellType(self.semantic, cell)))
                             return error.InvalidEvidenceCoordinate;
                         width.* = try unsignedWidth(self.semantic, formal.ty);
@@ -1381,8 +1394,13 @@ const Domain = struct {
                     }
                     var cursor = count;
                     for (0..max_width) |bit| {
-                        for (actual_fields, widths) |*actual, width| {
+                        for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, width| {
                             if (bit >= width) continue;
+                            if (formal.by_value) {
+                                const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                                if (!try product.preservesCell(@enumFromInt(cursor), self.context))
+                                    return error.InvalidEvidenceCoordinate;
+                            }
                             mapping[cursor] = actual[bit];
                             cursor += 1;
                         }
@@ -3033,6 +3051,53 @@ test "safety graph unsigned range guards constrain all normal returns" {
         @enumFromInt(0),
         &.{ index, limit },
         &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    ));
+
+    semantic.bindings.items[@intFromEnum(limit)].mutability = .constant;
+    const copy_callee = (try inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    try semantic.value_fields.append(allocator, .{ .name = .{ .start = 0, .len = 0 }, .value = value_field_base });
+    semantic.nodes.items[@intFromEnum(input)].content.struct_value_literal.fields.len = 2;
+    const copy_resolved: ResolvedCall = .{
+        .callee = callee_fn,
+        .factored_effect = copy_callee.effect,
+        .formal_count = 2,
+        .unsigned_fields = &.{
+            .{ .argument = 0, .field = 0, .ty = integer },
+            .{ .argument = 1, .field = 0, .ty = integer, .by_value = true },
+        },
+    };
+    const copy_caller = (try inferWithEvidence(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{copy_resolved},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?;
+    try std.testing.expectEqualDeep(record_snapshot, copy_caller);
+    var invalid_copy = copy_resolved;
+    invalid_copy.factored_effect = try Product.fromTransformer(.{ .writes = &.{.{
+        .slot = @enumFromInt(3),
+        .value = .no,
+    }} }, &wide_context, arena.allocator());
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferWithEvidence(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{invalid_copy},
         field_evidence,
         &wide_context,
         .{},

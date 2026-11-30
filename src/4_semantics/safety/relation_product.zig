@@ -482,6 +482,17 @@ pub const Product = struct {
         return result.join(failed, context);
     }
 
+    /// Test a frame obligation without combining independent factors.
+    pub fn preservesCell(self: Product, slot: Slot, context: *decision.Context) !bool {
+        if (!self.hasNormalReturn()) return true;
+        for (self.factors.items) |factor| {
+            if (std.mem.indexOfScalar(Slot, factor.footprint, slot) == null) continue;
+            const identity = try (decision.Relation{ .returns = .yes }).frame(&.{slot}, context);
+            return (try context.select(identity.returns, .no, factor.relation.returns)) == .no;
+        }
+        return true;
+    }
+
     pub fn readsEntry(self: Product, slot: Slot, context: *const decision.Context, allocator: std.mem.Allocator) !bool {
         if (try (decision.Relation{ .violates = self.violates }).readsEntry(slot, context, allocator)) return true;
         if (!self.hasNormalReturn()) return false;
