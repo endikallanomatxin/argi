@@ -2892,3 +2892,18 @@ increasing the limit without insertion and observing during that
 gap. This is an induction step, not a closure that enumerates
 counter values. The remaining bridge is to derive the projected
 storage effect from the real allocation-slot calls in DynamicArray.
+
+The registered opaque move-in can now use a pointwise index
+projection. It compares the queried and written indices through
+the scalar graph semantics, then uses the ordinary custody move
+on equality. On inequality the input owner is consumed and its
+observations retire while the queried position stays unchanged.
+Domain dependency retention follows either branch. The graph
+test checks a byte query against a fixed written position and
+proves that only the matching slot gains custody.
+
+The experiment still requires explicit evidence linking the
+evaluated destination to its written index. The evidence provider
+must also establish vacancy, authority and separation in the
+untracked case. This lowering does not infer those premises from
+allocation-slot construction or the collection body.

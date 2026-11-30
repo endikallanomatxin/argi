@@ -103,6 +103,13 @@ pub const Evidence = struct {
         source: graph.GlobalBindingId,
         destination: graph.GlobalBindingId,
         dependencies: []const decision.Relation.Dependency,
+        /// When present, destination is the queried slot. The provider
+        /// certifies that written is the evaluated index of the actual
+        /// destination and that any different slot is writable, vacant,
+        /// and separate from the source in this domain.
+        index: ?IndexProjection = null,
+
+        pub const IndexProjection = struct { queried: graph.GlobalNodeId, written: graph.GlobalNodeId };
     };
 
     pub const CustodyObservation = struct {
@@ -1353,10 +1360,36 @@ const Domain = struct {
             }
         }
 
-        const transferred = try self.custodyMove(state, destination, actuals[2].value);
+        const transferred = if (retention.index) |indices|
+            try self.moveIntoProjectedSlot(state, destination, actuals[2].value, source.binding_use, indices)
+        else
+            try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
         return transferred.then(retain, self.context, self.arena);
+    }
+
+    fn moveIntoProjectedSlot(
+        self: Domain,
+        state: State,
+        destination: CustodyTarget,
+        moved: graph.GlobalNodeId,
+        source: graph.GlobalBindingId,
+        indices: Evidence.OpaqueRetention.IndexProjection,
+    ) !State {
+        const comparison_result = try self.comparison(.{ .operator = .equal, .left = indices.queried, .right = indices.written });
+        const checked = try self.apply(state, comparison_result.safe, &.{});
+        const matching = try self.applyEffect(checked, .{ .returns = comparison_result.value });
+        const into_slot = try self.custodyMove(matching, destination, moved);
+
+        const separate = try self.applyEffect(checked, .{ .returns = try self.context.select(comparison_result.value, .no, .yes) });
+        const source_slot = try self.coordinate(source);
+        var ready = try self.context.select(destination.ready, try self.context.variable(source_slot), .no);
+        ready = try self.context.select(ready, try self.access(source_slot, false), .no);
+        ready = try self.context.select(ready, try self.access(source_slot, true), .no);
+        const consumed = try self.apply(separate, ready, &.{.{ .slot = source_slot, .value = .no }});
+        const retired = try self.retireCustodyObservations(consumed, source, source, .yes);
+        return into_slot.join(retired, self.context, self.arena);
     }
 
     fn validateDependencySlot(self: Domain, slot: Slot) !void {
@@ -2448,6 +2481,53 @@ test "safety graph moves consume custody through the decision relation" {
         decision.Contract.Failure.unexpected_return,
         (try bypass.checkContract(admitted, promised, &context)).?,
     );
+
+    // Drive the registered opaque move with a projected index.
+    const byte: graph.GlobalTypeId = @enumFromInt(semantic.types.items.len);
+    try semantic.types.append(a, .{ .builtin = .UInt8 });
+    const queried: graph.GlobalBindingId = @enumFromInt(semantic.bindings.items.len);
+    const query: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    const zero: graph.GlobalNodeId = @enumFromInt(@intFromEnum(query) + 1);
+    try semantic.bindings.append(a, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = location,
+        .ty = byte,
+        .mutability = .constant,
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = byte, .content = .{ .binding_use = queried } },
+        .{ .source = location, .ty = byte, .content = .{ .int_literal = 0 } },
+    });
+    const indexed: Evidence = .{
+        .custody = both.custody,
+        .unsigned_cells = &.{.{ .binding = queried }},
+        .opaque_retention = &.{.{
+            .anchor = saved,
+            .source = source,
+            .destination = target,
+            .dependencies = &.{},
+            .index = .{ .queried = query, .written = zero },
+        }},
+    };
+    const indexed_move = (try inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target, queried },
+        &.{},
+        indexed,
+        &context,
+        published_arena.allocator(),
+        .{},
+    )).?;
+    var matches: decision.Formula = .yes;
+    for (3..11) |bit| {
+        const value = try context.variable(decision.Relation.coordinate(@enumFromInt(bit), .input));
+        matches = try context.select(value, .no, matches);
+    }
+    const expected_occupancy = try context.select(matches, occupied, try context.select(occupied, .no, .yes));
+    const source_consumed = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input)), .no, expected_occupancy);
+    try std.testing.expect(try indexed_move.effect.establishes(admitted, source_consumed, &context));
+    try std.testing.expect(!try indexed_move.effect.establishes(.yes, .yes, &context));
 
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
