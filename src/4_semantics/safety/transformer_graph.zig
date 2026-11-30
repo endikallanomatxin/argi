@@ -534,20 +534,28 @@ fn inferProductFlow(
         }, scope, context);
         try entry.append(.{ .footprint = scope, .relation = clear }, context, domain.arena);
     }
-    if (evidence.fresh_result) |binding| {
-        const payload = for (evidence.choice_payloads) |candidate| {
-            if (candidate.binding == binding) break candidate;
-        } else return error.InvalidEvidenceCoordinate;
+    const fresh_result = if (evidence.fresh_result) |binding| blk: {
+        for (evidence.choice_payloads) |candidate| {
+            if (candidate.binding == binding) break :blk candidate;
+        }
+        return error.InvalidEvidenceCoordinate;
+    } else null;
+    if (fresh_result) |payload| {
         if (@intFromEnum(payload.initialized) >= @intFromEnum(payload.occupied)) return error.InvalidEvidenceCoordinate;
         entry = try domain.apply(entry, .yes, &.{
-            .{ .slot = try domain.coordinate(binding), .value = .no },
+            .{ .slot = try domain.coordinate(payload.binding), .value = .no },
             .{ .slot = payload.initialized, .value = .no },
             .{ .slot = payload.occupied, .value = .no },
         });
     }
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
-    const normal = headers[flow.normal_exit];
-    const explicit = if (flow.return_exit) |exit| headers[exit] else null;
+    var normal = headers[flow.normal_exit];
+    var explicit = if (flow.return_exit) |exit| headers[exit] else null;
+    if (fresh_result) |payload| {
+        const ready = try domain.choiceResultReady(payload);
+        if (normal) |fallthrough| normal = try domain.apply(fallthrough, ready, &.{});
+        if (explicit) |early| explicit = try domain.apply(early, ready, &.{});
+    }
     const returned = if (normal) |fallthrough|
         if (explicit) |early| try fallthrough.join(early, context, domain.arena) else fallthrough
     else
@@ -4667,6 +4675,11 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const source_consistent = try context.select(entry_tag, old_occupied, try context.select(old_occupied, .no, .yes));
     const callee_ready = try context.select(was_initialized, source_consistent, .no);
     try std.testing.expectEqual(callee_ready, try callee_choice.effect.returnDomain(&context));
+
+    semantic.blocks.items[0].nodes.len = 0;
+    const unwritten = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, callee_evidence, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(.no, try unwritten.effect.returnDomain(&context));
+    try std.testing.expectEqual(.yes, unwritten.effect.violates);
 
     semantic.blocks.items[0].nodes.len = 2;
     const forwarded_twice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, forwarding, &context, arena.allocator(), .{})).?;
