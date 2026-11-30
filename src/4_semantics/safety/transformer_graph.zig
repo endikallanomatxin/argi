@@ -124,6 +124,8 @@ pub const Evidence = struct {
         binding: graph.GlobalBindingId,
         live: Slot,
         field: ?u32 = null,
+        /// Initialization of the current value, independent of saved validity.
+        initialized: ?Slot = null,
     };
 
     pub const CustodyObservation = struct {
@@ -757,6 +759,10 @@ const Domain = struct {
     fn validateEvidence(self: Domain) !void {
         for (self.observed_backings, 0..) |backing, index| {
             try self.validateDependencySlot(backing.live);
+            if (backing.initialized) |slot| {
+                try self.validateDependencySlot(slot);
+                if (slot == backing.live or backing.field == null) return error.InvalidEvidenceCoordinate;
+            }
             if (self.semantic.semanticType(self.semantic.binding(backing.binding).ty) != .pointer)
                 return error.InvalidEvidenceCoordinate;
             if (backing.field) |field| {
@@ -767,7 +773,9 @@ const Domain = struct {
                     return error.InvalidEvidenceCoordinate;
             }
             for (self.observed_backings[0..index]) |previous| {
-                if ((previous.binding == backing.binding and previous.field == backing.field) or previous.live == backing.live)
+                if ((previous.binding == backing.binding and previous.field == backing.field) or previous.live == backing.live or
+                    previous.initialized == backing.live or (backing.initialized != null and
+                    (backing.initialized == previous.initialized or backing.initialized == previous.live)))
                     return error.InvalidEvidenceCoordinate;
             }
         }
@@ -1557,7 +1565,8 @@ const Domain = struct {
         const retention = projection orelse return error.UnsupportedTransformerNode;
         for (retention.dependencies) |dependency| {
             for (self.observed_backings) |backing| {
-                if (dependency.value == backing.live or dependency.domain == backing.live)
+                if (dependency.value == backing.live or dependency.domain == backing.live or
+                    dependency.value == backing.initialized or dependency.domain == backing.initialized)
                     return error.InvalidEvidenceCoordinate;
             }
             try self.validateDependencySlot(dependency.value);
@@ -1624,11 +1633,45 @@ const Domain = struct {
         }
     }
 
-    fn destructorReceiver(self: Domain, input_id: graph.GlobalNodeId) !CustodyTarget {
+    fn lifecycleProjection(self: Domain, pointer: graph.GlobalNodeId) ?Evidence.ObservedBacking {
+        const node = self.semantic.node(pointer).content;
+        const address = if (node == .binding_use)
+            self.semantic.binding(node.binding_use).initialization orelse return null
+        else
+            pointer;
+        const field = borrowedField(self.semantic, address) orelse return null;
+        const ty = self.semantic.semanticType(self.semantic.node(address).ty orelse return null);
+        if (ty != .pointer or ty.pointer.mutability != .read_write) return null;
+        for (self.observed_backings) |backing| {
+            if (backing.binding == field.binding and backing.field == field.field and backing.initialized != null)
+                return backing;
+        }
+        return null;
+    }
+
+    fn updateLifecycle(self: Domain, state: State, backing: Evidence.ObservedBacking, initialize: bool) !State {
+        const cell = backing.initialized.?;
+        const base = try self.coordinate(backing.binding);
+        const permission = try self.context.select(try self.access(base, false), try self.access(base, true), .no);
+        const safe = if (initialize) permission else try self.context.select(try self.evidenceBit(cell), permission, .no);
+        const live: decision.Write = .{ .slot = backing.live, .value = .no };
+        const occupancy: decision.Write = .{ .slot = cell, .value = if (initialize) .yes else .no };
+        const writes = if (@intFromEnum(cell) < @intFromEnum(backing.live))
+            [2]decision.Write{ occupancy, live }
+        else
+            [2]decision.Write{ live, occupancy };
+        return self.apply(state, safe, &writes);
+    }
+
+    fn destructorArgument(self: Domain, input_id: graph.GlobalNodeId) !graph.GlobalNodeId {
         const input = self.semantic.node(input_id).content;
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
             input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
-        const receiver = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+        return self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+    }
+
+    fn destructorReceiver(self: Domain, input_id: graph.GlobalNodeId) !CustodyTarget {
+        const receiver = try self.destructorArgument(input_id);
         return (try self.indirectCustodyTarget(receiver, .read_write)) orelse error.UnsupportedTransformerNode;
     }
 
@@ -1665,6 +1708,17 @@ const Domain = struct {
     fn replaceCustody(self: Domain, state: State, node: graph.GlobalNodeId) !State {
         const plan = try replacement_plan.plan(self.semantic, node);
         const write = self.semantic.node(plan.write).content;
+        if (write == .pointer_assignment) {
+            if (self.lifecycleProjection(write.pointer_assignment.pointer)) |backing| {
+                const ordered = @import("ordered_observation.zig");
+                const cleanup = self.semantic.auto_deinits.items[@intFromEnum(plan.cleanup)];
+                const initializer = self.semantic.binding(plan.prepared).initialization orelse return error.UnsupportedTransformerNode;
+                if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or !ordered.emptyDestructor(self.semantic, cleanup.deinit_fn orelse return error.UnsupportedTransformerNode) or
+                    !ordered.isClosedPreparation(self.semantic, initializer))
+                    return error.UnsupportedTransformerNode;
+                return self.updateLifecycle(state, backing, true);
+            }
+        }
         const destination: CustodyTarget = switch (write) {
             .assignment => |assign| .{ .binding = assign.binding },
             .pointer_assignment => |assign| try self.indirectCustodyTarget(assign.pointer, .read_write) orelse return error.UnsupportedTransformerNode,
@@ -1750,6 +1804,10 @@ const Domain = struct {
                     const initializer = declaration.initialization orelse return error.UnsupportedTransformerNode;
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) != null)
                         return try self.custodyMove(state, .{ .binding = binding }, initializer);
+                    if (self.lifecycleProjection(initializer)) |backing| {
+                        if (borrowedField(self.semantic, initializer) == null) return error.UnsupportedTransformerNode;
+                        return try self.apply(state, try self.access(try self.coordinate(backing.binding), false), &.{});
+                    }
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
@@ -1796,8 +1854,11 @@ const Domain = struct {
                             .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
                             else => {},
                         }
-                        if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee))
+                        if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee)) {
+                            if (self.lifecycleProjection(try self.destructorArgument(call.input))) |backing|
+                                return try self.updateLifecycle(state, backing, false);
                             return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
+                        }
                     }
                     return try self.directCall(state, call, null);
                 },

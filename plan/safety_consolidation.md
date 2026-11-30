@@ -3059,3 +3059,16 @@ and no normal return. A callee that revives the caller's saved
 coordinate is rejected at instantiation. This tests temporal
 transport between calls. Lowering the collection's concrete
 destruction and reinitialization into these effects remains open.
+
+The graph interpreter now derives the lifecycle effect of
+`_invalidate_dynamic_array_shape` and `_invalidate_string` in the
+compiled owning String reproducer. It resolves the borrowed field,
+executes the selected empty destructor, and interprets the shared
+verified replacement plan when preparation is a closed value and
+cleanup is empty. Current initialization is a separate coordinate
+from the caller's saved validity. The benchmark verifies that the
+body returns exactly for an initialized entry and always leaves
+the field initialized and its old generation retired. The entry
+projection is still supplied explicitly. This proves the two
+invalidation helper bodies, while composition with the complete
+insertion and growth path remains pending.

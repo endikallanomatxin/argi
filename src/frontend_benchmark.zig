@@ -241,6 +241,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
+        try measureProjectedLifecycle(semantic, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
         if (measureEstablishedSlotIndex(semantic, function)) |entry| try indexed_inputs.put(allocator, id, entry);
@@ -464,6 +465,50 @@ fn measureUnsignedFieldForwarding(
             }
         }
     }
+}
+
+fn measureProjectedLifecycle(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    allocator: std.mem.Allocator,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    const body = function.body orelse return;
+    if (function.input_bindings.len != 1 or function.output_bindings.len != 0) return;
+    const block = semantic.blocks.items[@intFromEnum(body)];
+    const binding = semantic.binding_refs.items[function.input_bindings.start];
+    var candidate: ?u32 = null;
+    for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+        const node = semantic.node(id).content;
+        if (node != .binding_declaration) continue;
+        const local = semantic.binding(node.binding_declaration);
+        const projected = inference.borrowedField(semantic, local.initialization orelse continue) orelse continue;
+        if (projected.binding != binding) continue;
+        if (candidate != null) return;
+        candidate = projected.field;
+    }
+    const field = candidate orelse return;
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const inferred = (inference.inferProduct(semantic, body, &.{binding}, &.{}, .{
+        .extra_slots = 2,
+        .exact_referents = &.{binding},
+        .observed_backings = &.{.{ .binding = binding, .field = field, .live = @enumFromInt(1), .initialized = @enumFromInt(2) }},
+    }, &context, workspace.allocator(), .{}) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingCoordinate, error.InvalidEvidenceCoordinate => return,
+        else => return err,
+    }) orelse return;
+    const current = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+    const old = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+    const post = try context.select(old, .no, current);
+    if (!try inferred.effect.establishes(current, post, &context)) return;
+    const relation = try inferred.effect.materialize(&.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) }, &context, workspace.allocator());
+    if (try relation.returnDomain(&context) != current) return;
+    const name = semantic.text(semantic.declaration(function.declaration).name);
+    std.debug.print("projected_lifecycle function={s} field={d} saved_generation_retired=true current_initialized=true\n", .{ name, field });
 }
 
 fn measureDecisionCustody(

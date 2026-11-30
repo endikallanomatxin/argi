@@ -253,7 +253,7 @@ pub fn namedActual(graph: *const Graph, actuals: []const graph_mod.ValueField, n
 }
 
 /// Fresh literal values create a local owner without changing external storage.
-fn isClosedPreparation(graph: *const Graph, id: graph_mod.GlobalNodeId) bool {
+pub fn isClosedPreparation(graph: *const Graph, id: graph_mod.GlobalNodeId) bool {
     switch (graph.node(id).content) {
         .int_literal => return true,
         .struct_value_literal => |record| {
