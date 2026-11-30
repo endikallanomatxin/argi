@@ -860,6 +860,7 @@ fn measureCheckedReservation(
     const body = function.body orelse return;
     var nodes = try @import("4_semantics/global/reachability.zig").localBodyNodes(allocator, semantic, body);
     defer nodes.deinit();
+    const registry = @import("4_semantics/primitives/registry.zig");
     var iter = nodes.keyIterator();
     while (iter.next()) |node| {
         const statement = node.*;
@@ -902,6 +903,52 @@ fn measureCheckedReservation(
             summary.effect.violates != try context.select(ready, .no, .yes) or
             !try summary.effect.establishes(ready, separated, &context))
             return error.CompiledReservationMismatch;
+        var candidates = nodes.keyIterator();
+        while (candidates.next()) |candidate| {
+            const node_value = semantic.node(candidate.*).content;
+            if (node_value != .function_call or node_value.function_call.callee_value != null) continue;
+            const call = node_value.function_call;
+            const primitive = semantic.function(call.callee).safety_primitive;
+            if (primitive != .prepare_allocation_metadata) continue;
+            const arguments = semantic.node(call.input).content;
+            if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1 or
+                arguments.struct_value_literal.assumed_fields.len != 0) continue;
+            const actual = semantic.node(semantic.value_fields.items[arguments.struct_value_literal.fields.start].value).content;
+            if (actual != .address_of) continue;
+            const target = semantic.node(actual.address_of).content;
+            if (target != .binding_use or target.binding_use != owner.binding_use) continue;
+
+            const accesses = registry.memoryAccesses(primitive) orelse return error.CompiledReservationMismatch;
+            const backing_write = try context.variable(@enumFromInt(6));
+            var write_ready: SafetyDecision.Formula = .yes;
+            for (accesses) |access| {
+                if (access.input != 0) return error.CompiledReservationMismatch;
+                const permission: SafetyDecision.Formula = switch (access.region) {
+                    .direct => if (!access.write) try context.variable(@enumFromInt(5)) else return error.CompiledReservationMismatch,
+                    .allocation_backing => if (access.write)
+                        try context.select(try context.variable(@enumFromInt(3)), backing_write, .no)
+                    else
+                        return error.CompiledReservationMismatch,
+                };
+                write_ready = try context.select(permission, write_ready, .no);
+            }
+            const arena = workspace.allocator();
+            const access_check = try SafetyProduct.fromTransformer(.{
+                .returns = write_ready,
+                .violates = try context.select(write_ready, .no, .yes),
+            }, &context, arena);
+            const guarded = try summary.effect.then(access_check, &context, arena);
+            const writable = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(6), .input));
+            const admitted = try context.select(ready, writable, .no);
+            if (try guarded.returnDomain(&context) != admitted or
+                guarded.violates != try context.select(admitted, .no, .yes) or
+                !try guarded.establishes(admitted, separated, &context))
+                return error.CompiledReservationMismatch;
+            std.debug.print("compiled_reservation_metadata_access function={s} checked_receipt_matches_write=true guard_then_access_verified=true control_flow_verified=false\n", .{
+                semantic.text(semantic.declaration(function.declaration).name),
+            });
+            break;
+        }
         std.debug.print("compiled_reservation_check function={s} live_receipt_and_custody_required=true read_authority_required=true separates_on_normal_return=true\n", .{
             semantic.text(semantic.declaration(function.declaration).name),
         });
