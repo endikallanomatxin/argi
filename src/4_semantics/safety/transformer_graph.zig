@@ -103,6 +103,7 @@ pub const Evidence = struct {
     choice_payloads: []const ChoicePayload = &.{},
     /// Callee-owned result storage starts vacant, independently of its caller.
     fresh_result: ?graph.GlobalBindingId = null,
+    consumed_formals: []const graph.GlobalBindingId = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
     observed_backings: []const ObservedBacking = &.{},
@@ -591,10 +592,17 @@ fn inferProductFlow(
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     var normal = headers[flow.normal_exit];
     var explicit = if (flow.return_exit) |exit| headers[exit] else null;
-    if (fresh_result) |payload| {
-        const ready = try domain.choiceResultReady(payload);
-        if (normal) |fallthrough| normal = try domain.apply(fallthrough, ready, &.{});
-        if (explicit) |early| explicit = try domain.apply(early, ready, &.{});
+    var exit_ready: decision.Formula = .yes;
+    if (fresh_result) |payload| exit_ready = try domain.choiceResultReady(payload);
+    for (evidence.consumed_formals) |binding| {
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, evidence.custody, binding) == null)
+            return error.InvalidEvidenceCoordinate;
+        const occupied = try context.variable(try domain.coordinate(binding));
+        exit_ready = try context.select(try domain.custodyVacant(binding, occupied), exit_ready, .no);
+    }
+    if (exit_ready != .yes) {
+        if (normal) |fallthrough| normal = try domain.apply(fallthrough, exit_ready, &.{});
+        if (explicit) |early| explicit = try domain.apply(early, exit_ready, &.{});
     }
     const returned = if (normal) |fallthrough|
         if (explicit) |early| try fallthrough.join(early, context, domain.arena) else fallthrough
@@ -869,7 +877,7 @@ pub fn inferProductGroup(
             defer frame.deinit();
             const frame_allocator = frame.allocator();
             var origins: std.ArrayList(Evidence.CustodyOrigins) = .empty;
-            var evidence: Evidence = .{ .exact_referents = member.exact_referents, .custody = member.custody };
+            var evidence: Evidence = .{ .exact_referents = member.exact_referents, .custody = member.custody, .consumed_formals = member.custody };
             if (self.recipes[index].result_payload) |variant| {
                 const width = member.formals.?.len;
                 result_payload = .{
@@ -3575,6 +3583,16 @@ test "safety graph moves consume custody through the decision relation" {
     const expected = try decision.Relation.moveCustody(footprint[0], footprint[1], try context.variable(permission), footprint, &context);
     const actual = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
     try std.testing.expectEqualDeep(expected, actual);
+    var consumes_source = evidence;
+    consumes_source.consumed_formals = &.{source};
+    semantic.blocks.items[0].nodes.len = 0;
+    const unconsumed = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, consumes_source, &context, .{})).?;
+    const source_occupied = try context.variable(decision.Relation.coordinate(footprint[0], .input));
+    try std.testing.expectEqual(source_occupied, unconsumed.violates);
+    semantic.blocks.items[0].nodes.len = 1;
+    const consumed = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, consumes_source, &context, .{})).?;
+    try std.testing.expectEqualDeep(expected, consumed);
+
     const source_origin: Slot = @enumFromInt(3);
     const target_origin: Slot = @enumFromInt(4);
     var provenance = evidence;
