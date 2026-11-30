@@ -5431,6 +5431,28 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(decision.Formula.no, try after_retirement.returnDomain(&context));
     try std.testing.expectEqual(decision.Formula.yes, after_retirement.violates);
 
+    // A caller can use the proof to admit a bounded write. The
+    // write's authority is independent of the guard's read permissions.
+    const write_authority: Slot = @enumFromInt(3);
+    const written: Slot = @enumFromInt(4);
+    const writable = try context.variable(write_authority);
+    const separation = try context.variable(caller_proof);
+    const write_ready = try context.select(separation, writable, .no);
+    const write = try Product.fromTransformer(.{
+        .returns = write_ready,
+        .violates = try context.select(write_ready, .no, .yes),
+        .writes = &.{.{ .slot = written, .value = .yes }},
+    }, &context, arena.allocator());
+    const guarded_write = try instantiated.then(write, &context, arena.allocator());
+    const early_write = try write.then(instantiated, &context, arena.allocator());
+    const permitted = try context.variable(decision.Relation.coordinate(write_authority, .input));
+    const entered = try context.select(proved, .no, try context.select(callable, permitted, .no));
+    const changed = try context.variable(decision.Relation.coordinate(written, .input));
+    try std.testing.expect(try guarded_write.establishes(entered, changed, &context));
+    try std.testing.expect(!try early_write.establishes(entered, changed, &context));
+    const unauthorized = try context.select(permitted, .no, callable);
+    try std.testing.expect(!try guarded_write.establishes(unauthorized, .yes, &context));
+
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
 }
