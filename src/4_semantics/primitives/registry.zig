@@ -296,7 +296,11 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
 /// Ordinary memory touched by the primitive itself, independently of ownership
 /// and validity transitions. Null preserves unknown/latent accesses. Empty means
 /// no access through arguments; argument evaluation still has its own effects.
-pub const MemoryAccess = struct { input: u32, write: bool = false };
+pub const MemoryAccess = struct {
+    input: u32,
+    write: bool = false,
+    region: enum { direct, allocation_backing } = .direct,
+};
 
 pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAccess {
     return switch (primitive) {
@@ -333,17 +337,20 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
         // Slot establishment checks the receipt's authenticated bounds and
         // logical index. It does not read or initialize the addressed bytes.
         .establish_allocation_slot => &.{.{ .input = AllocationSlotTransfer.backing_input }},
+        .prepare_allocation_metadata => &.{
+            .{ .input = 0 },
+            .{ .input = 0, .write = true, .region = .allocation_backing },
+        },
         .execution_complete, .trusted_opaque_move => &.{.{ .input = 0, .write = true }},
         .trusted_opaque_move_in, .trusted_opaque_move_out => &.{.{ .input = 1, .write = true }},
         .relocate, .trusted_opaque_relocate => &.{
             .{ .input = 0, .write = true },
             .{ .input = 1, .write = true },
         },
-        // Allocation companions and selected cleanup may touch captured or
-        // opaque resources beyond their direct input slots. Raw storage ABI
+        // Selected cleanup may touch captured or opaque resources beyond
+        // its direct input slots. Raw storage ABI
         // operations also lack a language storage identity for their addresses.
         .none,
-        .prepare_allocation_metadata,
         .trusted_opaque_drop,
         .raw_released_storage,
         => null,

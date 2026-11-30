@@ -318,8 +318,15 @@ pub const Infer = struct {
                     const summary = self.engine.summaries.getPtr(id).?;
                     const inputs = try self.allocator.alloc(facts.InputAccess, accesses.len);
                     for (accesses, inputs) |access, *target| target.* = .{
-                        .target = .{ .input_index = access.input },
+                        .target = .{
+                            .input_index = access.input,
+                            .projections = switch (access.region) {
+                                .direct => &.{},
+                                .allocation_backing => allocation_slot_relation.source.projections,
+                            },
+                        },
                         .mode = if (access.write) .write else .read,
+                        .backing = access.region == .allocation_backing,
                     };
                     summary.input_accesses = inputs;
                     summary.unknown_access = false;
