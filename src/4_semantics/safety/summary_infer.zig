@@ -306,6 +306,16 @@ pub const Infer = struct {
                 summary.required_live_inputs = &.{};
             }
             if (function.safety_primitive != .none) {
+                const primitive = primitive_transfer.forPrimitive(function.safety_primitive);
+                if (primitive.normal_return_check) |check| switch (check) {
+                    .disjoint_byte_ranges => {},
+                    .disjoint_allocations => |roles| {
+                        const summary = self.engine.summaries.getPtr(id).?;
+                        const live = try self.allocator.alloc(facts.InputPath, roles.len);
+                        for (roles, live) |input, *path| path.* = .{ .input_index = input };
+                        summary.required_live_inputs = live;
+                    },
+                };
                 if (self.primitiveReferenceRelation(function)) |relation| {
                     const summary = self.engine.summaries.getPtr(id).?;
                     if (summary.outputs.len == 1) {
