@@ -3279,3 +3279,15 @@ projected induction step. The initial layout, stable range bound,
 candidate allocation admission, nonmatching slot effects and
 retirement after loop exit still need to be connected to the
 complete compiled growth body.
+
+The pointwise relocation experiment now checks the zero-cursor
+base and the exit implication. The actual cursor initializer is
+zero, initial source custody implies the pointwise invariant,
+and the compiled increment cannot pass the supplied upper bound
+under the strict loop guard. The invariant and the exit guard
+imply that an arbitrary in-range position is empty in the source
+and owned in the destination. The same retirement obligation
+fails at initialization for a nonempty range. This proof uses a
+stable bound and supplies the initial occupancy and the exact
+slot mapping. The compiled allocation and release operations
+still need to establish and consume those premises.

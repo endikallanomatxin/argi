@@ -778,6 +778,8 @@ fn proveRelocationInduction(
         error.UnsupportedTransformerNode, error.InvalidEvidenceCoordinate => return,
         else => return err,
     }) orelse return;
+    const initializer = semantic.node(semantic.binding(cursor).initialization orelse return).content;
+    if (initializer != .int_literal or initializer.int_literal != 0) return;
     const width = @as(usize, semantic.target.pointerBytes()) * 8;
     const mapping = try arena.alloc(Slot, update.width);
     mapping[0] = @enumFromInt(8);
@@ -785,6 +787,8 @@ fn proveRelocationInduction(
     var before: SafetyDecision.Formula = .no;
     var guard: SafetyDecision.Formula = .no;
     var in_range: SafetyDecision.Formula = .no;
+    var zero: SafetyDecision.Formula = .yes;
+    var within_limit: SafetyDecision.Formula = .yes;
     for (0..width) |bit| {
         mapping[1 + bit] = @enumFromInt(9 + 3 * bit);
         const current = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .input));
@@ -794,6 +798,9 @@ fn proveRelocationInduction(
         equal = try context.select(same, equal, .no);
         before = try unsignedLessBit(context, query, current, before);
         guard = try unsignedLessBit(context, current, limit, guard);
+        const next = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .output));
+        within_limit = try context.select(next, try context.select(limit, within_limit, .no), try context.select(limit, .yes, within_limit));
+        zero = try context.select(current, .no, zero);
         in_range = try unsignedLessBit(context, query, limit, in_range);
     }
     const source = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
@@ -812,7 +819,19 @@ fn proveRelocationInduction(
     if (!try iteration.establishes(pre, invariant, context) or
         try advance_effect.establishes(pre, invariant, context))
         return error.CompiledRelocationInvariantMismatch;
-    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true\n", .{
+    const initial = try context.select(zero, try context.select(in_range, pending, .no), .no);
+    if (try context.select(invariant, .no, initial) != .no)
+        return error.CompiledRelocationInvariantMismatch;
+    const exit = try context.select(guard, .no, try context.select(in_range, invariant, .no));
+    const retire: SafetyProduct = .{ .violates = source };
+    if (!try retire.establishes(exit, moved, context) or try retire.establishes(initial, moved, context))
+        return error.CompiledRelocationInvariantMismatch;
+    const return_scope = try arena.alloc(Slot, 9 + 3 * width);
+    for (return_scope, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    const update_relation = try advance_effect.materialize(return_scope, context, arena);
+    if (try context.select(guard, try context.select(within_limit, .no, update_relation.returns), .no) != .no)
+        return error.CompiledRelocationInvariantMismatch;
+    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name),
     });
 }
