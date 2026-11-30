@@ -894,7 +894,7 @@ fn measureOpaqueRelocation(
                     .destination = @enumFromInt(1),
                     .authority = @enumFromInt(2),
                     .relocatable = @enumFromInt(3),
-                    .separation = .{ .runtime_check = guard },
+                    .separation = .runtime_check,
                     .dependencies = &.{.{ .value = @enumFromInt(6), .domain = @enumFromInt(7) }},
                 }},
             };

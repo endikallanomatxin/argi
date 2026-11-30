@@ -3736,3 +3736,12 @@ This removes the supplied separation premise for the two relocated slot
 ranges. It still uses independent custody, authority, liveness and
 dependency inputs. It does not certify that the complete reservations
 are disjoint or establish the safety of the allocation call.
+
+Checking complete reservation separation immediately before relocation
+would be too late to establish the safety of the growth path. Typed
+allocation prepares companion metadata inside the successful producer
+before the caller receives the owner. Any guarantee needed to authorize
+those writes must hold before preparation. The release footprint also
+uses the private release extent, which can exceed the exposed payload
+extent. A proof for two selected element ranges cannot discharge either
+of these obligations.

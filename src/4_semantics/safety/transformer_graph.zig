@@ -168,7 +168,7 @@ pub const Evidence = struct {
             /// Use the checked indices of two equal-layout slots of the
             /// same immutable backing snapshot.
             evaluated_indices,
-            runtime_check: graph.GlobalNodeId,
+            runtime_check,
         },
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
@@ -2549,6 +2549,13 @@ const Domain = struct {
         return error.MissingCallTransformer;
     }
 
+    fn precedingStatement(self: Domain, consumer: graph.GlobalNodeId) ?graph.GlobalNodeId {
+        const block = self.semantic.blocks.items[@intFromEnum(self.body)];
+        const statements = self.semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+        const index = std.mem.indexOfScalar(graph.GlobalNodeId, statements, consumer) orelse return null;
+        return if (index != 0) statements[index - 1] else null;
+    }
+
     fn runtimeProof(self: Domain, consumer: graph.GlobalNodeId) ?Slot {
         var index = self.runtime_proof_start;
         for (self.relocations) |relocation| {
@@ -2596,7 +2603,8 @@ const Domain = struct {
                 try self.validateIndependentEvidenceSlot(cell, &coordinates);
                 break :blk try self.evidenceBit(cell);
             },
-            .runtime_check => |check| blk: {
+            .runtime_check => blk: {
+                const check = self.precedingStatement(statement) orelse return error.UnprovedSeparation;
                 const reference = self.semantic.semanticType(self.semantic.node(actuals[0].value).ty orelse return error.UnsupportedTransformerNode);
                 if (reference != .pointer or
                     !checkedSlotRanges(self.semantic, self.body, check, acquisitions, reference.pointer.child))
@@ -3108,10 +3116,7 @@ const Domain = struct {
                                 var next = state;
                                 for (self.relocations) |relocation| {
                                     if (relocation.separation != .runtime_check) continue;
-                                    const check = relocation.separation.runtime_check;
-                                    if (check != id) continue;
-                                    if (!@import("lexical_forwarding.zig").consecutiveStatements(self.semantic, self.body, id, relocation.statement))
-                                        return error.UnprovedSeparation;
+                                    if (self.precedingStatement(relocation.statement) != id) continue;
                                     next = try self.apply(next, .yes, &.{.{ .slot = self.runtimeProof(relocation.statement).?, .value = .yes }});
                                     matched = true;
                                 }
