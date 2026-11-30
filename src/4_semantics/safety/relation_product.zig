@@ -939,3 +939,50 @@ test "safety failure frames distinguish bounded writes before and after the spli
     try std.testing.expect(!try after_error.preservesCell(backing, &context));
     try std.testing.expect(try after_error.preservesCell(receipt, &context));
 }
+
+test "safety repacking a selected owner preserves the direct return relation" {
+    var work = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer work.deinit();
+    const arena = work.allocator();
+    var context: decision.Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+
+    const tag: Slot = @enumFromInt(0);
+    const packed_owner: Slot = @enumFromInt(1);
+    const backing_live: Slot = @enumFromInt(2);
+    const temporary: Slot = @enumFromInt(3);
+    const selected = try context.variable(tag);
+    const live = try context.variable(backing_live);
+    const empty_temporary = try Product.fromTransformer(.{
+        .writes = &.{.{ .slot = temporary, .value = .no }},
+    }, &context, arena);
+    var unpack_writes: [2]decision.Write = undefined;
+    const unpack = try Product.fromTransformer(
+        try decision.Relation.custodyMoveEffect(packed_owner, temporary, live, &unpack_writes, &context),
+        &context,
+        arena,
+    );
+    var repack_writes: [2]decision.Write = undefined;
+    const repack = try Product.fromTransformer(
+        try decision.Relation.custodyMoveEffect(temporary, packed_owner, live, &repack_writes, &context),
+        &context,
+        arena,
+    );
+    const moved = try unpack.then(repack, &context, arena);
+    const matched = try Product.branch(selected, moved, .{}, &context, arena);
+    const published = try (try empty_temporary.then(matched, &context, arena)).project(3, &context, arena);
+    const ready = try context.select(live, try context.variable(packed_owner), .no);
+    const safe = try context.select(selected, ready, .yes);
+    const direct = try Product.fromTransformer(.{
+        .returns = safe,
+        .violates = try context.select(safe, .no, .yes),
+    }, &context, arena);
+    try std.testing.expect(try direct.covers(published, &context));
+    try std.testing.expect(try published.covers(direct, &context));
+
+    const moved_twice = try unpack.then(unpack, &context, arena);
+    const invalid_match = try Product.branch(selected, moved_twice, .{}, &context, arena);
+    const invalid = try (try empty_temporary.then(invalid_match, &context, arena)).project(3, &context, arena);
+    const selected_error = try invalid.selectOutcome(try context.select(selected, .no, .yes), &context, arena);
+    try std.testing.expectEqual(try context.variable(decision.Relation.coordinate(tag, .input)), selected_error.violates);
+}
