@@ -1132,16 +1132,20 @@ pub fn checkedSlotRanges(
     const size = types.sizeOf(semantic, element_type) catch return false;
     if (size == 0) return false;
     const ranges = checkedByteRanges(semantic, check) orelse return false;
-    for (ranges, slots) |range, slot| {
+    var checked_addresses: [2]graph.GlobalNodeId = undefined;
+    for (ranges, slots, &checked_addresses) |range, slot, *checked| {
         const raw_type = semantic.node(slot.raw_slot).ty orelse return false;
         if (!@import("../global/c_abi.zig").isRawPointer(semantic, raw_type)) return false;
         const address = semantic.node(range.address).content;
         if (address != .struct_field_access or address.struct_field_access.field_index != 0) return false;
-        if (!sameImmutableValue(semantic, address.struct_field_access.value, slot.raw_slot)) return false;
+        checked.* = address.struct_field_access.value;
         const length = semantic.node(slotInitializer(semantic, body, check, range.length)).content;
         if (length != .int_literal or length.int_literal != size) return false;
     }
-    return true;
+    const first = slots[0].raw_slot;
+    const second = slots[1].raw_slot;
+    return (sameImmutableValue(semantic, checked_addresses[0], first) and sameImmutableValue(semantic, checked_addresses[1], second)) or
+        (sameImmutableValue(semantic, checked_addresses[0], second) and sameImmutableValue(semantic, checked_addresses[1], first));
 }
 
 fn sameImmutableValue(semantic: *const graph.GlobalSemanticGraph, a: graph.GlobalNodeId, b: graph.GlobalNodeId) bool {
