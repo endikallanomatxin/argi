@@ -119,6 +119,10 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
         post_states: usize = 0,
         opaque_effects: usize = 0,
     };
+    const allocation_type = for (graph.functions.items) |function| {
+        if (function.safety_primitive == .establish_allocation and function.output.len == 1)
+            break graph.fields.items[function.output.start].ty;
+    } else null;
     var counts: Counts = .{};
     var iterator = engine.summaries.iterator();
     while (iterator.next()) |row| {
@@ -144,9 +148,22 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
                     for (summary.outputs[0].variants) |outcome| {
                         if (outcome.index >= range.len) continue;
                         const variant = graph.variants.items[range.start + outcome.index];
-                        std.debug.print("allocation_outcome function_id={d} variant={s} cleanup_obligation={} fresh_roots={d} exact_fresh_backing={}\n", .{
-                            @intFromEnum(row.key_ptr.*),         graph.text(variant.name),         outcome.value.fresh_cleanup_obligation,
-                            outcome.value.fresh_owned_roots.len, outcome.value.owns_fresh_backing,
+                        const types = @import("4_semantics/global/types.zig");
+                        const origins = if (allocation_type != null and variant.payload_type != null and
+                            types.equal(graph, allocation_type.?, variant.payload_type.?))
+                            backingAcquisitionOrigins(outcome.value)
+                        else
+                            null;
+                        std.debug.print("allocation_outcome function_id={d} variant={s} cleanup_obligation={} fresh_roots={d} exact_fresh_backing={} backing_origins_present={} acquired_origins={d} forwarded_origins={d} backing_observes_fresh_owner={}\n", .{
+                            @intFromEnum(row.key_ptr.*),
+                            graph.text(variant.name),
+                            outcome.value.fresh_cleanup_obligation,
+                            outcome.value.fresh_owned_roots.len,
+                            outcome.value.owns_fresh_backing,
+                            origins != null,
+                            if (origins) |value| value.fresh_acquisition_origins.len else 0,
+                            if (origins) |value| value.input_acquisition_origins.len else 0,
+                            if (origins) |value| value.observes_fresh_backing else false,
                         });
                     }
                 }
@@ -629,6 +646,22 @@ fn measureDecisionOutcomeGroup(
         });
         printDecisionRows(relation, &context, name, cells);
     }
+}
+
+// Diagnostic for the registered Allocation layout. Seeing an origin in
+// this projection does not prove that it is the only possible origin.
+fn backingAcquisitionOrigins(value: *const @import("4_semantics/safety/facts.zig").ValueEffect) ?*const @import("4_semantics/safety/facts.zig").ValueEffect {
+    const field = @import("4_semantics/primitives/registry.zig").AllocationTransfer.backing_reference_field;
+    for (value.fields) |backing| {
+        if (backing.index != field) continue;
+        for (backing.value.variants) |variant| {
+            if (variant.index != 1) continue;
+            for (variant.value.fields) |payload| {
+                if (payload.index == 0) return payload.value;
+            }
+        }
+    }
+    return null;
 }
 
 const SafetyProduct = @import("4_semantics/safety/relation_product.zig").Product;

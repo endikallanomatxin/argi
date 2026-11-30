@@ -3662,3 +3662,21 @@ origin and range evidence carried through the call. For an unresolved
 provider, separation needs a checked contract or must remain an unresolved
 obligation. This also keeps error continuations independent of the success
 arm's acquisition and authority.
+
+The reference summaries distinguish physical acquisition from a fresh owner
+in the real collection cases. In a serial `--safety-footprint 1` run, the
+successful concrete allocator outcome in
+`30_dynamic_array_owning_growth_failure_atomic` carried one acquired
+origin on the backing observation. The successful `allocate` and
+`allocate_bytes` wrappers carried a fresh owner root but no acquisition
+origin on that observation. In `array_owned_strings_straight` even the
+reachable concrete provider's success observed its fresh owner without
+publishing an acquisition origin. The error outcomes carried neither.
+
+The direct and erased call boundaries therefore need different evidence.
+A verified provider can return an acquisition-backed region directly.
+A provider that carves several live regions from one backing needs to
+prove disjoint subranges, since those regions can share the same origin.
+The erased contract needs a guarantee that covers both implementations
+before its caller can discharge the relocation obligation. Counting
+acquisition origins alone cannot establish that guarantee.
