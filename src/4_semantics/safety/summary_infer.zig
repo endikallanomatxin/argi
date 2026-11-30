@@ -13,7 +13,7 @@ const cleanup_activation = @import("cleanup_activation.zig");
 const primitive_transfer = @import("../primitives/registry.zig");
 
 pub const allocation_slot_relation: facts.ReferenceRelation = .{
-    .source = .{ .input_index = 0, .projections = &.{ .dereference, .{ .field = primitive_transfer.AllocationTransfer.backing_reference_field }, .{ .variant = 1 }, .{ .field = 0 } } },
+    .source = .{ .input_index = primitive_transfer.AllocationSlotTransfer.backing_input, .projections = &.{ .dereference, .{ .field = primitive_transfer.AllocationTransfer.backing_reference_field }, .{ .variant = 1 }, .{ .field = 0 } } },
     .grade = .checked_backing,
 };
 
@@ -9098,11 +9098,12 @@ pub const Infer = struct {
                 break :blk result;
             },
             .allocation_slot => blk: {
+                const roles = primitive_transfer.AllocationSlotTransfer;
                 var result = try self.mergeValueEffects(
-                    try self.validityOnlyEffect(try self.inputValueEffect(2, &.{})),
-                    try self.validityOnlyEffect(try self.inputValueEffect(0, &.{.dereference})),
+                    try self.validityOnlyEffect(try self.inputValueEffect(roles.anchor_input, &.{})),
+                    try self.validityOnlyEffect(try self.inputValueEffect(roles.backing_input, &.{.dereference})),
                 );
-                result.input_owned_roots = try self.oneInputPath(0, &.{});
+                result.input_owned_roots = try self.oneInputPath(roles.backing_input, &.{});
                 result.reference_relation = allocation_slot_relation;
                 break :blk result;
             },

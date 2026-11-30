@@ -319,7 +319,7 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
         .native_allocated_storage, .raw_allocated_storage => &.{},
         // Slot establishment checks the receipt's authenticated bounds and
         // logical index. It does not read or initialize the addressed bytes.
-        .establish_allocation_slot => &.{.{ .input = 0 }},
+        .establish_allocation_slot => &.{.{ .input = AllocationSlotTransfer.backing_input }},
         .execution_complete, .trusted_opaque_move => &.{.{ .input = 0, .write = true }},
         .trusted_opaque_move_in, .trusted_opaque_move_out => &.{.{ .input = 1, .write = true }},
         .relocate, .trusted_opaque_relocate => &.{
@@ -362,6 +362,13 @@ pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").Gl
     const child = graph.semanticType(output.pointer.child);
     return output.pointer.mutability == .read_only and child == .builtin and child.builtin == .Any;
 }
+
+/// Operand roles of checked slot establishment in the completed call record.
+pub const AllocationSlotTransfer = struct {
+    pub const backing_input = 0;
+    pub const anchor_input = 2;
+    pub const index_input = 3;
+};
 
 /// Allocation establishment publishes one fresh storage root and borrows its
 /// anchor and virtual deallocator. Both interpreters use this field mapping;

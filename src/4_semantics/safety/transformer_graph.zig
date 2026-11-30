@@ -1036,14 +1036,10 @@ pub fn slotAcquisition(
     const input = semantic.node(call.function_call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
     const fields = input.struct_value_literal.fields;
-    const actual = semantic.value_fields.items[fields.start..][0..fields.len];
-    var allocation: ?graph.GlobalNodeId = null;
-    var index: ?graph.GlobalNodeId = null;
-    for (actual) |argument| {
-        const name = semantic.text(argument.name);
-        if (std.mem.eql(u8, name, "allocation")) allocation = argument.value;
-        if (std.mem.eql(u8, name, "index")) index = argument.value;
-    }
+    const roles = @import("../primitives/registry.zig").AllocationSlotTransfer;
+    if (fields.len != callee.input.len or fields.len <= roles.index_input) return null;
+    const allocation = semantic.value_fields.items[fields.start + roles.backing_input].value;
+    const index = semantic.value_fields.items[fields.start + roles.index_input].value;
     const pointer_node = semantic.node(pointer).content;
     const evaluation = if (pointer_node == .binding_use) blk: {
         const block = semantic.blocks.items[@intFromEnum(body)];
@@ -1054,14 +1050,14 @@ pub fn slotAcquisition(
         }
         return null;
     } else consumer;
-    const choice = semantic.node(slotInitializer(semantic, body, evaluation, index orelse return null)).content;
+    const choice = semantic.node(slotInitializer(semantic, body, evaluation, index)).content;
     if (choice != .choice_literal) return null;
     const payload = semantic.node(choice.choice_literal.payload orelse return null).content;
     if (payload != .struct_value_literal or payload.struct_value_literal.assumed_fields.len != 0 or payload.struct_value_literal.fields.len != 1)
         return null;
     const result = semantic.value_fields.items[payload.struct_value_literal.fields.start].value;
     if (!types.isBuiltin(semantic, semantic.node(result).ty orelse return null, .UIntNative)) return null;
-    const index_value = semantic.node(index.?).content;
+    const index_value = semantic.node(index).content;
     const index_evaluation = if (index_value == .binding_use) blk: {
         const block = semantic.blocks.items[@intFromEnum(body)];
         for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
@@ -1072,7 +1068,7 @@ pub fn slotAcquisition(
         return null;
     } else evaluation;
     return .{
-        .allocation = allocation orelse return null,
+        .allocation = allocation,
         .index = result,
         .index_evaluation = index_evaluation,
         .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
