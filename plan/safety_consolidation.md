@@ -3308,3 +3308,12 @@ without exceeding the entry bound. Together with the checked exit
 implication this excludes stalled or wrapping iterates in the
 projected model. The result remains conditional on preserving the
 bound and the allocation premises across real iterations.
+
+The growth audit now checks that the compiled loop's false edge
+reaches a selected destructor for the same borrowed allocation
+field used as the relocation source. In the projected frame, a
+release requires live backing and empty source custody. It follows
+from the exit invariant, retires the old backing and preserves
+destination custody. Both early and repeated release fail. The
+destructor's identity and operand come from the compiled graph.
+Its release semantics remain an explicit model at this cut point.

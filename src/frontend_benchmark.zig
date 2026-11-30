@@ -642,7 +642,7 @@ fn measureOpaqueRelocation(
             const callee_id = for (semantic.functions.items, 0..) |candidate, ordinal| {
                 if (candidate.body == body_id) break @as(graph.GlobalFunctionId, @enumFromInt(ordinal));
             } else continue;
-            try measureRelocationLoopIndices(semantic, callee_id, indices, .{ .effect = effect.effect, .context = &context, .arena = arena });
+            try measureRelocationLoopIndices(semantic, callee_id, indices, backings[0].binding, .{ .effect = effect.effect, .context = &context, .arena = arena });
         }
     }
 }
@@ -657,6 +657,7 @@ fn measureRelocationLoopIndices(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     callee: @import("4_semantics/global/graph.zig").GlobalFunctionId,
     indices: [2]@import("4_semantics/global/graph.zig").GlobalNodeId,
+    source_allocation: @import("4_semantics/global/graph.zig").GlobalBindingId,
     experiment: RelocationExperiment,
 ) !void {
     const allocator = experiment.context.allocator;
@@ -699,12 +700,41 @@ fn measureRelocationLoopIndices(
                     if (declaration != .binding_declaration or declaration.binding_declaration == cursor.binding_use) break;
                 } else {
                     if (ordinal != 0) {
-                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller, experiment, block.action.condition.statement);
+                        const release = relocationExitRelease(semantic, flow, block.successors[1], node.function_call.input, source_allocation);
+                        try checkRelocationLoopOperands(semantic, allocator, bindings, paths, loop.while_statement.body, statement, cursor.binding_use, caller, experiment, block.action.condition.statement, release);
                     }
                 }
             }
         }
     }
+}
+
+fn relocationExitRelease(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    flow: @import("4_semantics/safety/structured_flow.zig").Flow,
+    exit: ?usize,
+    relocation_input: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    formal: @import("4_semantics/global/graph.zig").GlobalBindingId,
+) bool {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const namedActual = @import("4_semantics/safety/ordered_observation.zig").namedActual;
+    const input = semantic.node(relocation_input).content;
+    if (input != .struct_value_literal) return false;
+    const fields = input.struct_value_literal.fields;
+    const actual = namedActual(semantic, semantic.value_fields.items[fields.start..][0..fields.len], semantic.binding(formal).name) orelse return false;
+    const before = inference.borrowedField(semantic, actual) orelse return false;
+    const successor = flow.blocks[exit orelse return false].action;
+    if (successor != .statement) return false;
+    const release = semantic.node(successor.statement).content;
+    if (release != .function_call or release.function_call.callee_value != null) return false;
+    const destroyed = @import("4_semantics/global/standard_contracts.zig").deinitializedType(semantic, release.function_call.callee) orelse return false;
+    const args = semantic.node(release.function_call.input).content;
+    if (args != .struct_value_literal or args.struct_value_literal.fields.len != 1) return false;
+    const receiver = semantic.value_fields.items[args.struct_value_literal.fields.start].value;
+    const after = inference.borrowedField(semantic, receiver) orelse return false;
+    const pointer = semantic.semanticType(semantic.node(receiver).ty orelse return false);
+    return before.binding == after.binding and before.field == after.field and
+        pointer == .pointer and @import("4_semantics/global/types.zig").equal(semantic, pointer.pointer.child, destroyed);
 }
 
 fn checkRelocationLoopOperands(
@@ -718,6 +748,7 @@ fn checkRelocationLoopOperands(
     caller: @import("4_semantics/global/graph.zig").Function,
     experiment: RelocationExperiment,
     loop_statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    release: bool,
 ) !void {
     const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
     const block = semantic.blocks.items[@intFromEnum(body)];
@@ -755,7 +786,7 @@ fn checkRelocationLoopOperands(
             semantic.text(semantic.declaration(caller.declaration).name),
         });
         if (call_ordinal + 2 != statements.len) return;
-        try proveRelocationInduction(semantic, body, statements[call_ordinal + 1], cursor, caller, experiment, loop_statement);
+        try proveRelocationInduction(semantic, body, statements[call_ordinal + 1], cursor, caller, experiment, loop_statement, release);
     }
 }
 
@@ -767,6 +798,7 @@ fn proveRelocationInduction(
     caller: @import("4_semantics/global/graph.zig").Function,
     experiment: RelocationExperiment,
     loop_statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    release: bool,
 ) !void {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
@@ -854,8 +886,20 @@ fn proveRelocationInduction(
     if (try context.select(invariant, .no, initial) != .no)
         return error.CompiledRelocationInvariantMismatch;
     const exit = try context.select(guard, .no, try context.select(in_range, invariant, .no));
-    const retire: SafetyProduct = .{ .violates = source };
-    if (!try retire.establishes(exit, moved, context) or try retire.establishes(initial, moved, context))
+    const old_backing: Slot = @enumFromInt(4);
+    const live = try context.variable(SafetyDecision.Relation.coordinate(old_backing, .input));
+    const releasable = try context.select(try context.variable(@enumFromInt(0)), .no, try context.variable(old_backing));
+    const retire = try SafetyProduct.fromTransformer(.{
+        .returns = releasable,
+        .violates = try context.select(releasable, .no, .yes),
+        .writes = &.{.{ .slot = old_backing, .value = .no }},
+    }, context, arena);
+    const retired = try context.select(live, .no, moved);
+    const live_exit = try context.select(live, exit, .no);
+    const live_initial = try context.select(live, initial, .no);
+    const repeated = try retire.then(retire, context, arena);
+    if (!try retire.establishes(live_exit, retired, context) or try retire.establishes(live_initial, moved, context) or
+        try repeated.establishes(live_exit, .yes, context))
         return error.CompiledRelocationInvariantMismatch;
     const iteration_relation = try iteration.materialize(frame, context, arena);
     const progress = try context.select(strict_advance, within_limit, .no);
@@ -864,8 +908,8 @@ fn proveRelocationInduction(
     if (pre == .no or try context.select(returning, .no, pre) != .no or
         try context.select(pre, try context.select(progress, .no, iteration_relation.returns), .no) != .no)
         return error.CompiledRelocationInvariantMismatch;
-    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true\n", .{
-        semantic.text(semantic.declaration(caller.declaration).name),
+    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true compiled_release_matches_source={}\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name), release,
     });
 }
 
