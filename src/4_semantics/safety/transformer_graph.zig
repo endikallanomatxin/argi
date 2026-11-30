@@ -114,8 +114,8 @@ pub const Evidence = struct {
         dependencies: []const decision.Relation.Dependency,
         /// When present, destination is the queried slot. The provider
         /// certifies that written is the evaluated index of the actual
-        /// destination and that any different slot is writable, vacant,
-        /// and separate from the source in this domain.
+        /// destination and that the actual slot is separate from the
+        /// source in this domain.
         index: ?IndexProjection = null,
 
         pub const IndexProjection = struct {
@@ -125,6 +125,9 @@ pub const Evidence = struct {
             resident: ?Slot = null,
             /// Write authority for the evaluated indexed destination.
             write: ?Slot = null,
+            /// Vacancy of the evaluated destination when it is outside
+            /// the tracked point. Required only on the unequal branch.
+            other_vacant: Slot,
             /// Omit to recover the validated index from allocation-slot establishment.
             written: ?graph.GlobalNodeId = null,
         };
@@ -1674,17 +1677,10 @@ const Domain = struct {
             const abstract = indices.resident;
             if ((destination == null) != (abstract != null)) return error.InvalidEvidenceCoordinate;
             if (abstract != null and indices.write == null) return error.InvalidEvidenceCoordinate;
-            if (indices.write) |permission| {
-                try self.validateDependencySlot(permission);
-                if (permission == abstract) return error.InvalidEvidenceCoordinate;
-                for (self.observed_backings) |observation| {
-                    if (permission == observation.live or permission == observation.initialized) return error.InvalidEvidenceCoordinate;
-                }
-                for (retention.dependencies) |dependency| {
-                    if (permission == dependency.value or permission == dependency.domain) return error.InvalidEvidenceCoordinate;
-                }
-            }
-            if (abstract) |cell| {
+            if (indices.write == abstract and abstract != null or indices.write == indices.other_vacant or abstract == indices.other_vacant)
+                return error.InvalidEvidenceCoordinate;
+            for ([_]?Slot{ indices.write, abstract, indices.other_vacant }) |evidence_slot| {
+                const cell = evidence_slot orelse continue;
                 try self.validateDependencySlot(cell);
                 for (self.observed_backings) |observation| {
                     if (cell == observation.live or cell == observation.initialized) return error.InvalidEvidenceCoordinate;
@@ -1694,7 +1690,7 @@ const Domain = struct {
                 }
             }
             const authorized_entry = try self.apply(ready, try self.evidenceBit(indices.write), &.{});
-            break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, actuals[2].value, source.binding_use, indices.queried, written);
+            break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, actuals[2].value, source.binding_use, indices.queried, written, indices.other_vacant);
         } else try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
@@ -1710,6 +1706,7 @@ const Domain = struct {
         source: graph.GlobalBindingId,
         queried: graph.GlobalNodeId,
         written: graph.GlobalNodeId,
+        other_vacant: Slot,
     ) !State {
         const comparison_result = try self.comparison(.{ .operator = .equal, .left = queried, .right = written });
         const checked = try self.apply(state, comparison_result.safe, &.{});
@@ -1730,8 +1727,11 @@ const Domain = struct {
         };
 
         const separate = try self.applyEffect(checked, .{ .returns = try self.context.select(comparison_result.value, .no, .yes) });
-        const ready = try self.context.select(authority, try self.context.variable(source_slot), .no);
-        const consumed = try self.apply(separate, ready, &.{.{ .slot = source_slot, .value = .no }});
+        const ready = try self.context.select(authority, try self.context.select(try self.evidenceBit(other_vacant), try self.context.variable(source_slot), .no), .no);
+        const consumed = try self.apply(separate, ready, &.{
+            .{ .slot = source_slot, .value = .no },
+            .{ .slot = other_vacant, .value = .no },
+        });
         const retired = try self.retireCustodyObservations(consumed, source, source, .yes);
         return into_slot.join(retired, self.context, self.arena);
     }
@@ -2908,7 +2908,7 @@ test "safety graph moves consume custody through the decision relation" {
     });
     const backing: Slot = @enumFromInt(3);
     const indexed: Evidence = .{
-        .extra_slots = 1,
+        .extra_slots = 2,
         .observed_backings = &.{.{ .binding = saved, .live = backing }},
         .custody = both.custody,
         .unsigned_cells = &.{.{ .binding = queried }},
@@ -2917,7 +2917,7 @@ test "safety graph moves consume custody through the decision relation" {
             .source = source,
             .destination = target,
             .dependencies = &.{},
-            .index = .{ .queried = query, .written = zero },
+            .index = .{ .queried = query, .written = zero, .other_vacant = @enumFromInt(4) },
         }},
     };
     const indexed_move = (try inferProduct(
@@ -2931,15 +2931,21 @@ test "safety graph moves consume custody through the decision relation" {
         .{},
     )).?;
     var matches: decision.Formula = .yes;
-    for (4..12) |bit| {
+    for (5..13) |bit| {
         const value = try context.variable(decision.Relation.coordinate(@enumFromInt(bit), .input));
         matches = try context.select(value, .no, matches);
     }
-    const expected_occupancy = try context.select(matches, occupied, try context.select(occupied, .no, .yes));
+    const vacant_elsewhere = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+    const only_destination_occupied = try context.select(occupied, .no, try context.select(vacant_elsewhere, .no, .yes));
+    const expected_occupancy = try context.select(matches, occupied, only_destination_occupied);
     const source_consumed = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input)), .no, expected_occupancy);
     const backing_live = try context.variable(decision.Relation.coordinate(backing, .input));
     const live_entry = try context.select(backing_live, admitted, .no);
-    try std.testing.expect(try indexed_move.effect.establishes(live_entry, source_consumed, &context));
+    const vacant_entry = try context.select(vacant_elsewhere, live_entry, .no);
+    const occupied_elsewhere = try context.select(vacant_elsewhere, .no, live_entry);
+    try std.testing.expect(try indexed_move.effect.establishes(try context.select(matches, occupied_elsewhere, .no), source_consumed, &context));
+    try std.testing.expect(!try indexed_move.effect.establishes(try context.select(matches, .no, occupied_elsewhere), .yes, &context));
+    try std.testing.expect(try indexed_move.effect.establishes(vacant_entry, source_consumed, &context));
     const retire = try Product.fromTransformer(.{ .writes = &.{.{ .slot = backing, .value = .no }} }, &context, published_arena.allocator());
     const stale_indexed_move = try retire.then(indexed_move.effect, &context, published_arena.allocator());
     try std.testing.expect(!try stale_indexed_move.establishes(live_entry, .yes, &context));

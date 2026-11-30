@@ -3136,3 +3136,12 @@ from backing validity, occupancy and retained dependencies. It is
 checked before selecting the projected branch. The compiled
 `_trusted_uninit_write` witness now proves that an otherwise live,
 vacant destination with no write authority yields a violation.
+
+For a write outside the tracked point, the transfer now checks and
+consumes a vacancy coordinate for the actual destination. The
+matching branch continues to check the tracked resident cell.
+The graph regression distinguishes the branches even when the
+tracked point is vacant and the other destination is occupied.
+The compiled matching-index witness remains valid independently
+of the other coordinate. This coordinate still requires a checked
+caller binding to the evaluated slot.
