@@ -868,8 +868,7 @@ fn proveRelocationInduction(
         in_range = try unsignedLessBit(context, query, limit, in_range);
     }
     const guard_effect = try compiled_guard.effect.rebase(guard_mapping, frame_width, context, arena);
-    const guard_relation = try guard_effect.materialize(frame, context, arena);
-    if (guard_relation.violates != .no or try guard_relation.returnDomain(context) != guard)
+    if (guard_effect.violates != .no or try guard_effect.returnDomain(context) != guard)
         return error.CompiledRelocationInvariantMismatch;
     const source = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
     const destination = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
@@ -908,7 +907,7 @@ fn proveRelocationInduction(
         return error.CompiledRelocationInvariantMismatch;
     const iteration_relation = try iteration.materialize(frame, context, arena);
     const progress = try context.select(strict_advance, within_limit, .no);
-    const returning = try iteration_relation.returnDomain(context);
+    const returning = try iteration.returnDomain(context);
     // Invariant preservation alone also holds for a nonreturning step.
     if (pre == .no or try context.select(returning, .no, pre) != .no or
         try context.select(pre, try context.select(progress, .no, iteration_relation.returns), .no) != .no)
@@ -970,8 +969,7 @@ fn measureRelocationContinuation(
     const saved: SafetyProduct = .{ .violates = try context.select(old_backing, .no, .yes) };
     const fresh_result = try relocated.then(fresh, context, arena);
     const saved_result = try relocated.then(saved, context, arena);
-    const fresh_relation = try fresh_result.materialize(scope, context, arena);
-    if (try fresh_relation.returnDomain(context) != admitted or
+    if (try fresh_result.returnDomain(context) != admitted or
         fresh_result.violates != effect.violates or saved_result.violates != .yes)
         return error.CompiledRelocationMismatch;
     std.debug.print("compiled_relocation_continuation function={s} fresh_read_proved=true saved_read_rejected=true\n", .{
@@ -1309,16 +1307,14 @@ fn measureScalarCapacityGuard(
         read_mapping[3 + 2 * bit] = footprint[6 + 3 * bit];
     }
     const range_check = try read_guard.effect.rebase(read_mapping, full_scope.len, context, arena);
-    const range_relation = try range_check.materialize(full_scope, context, arena);
-    if (range_relation.violates != .no or try range_relation.returnDomain(context) != saved_index_in_range)
+    if (range_check.violates != .no or try range_check.returnDomain(context) != saved_index_in_range)
         return error.CompiledAppendCompositionMismatch;
 
     const fresh_read = try context.select(entry_backing, entry_resident, .no);
     const fresh_probe: SafetyProduct = .{ .violates = try context.select(fresh_read, .no, .yes) };
     const with_range_check = try full.then(range_check, context, arena);
     const with_fresh_read = try with_range_check.then(fresh_probe, context, arena);
-    const read_relation = try with_fresh_read.materialize(full_scope, context, arena);
-    if (with_fresh_read.violates != failure or try read_relation.returnDomain(context) != try full_relation.returnDomain(context))
+    if (with_fresh_read.violates != failure or try with_fresh_read.returnDomain(context) != try full.returnDomain(context))
         return error.CompiledAppendCompositionMismatch;
 
     const saved_view = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));

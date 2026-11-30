@@ -274,6 +274,17 @@ pub const Product = struct {
         return result;
     }
 
+    /// Disjoint factors can eliminate their outputs independently.
+    /// Implicit identity outside their footprints admits every entry.
+    pub fn returnDomain(self: Product, context: *decision.Context) !decision.Formula {
+        var domain: decision.Formula = .yes;
+        for (self.factors.items) |factor| {
+            domain = try context.select(factor.return_domain, domain, .no);
+            if (domain == .no) break;
+        }
+        return domain;
+    }
+
     pub fn isBottom(self: Product) bool {
         return self.violates == .no and !self.hasNormalReturn();
     }

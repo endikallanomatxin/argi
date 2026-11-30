@@ -3334,3 +3334,13 @@ present as in the previous audit. These are measurements of
 different scopes. The large gap between allocated and reachable
 nodes motivates measuring transient decision allocations when
 comparing representations for native-width scalar relations.
+
+Factored return-domain queries now conjoin the entry domains
+already computed for each disjoint factor. The compiled relocation
+guard and the relocation and append continuations use this path
+where they only need entry feasibility. In three matching Debug
+runs, the relocation proof took 520.0–525.4 ms, allocated 209,652
+nodes and retained the same 6,021 nodes in the materialized
+iteration. Peak whole-process RSS was 216,364–216,492 KiB.
+This removes 256 decisions in this workload. Most of the cost
+remains in construction and checks of correlated scalar effects.
