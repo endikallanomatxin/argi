@@ -28,8 +28,12 @@ pub const ResolvedCall = struct {
     effect: decision.Relation = .{},
     factored_effect: ?Product = null,
     formal_count: ?usize = null,
+    /// Exact unsigned field coordinates exported after ordinary formals.
+    unsigned_fields: []const UnsignedField = &.{},
+
     /// The last formal cell is a fresh coordinate for the sole result tag.
     result_type: ?graph.GlobalTypeId = null,
+    pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId };
 };
 
 pub fn inferWithCalls(
@@ -1134,17 +1138,27 @@ const Domain = struct {
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
-                const mapping = try allocator.alloc(Slot, count + @intFromBool(result != null));
+                if (resolved.unsigned_fields.len != 0 and result != null) return error.UnsupportedTransformerNode;
+                var mapping_width = count + @intFromBool(result != null);
+                for (resolved.unsigned_fields) |field| {
+                    if (field.argument >= count) return error.InvalidEvidenceCoordinate;
+                    mapping_width = try std.math.add(usize, mapping_width, try unsignedWidth(self.semantic, field.ty));
+                }
+                const mapping = try allocator.alloc(Slot, mapping_width);
                 defer allocator.free(mapping);
                 var authority: decision.Formula = .yes;
-                for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count]) |field, *out| {
+                for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
                     const argument = self.semantic.node(field.value).content;
                     out.* = switch (argument) {
                         .binding_use => |binding| blk: {
                             if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, binding) == null)
                                 return error.UnsupportedTransformerNode;
                             for (self.unsigned_cells) |cell| {
-                                if (cell.binding == binding) return error.UnsupportedTransformerNode;
+                                if (cell.binding != binding) continue;
+                                const exported = for (resolved.unsigned_fields) |projection| {
+                                    if (projection.argument == argument_index and projection.field == cell.field) break true;
+                                } else false;
+                                if (!exported) return error.UnsupportedTransformerNode;
                             }
                             const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
                             if (ty != .pointer or ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
@@ -1162,6 +1176,30 @@ const Domain = struct {
                     // mutable argument can be read or written before return.
                     authority = try self.context.select(authority, try self.access(out.*, false), .no);
                     authority = try self.context.select(authority, try self.access(out.*, true), .no);
+                }
+                if (resolved.unsigned_fields.len != 0) {
+                    const actual_fields = try allocator.alloc([64]Slot, resolved.unsigned_fields.len);
+                    defer allocator.free(actual_fields);
+                    const widths = try allocator.alloc(usize, resolved.unsigned_fields.len);
+                    defer allocator.free(widths);
+                    var max_width: usize = 0;
+                    for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, *width| {
+                        const argument = self.semantic.value_fields.items[fields.start + formal.argument].value;
+                        const cell = try self.fieldCell(argument, formal.field, true);
+                        if (!types.equal(self.semantic, formal.ty, try unsignedCellType(self.semantic, cell)))
+                            return error.InvalidEvidenceCoordinate;
+                        width.* = try unsignedWidth(self.semantic, formal.ty);
+                        max_width = @max(max_width, width.*);
+                        actual.* = try self.unsignedCells(cell, width.*);
+                    }
+                    var cursor = count;
+                    for (0..max_width) |bit| {
+                        for (actual_fields, widths) |*actual, width| {
+                            if (bit >= width) continue;
+                            mapping[cursor] = actual[bit];
+                            cursor += 1;
+                        }
+                    }
                 }
                 if (result) |target| {
                     const result_slot: Slot = @enumFromInt(count);
@@ -1182,7 +1220,7 @@ const Domain = struct {
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
-            if (fields.len != 0 or result != null) return error.UnsupportedTransformerNode;
+            if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0) return error.UnsupportedTransformerNode;
             if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
             return self.composeRelation(state, resolved.effect, self.footprint);
         }
@@ -2478,6 +2516,85 @@ test "safety graph unsigned range guards constrain all normal returns" {
         &.{},
         field_evidence,
         &context,
+        .{},
+    ));
+
+    field_evidence.exact_referents = &.{index};
+    field_evidence.unsigned_cells = &.{.{ .binding = index, .field = 0 }};
+    semantic.nodes.items[1].content = .{ .int_literal = 80 };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const callee = (try inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{index},
+        &.{},
+        field_evidence,
+        &context,
+        arena.allocator(),
+        .{},
+    )).?;
+    const callee_fn: graph.GlobalFunctionId = @enumFromInt(0);
+    const input: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    const call: graph.GlobalNodeId = @enumFromInt(@intFromEnum(input) + 1);
+    try semantic.value_fields.append(allocator, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(8) });
+    try semantic.nodes.appendSlice(allocator, &.{
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 1 } } } },
+        .{ .source = source, .ty = null, .content = .{ .function_call = .{ .callee = callee_fn, .input = input } } },
+    });
+    const caller_body: graph.GlobalBlockId = @enumFromInt(semantic.blocks.items.len);
+    const caller_start: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.append(allocator, call);
+    try semantic.blocks.append(allocator, .{ .nodes = .{ .start = caller_start, .len = 1 } });
+    const resolved: ResolvedCall = .{
+        .callee = callee_fn,
+        .factored_effect = callee.effect,
+        .formal_count = 1,
+        .unsigned_fields = &.{.{ .argument = 0, .field = 0, .ty = integer }},
+    };
+    const caller = (try inferProduct(
+        &semantic,
+        caller_body,
+        &.{index},
+        &.{resolved},
+        field_evidence,
+        &context,
+        arena.allocator(),
+        .{},
+    )).?;
+    try std.testing.expectEqual(callee.width, caller.width);
+    try std.testing.expect(try caller.effect.covers(callee.effect, &context));
+    try std.testing.expect(try callee.effect.covers(caller.effect, &context));
+
+    const reordered = (try inferProduct(
+        &semantic,
+        caller_body,
+        &.{ limit, index },
+        &.{resolved},
+        field_evidence,
+        &context,
+        arena.allocator(),
+        .{},
+    )).?;
+    const shifted = try callee.effect.rebase(
+        &.{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7), @enumFromInt(8), @enumFromInt(9) },
+        reordered.width,
+        &context,
+        arena.allocator(),
+    );
+    try std.testing.expect(try reordered.effect.covers(shifted, &context));
+    try std.testing.expect(try shifted.covers(reordered.effect, &context));
+
+    var overlapping = resolved;
+    overlapping.unsigned_fields = &.{ resolved.unsigned_fields[0], resolved.unsigned_fields[0] };
+    try std.testing.expectError(error.UnprovedSeparation, inferProduct(
+        &semantic,
+        caller_body,
+        &.{index},
+        &.{overlapping},
+        field_evidence,
+        &context,
+        arena.allocator(),
         .{},
     ));
 }

@@ -2846,3 +2846,14 @@ relation. Dropping the exact-reference evidence rejects the body.
 The current experiment tracks fields of one borrowed record and
 excludes overlapping union fields. General call projection and
 the proof linking a dynamic index to opaque custody remain open.
+
+Direct call summaries can now export unsigned fields relative to
+their formal borrow. Instantiation resolves those fields in the
+caller and rebases the whole bit layout through the same mapping
+used for the return relation and entry violations. The graph test
+infers a callee that updates a borrowed field and then checks a
+range. Calling it in differently ordered frames produces equivalent
+effects, and overlapping coordinate mappings are rejected. This
+path uses an explicit exported field layout and currently supports
+calls without a result tag. It does not yet transport occupancy
+predicates for dynamic indices.
