@@ -464,8 +464,8 @@ pub const FrontendPipeline = struct {
         self.safety_ctx.?.unit = if (self.global_unit) |*unit| unit else null;
         if (self.options.collect_stats) self.safety_ctx.?.enableStats(self.io);
         const safety_start = std.Io.Timestamp.now(self.io, .boot).nanoseconds;
+        defer self.safety_ns = @intCast(std.Io.Timestamp.now(self.io, .boot).nanoseconds - safety_start);
         try self.safety_ctx.?.analyze();
-        self.safety_ns = @intCast(std.Io.Timestamp.now(self.io, .boot).nanoseconds - safety_start);
         self.global_safety_stats = self.safety_ctx.?.stats;
     }
 

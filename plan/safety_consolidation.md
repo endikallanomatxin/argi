@@ -3002,3 +3002,38 @@ alongside a borrowed scalar field and a copied index, and checks
 that the caller inherits the stale-generation violation. The
 prototype still relies on explicit entry descriptors to associate
 references with their observed allocation generations.
+
+#### Serial collection baseline audit
+
+The Debug frontend benchmark now reports production safety time
+on both success and rejection. The experimental measurement
+still includes its partial graph traversal, not a full alternate
+check. One worker and a separate process per entry were used.
+The worktree included an unpublished checker edit concerning
+execution loans on loop backedges. It was preserved and is not
+part of this benchmark change.
+
+| Case | Production verdict | Safety ms | Experimental ms | Proved bodies | Peak RSS KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DynamicArray growth | Loop nonconvergence | 141.7 | 1.83 | 9/63 | 132768 |
+| DynamicArray reserved | Loop nonconvergence | 140.1 | 1.75 | 9/63 | 132640 |
+| DynamicArray straight | Accepted | 112.5 | 1.84 | 9/63 | 126880 |
+| DynamicArray stale | Ended root | 72.3 | 1.42 | 7/44 | 116256 |
+| String growth | Loop nonconvergence | 104.0 | 1.53 | 12/61 | 121504 |
+| String straight | Accepted | 76.5 | 1.57 | 12/61 | 116256 |
+| String stale | Ended root | 75.0 | 1.55 | 12/57 | 115744 |
+| Owning array loop | Loop nonconvergence | 149.2 | 2.19 | 12/88 | 135584 |
+| Owning array refreshed loop view | Loop nonconvergence | 154.0 | 2.33 | 12/88 | 136736 |
+| Owning array saved loop view | Loop nonconvergence | 158.2 | 2.23 | 12/88 | 137504 |
+| Owning array straight | Accepted | 130.1 | 2.21 | 12/88 | 132512 |
+| Owning array stale | Ended root | 129.9 | 2.25 | 12/88 | 132512 |
+| Local bridge-grow | Loop nonconvergence | 139.2 | 3.71 | 9/63 | 132768 |
+| Local bridge-capacity | Loop nonconvergence | 140.6 | 1.84 | 9/63 | 132640 |
+| Local bridge-straight | Accepted | 113.0 | 1.79 | 9/63 | 126880 |
+
+Peak RSS covers both phases and the frontend. The original bridge
+comparison now reproduces as nonconvergence in both loop cases,
+with the straight-line case accepted. The refreshed and stale loop
+companions both hit that limit. The experimental body counts are
+the same for the owning array controls and do not justify using
+the experimental timing as a replacement cost or verdict.

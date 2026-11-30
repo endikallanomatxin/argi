@@ -81,13 +81,18 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
     defer diagnostics.deinit();
     var pipeline = frontend.FrontendPipeline.init(allocator, io, &diagnostics, .{ .module_jobs = jobs });
     defer pipeline.deinit();
+    const start = std.Io.Timestamp.now(io, .boot).nanoseconds;
     const checked = if (pipeline.semantizeGlobalFiles(files)) |_| true else |err| blk: {
         try diagnostics.dump();
         if (err != error.Reported or pipeline.safety_ctx == null) return err;
         break :blk false;
     };
     const graph = &pipeline.global_graph.?;
-    std.debug.print("baseline_checked={any}\n", .{checked});
+    std.debug.print("baseline_checked={any}\nbaseline_frontend_us={d}\nbaseline_safety_us={d}\n", .{
+        checked,
+        @divTrunc(std.Io.Timestamp.now(io, .boot).nanoseconds - start, 1000),
+        pipeline.safety_ns / 1000,
+    });
     if (experiment == .finite_graph) return measureFiniteGraph(io, allocator, &pipeline);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
