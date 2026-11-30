@@ -204,6 +204,15 @@ pub fn dependencyOrder(allocator: std.mem.Allocator, graph: *const graph_mod.Glo
 /// visiting their evaluated operands and cleanup arguments. Sparse marks
 /// keep the cost proportional to the body, even in a large global graph.
 pub fn localBodyNodes(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, body: graph_mod.GlobalBlockId) !std.AutoHashMap(graph_mod.GlobalNodeId, void) {
+    return localNodes(allocator, graph, .{ .body = body });
+}
+
+/// Collect evaluations inside one statement without following callee bodies.
+pub fn localStatementNodes(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, statement: graph_mod.GlobalNodeId) !std.AutoHashMap(graph_mod.GlobalNodeId, void) {
+    return localNodes(allocator, graph, .{ .statement = statement });
+}
+
+fn localNodes(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, root: union(enum) { body: graph_mod.GlobalBlockId, statement: graph_mod.GlobalNodeId }) !std.AutoHashMap(graph_mod.GlobalNodeId, void) {
     var included = FunctionSet.init(allocator);
     defer included.deinit();
     var state: State = .{
@@ -214,7 +223,10 @@ pub fn localBodyNodes(allocator: std.mem.Allocator, graph: *const graph_mod.Glob
         .visited_nodes = .{},
         .local_body = true,
     };
-    try state.walkBlock(body);
+    switch (root) {
+        .body => |body| try state.walkBlock(body),
+        .statement => |statement| try state.walkNode(statement),
+    }
     var result = std.AutoHashMap(graph_mod.GlobalNodeId, void).init(allocator);
     std.mem.swap(@TypeOf(result), &result, &included.nodes);
     return result;

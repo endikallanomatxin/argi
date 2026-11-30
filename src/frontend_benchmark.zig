@@ -850,6 +850,66 @@ fn measureUnsignedFieldForwarding(
     }
 }
 
+fn reachesBefore(
+    flow: @import("4_semantics/safety/structured_flow.zig").Flow,
+    entry: usize,
+    target: usize,
+    excluded: ?usize,
+    allocator: std.mem.Allocator,
+) !bool {
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.blocks.len);
+    defer seen.deinit(allocator);
+    var pending: std.ArrayList(usize) = .empty;
+    defer pending.deinit(allocator);
+    try pending.append(allocator, entry);
+    while (pending.pop()) |index| {
+        if (index == excluded or seen.isSet(index)) continue;
+        if (index == target) return true;
+        seen.set(index);
+        for (flow.blocks[index].successors) |next| if (next) |successor| try pending.append(allocator, successor);
+    }
+    return false;
+}
+
+fn verifyReservationAccessOrder(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    body: @import("4_semantics/global/graph.zig").GlobalBlockId,
+    guard_body: @TypeOf(body),
+    guard: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    access: @TypeOf(guard),
+    allocator: std.mem.Allocator,
+) !bool {
+    const flow = try @import("4_semantics/safety/structured_flow.zig").Flow.lower(allocator, semantic, body);
+    defer flow.deinit(allocator);
+    var selected_entry: ?usize = null;
+    var check: ?usize = null;
+    var preparation: ?usize = null;
+    for (flow.blocks, 0..) |block, index| switch (block.action) {
+        .switch_case => |case| {
+            if (semantic.switch_cases.items[@intFromEnum(case.case)].body == guard_body)
+                selected_entry = block.successors[0];
+        },
+        .statement => |statement| {
+            if (statement == guard) {
+                check = index;
+                continue;
+            }
+            var evaluated = try @import("4_semantics/global/reachability.zig").localStatementNodes(allocator, semantic, statement);
+            defer evaluated.deinit();
+            if (evaluated.contains(access)) {
+                if (preparation != null) return false;
+                preparation = index;
+            }
+        },
+        else => {},
+    };
+    const entry = selected_entry orelse return false;
+    const target = preparation orelse return false;
+    const excluded = check orelse return false;
+    return try reachesBefore(flow, entry, target, null, allocator) and
+        !try reachesBefore(flow, entry, target, excluded, allocator);
+}
+
 fn measureCheckedReservation(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     function: @import("4_semantics/global/graph.zig").Function,
@@ -944,8 +1004,9 @@ fn measureCheckedReservation(
                 guarded.violates != try context.select(admitted, .no, .yes) or
                 !try guarded.establishes(admitted, separated, &context))
                 return error.CompiledReservationMismatch;
-            std.debug.print("compiled_reservation_metadata_access function={s} checked_receipt_matches_write=true guard_then_access_verified=true control_flow_verified=false\n", .{
-                semantic.text(semantic.declaration(function.declaration).name),
+            const ordered = try verifyReservationAccessOrder(semantic, body, block_id, statement, candidate.*, allocator);
+            std.debug.print("compiled_reservation_metadata_access function={s} checked_receipt_matches_write=true guard_then_access_verified=true checked_branch_order_verified={}\n", .{
+                semantic.text(semantic.declaration(function.declaration).name), ordered,
             });
             break;
         }
