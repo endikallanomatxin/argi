@@ -61,6 +61,47 @@ pub const Product = struct {
         return product;
     }
 
+    pub const ProvenanceMove = struct {
+        source: Slot,
+        destination: Slot,
+    };
+
+    /// Transfer provenance alongside custody. Corresponding coordinates
+    /// describe membership in the same origin class at both places.
+    /// Occupancy and access must be proved independently of provenance.
+    pub fn moveCustody(
+        source: Slot,
+        destination: Slot,
+        authority: decision.Formula,
+        provenance: []const ProvenanceMove,
+        context: *decision.Context,
+        arena: std.mem.Allocator,
+    ) !Product {
+        var custody: [2]decision.Write = undefined;
+        var effect = try decision.Relation.custodyMoveEffect(source, destination, authority, &custody, context);
+        if (provenance.len == 0) return fromTransformer(effect, context, arena);
+
+        const scratch = context.allocator;
+        const writes = try scratch.alloc(decision.Write, try std.math.add(usize, custody.len, try std.math.mul(usize, provenance.len, 2)));
+        defer scratch.free(writes);
+        @memcpy(writes[0..custody.len], &custody);
+        for (provenance, 0..) |origin, index| {
+            const offset = custody.len + index * 2;
+            writes[offset] = .{ .slot = origin.source, .value = .no };
+            writes[offset + 1] = .{ .slot = origin.destination, .value = try context.variable(origin.source) };
+        }
+        std.mem.sortUnstable(decision.Write, writes, {}, struct {
+            fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
+                return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+            }
+        }.lessThan);
+        for (writes[1..], writes[0 .. writes.len - 1]) |right, left| {
+            if (left.slot == right.slot) return error.UnprovedSeparation;
+        }
+        effect.writes = writes;
+        return fromTransformer(effect, context, arena);
+    }
+
     /// Forget the post-values of a bounded write footprint. Each cell can
     /// change independently. Callers must establish the footprint and its
     /// access obligations before using this as a normal-return effect.
@@ -1042,4 +1083,38 @@ test "safety sparse rebasing requires every normal and violation coordinate" {
     effect.violates = try context.variable(decision.Relation.coordinate(caller, .input));
     try std.testing.expectError(error.MissingCoordinate, effect.rebaseSparse(&.{ null, caller }, 1, &context, arena));
     try std.testing.expectError(error.UnprovedSeparation, effect.rebaseSparse(&.{ caller, caller }, 1, &context, arena));
+}
+
+test "safety custody movement transports provenance without minting an origin" {
+    const a = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var work = std.heap.ArenaAllocator.init(a);
+    defer work.deinit();
+    const arena = work.allocator();
+    const source: Slot = @enumFromInt(0);
+    const destination: Slot = @enumFromInt(1);
+    const source_origin: Slot = @enumFromInt(2);
+    const destination_origin: Slot = @enumFromInt(3);
+    const movement = try Product.moveCustody(source, destination, .yes, &.{.{
+        .source = source_origin,
+        .destination = destination_origin,
+    }}, &context, arena);
+    const initialized = try context.variable(decision.Relation.coordinate(source, .input));
+    const target = try context.variable(decision.Relation.coordinate(destination, .input));
+    const ready = try context.select(target, .no, initialized);
+    const old_origin = try context.variable(decision.Relation.coordinate(source_origin, .input));
+    const new_origin = try context.variable(decision.Relation.coordinate(destination_origin, .input));
+    const source_empty = try context.select(old_origin, .no, .yes);
+    for ([_]bool{ false, true }) |witness| {
+        const entry_origin = if (witness) old_origin else try context.select(old_origin, .no, .yes);
+        const exit_origin = if (witness) new_origin else try context.select(new_origin, .no, .yes);
+        const admitted = try context.select(ready, entry_origin, .no);
+        try std.testing.expect(try movement.establishes(admitted, try context.select(source_empty, exit_origin, .no), &context));
+    }
+    try std.testing.expectEqual(ready, try movement.returnDomain(&context));
+    try std.testing.expectError(error.UnprovedSeparation, Product.moveCustody(source, destination, .yes, &.{.{
+        .source = source_origin,
+        .destination = destination,
+    }}, &context, arena));
 }

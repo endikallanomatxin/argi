@@ -1428,9 +1428,8 @@ const Domain = struct {
         authority = try self.context.select(authority, try self.access(source, false), .no);
         authority = try self.context.select(authority, try self.access(source, true), .no);
         authority = try self.context.select(authority, try self.access(destination, true), .no);
-        var writes: [2]decision.Write = undefined;
-        const effect = try decision.Relation.custodyMoveEffect(source, destination, authority, &writes, self.context);
-        const moved = try self.applyEffect(state, effect);
+        const effect = try Product.moveCustody(source, destination, authority, &.{}, self.context, self.arena);
+        const moved = try state.then(effect, self.context, self.arena);
         return self.retireCustodyObservations(moved, source_target.binding, target.binding, .yes);
     }
 
