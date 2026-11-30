@@ -620,6 +620,70 @@ fn measureLifecycleThenScalarStore(
     std.debug.print("projected_lifecycle_then_scalar_store function={s} field={d} saved_generation_retired=true updated_from_snapshot=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), field,
     });
+    try measureScalarCapacityGuard(semantic, caller, reference, field, snapshot, context, arena);
+}
+
+fn measureScalarCapacityGuard(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    caller: @import("4_semantics/global/graph.zig").Function,
+    reference: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    counter_field: u32,
+    snapshot: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    context: *@import("4_semantics/safety/decision_transformer.zig").Context,
+    arena: std.mem.Allocator,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    const body = semantic.blocks.items[@intFromEnum(caller.body.?)];
+    if (body.nodes.len < 2) return;
+    const prefix = semantic.node_refs.items[body.nodes.start..][0..2];
+    const declaration = semantic.node(prefix[1]).content;
+    if (declaration != .binding_declaration or declaration.binding_declaration != snapshot) return;
+    const statement = prefix[0];
+    const guard = semantic.node(statement).content;
+    if (guard != .if_statement or guard.if_statement.else_block != null) return;
+    const condition = semantic.node(guard.if_statement.condition).content;
+    if (condition != .comparison or condition.comparison.operator != .greater_than_or_equal) return;
+    const lhs = semantic.node(condition.comparison.left).content;
+    const rhs = semantic.node(condition.comparison.right).content;
+    if (lhs != .struct_field_access or rhs != .struct_field_access or lhs.struct_field_access.field_index != counter_field) return;
+    for ([_]@TypeOf(lhs.struct_field_access.value){ lhs.struct_field_access.value, rhs.struct_field_access.value }) |base_id| {
+        const base = semantic.node(base_id).content;
+        if (base != .dereference) return;
+        const receiver = semantic.node(base.dereference.pointer).content;
+        if (receiver != .binding_use or receiver.binding_use != reference) return;
+    }
+    const bound = rhs.struct_field_access.field_index;
+    if (bound == counter_field) return;
+    const inferred = (inference.inferStatementSequence(semantic, caller.body.?, prefix, &.{ reference, snapshot }, &.{}, .{
+        .exact_referents = &.{reference},
+        .unsigned_cells = &.{ .{ .binding = reference, .field = counter_field }, .{ .binding = reference, .field = bound }, .{ .binding = snapshot } },
+    }, context, arena) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate => return,
+        else => return err,
+    }) orelse return;
+    const footprint = try arena.alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, inferred.width);
+    for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    const relation = try inferred.effect.materialize(footprint, context, arena);
+    var less: decision.Formula = .no;
+    var all_ones: decision.Formula = .yes;
+    var same_snapshot: decision.Formula = .yes;
+    const width = @as(usize, semantic.target.pointerBytes()) * 8;
+    for (0..width) |bit| {
+        const count = try context.variable(decision.Relation.coordinate(@enumFromInt(2 + 3 * bit), .input));
+        const capacity = try context.variable(decision.Relation.coordinate(@enumFromInt(3 + 3 * bit), .input));
+        const saved = try context.variable(decision.Relation.coordinate(@enumFromInt(4 + 3 * bit), .output));
+        const same = try context.select(count, saved, try context.select(saved, .no, .yes));
+        same_snapshot = try context.select(same, same_snapshot, .no);
+        less = try context.select(count, try context.select(capacity, less, .no), try context.select(capacity, .yes, less));
+        all_ones = try context.select(count, all_ones, .no);
+    }
+    if (relation.violates != .no or try relation.returnDomain(context) != less or
+        try context.select(less, all_ones, .no) != .no or
+        try context.select(same_snapshot, .no, relation.returns) != .no) return;
+    std.debug.print("scalar_capacity_guard function={s} counter={d} bound={d} increment_nonwrapping=true snapshot_captured=true\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name), counter_field, bound,
+    });
 }
 
 fn measureDecisionCustody(

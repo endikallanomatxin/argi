@@ -68,6 +68,24 @@ pub const Flow = struct {
         return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit, .return_exit = return_exit };
     }
 
+    /// Lower a consecutive statement interval without leaving the
+    /// enclosing scope at its end.
+    pub fn lowerStatements(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, statements: []const graph.GlobalNodeId) !Flow {
+        var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
+        defer builder.blocks.deinit(allocator);
+        const terminal: Block = .{ .action = .none, .successors = .{ null, null } };
+        const exit = try builder.append(terminal);
+        const return_exit = try builder.append(terminal);
+        builder.abort_exit = try builder.append(terminal);
+        var next = exit;
+        var remaining = statements.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            next = try builder.lowerNode(statements[remaining], next, return_exit, null);
+        }
+        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = next, .normal_exit = exit, .return_exit = return_exit };
+    }
+
     /// Solve a lowered body using the operation semantics of a finite
     /// domain. The transfer receives the selected edge, including its
     /// polarity, and can omit an infeasible successor.

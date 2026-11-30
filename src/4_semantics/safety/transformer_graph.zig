@@ -215,7 +215,7 @@ pub fn inferCallEffect(
     return inferStatementSequence(semantic, body, &.{statement}, bindings, calls, evidence, context, arena);
 }
 
-/// Interpret a consecutive sequence of ordinary statements with explicit
+/// Interpret a consecutive statement interval with explicit
 /// entry evidence at the cut point.
 pub fn inferStatementSequence(
     semantic: *const graph.GlobalSemanticGraph,
@@ -231,17 +231,8 @@ pub fn inferStatementSequence(
     const nodes = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
     if (statements.len == 0 or std.mem.indexOf(graph.GlobalNodeId, nodes, statements) == null)
         return error.UnsupportedTransformerNode;
-    const blocks = try context.allocator.alloc(flow_mod.Flow.Block, statements.len + 1);
-    defer context.allocator.free(blocks);
-    blocks[0] = .{ .action = .none, .successors = .{ null, null } };
-    for (statements, 0..) |statement, index| {
-        switch (semantic.node(statement).content) {
-            .function_call, .pointer_assignment, .struct_field_store, .binding_declaration, .assignment => {},
-            else => return error.UnsupportedTransformerNode,
-        }
-        blocks[statements.len - index] = .{ .action = .{ .statement = statement }, .successors = .{ statements.len - index - 1, null } };
-    }
-    const flow: flow_mod.Flow = .{ .blocks = blocks, .entry = statements.len };
+    const flow = try flow_mod.Flow.lowerStatements(context.allocator, semantic, statements);
+    defer flow.deinit(context.allocator);
     return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{});
 }
 
@@ -1895,6 +1886,8 @@ const Domain = struct {
                         if (borrowedField(self.semantic, initializer) == null) return error.UnsupportedTransformerNode;
                         return try self.apply(state, try self.access(try self.coordinate(backing.binding), false), &.{});
                     }
+                    if (unsignedCellIndex(self.unsigned_cells, .{ .binding = binding }) != null)
+                        return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {

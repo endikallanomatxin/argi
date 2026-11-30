@@ -3105,3 +3105,14 @@ The benchmark checks the output bits against an independent
 increment expression. The captured offset is supplied at the
 start of this suffix. Earlier capacity proof, constructor and
 opaque insertion still need to establish the suffix's entry.
+
+The compiled append audit now also interprets the capacity
+guard and the following scalar declaration as a graph interval.
+The interval uses the ordinary structured control-flow lowerer,
+including abort edges. The measured normal-return domain is
+exactly length below capacity, which excludes the maximum
+unsigned length. The relation also proves that the declaration
+captures the entry length. This establishes the arithmetic
+premise for the later increment. Constructor and insertion
+effects still need to connect this prefix to the verified
+invalidation and scalar-update suffix.
