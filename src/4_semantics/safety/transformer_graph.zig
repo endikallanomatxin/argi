@@ -44,6 +44,7 @@ pub const ResolvedCall = struct {
     argument_origin_count: usize = 0,
     owning_arguments: []const usize = &.{},
     boolean_arguments: []const usize = &.{},
+    untracked_scalar_arguments: []const usize = &.{},
     pub const Observation = struct {
         argument: usize,
         field: ?u32 = null,
@@ -676,6 +677,7 @@ pub const GroupMember = struct {
                 },
                 else => {},
             }
+            if (owns and untrackedUnsigned(semantic, ty)) continue;
             if (!owns or !types.hasDestructor(semantic, ty)) return null;
             try custody.append(arena, binding);
         }
@@ -810,14 +812,18 @@ pub fn inferProductGroup(
             if (std.mem.indexOfScalar(usize, owning[0..index], ordinal.*) != null) return error.InvalidRecursiveGroup;
         }
         var boolean_arguments: std.ArrayList(usize) = .empty;
+        var untracked_scalar_arguments: std.ArrayList(usize) = .empty;
         for (formals[0..arity], 0..) |binding, index| {
             if (std.mem.indexOfScalar(usize, owning, index) == null and
                 types.isBuiltin(semantic, semantic.binding(binding).ty, .Bool))
                 try boolean_arguments.append(work, index);
+            if (std.mem.indexOfScalar(usize, owning, index) == null and untrackedUnsigned(semantic, semantic.binding(binding).ty))
+                try untracked_scalar_arguments.append(work, index);
         }
         recipe.* = .{
             .callee = member.function,
             .boolean_arguments = boolean_arguments.items,
+            .untracked_scalar_arguments = untracked_scalar_arguments.items,
             .owning_arguments = owning,
             .formal_count = if (member.formals != null) arity else null,
             .result_type = if (member.result) |result| semantic.binding(result).ty else null,
@@ -1161,6 +1167,11 @@ fn unsignedCellType(semantic: *const graph.GlobalSemanticGraph, cell: Evidence.U
     const fields = types.fields(semantic, record) orelse return error.UnsupportedTransformerNode;
     if (field >= fields.len) return error.UnsupportedTransformerNode;
     return semantic.fields.items[fields.start + field].ty;
+}
+
+fn untrackedUnsigned(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    _ = unsignedWidth(semantic, ty) catch return false;
+    return !types.hasDestructor(semantic, ty);
 }
 
 fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTypeId) !usize {
@@ -2227,6 +2238,24 @@ const Domain = struct {
                             continue;
                         },
                         else => {},
+                    }
+                    if (argument == .binding_use and
+                        std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null)
+                    {
+                        const binding = argument.binding_use;
+                        const actual = self.semantic.binding(binding);
+                        // Only initialized, immutable entry values can be
+                        // read without modeling local initialization.
+                        if (actual.mutability != .constant or actual.deferred_initialization or
+                            std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding) == null or
+                            unsignedCellIndex(self.unsigned_cells, .{ .binding = binding }) != null or
+                            !untrackedUnsigned(self.semantic, actual.ty) or resolved.factored_effect == null or
+                            resolved.observations.len != 0 or resolved.unsigned_fields.len != 0)
+                            return error.UnsupportedTransformerNode;
+                        const slot = try self.coordinate(binding);
+                        authority = try self.context.select(authority, try self.access(slot, false), .no);
+                        out.* = null;
+                        continue;
                     }
                     const temporal_only = for (resolved.observations) |observation| {
                         if (observation.argument == argument_index and observation.field != null) break true;
