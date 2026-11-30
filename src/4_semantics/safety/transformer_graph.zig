@@ -93,6 +93,8 @@ pub const Evidence = struct {
     exact_referents: []const graph.GlobalBindingId = &.{},
     /// Whole lexical storage cells whose bits denote cleanup custody.
     custody: []const graph.GlobalBindingId = &.{},
+    /// Provenance classes share the same order in every represented place.
+    custody_origins: []const CustodyOrigins = &.{},
     custody_observations: []const CustodyObservation = &.{},
     choice_payloads: []const ChoicePayload = &.{},
     /// Callee-owned result storage starts vacant, independently of its caller.
@@ -172,6 +174,11 @@ pub const Evidence = struct {
         variant: graph.GlobalVariantId,
         initialized: Slot,
         occupied: Slot,
+    };
+
+    pub const CustodyOrigins = struct {
+        binding: graph.GlobalBindingId,
+        classes: []const Slot,
     };
 
     pub const CustodyObservation = struct {
@@ -508,6 +515,7 @@ fn inferProductFlow(
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
         .custody = custody.items,
+        .custody_origins = evidence.custody_origins,
         .choice_payloads = choice_payloads.items,
         .explicit_choice_payloads = evidence.choice_payloads.len,
         .case_owners = case_owners.items,
@@ -526,6 +534,10 @@ fn inferProductFlow(
         .virtual_methods = evidence.virtual_methods,
     };
     try domain.validateEvidence();
+    if (evidence.custody_origins.len != 0 and
+        (calls.len != 0 or evidence.virtual_methods.len != 0 or evidence.opaque_retention.len != 0 or
+            evidence.relocations.len != 0 or domain.choice_payloads.len != 0))
+        return error.UnrepresentedObservation;
     var entry: Product = .{};
     for (unsigned_order[published_width..]) |slot| {
         const scope = footprint[@intFromEnum(slot)..][0..1];
@@ -1155,6 +1167,7 @@ const Domain = struct {
     scalar_start: usize,
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
+    custody_origins: []const Evidence.CustodyOrigins,
     choice_payloads: []const Evidence.ChoicePayload,
     explicit_choice_payloads: usize,
     case_owners: []const graph.GlobalSwitchCaseId,
@@ -1169,6 +1182,30 @@ const Domain = struct {
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.custody_origins, 0..) |origin, ordinal| {
+            if (origin.classes.len == 0 or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, origin.binding) == null)
+                return error.InvalidEvidenceCoordinate;
+            for (self.custody_origins[0..ordinal]) |previous| {
+                if (previous.binding == origin.binding) return error.InvalidEvidenceCoordinate;
+            }
+            for (origin.classes, 0..) |cell, index| {
+                try self.validateDependencySlot(cell);
+                if (std.mem.indexOfScalar(Slot, origin.classes[0..index], cell) != null)
+                    return error.InvalidEvidenceCoordinate;
+                for (self.custody_origins[0..ordinal]) |previous| {
+                    if (std.mem.indexOfScalar(Slot, previous.classes, cell) != null)
+                        return error.InvalidEvidenceCoordinate;
+                }
+                for (self.observed_backings) |backing| {
+                    if (backing.live == cell or backing.initialized == cell)
+                        return error.InvalidEvidenceCoordinate;
+                }
+                for (self.choice_payloads) |choice| {
+                    if (choice.initialized == cell or choice.occupied == cell)
+                        return error.InvalidEvidenceCoordinate;
+                }
+            }
+        }
         for (self.choice_payloads, 0..) |payload, index| {
             _ = try self.coordinate(payload.binding);
             if (index < self.explicit_choice_payloads) {
@@ -1411,6 +1448,13 @@ const Domain = struct {
         return null;
     }
 
+    fn originClasses(self: Domain, binding: graph.GlobalBindingId) []const Slot {
+        for (self.custody_origins) |origin| {
+            if (origin.binding == binding) return origin.classes;
+        }
+        return &.{};
+    }
+
     fn custodyMove(self: Domain, state: State, target: CustodyTarget, rhs: graph.GlobalNodeId) !State {
         const move = self.semantic.node(rhs).content;
         if (move != .move_value) return error.UnsupportedTransformerNode;
@@ -1428,7 +1472,15 @@ const Domain = struct {
         authority = try self.context.select(authority, try self.access(source, false), .no);
         authority = try self.context.select(authority, try self.access(source, true), .no);
         authority = try self.context.select(authority, try self.access(destination, true), .no);
-        const effect = try Product.moveCustody(source, destination, authority, &.{}, self.context, self.arena);
+        const origins = self.originClasses(source_target.binding);
+        const received = self.originClasses(target.binding);
+        if (origins.len != received.len) return error.UnrepresentedObservation;
+        const mappings = try self.context.allocator.alloc(Product.ProvenanceMove, origins.len);
+        defer self.context.allocator.free(mappings);
+        for (origins, received, mappings) |before, after, *mapping| {
+            mapping.* = .{ .source = before, .destination = after };
+        }
+        const effect = try Product.moveCustody(source, destination, authority, mappings, self.context, self.arena);
         const moved = try state.then(effect, self.context, self.arena);
         return self.retireCustodyObservations(moved, source_target.binding, target.binding, .yes);
     }
@@ -2487,7 +2539,12 @@ const Domain = struct {
         const permission = try self.context.select(target.ready, try self.access(slot, true), .no);
         const safe = try self.context.select(occupied, permission, if (conditional) .yes else .no);
         const retired = try self.retireCustodyObservations(state, target.binding, target.binding, occupied);
-        return self.apply(retired, safe, &.{.{ .slot = slot, .value = .no }});
+        const cleared = try self.apply(retired, safe, &.{.{ .slot = slot, .value = .no }});
+        const origins = self.originClasses(target.binding);
+        if (origins.len == 0) return cleared;
+        var next = cleared;
+        for (origins) |origin| next = try self.apply(next, .yes, &.{.{ .slot = origin, .value = .no }});
+        return next;
     }
 
     fn cleanupCustody(self: Domain, state: State, cleanup_id: graph.GlobalAutoDeinitId) !State {
@@ -3431,6 +3488,20 @@ test "safety graph moves consume custody through the decision relation" {
     const expected = try decision.Relation.moveCustody(footprint[0], footprint[1], try context.variable(permission), footprint, &context);
     const actual = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
     try std.testing.expectEqualDeep(expected, actual);
+    const source_origin: Slot = @enumFromInt(3);
+    const target_origin: Slot = @enumFromInt(4);
+    var provenance = evidence;
+    provenance.extra_slots = 3;
+    provenance.custody_origins = &.{
+        .{ .binding = source, .classes = &.{source_origin} },
+        .{ .binding = target, .classes = &.{target_origin} },
+    };
+    const tracked = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, provenance, &context, .{})).?;
+    const before = try context.variable(decision.Relation.coordinate(source_origin, .input));
+    const after = try context.variable(decision.Relation.coordinate(target_origin, .output));
+    const differs = try context.select(before, try context.select(after, .no, .yes), after);
+    try std.testing.expectEqual(.no, try context.select(differs, tracked.returns, .no));
+    try std.testing.expectEqual(try expected.returnDomain(&context), try tracked.returnDomain(&context));
     semantic.blocks.items[0].nodes.len = 2;
     const twice = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
     try std.testing.expectEqual(.no, twice.returns);
