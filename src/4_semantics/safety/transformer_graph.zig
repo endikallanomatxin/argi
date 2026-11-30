@@ -390,6 +390,8 @@ fn inferProductFlow(
             }
         }
     }
+    var plain_payloads: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer plain_payloads.deinit(allocator);
     var case_owners: std.ArrayList(graph.GlobalSwitchCaseId) = .empty;
     defer case_owners.deinit(allocator);
     for (flow.blocks) |block| {
@@ -407,7 +409,15 @@ fn inferProductFlow(
             owningChoiceVariant(semantic, semantic.binding(scrutinee.binding_use).ty).?
         else
             continue;
-        if (case.variant != variant) continue;
+        if (case.variant != variant) {
+            if (plainPayloadType(semantic, semantic.binding(target).ty) and
+                std.mem.indexOfScalar(graph.GlobalBindingId, plain_payloads.items, target) == null)
+            {
+                try plain_payloads.append(allocator, target);
+                try scalar_locals.append(allocator, target);
+            }
+            continue;
+        }
         if (std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, target) == null)
             try custody.append(allocator, target);
         if (std.mem.indexOfScalar(graph.GlobalSwitchCaseId, case_owners.items, id) == null)
@@ -475,6 +485,7 @@ fn inferProductFlow(
         .choice_payloads = choice_payloads.items,
         .explicit_choice_payloads = evidence.choice_payloads.len,
         .case_owners = case_owners.items,
+        .plain_payloads = plain_payloads.items,
         .local_owners = local_owners,
         .local_start = published_width,
         .scalar_start = scalar_start,
@@ -926,14 +937,20 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
     };
 }
 
+fn plainPayloadType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return !types.hasDestructor(semantic, ty) and @import("finite_graph.zig").isPlainValue(semantic, ty);
+}
+
 fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
     const range = types.variants(semantic, ty) orelse return null;
     if (range.len != 2) return null;
     var owner: ?graph.GlobalVariantId = null;
     for (semantic.variants.items[range.start..][0..range.len], range.start..) |variant, index| {
         if (variant.payload_type) |payload| {
-            if (owner != null or !types.hasDestructor(semantic, payload)) return null;
-            owner = @enumFromInt(index);
+            if (types.hasDestructor(semantic, payload)) {
+                if (owner != null) return null;
+                owner = @enumFromInt(index);
+            } else if (!plainPayloadType(semantic, payload)) return null;
         }
     }
     return owner;
@@ -973,6 +990,7 @@ const Domain = struct {
     choice_payloads: []const Evidence.ChoicePayload,
     explicit_choice_payloads: usize,
     case_owners: []const graph.GlobalSwitchCaseId,
+    plain_payloads: []const graph.GlobalBindingId,
     opaque_retention: []const Evidence.OpaqueRetention,
     relocations: []const Evidence.Relocation,
     observed_backings: []const Evidence.ObservedBacking,
@@ -1000,8 +1018,11 @@ const Domain = struct {
             if (variants.len != 2) return error.InvalidEvidenceCoordinate;
             _ = try variantBit(variants, payload.variant);
             for (self.semantic.variants.items[variants.start..][0..variants.len], variants.start..) |variant, ordinal| {
-                if ((variant.payload_type != null) != (ordinal == @intFromEnum(payload.variant)))
-                    return error.InvalidEvidenceCoordinate;
+                if (ordinal == @intFromEnum(payload.variant)) {
+                    if (variant.payload_type == null) return error.InvalidEvidenceCoordinate;
+                } else if (variant.payload_type) |plain| {
+                    if (!plainPayloadType(self.semantic, plain)) return error.InvalidEvidenceCoordinate;
+                }
             }
         }
         for (self.observed_backings, 0..) |backing, index| {
@@ -1425,6 +1446,36 @@ const Domain = struct {
         return .{ .tag = try self.choiceValue(expression_id, ty), .variants = try self.binaryChoice(ty) };
     }
 
+    /// These expressions can be forgotten as data only after evaluating
+    /// their initialization obligations. Any effectful expression still
+    /// needs ordinary graph lowering.
+    fn evaluatePlainPayload(self: Domain, state: State, id: graph.GlobalNodeId) !State {
+        const node = self.semantic.node(id);
+        if (!plainPayloadType(self.semantic, node.ty orelse return error.UnsupportedTransformerNode))
+            return error.UnsupportedTransformerNode;
+        switch (node.content) {
+            .int_literal, .float_literal, .bool_literal, .char_literal => return state,
+            .choice_literal => |choice| return if (choice.payload) |payload| self.evaluatePlainPayload(state, payload) else state,
+            .struct_value_literal => |record| {
+                if (record.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+                var next = state;
+                for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
+                    next = try self.evaluatePlainPayload(next, field.value);
+                return next;
+            },
+            .binding_use, .move_value => {
+                const moved = node.content == .move_value;
+                const value = if (moved) self.semantic.node(node.content.move_value).content else node.content;
+                if (value != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.plain_payloads, value.binding_use) == null)
+                    return error.UnsupportedTransformerNode;
+                const slot = try self.coordinate(value.binding_use);
+                const live = try self.context.variable(slot);
+                return self.apply(state, live, if (moved) &.{.{ .slot = slot, .value = .no }} else &.{});
+            },
+            else => return error.UnsupportedTransformerNode,
+        }
+    }
+
     fn packChoice(self: Domain, state: State, payload: Evidence.ChoicePayload, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
         const ty = self.semantic.binding(payload.binding).ty;
         const destination = try self.coordinate(payload.binding);
@@ -1438,8 +1489,14 @@ const Domain = struct {
             return error.UnsupportedTransformerNode;
         const choice = literal.choice_literal;
         const variant = try variantBit(types.variants(self.semantic, ty).?, choice.variant);
-        const installed = if (choice.payload) |value| blk: {
-            if (choice.variant != payload.variant) return error.UnsupportedTransformerNode;
+        const variant_type = self.semantic.variants.items[@intFromEnum(choice.variant)].payload_type;
+        if (choice.payload) |value| {
+            const actual = self.semantic.node(value).ty orelse return error.UnsupportedTransformerNode;
+            if (variant_type == null or !types.equal(self.semantic, variant_type.?, actual))
+                return error.UnsupportedTransformerNode;
+        } else if (variant_type != null) return error.UnsupportedTransformerNode;
+        const installed = if (choice.variant == payload.variant) blk: {
+            const value = choice.payload orelse return error.UnsupportedTransformerNode;
             const move = self.semantic.node(value).content;
             if (move != .move_value) return error.UnsupportedTransformerNode;
             const selected = self.semantic.node(move.move_value).content;
@@ -1457,9 +1514,9 @@ const Domain = struct {
             const moved = try self.applyEffect(state, effect);
             break :blk try self.retireCustodyObservations(moved, source_binding, payload.binding, .yes);
         } else blk: {
-            if (choice.variant == payload.variant) return error.UnsupportedTransformerNode;
+            const evaluated = if (choice.payload) |value| try self.evaluatePlainPayload(state, value) else state;
             const occupied = try self.context.variable(payload.occupied);
-            break :blk try self.apply(state, try self.context.select(occupied, .no, permission), &.{});
+            break :blk try self.apply(evaluated, try self.context.select(occupied, .no, permission), &.{});
         };
         // Publish the tag only after transferring the payload. The moved
         // owner has no returning path when the destination was occupied.
@@ -2270,9 +2327,14 @@ const Domain = struct {
                 if (edge.outcome != .matched) return next;
                 if (arm.payload_binding) |target| {
                     const payload = scrutinee.owner orelse return error.UnsupportedTransformerNode;
-                    if (arm.payload_mode != .move or payload.variant != arm.variant)
+                    if (arm.payload_mode != .move) return error.UnsupportedTransformerNode;
+                    if (payload.variant == arm.variant) return try self.moveChoicePayload(next, payload, target);
+                    if (std.mem.indexOfScalar(graph.GlobalBindingId, self.plain_payloads, target) == null)
                         return error.UnsupportedTransformerNode;
-                    return try self.moveChoicePayload(next, payload, target);
+                    const source = try self.coordinate(payload.binding);
+                    const initialized = decision.Write{ .slot = payload.initialized, .value = .no };
+                    const bound = try self.apply(next, try self.access(source, true), &.{initialized});
+                    return try self.apply(bound, .yes, &.{.{ .slot = try self.coordinate(target), .value = .yes }});
                 }
                 if (scrutinee.owner) |payload| {
                     if (payload.variant == arm.variant) return error.UnsupportedTransformerNode;
@@ -4190,4 +4252,41 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     );
     try std.testing.expectEqual(empty_entry, try selected_result.returnDomain(&context));
     try std.testing.expect(try selected_result.establishes(empty_entry, try context.variable(decision.Relation.coordinate(scope[3], .input)), &context));
+
+    // The other alternative can carry ordinary data without acquiring
+    // custody. Move its binding once and reconstruct the same choice.
+    semantic.variants.items[0].payload_type = owner_type;
+    const data: graph.GlobalBindingId = @enumFromInt(semantic.bindings.items.len);
+    try semantic.bindings.append(a, .{ .name = name, .source = source, .ty = owner_type, .mutability = .constant });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = owner_type, .content = .{ .binding_use = data } },
+        .{ .source = source, .ty = owner_type, .content = .{ .move_value = @enumFromInt(9) } },
+        .{ .source = source, .ty = choice_type, .content = .{ .choice_literal = .{
+            .choice_type = choice_type,
+            .variant = @enumFromInt(0),
+            .payload = @enumFromInt(10),
+        } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = choice, .value = @enumFromInt(11) } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(12), @enumFromInt(12) });
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 5, .len = 1 } });
+    semantic.blocks.items[0].nodes = .{ .start = 0, .len = 1 };
+    try semantic.switch_cases.append(a, .{
+        .value = @enumFromInt(0),
+        .variant = @enumFromInt(0),
+        .body = @enumFromInt(2),
+        .payload_binding = data,
+        .payload_mode = .move,
+    });
+    semantic.switches.items[0].cases.len = 2;
+    semantic.switches.items[0].exhaustive = true;
+    const both = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{}, evidence, &context, arena.allocator(), .{})).?;
+    const error_domain = try context.select(entry_tag, .no, try both.effect.returnDomain(&context));
+    const was_initialized = try context.variable(decision.Relation.coordinate(scope[2], .input));
+    const expected_error = try context.select(entry_tag, .no, try context.select(old_occupied, .no, was_initialized));
+    try std.testing.expectEqual(expected_error, error_domain);
+    semantic.blocks.items[2].nodes.len = 2;
+    const repeat = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{}, evidence, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(.no, try context.select(entry_tag, .no, try repeat.effect.returnDomain(&context)));
+    try std.testing.expectEqual(.no, try context.select(expected_error, try context.select(repeat.effect.violates, .no, .yes), .no));
 }

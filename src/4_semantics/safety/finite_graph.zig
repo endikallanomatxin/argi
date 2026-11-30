@@ -182,7 +182,7 @@ fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
     };
 }
 
-fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+pub fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty) or isPlainChoice(semantic, ty);
 }
 
