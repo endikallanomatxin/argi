@@ -3234,3 +3234,11 @@ and the binding of the custody and relocatability coordinates are
 explicit premises. This local effect does not yet transport hidden
 dependency sets or prove the `ensure_capacity` loop, the disposal
 of its old allocation or the publication of the new one.
+
+Opaque relocation now composes custody with the same dependency
+retention used by insertion. The compiled relocation audit supplies
+a dependency projection and verifies that the destination retains
+the union of its entry dependencies and those contributed by the
+moved value. The source domain remains conservative until it is
+certified empty. Deriving that certificate and proving relocation
+over the entire populated range are still pending.

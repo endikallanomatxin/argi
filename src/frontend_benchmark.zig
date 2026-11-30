@@ -596,7 +596,7 @@ fn measureOpaqueRelocation(
             defer workspace.deinit();
             const arena = workspace.allocator();
             const effect = (inference.inferCallEffect(semantic, body_id, statement, &[_]graph.GlobalBindingId{}, &.{}, .{
-                .extra_slots = 6,
+                .extra_slots = 8,
                 .observed_backings = &backings,
                 .relocations = &.{.{
                     .statement = statement,
@@ -604,6 +604,7 @@ fn measureOpaqueRelocation(
                     .destination = @enumFromInt(1),
                     .authority = @enumFromInt(2),
                     .relocatable = @enumFromInt(3),
+                    .dependencies = &.{.{ .value = @enumFromInt(6), .domain = @enumFromInt(7) }},
                 }},
             }, &context, arena) catch |err| switch (err) {
                 error.UnrepresentedObservation, error.UnresolvedReferenceTarget, error.UnsupportedTransformerNode => continue,
@@ -621,11 +622,18 @@ fn measureOpaqueRelocation(
                 effect.effect.violates != try context.select(admitted, .no, .yes))
                 return error.CompiledRelocationMismatch;
             const scope: []const @import("4_semantics/safety/guarded_transformer.zig").Slot = &.{
-                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5),
+                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7),
             };
             const relation = try effect.effect.materialize(scope, &context, arena);
             if (try relation.returnDomain(&context) != admitted) return error.CompiledRelocationMismatch;
-            std.debug.print("compiled_opaque_relocation function={s} custody_transferred=true backing_and_admission_checked=true\n", .{
+            const dependency = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(6), .input));
+            const retained = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(7), .input));
+            const expected = try context.select(dependency, .yes, retained);
+            const actual = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(7), .output));
+            const matches = try context.select(actual, expected, try context.select(expected, .no, .yes));
+            if (try context.select(matches, .no, relation.returns) != .no)
+                return error.CompiledRelocationMismatch;
+            std.debug.print("compiled_opaque_relocation function={s} custody_transferred=true backing_and_admission_checked=true dependencies_retained=true\n", .{
                 semantic.text(semantic.declaration(function.declaration).name),
             });
         }

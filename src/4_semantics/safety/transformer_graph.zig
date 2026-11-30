@@ -143,6 +143,10 @@ pub const Evidence = struct {
         destination: Slot,
         authority: Slot,
         relocatable: Slot,
+        /// Conservative dependencies of the moved value and their
+        /// coordinates in the destination domain. The source domain
+        /// keeps its may-dependencies until certified empty.
+        dependencies: []const decision.Relation.Dependency = &.{},
     };
 
     /// A saved generation carried by an allocation reference.
@@ -1693,7 +1697,9 @@ const Domain = struct {
         }
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
-        return self.applyEffect(state, move);
+        const moved = try self.applyEffect(state, move);
+        try self.validateRetention(evidence.dependencies, &coordinates);
+        return moved.then(try Product.retention(evidence.dependencies, self.context, self.arena), self.context, self.arena);
     }
 
     fn exactOpaqueMove(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
@@ -1726,18 +1732,7 @@ const Domain = struct {
             projection = item;
         }
         const retention = projection orelse return error.UnsupportedTransformerNode;
-        for (retention.dependencies) |dependency| {
-            for (self.observed_backings) |backing| {
-                if (dependency.value == backing.live or dependency.domain == backing.live or
-                    dependency.value == backing.initialized or dependency.domain == backing.initialized)
-                    return error.InvalidEvidenceCoordinate;
-            }
-            try self.validateDependencySlot(dependency.value);
-            try self.validateDependencySlot(dependency.domain);
-            for (retention.dependencies) |other| {
-                if (dependency.value == other.domain) return error.InvalidEvidenceCoordinate;
-            }
-        }
+        try self.validateRetention(retention.dependencies, &.{});
 
         const transferred = if (retention.index) |indices| blk: {
             if (indices.written != null and destination == null) return error.InvalidEvidenceCoordinate;
@@ -1810,6 +1805,24 @@ const Domain = struct {
         });
         const retired = try self.retireCustodyObservations(consumed, source, source, .yes);
         return into_slot.join(retired, self.context, self.arena);
+    }
+
+    fn validateRetention(self: Domain, dependencies: []const decision.Relation.Dependency, reserved: []const Slot) !void {
+        for (dependencies) |dependency| {
+            for (reserved) |cell| {
+                if (dependency.value == cell or dependency.domain == cell) return error.InvalidEvidenceCoordinate;
+            }
+            for (self.observed_backings) |backing| {
+                if (dependency.value == backing.live or dependency.domain == backing.live or
+                    dependency.value == backing.initialized or dependency.domain == backing.initialized)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            try self.validateDependencySlot(dependency.value);
+            try self.validateDependencySlot(dependency.domain);
+            for (dependencies) |other| {
+                if (dependency.value == other.domain) return error.InvalidEvidenceCoordinate;
+            }
+        }
     }
 
     fn validateDependencySlot(self: Domain, slot: Slot) !void {
