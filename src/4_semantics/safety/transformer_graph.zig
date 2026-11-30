@@ -89,15 +89,14 @@ pub const Evidence = struct {
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
 
-    /// One complete dependency projection for an exact slot and
-    /// value. The provider establishes anchor validity, stable slot
-    /// membership and a conservative dependency for the moved value.
     pub const UnsignedCell = struct {
         binding: graph.GlobalBindingId,
         /// One immutable value field, or a field of an exact live entry borrow.
         field: ?u32 = null,
     };
 
+    /// The provider establishes region membership and supplies a
+    /// conservative dependency projection for the moved value.
     pub const OpaqueRetention = struct {
         anchor: graph.GlobalBindingId,
         source: graph.GlobalBindingId,
@@ -111,6 +110,9 @@ pub const Evidence = struct {
 
         pub const IndexProjection = struct {
             queried: graph.GlobalNodeId,
+            /// Validity of the observed backing generation, independent
+            /// of the index, destination occupancy and retained facts.
+            backing_live: Slot,
             /// Omit to recover the validated index from allocation-slot establishment.
             written: ?graph.GlobalNodeId = null,
         };
@@ -1488,7 +1490,13 @@ const Domain = struct {
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
                 break :capture slot.index;
             };
-            break :blk try self.moveIntoProjectedSlot(state, destination, actuals[2].value, source.binding_use, indices.queried, written);
+            try self.validateDependencySlot(indices.backing_live);
+            for (retention.dependencies) |dependency| {
+                if (dependency.value == indices.backing_live or dependency.domain == indices.backing_live)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            const ready = try self.apply(state, try self.evidenceBit(indices.backing_live), &.{});
+            break :blk try self.moveIntoProjectedSlot(ready, destination, actuals[2].value, source.binding_use, indices.queried, written);
         } else try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
@@ -2625,7 +2633,9 @@ test "safety graph moves consume custody through the decision relation" {
         .{ .source = location, .ty = byte, .content = .{ .binding_use = queried } },
         .{ .source = location, .ty = byte, .content = .{ .int_literal = 0 } },
     });
+    const backing: Slot = @enumFromInt(3);
     const indexed: Evidence = .{
+        .extra_slots = 1,
         .custody = both.custody,
         .unsigned_cells = &.{.{ .binding = queried }},
         .opaque_retention = &.{.{
@@ -2633,7 +2643,7 @@ test "safety graph moves consume custody through the decision relation" {
             .source = source,
             .destination = target,
             .dependencies = &.{},
-            .index = .{ .queried = query, .written = zero },
+            .index = .{ .queried = query, .written = zero, .backing_live = backing },
         }},
     };
     const indexed_move = (try inferProduct(
@@ -2647,13 +2657,21 @@ test "safety graph moves consume custody through the decision relation" {
         .{},
     )).?;
     var matches: decision.Formula = .yes;
-    for (3..11) |bit| {
+    for (4..12) |bit| {
         const value = try context.variable(decision.Relation.coordinate(@enumFromInt(bit), .input));
         matches = try context.select(value, .no, matches);
     }
     const expected_occupancy = try context.select(matches, occupied, try context.select(occupied, .no, .yes));
     const source_consumed = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input)), .no, expected_occupancy);
-    try std.testing.expect(try indexed_move.effect.establishes(admitted, source_consumed, &context));
+    const backing_live = try context.variable(decision.Relation.coordinate(backing, .input));
+    const live_entry = try context.select(backing_live, admitted, .no);
+    try std.testing.expect(try indexed_move.effect.establishes(live_entry, source_consumed, &context));
+    const retire = try Product.fromTransformer(.{ .writes = &.{.{ .slot = backing, .value = .no }} }, &context, published_arena.allocator());
+    const stale_indexed_move = try retire.then(indexed_move.effect, &context, published_arena.allocator());
+    try std.testing.expect(!try stale_indexed_move.establishes(live_entry, .yes, &context));
+    const materialized = try stale_indexed_move.materialize(&.{}, &context, published_arena.allocator());
+    try std.testing.expectEqual(.no, materialized.returns);
+    try std.testing.expectEqual(.yes, materialized.violates);
     try std.testing.expect(!try indexed_move.effect.establishes(.yes, .yes, &context));
 
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(

@@ -2981,3 +2981,13 @@ destination's observation separately. A nonadjacent use may
 carry the same index, but needs explicit temporal evidence until
 the intervening effects can be analyzed. This is a graph proof
 shortcut rather than a restriction on Argi programs.
+
+Projected opaque insertion now requires its observed allocation
+generation as a dedicated validity coordinate. The operation checks
+it before index selection and transfer, so it applies equally to
+the matching and disjoint cases. The coordinate cannot alias the
+retained dependency bits or other supplied evidence. Composing
+generation retirement before insertion in the graph regression
+yields a violation and no normal return for either index branch.
+Instantiation still requires the caller to bind this coordinate
+to the actual allocation observation.
