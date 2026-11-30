@@ -3491,3 +3491,17 @@ real allocation, in addition to the earlier always-failing
 provider control. The copied edits were restored. The footprint
 is about memory access. Its read-only bound alone cannot prove
 preservation of custody or freshness of an allocation on return.
+
+The footprint audit also reports custody facts on each returned
+variant. In the owning String reproducer, the concrete general
+purpose allocator's success payload records one fresh root and
+exact backing ownership. Both `allocate_bytes` and typed `allocate`
+record a fresh root and a cleanup obligation on success, but lack
+exact backing ownership. Their error payloads record neither.
+The result follows the virtual output builder: `owns(result)`
+on a destructible payload grants cleanup and a logical fresh root.
+It does not authenticate the physical backing selected by the
+receipt. A metadata write therefore needs an additional verified
+backing relation before it can be framed as a write through a
+fresh, disjoint allocation. The existing audit reports that gap
+without changing the contract or backend semantics.

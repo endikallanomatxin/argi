@@ -138,6 +138,19 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
             std.debug.print("allocation_access_footprint function={s} function_id={d} unknown={} input_writes={d} indirect_or_backing={d} globals={d}\n", .{
                 name, @intFromEnum(row.key_ptr.*), summary.unknown_access, writes, indirect_or_backing, summary.global_accesses.len,
             });
+            if (function.output.len == 1 and summary.outputs.len == 1) {
+                const output_type = graph.fields.items[function.output.start].ty;
+                if (@import("4_semantics/global/types.zig").variants(graph, output_type)) |range| {
+                    for (summary.outputs[0].variants) |outcome| {
+                        if (outcome.index >= range.len) continue;
+                        const variant = graph.variants.items[range.start + outcome.index];
+                        std.debug.print("allocation_outcome function_id={d} variant={s} cleanup_obligation={} fresh_roots={d} exact_fresh_backing={}\n", .{
+                            @intFromEnum(row.key_ptr.*),         graph.text(variant.name),         outcome.value.fresh_cleanup_obligation,
+                            outcome.value.fresh_owned_roots.len, outcome.value.owns_fresh_backing,
+                        });
+                    }
+                }
+            }
         }
         counts.summaries += 1;
         counts.unknown_access += @intFromBool(summary.unknown_access);
