@@ -868,26 +868,25 @@ fn measureOpaqueRelocation(
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2) continue;
         const actuals = semantic.value_fields.items[input.struct_value_literal.fields.start..][0..2];
         var backings: [2]inference.Evidence.ObservedBacking = undefined;
-        var acquisitions: [2]inference.EstablishedSlot = undefined;
         var indices: [2]graph.GlobalNodeId = undefined;
-        for (actuals, &backings, &indices, &acquisitions, 0..) |actual, *backing, *slot_index, *acquisition, index| {
+        for (actuals, &backings, &indices, 0..) |actual, *backing, *slot_index, index| {
             const acquired = inference.slotAcquisition(semantic, body_id, statement, actual.value) orelse break;
-            acquisition.* = acquired;
             slot_index.* = acquired.index;
             const base = semantic.node(acquired.allocation).content;
             if (base != .binding_use) break;
             backing.* = .{ .binding = base.binding_use, .live = @enumFromInt(index + 4) };
         } else {
             if (backings[0].binding == backings[1].binding) continue;
-            // Distinct bindings let this experiment name two coordinates.
-            // Physical separation is a premise of the fragment experiment.
+            if (statement_index == 0) continue;
+            const guard = statements[statement_index - 1];
+            if (inference.checkedByteRanges(semantic, guard) == null) continue;
             var context: SafetyDecision.Context = .{ .allocator = allocator };
             defer context.deinit();
             var workspace = std.heap.ArenaAllocator.init(allocator);
             defer workspace.deinit();
             const arena = workspace.allocator();
-            const effect = (inference.inferCallEffect(semantic, body_id, statement, &[_]graph.GlobalBindingId{}, &.{}, .{
-                .extra_slots = 9,
+            const evidence: inference.Evidence = .{
+                .extra_slots = 8,
                 .observed_backings = &backings,
                 .relocations = &.{.{
                     .statement = statement,
@@ -895,13 +894,14 @@ fn measureOpaqueRelocation(
                     .destination = @enumFromInt(1),
                     .authority = @enumFromInt(2),
                     .relocatable = @enumFromInt(3),
-                    .separation = .{ .obligation = @enumFromInt(8) },
+                    .separation = .{ .runtime_check = guard },
                     .dependencies = &.{.{ .value = @enumFromInt(6), .domain = @enumFromInt(7) }},
                 }},
-            }, &context, arena) catch |err| switch (err) {
-                error.UnrepresentedObservation, error.UnresolvedReferenceTarget, error.UnsupportedTransformerNode => continue,
-                else => return err,
-            }) orelse continue;
+            };
+            const effect = (try inference.inferStatementSequence(semantic, body_id, &.{ guard, statement }, &.{}, &.{}, evidence, &context, arena)) orelse return error.CompiledRelocationMismatch;
+            const unchecked = (try inference.inferCallEffect(semantic, body_id, statement, &.{}, &.{}, evidence, &context, arena)) orelse return error.CompiledRelocationMismatch;
+            if (unchecked.effect.violates != .yes or try unchecked.effect.returnDomain(&context) != .no)
+                return error.CompiledRelocationMismatch;
             const source_live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
             const destination_live = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
             var admitted = try context.select(destination_live, .no, source_live);
@@ -909,17 +909,12 @@ fn measureOpaqueRelocation(
                 const required = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
                 admitted = try context.select(required, admitted, .no);
             }
-            const separated = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(8), .input));
-            const aliasing = try context.select(separated, .no, admitted);
-            admitted = try context.select(separated, admitted, .no);
-            if (aliasing == .no or try context.select(effect.effect.violates, .no, aliasing) != .no)
-                return error.CompiledRelocationMismatch;
             const post = try context.select(source_live, .no, destination_live);
             if (!try effect.effect.establishes(admitted, post, &context) or
                 effect.effect.violates != try context.select(admitted, .no, .yes))
                 return error.CompiledRelocationMismatch;
             const scope: []const @import("4_semantics/safety/guarded_transformer.zig").Slot = &.{
-                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7), @enumFromInt(8),
+                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7),
             };
             const relation = try effect.effect.materialize(scope, &context, arena);
             if (try relation.returnDomain(&context) != admitted) return error.CompiledRelocationMismatch;
@@ -930,17 +925,8 @@ fn measureOpaqueRelocation(
             const matches = try context.select(actual, expected, try context.select(expected, .no, .yes));
             if (try context.select(matches, .no, relation.returns) != .no)
                 return error.CompiledRelocationMismatch;
-            const pointer_type = semantic.semanticType(semantic.node(actuals[0].value).ty orelse continue);
-            if (pointer_type != .pointer) continue;
-            const checked_operands = statement_index != 0 and inference.checkedSlotRanges(
-                semantic,
-                body_id,
-                statements[statement_index - 1],
-                acquisitions,
-                pointer_type.pointer.child,
-            );
-            std.debug.print("compiled_opaque_relocation function={s} separation=assumed runtime_check_matches_operands={} custody_transferred=true conditional_admission_checked=true dependencies_retained=true\n", .{
-                semantic.text(semantic.declaration(function.declaration).name), checked_operands,
+            std.debug.print("compiled_opaque_relocation function={s} separation=checked_on_normal_return missing_guard_rejected=true custody_transferred=true dependencies_retained=true\n", .{
+                semantic.text(semantic.declaration(function.declaration).name),
             });
             try measureRelocationContinuation(semantic, function, effect.effect, scope, admitted, &context, arena);
             const callee_id = for (semantic.functions.items, 0..) |candidate, ordinal| {
@@ -1260,11 +1246,11 @@ fn proveRelocationInduction(
     }) orelse return;
     const width = @as(usize, semantic.target.pointerBytes()) * 8;
     const mapping = try arena.alloc(Slot, update.width);
-    mapping[0] = @enumFromInt(9);
+    mapping[0] = @enumFromInt(8);
     const guard_mapping = try arena.alloc(Slot, compiled_guard.width);
-    guard_mapping[0] = @enumFromInt(9);
-    guard_mapping[1] = @enumFromInt(10 + 3 * width);
-    const frame_width = 11 + 3 * width;
+    guard_mapping[0] = @enumFromInt(8);
+    guard_mapping[1] = @enumFromInt(9 + 3 * width);
+    const frame_width = 10 + 3 * width;
     const frame = try arena.alloc(Slot, frame_width);
     for (frame, 0..) |*slot, index| slot.* = @enumFromInt(index);
     var equal: SafetyDecision.Formula = .yes;
@@ -1275,12 +1261,12 @@ fn proveRelocationInduction(
     var within_limit: SafetyDecision.Formula = .yes;
     var strict_advance: SafetyDecision.Formula = .no;
     for (0..width) |bit| {
-        mapping[1 + bit] = @enumFromInt(10 + 3 * bit);
+        mapping[1 + bit] = @enumFromInt(9 + 3 * bit);
         guard_mapping[2 + 2 * bit] = mapping[1 + bit];
-        guard_mapping[3 + 2 * bit] = @enumFromInt(12 + 3 * bit);
+        guard_mapping[3 + 2 * bit] = @enumFromInt(11 + 3 * bit);
         const current = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .input));
-        const query = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(11 + 3 * bit), .input));
-        const limit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(12 + 3 * bit), .input));
+        const query = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(10 + 3 * bit), .input));
+        const limit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(11 + 3 * bit), .input));
         const same = try context.select(current, query, try context.select(query, .no, .yes));
         equal = try context.select(same, equal, .no);
         before = try unsignedLessBit(context, query, current, before);
@@ -1304,8 +1290,6 @@ fn proveRelocationInduction(
         const requirement = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
         pre = try context.select(requirement, pre, .no);
     }
-    const separated = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(8), .input));
-    pre = try context.select(separated, pre, .no);
     const selected = try SafetyProduct.branch(equal, experiment.effect, .{}, context, arena);
     const advance_effect = try update.effect.rebase(mapping, frame_width, context, arena);
     const iteration = try (try guard_effect.then(selected, context, arena)).then(advance_effect, context, arena);
@@ -1332,7 +1316,7 @@ fn proveRelocationInduction(
         try repeated.establishes(live_exit, .yes, context))
         return error.CompiledRelocationInvariantMismatch;
     // The guard and query selection frame the cursor. The relocation
-    // effect is closed over the first nine resource coordinates.
+    // effect is closed over the first eight resource coordinates.
     // Check the ranking relation on the cursor update alone.
     const cursor_relation = try advance_effect.materialize(mapping, context, arena);
     const progress = try context.select(strict_advance, within_limit, .no);
@@ -1341,7 +1325,7 @@ fn proveRelocationInduction(
     if (pre == .no or try context.select(returning, .no, pre) != .no or
         try context.select(guard, try context.select(progress, .no, cursor_relation.returns), .no) != .no)
         return error.CompiledRelocationInvariantMismatch;
-    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true compiled_release_matches_source={} compiled_publication_matches_destination={}\n", .{
+    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_on_normal_return=true compiled_release_matches_source={} compiled_publication_matches_destination={}\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), release.release, release.publication,
     });
     if (release.invalidation) |callee| {
@@ -1349,7 +1333,7 @@ fn proveRelocationInduction(
             if (release.backing_field == lifecycle.field) return error.CompiledRelocationInvariantMismatch;
             const shape: Slot = @enumFromInt(frame_width);
             const shape_initialized: Slot = @enumFromInt(frame_width + 1);
-            const effect = try lifecycle.effect.rebase(&.{ @enumFromInt(9), shape, shape_initialized }, frame_width + 2, context, arena);
+            const effect = try lifecycle.effect.rebase(&.{ @enumFromInt(8), shape, shape_initialized }, frame_width + 2, context, arena);
             const after_release = try retire.then(effect, context, arena);
             const current_shape = try context.variable(SafetyDecision.Relation.coordinate(shape_initialized, .input));
             const old_shape = try context.variable(SafetyDecision.Relation.coordinate(shape, .input));

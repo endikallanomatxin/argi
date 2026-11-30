@@ -3721,3 +3721,18 @@ to the certified snapshots, and it may abort on invalid arguments. The
 benchmark still assumes separation, so the two costs do not measure
 equivalent complete verification. The checker has yet to consume the
 runtime guarantee compositionally.
+
+The compiled relocation fragment now composes the checked range call with
+the following custody transfer. It records the normal-return guarantee in
+a private coordinate keyed to that operation. The coordinate starts false,
+is consumed by relocation, and is projected out of the published effect.
+The analysis matches the checked operands to the evaluated slot addresses
+and element extent. A fragment that starts at relocation without executing
+the guard is rejected. Possible guard aborts are conservatively omitted
+from the normal-return overapproximation, so the proof of loop progress
+is conditional on returning steps.
+
+This removes the supplied separation premise for the two relocated slot
+ranges. It still uses independent custody, authority, liveness and
+dependency inputs. It does not certify that the complete reservations
+are disjoint or establish the safety of the allocation call.

@@ -168,6 +168,7 @@ pub const Evidence = struct {
             /// Use the checked indices of two equal-layout slots of the
             /// same immutable backing snapshot.
             evaluated_indices,
+            runtime_check: graph.GlobalNodeId,
         },
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
@@ -531,6 +532,10 @@ fn inferProductFlow(
             }
         }
     }
+    const runtime_proof_start = width;
+    for (evidence.relocations) |relocation| {
+        if (relocation.separation == .runtime_check) width = try std.math.add(usize, width, 1);
+    }
     const footprint = try scratch.alloc(Slot, width);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const unsigned_order = if (unsigned_locals.items.len == 0)
@@ -566,6 +571,7 @@ fn inferProductFlow(
         .custody_observations = observations.items,
         .opaque_retention = evidence.opaque_retention,
         .relocations = evidence.relocations,
+        .runtime_proof_start = runtime_proof_start,
         .observed_backings = evidence.observed_backings,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
@@ -600,6 +606,9 @@ fn inferProductFlow(
         });
         for (domain.originClasses(payload.binding)) |origin|
             entry = try domain.apply(entry, .yes, &.{.{ .slot = origin, .value = .no }});
+    }
+    for (runtime_proof_start..width) |index| {
+        entry = try domain.apply(entry, .yes, &.{.{ .slot = @enumFromInt(index), .value = .no }});
     }
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     var normal = headers[flow.normal_exit];
@@ -1322,6 +1331,7 @@ const Domain = struct {
     plain_payloads: []const graph.GlobalBindingId,
     opaque_retention: []const Evidence.OpaqueRetention,
     relocations: []const Evidence.Relocation,
+    runtime_proof_start: usize,
     observed_backings: []const Evidence.ObservedBacking,
     explicit_custody_observations: usize,
 
@@ -1484,7 +1494,7 @@ const Domain = struct {
     fn validateEvidenceSlot(self: Domain, slot: Slot) !void {
         const index = @intFromEnum(slot);
         if (index >= self.unsigned_start and index < self.local_start) return error.InvalidEvidenceCoordinate;
-        if (index < self.bindings.len or index >= self.footprint.len) return error.InvalidEvidenceCoordinate;
+        if (index < self.bindings.len or index >= self.runtime_proof_start) return error.InvalidEvidenceCoordinate;
     }
 
     fn findObservedBacking(self: Domain, binding: graph.GlobalBindingId, field: ?u32) !Evidence.ObservedBacking {
@@ -2539,6 +2549,16 @@ const Domain = struct {
         return error.MissingCallTransformer;
     }
 
+    fn runtimeProof(self: Domain, consumer: graph.GlobalNodeId) ?Slot {
+        var index = self.runtime_proof_start;
+        for (self.relocations) |relocation| {
+            if (relocation.separation != .runtime_check) continue;
+            if (relocation.statement == consumer) return @enumFromInt(index);
+            index += 1;
+        }
+        return null;
+    }
+
     /// The two-argument primitive has no storage-domain effect. A
     /// storage-aware move needs a domain contract before it can lower here.
     fn relocateOpaqueSlots(self: Domain, state: State, statement: graph.GlobalNodeId, input_id: graph.GlobalNodeId) !State {
@@ -2576,6 +2596,13 @@ const Domain = struct {
                 try self.validateIndependentEvidenceSlot(cell, &coordinates);
                 break :blk try self.evidenceBit(cell);
             },
+            .runtime_check => |check| blk: {
+                const reference = self.semantic.semanticType(self.semantic.node(actuals[0].value).ty orelse return error.UnsupportedTransformerNode);
+                if (reference != .pointer or
+                    !checkedSlotRanges(self.semantic, self.body, check, acquisitions, reference.pointer.child))
+                    return error.UnprovedSeparation;
+                break :blk try self.context.variable(self.runtimeProof(statement).?);
+            },
             .evaluated_indices => try self.separateIndexedSlots(actuals, backing_bindings, acquisitions),
             .partition => |cells| blk: {
                 for (cells) |cell| {
@@ -2588,7 +2615,10 @@ const Domain = struct {
         ready = try self.context.select(separation, ready, .no);
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
-        const moved = try self.applyEffect(state, move);
+        var moved = try self.applyEffect(state, move);
+        if (self.runtimeProof(statement)) |proof| {
+            moved = try self.apply(moved, .yes, &.{.{ .slot = proof, .value = .no }});
+        }
         try self.validateRetention(evidence.dependencies, &coordinates);
         return moved.then(try Product.retention(evidence.dependencies, self.context, self.arena), self.context, self.arena);
     }
@@ -3062,6 +3092,32 @@ const Domain = struct {
                     if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len) {
                         const callee = self.semantic.function(call.callee);
                         switch (callee.safety_primitive) {
+                            .require_disjoint_byte_ranges => {
+                                // Unsupported operands must still be rejected. A
+                                // registered guard may abort; allowing an extra
+                                // normal outcome conservatively overapproximates
+                                // reachability in the address-independent frame.
+                                const ranges = checkedByteRanges(self.semantic, id) orelse return error.UnsupportedTransformerNode;
+                                for (ranges) |range| {
+                                    if (!sameImmutableValue(self.semantic, range.address, range.address))
+                                        return error.UnsupportedTransformerNode;
+                                    const length = self.semantic.node(slotInitializer(self.semantic, self.body, id, range.length)).content;
+                                    if (length != .int_literal) return error.UnsupportedTransformerNode;
+                                }
+                                var matched = false;
+                                var next = state;
+                                for (self.relocations) |relocation| {
+                                    if (relocation.separation != .runtime_check) continue;
+                                    const check = relocation.separation.runtime_check;
+                                    if (check != id) continue;
+                                    if (!@import("lexical_forwarding.zig").consecutiveStatements(self.semantic, self.body, id, relocation.statement))
+                                        return error.UnprovedSeparation;
+                                    next = try self.apply(next, .yes, &.{.{ .slot = self.runtimeProof(relocation.statement).?, .value = .yes }});
+                                    matched = true;
+                                }
+                                if (!matched) return error.UnsupportedTransformerNode;
+                                return next;
+                            },
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
                             .trusted_opaque_relocate => return try self.relocateOpaqueSlots(state, id, call.input),
                             .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
