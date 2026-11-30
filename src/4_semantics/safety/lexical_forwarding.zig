@@ -75,6 +75,69 @@ pub fn provesWithDataEffects(allocator: std.mem.Allocator, graph: *const graph_m
     return assigned;
 }
 
+/// Certify that a field of a by-value record result preserves one
+/// immutable native unsigned input on every normal return. This is a
+/// scalar identity fact and has no occupancy or provenance implication.
+pub fn provesUnsignedField(
+    allocator: std.mem.Allocator,
+    graph: *const graph_mod.GlobalSemanticGraph,
+    function: graph_mod.Function,
+    input_index: usize,
+    output_index: usize,
+    field_index: usize,
+) !bool {
+    const types = @import("../global/types.zig");
+    const block = graph.blocks.items[@intFromEnum(function.body orelse return false)];
+    if (input_index >= function.input_bindings.len or output_index >= function.output_bindings.len) return false;
+    const input = graph.binding_refs.items[function.input_bindings.start + input_index];
+    const output = graph.binding_refs.items[function.output_bindings.start + output_index];
+    if (graph.binding(input).mutability != .constant or !types.isBuiltin(graph, graph.binding(input).ty, .UIntNative)) return false;
+    const ty = graph.binding(output).ty;
+    if (types.isCUnion(graph, ty)) return false;
+    const fields = types.fields(graph, ty) orelse return false;
+    if (field_index >= fields.len) return false;
+    const field = graph.fields.items[fields.start + field_index];
+    if (!types.isBuiltin(graph, field.ty, .UIntNative)) return false;
+    const name = graph.text(field.name);
+    var links: std.ArrayList(graph_mod.GlobalBindingId) = .empty;
+    defer links.deinit(allocator);
+    try links.append(allocator, input);
+    var assigned = false;
+    const nodes = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    for (nodes) |id| {
+        const statement = graph.node(id).content;
+        switch (statement) {
+            .binding_declaration => |binding| {
+                if (!independentExpression(graph, id, &.{}, output, 0)) return false;
+                const local = graph.binding(binding);
+                if (local.mutability == .constant and !local.deferred_initialization) {
+                    if (local.initialization) |initializer| {
+                        if (isForwardingLink(graph, initializer, links.items, false, &.{}))
+                            try links.append(allocator, binding);
+                    }
+                }
+            },
+            .assignment => |assignment| {
+                if (assignment.binding != output or assigned) return false;
+                const literal = graph.node(assignment.value).content;
+                if (literal != .struct_value_literal or !independentExpression(graph, assignment.value, &.{}, output, 0)) return false;
+                const values = literal.struct_value_literal.fields;
+                const value = for (graph.value_fields.items[values.start..][0..values.len]) |item| {
+                    if (std.mem.eql(u8, graph.text(item.name), name)) break item.value;
+                } else return false;
+                if (!isForwardingLink(graph, value, links.items, false, &.{})) return false;
+                assigned = true;
+            },
+            .return_statement => |ret| return ret.expression == null and ret.cleanup.len == 0 and assigned,
+            else => if (!independentExpression(graph, id, &.{}, output, 0)) return false,
+        }
+    }
+    if (block.ret_val) |tail| {
+        if (!containsNode(nodes, tail) and !independentExpression(graph, tail, &.{}, output, 0)) return false;
+    }
+    return assigned;
+}
+
 fn branchMovesToOutput(graph: *const graph_mod.GlobalSemanticGraph, id: graph_mod.GlobalBlockId, output: graph_mod.GlobalBindingId, links: []const graph_mod.GlobalBindingId, calls: []const ForwardedCall) bool {
     const block = graph.blocks.items[@intFromEnum(id)];
     if (block.nodes.len != 1) return false;
@@ -266,4 +329,41 @@ test "reference forwarding permits independent moved owners without consuming it
     graph.blocks.items[0].ret_val = null;
     graph.nodes.items[7].content.if_statement.condition = @enumFromInt(3);
     try std.testing.expect(!try proves(a, &graph, function, relation, true));
+}
+
+test "safety unsigned field forwarding distinguishes a copied input from a replacement" {
+    const a = std.testing.allocator;
+    var graph: graph_mod.GlobalSemanticGraph = .{};
+    defer graph.deinit(a);
+    const source: primitives.SourceRef = .{ .file_index = 0, .offset = 0 };
+    const name = try graph.addString(a, "position");
+    try graph.types.appendSlice(a, &.{
+        .{ .builtin = .UIntNative },
+        .{ .structural = .{ .fields = .{ .start = 0, .len = 1 } } },
+    });
+    try graph.fields.append(a, .{ .name = name, .source = source, .ty = @enumFromInt(0) });
+    try graph.bindings.appendSlice(a, &.{
+        .{ .name = name, .source = source, .ty = @enumFromInt(0), .mutability = .constant },
+        .{ .name = name, .source = source, .ty = @enumFromInt(1), .mutability = .variable },
+    });
+    try graph.binding_refs.appendSlice(a, &.{ @enumFromInt(0), @enumFromInt(1) });
+    try graph.value_fields.append(a, .{ .name = name, .value = @enumFromInt(0) });
+    try graph.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = @enumFromInt(0), .content = .{ .binding_use = @enumFromInt(0) } },
+        .{ .source = source, .ty = @enumFromInt(1), .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 1 } } } },
+        .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = @enumFromInt(1), .value = @enumFromInt(1) } } },
+    });
+    try graph.node_refs.append(a, @enumFromInt(2));
+    try graph.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    const function: graph_mod.Function = .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 1 },
+        .output = .{ .start = 0, .len = 1 },
+        .input_bindings = .{ .start = 0, .len = 1 },
+        .output_bindings = .{ .start = 1, .len = 1 },
+        .body = @enumFromInt(0),
+    };
+    try std.testing.expect(try provesUnsignedField(a, &graph, function, 0, 0, 0));
+    graph.nodes.items[0].content = .{ .int_literal = 0 };
+    try std.testing.expect(!try provesUnsignedField(a, &graph, function, 0, 0, 0));
 }

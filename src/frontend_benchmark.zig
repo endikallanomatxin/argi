@@ -235,6 +235,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         }
         if (function.body == null) continue;
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
+        try measureUnsignedFieldForwarding(semantic, function, allocator);
         try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group, outcome_frames.allocator());
         pending.set(index);
         counts.bodies += 1;
@@ -354,6 +355,31 @@ fn measureDecisionOutcomeGroup(
             name, relation.violates != .no, reads_old_output, try relation.reachableNodeCount(&context, allocator),
         });
         printDecisionRows(relation, &context, name, cells);
+    }
+}
+
+fn measureUnsignedFieldForwarding(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    allocator: std.mem.Allocator,
+) !void {
+    const types = @import("4_semantics/global/types.zig");
+    const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
+    const inputs = semantic.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+    const outputs = semantic.binding_refs.items[function.output_bindings.start..][0..function.output_bindings.len];
+    for (inputs, 0..) |input, input_index| {
+        if (!types.isBuiltin(semantic, semantic.binding(input).ty, .UIntNative)) continue;
+        for (outputs, 0..) |output, output_index| {
+            const fields = types.fields(semantic, semantic.binding(output).ty) orelse continue;
+            for (semantic.fields.items[fields.start..][0..fields.len], 0..) |field, field_index| {
+                if (!types.isBuiltin(semantic, field.ty, .UIntNative)) continue;
+                if (!try forwarding.provesUnsignedField(allocator, semantic, function, input_index, output_index, field_index)) continue;
+                const name = semantic.text(semantic.declaration(function.declaration).name);
+                std.debug.print("unsigned_field_forwarding function={s} input={d} output={d} field={s}\n", .{
+                    name, input_index, output_index, semantic.text(field.name),
+                });
+            }
+        }
     }
 }
 

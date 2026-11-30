@@ -2907,3 +2907,16 @@ evaluated destination to its written index. The evidence provider
 must also establish vacancy, authority and separation in the
 untracked case. This lowering does not infer those premises from
 allocation-slot construction or the collection body.
+
+The finite graph benchmark now checks exact immutable unsigned
+input forwarding into returned record fields. This verifies the
+record construction from the compiled graph, including an output
+field selected by its declared name. On the straight-line owning
+String collection reproducer it certifies that the specialized
+`_trusted_uninit_slot` returns its second argument in `_index`.
+It also finds the corresponding address forwarding in
+`raw_pointer`. A regression replaces a forwarded value by a
+constant and the proof fails. These are scalar identity facts.
+They can transport an index through a by-value slot handle, while
+the association of that index with the raw address and allocation
+generation still needs its own checked evidence.
