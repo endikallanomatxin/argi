@@ -1120,8 +1120,8 @@ pub fn slotAcquisition(
     };
 }
 
-/// Match a range check against the actual immutable slot operands and
-/// their nonempty layout. This is a value match, not a dominance proof.
+/// Match a range check whose two extents contain the nonempty slots at
+/// their evaluated starts. This is a value match, not a dominance proof.
 pub fn checkedSlotRanges(
     semantic: *const graph.GlobalSemanticGraph,
     body: graph.GlobalBlockId,
@@ -1140,7 +1140,7 @@ pub fn checkedSlotRanges(
         if (address != .struct_field_access or address.struct_field_access.field_index != 0) return false;
         checked.* = address.struct_field_access.value;
         const length = semantic.node(slotInitializer(semantic, body, check, range.length)).content;
-        if (length != .int_literal or length.int_literal != size) return false;
+        if (length != .int_literal or length.int_literal < size) return false;
     }
     const first = slots[0].raw_slot;
     const second = slots[1].raw_slot;
