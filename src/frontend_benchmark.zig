@@ -422,7 +422,7 @@ fn measureOwningChoiceTransfers(semantic: *const @import("4_semantics/global/gra
                 .{ .binding = output, .variant = owner, .initialized = slots[4], .occupied = slots[5] },
             },
         }, &context, arena) catch |err| switch (err) {
-            error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.MissingCallTransformer => continue,
+            error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.MissingCallTransformer, error.MissingCoordinate => continue,
             else => return err,
         }) orelse continue;
         const variant_range = @import("4_semantics/global/types.zig").variants(semantic, ty).?;
@@ -851,7 +851,7 @@ fn measureOpaqueRelocation(
             defer workspace.deinit();
             const arena = workspace.allocator();
             const effect = (inference.inferCallEffect(semantic, body_id, statement, &[_]graph.GlobalBindingId{}, &.{}, .{
-                .extra_slots = 8,
+                .extra_slots = 9,
                 .observed_backings = &backings,
                 .relocations = &.{.{
                     .statement = statement,
@@ -859,6 +859,7 @@ fn measureOpaqueRelocation(
                     .destination = @enumFromInt(1),
                     .authority = @enumFromInt(2),
                     .relocatable = @enumFromInt(3),
+                    .separated = @enumFromInt(8),
                     .dependencies = &.{.{ .value = @enumFromInt(6), .domain = @enumFromInt(7) }},
                 }},
             }, &context, arena) catch |err| switch (err) {
@@ -872,12 +873,17 @@ fn measureOpaqueRelocation(
                 const required = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
                 admitted = try context.select(required, admitted, .no);
             }
+            const separated = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(8), .input));
+            const aliasing = try context.select(separated, .no, admitted);
+            admitted = try context.select(separated, admitted, .no);
+            if (aliasing == .no or try context.select(effect.effect.violates, .no, aliasing) != .no)
+                return error.CompiledRelocationMismatch;
             const post = try context.select(source_live, .no, destination_live);
             if (!try effect.effect.establishes(admitted, post, &context) or
                 effect.effect.violates != try context.select(admitted, .no, .yes))
                 return error.CompiledRelocationMismatch;
             const scope: []const @import("4_semantics/safety/guarded_transformer.zig").Slot = &.{
-                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7),
+                @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7), @enumFromInt(8),
             };
             const relation = try effect.effect.materialize(scope, &context, arena);
             if (try relation.returnDomain(&context) != admitted) return error.CompiledRelocationMismatch;
@@ -1209,11 +1215,11 @@ fn proveRelocationInduction(
     }) orelse return;
     const width = @as(usize, semantic.target.pointerBytes()) * 8;
     const mapping = try arena.alloc(Slot, update.width);
-    mapping[0] = @enumFromInt(8);
+    mapping[0] = @enumFromInt(9);
     const guard_mapping = try arena.alloc(Slot, compiled_guard.width);
-    guard_mapping[0] = @enumFromInt(8);
-    guard_mapping[1] = @enumFromInt(9 + 3 * width);
-    const frame_width = 10 + 3 * width;
+    guard_mapping[0] = @enumFromInt(9);
+    guard_mapping[1] = @enumFromInt(10 + 3 * width);
+    const frame_width = 11 + 3 * width;
     const frame = try arena.alloc(Slot, frame_width);
     for (frame, 0..) |*slot, index| slot.* = @enumFromInt(index);
     var equal: SafetyDecision.Formula = .yes;
@@ -1224,12 +1230,12 @@ fn proveRelocationInduction(
     var within_limit: SafetyDecision.Formula = .yes;
     var strict_advance: SafetyDecision.Formula = .no;
     for (0..width) |bit| {
-        mapping[1 + bit] = @enumFromInt(9 + 3 * bit);
+        mapping[1 + bit] = @enumFromInt(10 + 3 * bit);
         guard_mapping[2 + 2 * bit] = mapping[1 + bit];
-        guard_mapping[3 + 2 * bit] = @enumFromInt(11 + 3 * bit);
+        guard_mapping[3 + 2 * bit] = @enumFromInt(12 + 3 * bit);
         const current = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .input));
-        const query = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(10 + 3 * bit), .input));
-        const limit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(11 + 3 * bit), .input));
+        const query = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(11 + 3 * bit), .input));
+        const limit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(12 + 3 * bit), .input));
         const same = try context.select(current, query, try context.select(query, .no, .yes));
         equal = try context.select(same, equal, .no);
         before = try unsignedLessBit(context, query, current, before);
@@ -1253,6 +1259,8 @@ fn proveRelocationInduction(
         const requirement = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
         pre = try context.select(requirement, pre, .no);
     }
+    const separated = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(8), .input));
+    pre = try context.select(separated, pre, .no);
     const selected = try SafetyProduct.branch(equal, experiment.effect, .{}, context, arena);
     const advance_effect = try update.effect.rebase(mapping, frame_width, context, arena);
     const iteration = try (try guard_effect.then(selected, context, arena)).then(advance_effect, context, arena);
@@ -1279,7 +1287,7 @@ fn proveRelocationInduction(
         try repeated.establishes(live_exit, .yes, context))
         return error.CompiledRelocationInvariantMismatch;
     // The guard and query selection frame the cursor. The relocation
-    // effect is closed over the first eight resource coordinates.
+    // effect is closed over the first nine resource coordinates.
     // Check the ranking relation on the cursor update alone.
     const cursor_relation = try advance_effect.materialize(mapping, context, arena);
     const progress = try context.select(strict_advance, within_limit, .no);
@@ -1296,7 +1304,7 @@ fn proveRelocationInduction(
             if (release.backing_field == lifecycle.field) return error.CompiledRelocationInvariantMismatch;
             const shape: Slot = @enumFromInt(frame_width);
             const shape_initialized: Slot = @enumFromInt(frame_width + 1);
-            const effect = try lifecycle.effect.rebase(&.{ @enumFromInt(8), shape, shape_initialized }, frame_width + 2, context, arena);
+            const effect = try lifecycle.effect.rebase(&.{ @enumFromInt(9), shape, shape_initialized }, frame_width + 2, context, arena);
             const after_release = try retire.then(effect, context, arena);
             const current_shape = try context.variable(SafetyDecision.Relation.coordinate(shape_initialized, .input));
             const old_shape = try context.variable(SafetyDecision.Relation.coordinate(shape, .input));

@@ -158,6 +158,9 @@ pub const Evidence = struct {
         destination: Slot,
         authority: Slot,
         relocatable: Slot,
+        /// Disjointness of the evaluated storage ranges, independent of
+        /// whether their symbolic coordinates or observed generations differ.
+        separated: Slot,
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
         /// keeps its may-dependencies until certified empty.
@@ -2461,7 +2464,8 @@ const Domain = struct {
         const fields = input.struct_value_literal.fields;
         const actuals = self.semantic.value_fields.items[fields.start..][0..2];
         var ready = try self.context.select(try self.evidenceBit(evidence.authority), try self.evidenceBit(evidence.relocatable), .no);
-        const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable };
+        ready = try self.context.select(try self.evidenceBit(evidence.separated), ready, .no);
+        const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable, evidence.separated };
         for (coordinates, 0..) |cell, index| {
             try self.validateDependencySlot(cell);
             if (std.mem.indexOfScalar(Slot, coordinates[0..index], cell) != null) return error.UnprovedSeparation;
