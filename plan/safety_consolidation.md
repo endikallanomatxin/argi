@@ -2815,3 +2815,14 @@ insertion or observing it before insertion fails. Visibility is
 an explicit Boolean coordinate in this experiment. The translation
 from a concrete library's arithmetic guards and updates to that
 coordinate remains to be proved.
+
+The graph prototype now translates primitive comparisons of
+explicitly modeled immutable unsigned inputs and typed literals
+to the existing decision predicates. Input bits are exact for
+the target width and are interleaved by significance so comparing
+two symbols does not require a split coordinate order. The graph
+regression uses an aborting unsigned range check and enumerates
+all 65,536 pairs of byte inputs. Only entries that satisfy the
+range check can return. The experiment does not yet model a
+mutable field load or arithmetic update, and an in-range
+coordinate still needs a separate occupancy proof.

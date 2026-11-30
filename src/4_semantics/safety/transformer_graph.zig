@@ -65,6 +65,9 @@ pub fn inferWithStorage(
 
 pub const Evidence = struct {
     extra_slots: usize = 0,
+    /// Immutable scalar inputs use exact bits appended after extra_slots.
+    /// Coordinates are interleaved by significance across inputs.
+    unsigned_inputs: []const graph.GlobalBindingId = &.{},
     references: []const ReferenceInput = &.{},
     /// Explicitly bound live, exact referents. These bindings name their
     /// pointee cells in the frame, with no separately modeled handle slot.
@@ -159,7 +162,16 @@ pub fn inferProduct(
     var observations: std.ArrayList(Evidence.CustodyObservation) = .empty;
     defer observations.deinit(allocator);
     try observations.appendSlice(allocator, evidence.custody_observations);
-    const published_width = try std.math.add(usize, bindings.len, evidence.extra_slots);
+    const unsigned_start = try std.math.add(usize, bindings.len, evidence.extra_slots);
+    var published_width = unsigned_start;
+    for (evidence.unsigned_inputs, 0..) |input, index| {
+        if (semantic.binding(input).mutability != .constant or semantic.binding(input).deferred_initialization or
+            std.mem.indexOfScalar(graph.GlobalBindingId, evidence.custody, input) != null or
+            std.mem.indexOfScalar(graph.GlobalBindingId, bindings, input) == null or
+            std.mem.indexOfScalar(graph.GlobalBindingId, evidence.unsigned_inputs[0..index], input) != null)
+            return error.InvalidEvidenceCoordinate;
+        published_width = try std.math.add(usize, published_width, try unsignedWidth(semantic, semantic.binding(input).ty));
+    }
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer custody.deinit(allocator);
     try custody.appendSlice(allocator, evidence.custody);
@@ -225,6 +237,8 @@ pub fn inferProduct(
         .context = context,
         .bindings = bindings,
         .footprint = footprint,
+        .unsigned_inputs = evidence.unsigned_inputs,
+        .unsigned_start = unsigned_start,
         .calls = calls,
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
@@ -469,6 +483,19 @@ fn freshCustodyTarget(semantic: *const graph.GlobalSemanticGraph, custody: []con
     return binding;
 }
 
+fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTypeId) !usize {
+    const ty = semantic.semanticType(id);
+    if (ty != .builtin) return error.UnsupportedTransformerNode;
+    return switch (ty.builtin) {
+        .UInt8 => 8,
+        .UInt16 => 16,
+        .UInt32 => 32,
+        .UInt64 => 64,
+        .UIntNative => @as(usize, semantic.target.pointerBytes()) * 8,
+        else => error.UnsupportedTransformerNode,
+    };
+}
+
 const Domain = struct {
     pub const State = Product;
     arena: std.mem.Allocator,
@@ -476,6 +503,8 @@ const Domain = struct {
     context: *decision.Context,
     bindings: []const graph.GlobalBindingId,
     footprint: []const Slot,
+    unsigned_inputs: []const graph.GlobalBindingId,
+    unsigned_start: usize,
     calls: []const ResolvedCall,
     references: []const ReferenceInput,
     exact_referents: []const graph.GlobalBindingId,
@@ -565,6 +594,7 @@ const Domain = struct {
 
     fn validateEvidenceSlot(self: Domain, slot: Slot) !void {
         const index = @intFromEnum(slot);
+        if (index >= self.unsigned_start and index < self.local_start) return error.InvalidEvidenceCoordinate;
         if (index < self.bindings.len or index >= self.footprint.len) return error.InvalidEvidenceCoordinate;
     }
 
@@ -855,6 +885,69 @@ const Domain = struct {
         return .{ .value = predicate, .safe = value.safe };
     }
 
+    const Unsigned = struct {
+        bits: [64]decision.Formula = undefined,
+        safe: decision.Formula = .yes,
+    };
+
+    fn unsigned(self: Domain, id: graph.GlobalNodeId, width: usize) !Unsigned {
+        const node = self.semantic.node(id);
+        var result: Unsigned = .{};
+        switch (node.content) {
+            .int_literal => |value| {
+                if (value < 0 or value >= @as(i128, 1) << @as(u7, @intCast(width))) return error.UnsupportedTransformerNode;
+                const bits: u64 = @intCast(value);
+                for (result.bits[0..width], 0..) |*bit, index|
+                    bit.* = if ((bits >> @as(u6, @intCast(index))) & 1 != 0) .yes else .no;
+            },
+            .binding_use => |binding| {
+                const position = std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_inputs, binding) orelse
+                    return error.UnsupportedTransformerNode;
+                if (!types.equal(self.semantic, self.semantic.binding(binding).ty, node.ty orelse return error.UnsupportedTransformerNode))
+                    return error.UnsupportedTransformerNode;
+                result.safe = try self.access(try self.coordinate(binding), false);
+                var cursor = self.unsigned_start;
+                for (0..width) |index| {
+                    for (self.unsigned_inputs, 0..) |input, ordinal| {
+                        if (index >= try unsignedWidth(self.semantic, self.semantic.binding(input).ty)) continue;
+                        if (position == ordinal) result.bits[index] = try self.context.variable(self.footprint[cursor]);
+                        cursor += 1;
+                    }
+                }
+            },
+            else => return error.UnsupportedTransformerNode,
+        }
+        return result;
+    }
+
+    fn comparison(self: Domain, op: @FieldType(graph.Node.Content, "comparison")) !Expression {
+        const left_type = self.semantic.node(op.left).ty orelse return error.UnsupportedTransformerNode;
+        const right_type = self.semantic.node(op.right).ty orelse return error.UnsupportedTransformerNode;
+        if (!types.equal(self.semantic, left_type, right_type)) return error.UnsupportedTransformerNode;
+        const width = try unsignedWidth(self.semantic, left_type);
+        const left = try self.unsigned(op.left, width);
+        const right = try self.unsigned(op.right, width);
+        var less: decision.Formula = .no;
+        var equal: decision.Formula = .yes;
+        for (left.bits[0..width], right.bits[0..width]) |a, b| {
+            less = try self.context.select(a, try self.context.select(b, less, .no), try self.context.select(b, .yes, less));
+            const same = try self.context.select(a, b, try self.context.select(b, .no, .yes));
+            equal = try self.context.select(same, equal, .no);
+        }
+        const at_most = try self.context.select(less, .yes, equal);
+        return .{
+            .safe = try self.context.select(left.safe, right.safe, .no),
+            .value = switch (op.operator) {
+                .equal => equal,
+                .not_equal => try self.context.select(equal, .no, .yes),
+                .less_than => less,
+                .less_than_or_equal => at_most,
+                .greater_than => try self.context.select(at_most, .no, .yes),
+                .greater_than_or_equal => try self.context.select(less, .no, .yes),
+            },
+        };
+    }
+
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!Expression {
         return switch (self.semantic.node(id).content) {
             .bool_literal => |literal| .{ .value = if (literal) .yes else .no },
@@ -869,6 +962,7 @@ const Domain = struct {
                     .safe = try self.authorized(target, false),
                 };
             },
+            .comparison => |op| try self.comparison(op),
             .logical_operation => |op| blk: {
                 const left = try self.expression(op.left);
                 const right = try self.expression(op.right);
@@ -1041,7 +1135,7 @@ const Domain = struct {
     }
 
     fn validateDependencySlot(self: Domain, slot: Slot) !void {
-        if (@intFromEnum(slot) < self.bindings.len or @intFromEnum(slot) >= self.local_start)
+        if (@intFromEnum(slot) < self.bindings.len or @intFromEnum(slot) >= self.unsigned_start)
             return error.InvalidEvidenceCoordinate;
         for (self.authority) |permission| {
             if (permission.read == slot or permission.write == slot) return error.InvalidEvidenceCoordinate;
@@ -2131,4 +2225,70 @@ test "safety graph moves consume custody through the decision relation" {
         &context,
         .{},
     ));
+}
+
+test "safety graph unsigned range guards constrain all normal returns" {
+    const allocator = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(allocator);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const integer: graph.GlobalTypeId = @enumFromInt(0);
+    const boolean: graph.GlobalTypeId = @enumFromInt(1);
+    const index: graph.GlobalBindingId = @enumFromInt(0);
+    const limit: graph.GlobalBindingId = @enumFromInt(1);
+    try semantic.types.appendSlice(allocator, &.{ .{ .builtin = .UInt8 }, .{ .builtin = .Bool } });
+    for (0..2) |_| try semantic.bindings.append(allocator, .{
+        .name = .{ .start = 0, .len = 0 },
+        .source = source,
+        .ty = integer,
+        .mutability = .constant,
+    });
+    try semantic.nodes.appendSlice(allocator, &.{
+        .{ .source = source, .ty = integer, .content = .{ .binding_use = index } },
+        .{ .source = source, .ty = integer, .content = .{ .binding_use = limit } },
+        .{ .source = source, .ty = boolean, .content = .{ .comparison = .{
+            .operator = .greater_than_or_equal,
+            .left = @enumFromInt(0),
+            .right = @enumFromInt(1),
+        } } },
+        .{ .source = source, .ty = null, .content = .abort_statement },
+        .{ .source = source, .ty = null, .content = .{ .if_statement = .{
+            .condition = @enumFromInt(2),
+            .then_block = @enumFromInt(1),
+            .else_block = null,
+        } } },
+    });
+    try semantic.node_refs.appendSlice(allocator, &.{ @enumFromInt(4), @enumFromInt(3) });
+    try semantic.blocks.appendSlice(allocator, &.{
+        .{ .nodes = .{ .start = 0, .len = 1 } },
+        .{ .nodes = .{ .start = 1, .len = 1 } },
+    });
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const result = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        .{ .unsigned_inputs = &.{ index, limit } },
+        &context,
+        .{},
+    )).?;
+    try std.testing.expectEqual(.no, result.violates);
+    const admitted = try result.returnDomain(&context);
+    const Entry = struct {
+        index: u8,
+        limit: u8,
+
+        pub fn read(self: @This(), encoded: Slot) bool {
+            const coordinate = decision.Relation.decodeCoordinate(encoded);
+            std.debug.assert(coordinate.phase == .input);
+            const ordinal = @intFromEnum(coordinate.slot) - 2;
+            const value = if (ordinal % 2 == 0) self.index else self.limit;
+            return value & (@as(u8, 1) << @as(u3, @intCast(ordinal / 2))) != 0;
+        }
+    };
+    for (0..256) |i| for (0..256) |n| {
+        try std.testing.expectEqual(i < n, context.evaluate(admitted, Entry{ .index = @intCast(i), .limit = @intCast(n) }));
+    };
 }
