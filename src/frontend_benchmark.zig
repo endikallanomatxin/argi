@@ -1926,29 +1926,15 @@ fn measureDecisionOutcomes(
     if (inputs.len != function.input.len or outputs.len != function.output.len) return;
     const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
     const outgoing = semantic.binding_refs.items[outputs.start..][0..outputs.len];
-    const owning_result = outgoing.len == 1 and inference.owningChoiceVariant(semantic, semantic.binding(outgoing[0]).ty) != null;
-    var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
-    defer custody.deinit(allocator);
-    var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
-    defer referents.deinit(allocator);
-    var reference_inputs = true;
-    var boolean_inputs = true;
-    for (incoming) |binding| {
-        const ty = semantic.semanticType(semantic.binding(binding).ty);
-        if (ty == .builtin and ty.builtin == .Bool) {
-            reference_inputs = false;
-        } else if (ty == .pointer and ty.pointer.mutability == .read_write) {
-            const child = semantic.semanticType(ty.pointer.child);
-            if (child != .builtin or child.builtin != .Bool) return;
-            boolean_inputs = false;
-            try referents.append(allocator, binding);
-        } else if (owning_result and types.hasDestructor(semantic, semantic.binding(binding).ty)) {
-            boolean_inputs = false;
-            try custody.append(allocator, binding);
-        } else return;
+    if (try inference.GroupMember.fromFunction(semantic, id, frame_allocator)) |member| {
+        try group.append(allocator, member);
+        return;
     }
-    var has_choice = owning_result;
-    if (!owning_result) for (outgoing) |binding| {
+    for (incoming) |binding| {
+        if (!types.isBuiltin(semantic, semantic.binding(binding).ty, .Bool)) return;
+    }
+    var has_choice = false;
+    for (outgoing) |binding| {
         const ty = semantic.binding(binding).ty;
         if (types.variants(semantic, ty)) |variants| {
             if (variants.len != 2) return;
@@ -1960,21 +1946,8 @@ fn measureDecisionOutcomes(
             const shape = semantic.semanticType(ty);
             if (shape != .builtin or shape.builtin != .Bool) return;
         }
-    };
-    if (!has_choice) return;
-    if ((reference_inputs or owning_result) and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
-        const cells = try std.mem.concat(frame_allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
-        try group.append(allocator, .{
-            .function = id,
-            .body = function.body.?,
-            .formals = cells,
-            .result = outgoing[0],
-            .exact_referents = try frame_allocator.dupe(graph.GlobalBindingId, referents.items),
-            .custody = try frame_allocator.dupe(graph.GlobalBindingId, custody.items),
-        });
-        return;
     }
-    if (!boolean_inputs) return;
+    if (!has_choice) return;
     const bindings = try std.mem.concat(allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
     defer allocator.free(bindings);
     var context: decision.Context = .{ .allocator = allocator };

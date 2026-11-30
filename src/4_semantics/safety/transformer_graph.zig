@@ -592,6 +592,47 @@ pub const GroupMember = struct {
     exact_referents: []const graph.GlobalBindingId = &.{},
     custody: []const graph.GlobalBindingId = &.{},
 
+    /// Derive a frame for a supported direct-call signature. Mutable
+    /// reference formals are exact, distinct referents at this boundary.
+    /// Instantiation checks that the supplied caller coordinates are distinct.
+    pub fn fromFunction(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalFunctionId, arena: std.mem.Allocator) !?GroupMember {
+        const function = semantic.function(id);
+        const body = function.body orelse return null;
+        if (function.flags.is_once or function.flags.is_c_abi or function.safety_primitive != .none) return null;
+        const inputs = function.input_bindings;
+        const outputs = function.output_bindings;
+        if (inputs.len != function.input.len or outputs.len != 1 or function.output.len != 1) return null;
+        const result = semantic.binding_refs.items[outputs.start];
+        const result_ty = semantic.binding(result).ty;
+        const owns = owningChoiceVariant(semantic, result_ty) != null;
+        if (!owns and binaryChoiceRange(semantic, result_ty) == null) return null;
+        const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
+        var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
+        var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
+        for (incoming) |binding| {
+            const ty = semantic.binding(binding).ty;
+            const shape = semantic.semanticType(ty);
+            switch (shape) {
+                .builtin => if (shape.builtin == .Bool and owns) continue,
+                .pointer => |pointer| if (pointer.mutability == .read_write and types.isBuiltin(semantic, pointer.child, .Bool)) {
+                    try referents.append(arena, binding);
+                    continue;
+                },
+                else => {},
+            }
+            if (!owns or !types.hasDestructor(semantic, ty)) return null;
+            try custody.append(arena, binding);
+        }
+        return .{
+            .function = id,
+            .body = body,
+            .formals = try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{result} }),
+            .result = result,
+            .exact_referents = referents.items,
+            .custody = custody.items,
+        };
+    }
+
     pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
         return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 2 else 0);
     }
