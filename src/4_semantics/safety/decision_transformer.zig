@@ -23,7 +23,7 @@ pub const Context = struct {
         self.decisions.deinit(self.allocator);
     }
 
-    fn node(self: *const Context, id: Formula) ?Node {
+    pub fn node(self: *const Context, id: Formula) ?Node {
         const index = @intFromEnum(id);
         return if (index < 2) null else self.nodes.keys()[index - 2];
     }
@@ -357,6 +357,12 @@ pub const Relation = struct {
     /// Move a cleanup obligation between exact cells. Authority is a
     /// predicate over the same entry coordinates as the custody bits.
     pub fn moveCustody(source: Slot, destination: Slot, authority: Formula, footprint: []const Slot, context: *Context) !Relation {
+        var writes: [2]Write = undefined;
+        const effect = try custodyMoveEffect(source, destination, authority, &writes, context);
+        return fromTransformer(effect, footprint, context);
+    }
+
+    pub fn custodyMoveEffect(source: Slot, destination: Slot, authority: Formula, writes: *[2]Write, context: *Context) !Transformer {
         if (source == destination) return error.UnprovedSeparation;
         const source_owned = try context.variable(source);
         const destination_owned = try context.variable(destination);
@@ -364,15 +370,15 @@ pub const Relation = struct {
         const ready = try context.select(authority, source_ready, .no);
         const clear: Write = .{ .slot = source, .value = .no };
         const fill: Write = .{ .slot = destination, .value = .yes };
-        const writes = if (@intFromEnum(source) < @intFromEnum(destination))
+        writes.* = if (@intFromEnum(source) < @intFromEnum(destination))
             [2]Write{ clear, fill }
         else
             [2]Write{ fill, clear };
-        return fromTransformer(.{
+        return .{
             .returns = ready,
             .violates = try context.select(ready, .no, .yes),
-            .writes = &writes,
-        }, footprint, context);
+            .writes = writes,
+        };
     }
 
     pub const Dependency = struct { value: Slot, domain: Slot };

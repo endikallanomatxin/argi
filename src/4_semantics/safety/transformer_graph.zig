@@ -128,10 +128,32 @@ pub fn inferWithEvidence(
     context: *decision.Context,
     cancellation: Cancellation,
 ) !?decision.Relation {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    const inferred = (try inferProduct(semantic, body, bindings, calls, evidence, context, arena.allocator(), cancellation)) orelse return null;
+    const footprint = try arena.allocator().alloc(Slot, inferred.width);
+    for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    return try inferred.effect.materialize(footprint, context, arena.allocator());
+}
+
+pub const InferredProduct = struct { effect: Product, width: usize };
+
+/// Infer in callee coordinates. The caller's arena owns the factors and
+/// their footprints, so the result can be used as a modular call effect.
+pub fn inferProduct(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+    cancellation: Cancellation,
+) !?InferredProduct {
     const allocator = context.allocator;
     const flow = try flow_mod.Flow.lower(allocator, semantic, body);
     defer flow.deinit(allocator);
-    const headers = try allocator.alloc(?decision.Relation, flow.blocks.len);
+    const headers = try allocator.alloc(?Product, flow.blocks.len);
     defer allocator.free(headers);
     @memset(headers, null);
     var observations: std.ArrayList(Evidence.CustodyObservation) = .empty;
@@ -192,10 +214,13 @@ pub fn inferWithEvidence(
             }
         }
     }
-    const footprint = try allocator.alloc(Slot, width);
-    defer allocator.free(footprint);
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const scratch = workspace.allocator();
+    const footprint = try scratch.alloc(Slot, width);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const domain: Domain = .{
+        .arena = scratch,
         .semantic = semantic,
         .context = context,
         .bindings = bindings,
@@ -216,24 +241,30 @@ pub fn inferWithEvidence(
         .virtual_methods = evidence.virtual_methods,
     };
     try domain.validateEvidence();
-    const locals = try allocator.alloc(decision.Write, width - published_width);
-    defer allocator.free(locals);
-    for (locals, footprint[published_width..]) |*local, slot| local.* = .{ .slot = slot, .value = .no };
-    const entry = try decision.Relation.fromTransformer(.{ .writes = locals }, footprint, context);
+    var entry: Product = .{};
+    for (footprint[published_width..]) |slot| {
+        const scope = footprint[@intFromEnum(slot)..][0..1];
+        const clear = try decision.Relation.fromTransformer(.{
+            .writes = &.{.{ .slot = slot, .value = .no }},
+        }, scope, context);
+        try entry.append(.{ .footprint = scope, .relation = clear }, context, domain.arena);
+    }
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     const normal = headers[flow.normal_exit];
     const explicit = if (flow.return_exit) |exit| headers[exit] else null;
-    var result = try (normal orelse decision.Relation{}).join(explicit orelse .{}, context);
+    const returned = if (normal) |fallthrough|
+        if (explicit) |early| try fallthrough.join(early, context, domain.arena) else fallthrough
+    else
+        explicit;
+    var result = returned orelse try Product.fromRelation(.{}, &.{}, context, scratch);
     // Violations are observable on every reachable prefix, including
     // calls from which control never reaches the normal exit.
     for (headers) |header| {
         if (header) |reached| result.violates = try context.select(result.violates, .yes, reached.violates);
     }
-    if (normal == null and explicit == null and result.violates == .no) return null;
-    return if (width == published_width or evidence.retain_local_observations)
-        result
-    else
-        try result.hideLocals(published_width, context);
+    if (returned == null and result.violates == .no) return null;
+    const result_width = if (evidence.retain_local_observations) width else published_width;
+    return .{ .effect = try result.project(result_width, context, arena), .width = result_width };
 }
 
 pub const GroupMember = struct {
@@ -369,7 +400,8 @@ fn freshCustodyTarget(semantic: *const graph.GlobalSemanticGraph, custody: []con
 }
 
 const Domain = struct {
-    pub const State = decision.Relation;
+    pub const State = Product;
+    arena: std.mem.Allocator,
     semantic: *const graph.GlobalSemanticGraph,
     context: *decision.Context,
     bindings: []const graph.GlobalBindingId,
@@ -587,8 +619,9 @@ const Domain = struct {
         authority = try self.context.select(authority, try self.access(source, false), .no);
         authority = try self.context.select(authority, try self.access(source, true), .no);
         authority = try self.context.select(authority, try self.access(destination, true), .no);
-        const effect = try decision.Relation.moveCustody(source, destination, authority, self.footprint, self.context);
-        const moved = try state.then(effect, self.context);
+        var writes: [2]decision.Write = undefined;
+        const effect = try decision.Relation.custodyMoveEffect(source, destination, authority, &writes, self.context);
+        const moved = try self.applyEffect(state, effect);
         return self.retireCustodyObservations(moved, source_target.binding, target.binding, .yes);
     }
 
@@ -679,12 +712,21 @@ const Domain = struct {
     }
 
     fn apply(self: Domain, state: State, safety: decision.Formula, writes: []const decision.Write) !State {
-        const effect = try decision.Relation.fromTransformer(.{
+        return self.applyEffect(state, .{
             .returns = safety,
             .violates = try self.context.select(safety, .no, .yes),
             .writes = writes,
-        }, self.footprint, self.context);
-        return state.then(effect, self.context);
+        });
+    }
+
+    fn applyEffect(self: Domain, state: State, effect: decision.Transformer) !State {
+        const next = try Product.fromTransformer(effect, self.context, self.arena);
+        return state.then(next, self.context, self.arena);
+    }
+
+    fn composeRelation(self: Domain, state: State, relation: decision.Relation, scope: []const Slot) !State {
+        const effect = try Product.fromRelation(relation, scope, self.context, self.arena);
+        return state.then(effect, self.context, self.arena);
     }
 
     fn encodeTarget(first: Slot, second: Slot, selected: Slot) !decision.Formula {
@@ -810,7 +852,7 @@ const Domain = struct {
         );
         const with_receiver = try self.apply(state, ready, &.{});
         const promised = try method.contract.call(self.context);
-        return with_receiver.then(try promised.instantiate(mapping, self.footprint, self.context), self.context);
+        return self.composeRelation(with_receiver, try promised.instantiate(mapping, self.footprint, self.context), self.footprint);
     }
 
     const ResultTarget = struct { slot: Slot, ty: graph.GlobalTypeId, permission: decision.Formula };
@@ -866,16 +908,14 @@ const Domain = struct {
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
                 const returned = if (resolved.factored_effect) |product| blk: {
-                    var arena = std.heap.ArenaAllocator.init(allocator);
-                    defer arena.deinit();
-                    const rebased = try product.rebase(mapping, self.footprint.len, self.context, arena.allocator());
-                    break :blk try rebased.applySymbolic(authorized_entry, self.footprint, self.context);
-                } else try authorized_entry.then(try resolved.effect.instantiate(mapping, self.footprint, self.context), self.context);
+                    const rebased = try product.rebase(mapping, self.footprint.len, self.context, self.arena);
+                    break :blk try authorized_entry.then(rebased, self.context, self.arena);
+                } else try self.composeRelation(authorized_entry, try resolved.effect.instantiate(mapping, self.footprint, self.context), self.footprint);
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
             if (fields.len != 0 or result != null or resolved.factored_effect != null) return error.UnsupportedTransformerNode;
-            return state.then(resolved.effect, self.context);
+            return self.composeRelation(state, resolved.effect, self.footprint);
         }
         return error.MissingCallTransformer;
     }
@@ -922,8 +962,8 @@ const Domain = struct {
 
         const transferred = try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
-        const retain = try decision.Relation.retainDependencies(retention.dependencies, self.footprint, self.context);
-        return transferred.then(retain, self.context);
+        const retain = try Product.retention(retention.dependencies, self.context, self.arena);
+        return transferred.then(retain, self.context, self.arena);
     }
 
     fn validateDependencySlot(self: Domain, slot: Slot) !void {
@@ -1056,12 +1096,11 @@ const Domain = struct {
             .condition => |condition| {
                 const predicate = try self.choicePredicate(condition);
                 const passes = if (edge.outcome == .matched) predicate.value else try self.context.select(predicate.value, .no, .yes);
-                const filter = try decision.Relation.fromTransformer(.{
+                const next = try self.applyEffect(state, .{
                     .returns = try self.context.select(predicate.safe, passes, .no),
                     .violates = try self.context.select(predicate.safe, .no, .yes),
-                }, self.footprint, self.context);
-                const next = try state.then(filter, self.context);
-                return if (next.returns == .no and next.violates == .no) null else next;
+                });
+                return if (next.isBottom()) null else next;
             },
             .statement => |id| switch (self.semantic.node(id).content) {
                 .binding_declaration => |binding| {
@@ -1126,11 +1165,11 @@ const Domain = struct {
     }
 
     pub fn covers(self: Domain, left: State, right: State) !bool {
-        return std.meta.eql(left, try left.join(right, self.context));
+        return left.covers(right, self.context);
     }
 
     pub fn include(self: Domain, left: *State, right: State) !void {
-        left.* = try left.join(right, self.context);
+        left.* = try left.join(right, self.context, self.arena);
     }
 
     pub fn release(_: Domain, _: State) void {}
@@ -1194,6 +1233,11 @@ test "safety transformer computes a fixed point directly over the semantic graph
     const call_effect = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = flag_slot, .value = .no }} }, &.{ flag_slot, @enumFromInt(1) }, &context);
     const called = try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = call_effect }}, &context, .{});
     try std.testing.expectEqualDeep(result, called.?);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const inferred = (try inferProduct(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = call_effect }}, .{}, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(@as(usize, 2), inferred.width);
+    try std.testing.expectEqualDeep(result, try inferred.effect.materialize(&.{ flag_slot, @enumFromInt(1) }, &context, arena.allocator()));
 
     semantic.nodes.items[4].content.while_statement.condition = @enumFromInt(6);
     try semantic.nodes.append(a, .{ .source = source, .ty = bool_type, .content = .{ .bool_literal = true } });
@@ -1867,6 +1911,12 @@ test "safety graph moves consume custody through the decision relation" {
     const shared = try decision.Relation.retainDependencies(&.{.{ .value = domain_cells[4], .domain = domain_cells[3] }}, domain_cells, &context);
     const serial = try (try (try transfer.then(shared, &context)).then(second, &context)).then(retain, &context);
     try std.testing.expectEqualDeep(serial, through_domain);
+    var published_arena = std.heap.ArenaAllocator.init(a);
+    defer published_arena.deinit();
+    const modular = (try inferProduct(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, dependent, &context, published_arena.allocator(), .{})).?;
+    try std.testing.expectEqual(domain_cells.len, modular.width);
+    try std.testing.expectEqual(@as(usize, 2), modular.effect.factors.items.len);
+    try std.testing.expectEqualDeep(serial, try modular.effect.materialize(domain_cells, &context, published_arena.allocator()));
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
         @enumFromInt(0),

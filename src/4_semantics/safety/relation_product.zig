@@ -20,6 +20,47 @@ pub const Product = struct {
     factors: std.ArrayList(StoredFactor) = .empty,
     violates: decision.Formula = .no,
 
+    /// Turn a simultaneous update into a factor over its actual support.
+    /// Failure predicates remain separate so they do not connect normal
+    /// return factors through cells used only on a failing path.
+    pub fn fromTransformer(effect: decision.Transformer, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const allocator = context.allocator;
+        var cells: std.AutoHashMapUnmanaged(Slot, void) = .empty;
+        defer cells.deinit(allocator);
+        var visited: std.AutoHashMapUnmanaged(decision.Formula, void) = .empty;
+        defer visited.deinit(allocator);
+        var pending: std.ArrayList(decision.Formula) = .empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, effect.returns);
+        for (effect.writes) |write| {
+            try cells.put(allocator, write.slot, {});
+            try pending.append(allocator, write.value);
+        }
+        while (pending.pop()) |formula| {
+            const node = context.node(formula) orelse continue;
+            if ((try visited.getOrPut(allocator, formula)).found_existing) continue;
+            try cells.put(allocator, node.slot, {});
+            try pending.appendSlice(allocator, &.{ node.low, node.high });
+        }
+        const scope = try arena.alloc(Slot, cells.count());
+        var keys = cells.keyIterator();
+        for (scope) |*slot| slot.* = keys.next().?.*;
+        std.mem.sortUnstable(Slot, scope, {}, struct {
+            fn lessThan(_: void, left: Slot, right: Slot) bool {
+                return @intFromEnum(left) < @intFromEnum(right);
+            }
+        }.lessThan);
+        return fromRelation(try decision.Relation.fromTransformer(effect, scope, context), scope, context, arena);
+    }
+
+    pub fn fromRelation(relation: decision.Relation, scope: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        var product: Product = .{ .violates = relation.violates };
+        if (scope.len != 0 or relation.returns != .yes) {
+            try product.append(.{ .footprint = scope, .relation = .{ .returns = relation.returns } }, context, arena);
+        }
+        return product;
+    }
+
     /// Build each connected dependency component once. Contributions
     /// remain simultaneous even when a destination is also a source.
     pub fn retention(dependencies: []const decision.Relation.Dependency, context: *decision.Context, arena: std.mem.Allocator) !Product {
@@ -231,6 +272,14 @@ pub const Product = struct {
             .return_domain = try union_relation.returnDomain(context),
         });
         return result;
+    }
+
+    pub fn isBottom(self: Product) bool {
+        if (self.violates != .no) return false;
+        for (self.factors.items) |factor| {
+            if (factor.return_domain == .no) return true;
+        }
+        return false;
     }
 
     /// Compare denotations, including differently partitioned products.
@@ -466,6 +515,30 @@ pub const Product = struct {
             return true;
         }
     };
+
+    /// Existentially project private coordinates. Disjoint factors can be
+    /// projected independently, including factors with no public cells.
+    /// All published footprints are copied into the destination arena.
+    pub fn project(self: Product, first_local: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const projected = try (decision.Relation{ .violates = self.violates }).hideLocals(first_local, context);
+        var result: Product = .{ .violates = projected.violates };
+        for (self.factors.items) |factor| {
+            var public_count = factor.footprint.len;
+            while (public_count != 0 and @intFromEnum(factor.footprint[public_count - 1]) >= first_local)
+                public_count -= 1;
+            const relation = if (public_count == factor.footprint.len)
+                factor.relation
+            else
+                try factor.relation.hideLocals(first_local, context);
+            if (public_count == 0 and relation.returns == .yes) continue;
+            try result.factors.append(arena, .{
+                .footprint = try arena.dupe(Slot, factor.footprint[0..public_count]),
+                .relation = relation,
+                .return_domain = try relation.returnDomain(context),
+            });
+        }
+        return result;
+    }
 
     /// Include identity for untouched coordinates in the requested footprint.
     pub fn materialize(self: Product, footprint: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !decision.Relation {

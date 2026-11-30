@@ -2737,3 +2737,23 @@ containment vacuous. The loop regression stops when its current
 product covers an additional iteration, even after join merges
 the two independent body factors. It agrees with the monolithic
 closure. The graph worklist still uses the monolithic domain.
+
+The experimental Semantic Graph worklist now carries products,
+including across direct calls supplied with factored summaries.
+Primitive updates derive their factor footprint from the cells used
+by the normal-return guard and the simultaneous update. The violation
+predicate travels separately and is pulled back through the incoming
+product. Storage moves use the same custody transformer as the
+monolithic reference, while opaque retention derives its independent
+components from shared coordinates. The opaque move-in regression
+publishes two factors and checks equality with the serial monolithic
+relation, including entry obligations.
+
+The worklist uses semantic coverage at each edge. Callee-local
+publication projects private cells independently in each factor and
+copies the remaining footprints out of the worklist arena. The
+relation-returning compatibility entry point materializes only at
+publication. Recursive group inference still uses that interface
+between functions. This experiment leaves region and position
+evidence explicit. It neither infers the library contract for
+DynamicArray nor measures compilation of the complete collection.
