@@ -759,7 +759,7 @@ pub const Product = struct {
                 factor.relation
             else
                 try factor.relation.hideLocals(first_local, context);
-            if (public_count == 0 and relation.returns == .yes) continue;
+            if (try isImplicitFrame(relation, factor.footprint[0..public_count], context)) continue;
             try result.factors.append(arena, .{
                 .footprint = try arena.dupe(Slot, factor.footprint[0..public_count]),
                 .relation = relation,
@@ -783,7 +783,7 @@ pub const Product = struct {
                     try scope.append(context.allocator, published);
             }
             const relation = try factor.relation.projectCoordinates(mapping, context);
-            if (scope.items.len == 0 and relation.returns == .yes) continue;
+            if (try isImplicitFrame(relation, scope.items, context)) continue;
             try result.factors.append(arena, .{
                 .footprint = try arena.dupe(Slot, scope.items),
                 .relation = relation,
@@ -791,6 +791,15 @@ pub const Product = struct {
             });
         }
         return result;
+    }
+
+    // A standalone identity needs no caller coordinate. Keep larger
+    // factors intact to avoid constructing wide equality relations here.
+    fn isImplicitFrame(relation: decision.Relation, scope: []const Slot, context: *decision.Context) !bool {
+        if (scope.len == 0) return relation.returns == .yes;
+        if (scope.len != 1) return false;
+        const identity = try (decision.Relation{ .returns = .yes }).frame(scope, context);
+        return relation.returns == identity.returns;
     }
 
     /// Include identity for untouched coordinates in the requested footprint.
@@ -1121,4 +1130,29 @@ test "safety custody movement transports provenance without minting an origin" {
         .source = source_origin,
         .destination = destination,
     }}, &context, arena));
+}
+
+test "safety summary projection removes independent implicit frames" {
+    const a = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var work = std.heap.ArenaAllocator.init(a);
+    defer work.deinit();
+    const arena = work.allocator();
+    const framed: Slot = @enumFromInt(0);
+    const changed: Slot = @enumFromInt(1);
+    const identity = try (decision.Relation{ .returns = .yes }).frame(&.{framed}, &context);
+    var effect = try Product.fromRelation(identity, &.{framed}, &context, arena);
+    const write = try Product.fromTransformer(.{ .writes = &.{.{ .slot = changed, .value = .yes }} }, &context, arena);
+    effect = try effect.then(write, &context, arena);
+    for ([_]Product{
+        try effect.project(2, &context, arena),
+        try effect.projectCoordinates(&.{ framed, changed }, &context, arena),
+    }) |reduced| {
+        try std.testing.expect(try effect.covers(reduced, &context));
+        try std.testing.expect(try reduced.covers(effect, &context));
+        const bound = try reduced.rebaseSparse(&.{ null, changed }, 2, &context, arena);
+        try std.testing.expect(try write.covers(bound, &context));
+        try std.testing.expect(try bound.covers(write, &context));
+    }
 }
