@@ -3421,3 +3421,15 @@ an error outcome, but declares no access bound on either.
 The empty recorded write set is therefore insufficient to frame
 collection storage across allocation failure. The compiled error
 arm only establishes preservation starting after the call.
+
+A copied core and benchmark executable were used to try two
+allocator access bounds against the owning String reproducer.
+Both `writes(self)` and `no_access()` were rejected at the
+GeneralPurposeAllocator virtual conformance as unknown or global
+memory effects. With `writes(self)`, the receiver dispatch was
+visible in the `allocate_bytes` access summary, but the concrete
+method still had unknown access, three input writes, one indirect
+or backing access, and no recorded global access. The typed
+`allocate` wrapper also retained unknown access. This gives
+two distinct boundaries to resolve before using a frame rule
+across allocation failure. The experiment did not change core.

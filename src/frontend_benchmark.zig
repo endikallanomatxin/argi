@@ -127,7 +127,7 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
         const summary = row.value_ptr;
         const name = graph.text(graph.declaration(function.declaration).name);
         if (std.mem.eql(u8, name, "allocate") or std.mem.eql(u8, name, "allocate_bytes") or
-            std.mem.eql(u8, name, "_grow_dynamic_array"))
+            std.mem.eql(u8, name, "_grow_dynamic_array") or std.mem.endsWith(u8, name, "$allocate"))
         {
             var writes: usize = 0;
             var indirect_or_backing: usize = 0;
