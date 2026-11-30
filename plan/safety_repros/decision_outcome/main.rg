@@ -37,6 +37,18 @@ claim_via_match := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
     }
 }
 
+claim_if_ready := (.cell: $&Bool, .ready: Bool) -> (.result: (..accepted, ..declined)) {
+    if ready {
+        result = claim(.cell = cell).result
+        return
+    }
+    result = ..declined
+}
+
+forward_ready_claim := (.cell: $&Bool, .ready: Bool) -> (.result: (..accepted, ..declined)) {
+    result = claim_if_ready(.cell = cell, .ready = ready).result
+}
+
 claim_recursive := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
     if cell& {
         result = ..accepted
@@ -49,8 +61,11 @@ claim_recursive := (.cell: $&Bool) -> (.result: (..accepted, ..declined)) {
 main := () -> () {
     if forward_decision().result != ..accepted { abort }
     cell :: Bool = false
-    if forward_claim(.cell = $&cell).result != ..accepted { abort }
+    if forward_ready_claim(.cell = $&cell, .ready = false).result != ..declined { abort }
+    if cell { abort }
+    if forward_ready_claim(.cell = $&cell, .ready = true).result != ..accepted { abort }
     if cell == false { abort }
+    if forward_claim(.cell = $&cell).result != ..declined { abort }
     if claim_via_match(.cell = $&cell).result != ..declined { abort }
     cell = false
     if claim_recursive(.cell = $&cell).result != ..accepted { abort }

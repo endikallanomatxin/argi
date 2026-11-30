@@ -670,7 +670,7 @@ pub const GroupMember = struct {
             const ty = semantic.binding(binding).ty;
             const shape = semantic.semanticType(ty);
             switch (shape) {
-                .builtin => if (shape.builtin == .Bool and owns) continue,
+                .builtin => if (shape.builtin == .Bool) continue,
                 .pointer => |pointer| if (pointer.mutability == .read_write and types.isBuiltin(semantic, pointer.child, .Bool)) {
                     try referents.append(arena, binding);
                     continue;
