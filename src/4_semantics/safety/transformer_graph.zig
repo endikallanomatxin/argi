@@ -2031,6 +2031,16 @@ const Domain = struct {
                         authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
                         continue;
                     }
+                    const boolean_by_value = std.mem.indexOfScalar(usize, resolved.boolean_arguments, argument_index) != null;
+                    if (boolean_by_value and argument == .binding_use) {
+                        const effect = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                        if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
+                            return error.UnsupportedTransformerNode;
+                        const slot = try self.bindingSlot(argument.binding_use);
+                        out.* = slot;
+                        authority = try self.context.select(authority, try self.access(slot, false), .no);
+                        continue;
+                    }
                     const by_value = for (resolved.unsigned_fields) |projection| {
                         if (projection.argument == argument_index and projection.by_value) break true;
                     } else false;
@@ -2046,9 +2056,7 @@ const Domain = struct {
                             for (resolved.unsigned_fields) |projection| {
                                 if (projection.argument == argument_index) return error.UnsupportedTransformerNode;
                             }
-                            if (argument == .bool_literal and
-                                std.mem.indexOfScalar(usize, resolved.boolean_arguments, argument_index) != null)
-                            {
+                            if (argument == .bool_literal and boolean_by_value) {
                                 try constants.append(allocator, .{
                                     .slot = @enumFromInt(argument_index),
                                     .value = if (argument.bool_literal) .yes else .no,

@@ -41,6 +41,10 @@ forward_allocation_error := () -> (.result: Errable#(Allocation, (..out_of_memor
     result = allocation_error(.requested = true).result
 }
 
+forward_requested_error := (.requested: Bool) -> (.result: Errable#(Allocation, (..out_of_memory))) {
+    result = allocation_error(.requested = requested).result
+}
+
 OwnedCounter := (.count: UIntNative)
 
 implement Deinit#(OwnedCounter) (
@@ -61,6 +65,7 @@ forward_counter_success := (.counter: OwnedCounter) -> (.result: Errable#(OwnedC
 
 main := (.system: System) -> () {
     if is(.value = forward_allocation_error().result, .variant = ..ok) { abort }
+    if is(.value = forward_requested_error(.requested = true).result, .variant = ..ok) { abort }
     provider ::= PageAllocator(.memory = system.memory)
     forwarded_zero ::= allocate_forwarded(.provider = $&provider, .count = 0)
     if is(.value = forwarded_zero, .variant = ..ok) { abort }
