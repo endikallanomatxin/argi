@@ -3344,3 +3344,17 @@ nodes and retained the same 6,021 nodes in the materialized
 iteration. Peak whole-process RSS was 216,364–216,492 KiB.
 This removes 256 decisions in this workload. Most of the cost
 remains in construction and checks of correlated scalar effects.
+
+The progress implication now uses the compiled scalar update on
+its own footprint. The preceding projected guard and relocation
+frame the cursor, while the whole composed iteration is still
+checked for feasibility and preservation of custody. The
+materialized whole relation is now produced after proof timing,
+solely to preserve the historical size measurement.
+
+Three matching Debug runs took 453.8–457.1 ms for the proof and
+allocated 204,650 decisions before the reporting materialization.
+The reported relation retains the same 6,021 nodes. End-to-end
+time (1.97–2.00 s) and peak RSS (216,548 KiB) were essentially
+unchanged. The lower proof number includes excluding the reporting
+materialization, so it is not a like-for-like process speedup.

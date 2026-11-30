@@ -905,24 +905,32 @@ fn proveRelocationInduction(
     if (!try retire.establishes(live_exit, retired, context) or try retire.establishes(live_initial, moved, context) or
         try repeated.establishes(live_exit, .yes, context))
         return error.CompiledRelocationInvariantMismatch;
-    const iteration_relation = try iteration.materialize(frame, context, arena);
+    // The guard and query selection frame the cursor. The relocation
+    // effect is closed over the first eight resource coordinates.
+    // Check the ranking relation on the cursor update alone.
+    const cursor_relation = try advance_effect.materialize(mapping, context, arena);
     const progress = try context.select(strict_advance, within_limit, .no);
     const returning = try iteration.returnDomain(context);
     // Invariant preservation alone also holds for a nonreturning step.
     if (pre == .no or try context.select(returning, .no, pre) != .no or
-        try context.select(pre, try context.select(progress, .no, iteration_relation.returns), .no) != .no)
+        try context.select(guard, try context.select(progress, .no, cursor_relation.returns), .no) != .no)
         return error.CompiledRelocationInvariantMismatch;
     std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true compiled_release_matches_source={}\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), release,
     });
     const elapsed = std.Io.Timestamp.now(experiment.io, .boot).nanoseconds - start;
+    const allocated_nodes = context.nodes.count() - entry_nodes;
+    const added_arena_capacity = experiment.workspace.queryCapacity() - entry_capacity;
+    // Materialize after timing to compare the same retained relation as
+    // earlier runs. This measurement does not contribute to proof time.
+    const iteration_relation = try iteration.materialize(frame, context, arena);
     const published_nodes = try iteration_relation.reachableNodeCount(context, context.allocator);
     std.debug.print("compiled_relocation_cost function={s} elapsed_us={d} allocated_nodes={d} reachable_iteration_nodes={d} added_arena_capacity_bytes={d}\n", .{
         semantic.text(semantic.declaration(caller.declaration).name),
         @divTrunc(elapsed, 1000),
-        context.nodes.count() - entry_nodes,
+        allocated_nodes,
         published_nodes,
-        experiment.workspace.queryCapacity() - entry_capacity,
+        added_arena_capacity,
     });
 }
 
