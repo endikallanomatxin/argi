@@ -1000,6 +1000,7 @@ pub fn checkedByteRanges(semantic: *const graph.GlobalSemanticGraph, statement: 
     const callee = semantic.function(call.callee);
     const registry = @import("../primitives/registry.zig");
     const check = registry.forPrimitive(callee.safety_primitive).normal_return_check orelse return null;
+    if (check != .disjoint_byte_ranges) return null;
     const input = semantic.node(call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
     const fields = input.struct_value_literal.fields;
@@ -3130,6 +3131,7 @@ const Domain = struct {
                         const semantics = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
                         if (semantics.normal_return_check) |check| switch (check) {
                             .disjoint_byte_ranges => return try self.checkedRangeReturn(state, id),
+                            .disjoint_allocations => {}, // Compose through an available call summary.
                         };
                         switch (callee.safety_primitive) {
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
