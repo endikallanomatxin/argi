@@ -3590,3 +3590,12 @@ The owning String array reproducer peaked at 215,872 KiB in each
 run and produced no outcome-group inference measurement. Its
 fragment experiments and reference acceptance do not establish
 whole-collection coverage or a comparable inference cost.
+
+The allocation establishment registry now names the source of the
+acquisition identity explicitly. The concrete checker and symbolic
+output inference use that same input. Establishment can mint a new
+owner lifetime while still retaining the consumed input's identity
+in observations of the backing. An owner root alone therefore
+cannot supply the physical separation premise needed to frame an
+opaque write. A compositional region effect must use acquisition
+identity or a verified separation relation at the actual call.

@@ -257,7 +257,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .acquisition_subaddress, .trusted_concurrent_view => .{ .value = .reference_copy },
         .establish_inherited_reference => .{ .value = .inherited_reference },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
-        .establish_allocation => .{ .value = .allocation, .consumes_storage_input = 0 },
+        .establish_allocation => .{ .value = .allocation, .consumes_storage_input = AllocationTransfer.origin_input },
         .establish_allocation_slot => .{ .value = .allocation_slot },
         .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference => .{ .value = .reference_view },
         .read_reference => .{ .value = .reference_copy },
@@ -367,6 +367,21 @@ pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").Gl
 /// anchor and virtual deallocator. Both interpreters use this field mapping;
 /// raw byte ownership must not erase the deallocator's receiver lifetime.
 pub const AllocationTransfer = struct {
+    /// Establishment consumes the permission, while the resulting observations
+    /// retain its identity. The new owner root is a separate lifetime role.
+    pub const origin_input = 0;
+
+    pub const BackingField = enum { none, address, observed_address, reference };
+
+    pub fn backingField(index: usize) BackingField {
+        return switch (index) {
+            data_field => .observed_address,
+            storage_address_field => .address,
+            backing_reference_field => .reference,
+            else => .none,
+        };
+    }
+
     pub fn fieldCount(graph: *const @import("../global/graph.zig").GlobalSemanticGraph, callee: @import("../global/graph.zig").GlobalFunctionId) !u32 {
         const function = graph.function(callee);
         if (function.output.len != 1) return error.InvalidAllocationPrimitive;

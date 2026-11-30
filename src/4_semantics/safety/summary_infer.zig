@@ -9139,7 +9139,7 @@ pub const Infer = struct {
         empty.* = .{};
         for (fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .value = empty };
         const data = try self.allocator.create(facts.ValueEffect);
-        data.* = .{ .fresh_dependencies = try self.oneFresh(source), .input_acquisition_origins = try self.oneInputPath(0, &.{}) };
+        data.* = .{ .fresh_dependencies = try self.oneFresh(source), .input_acquisition_origins = try self.oneInputPath(shape.origin_input, &.{}) };
         fields[shape.data_field].value = data;
         const allocation_type = self.graph.fields.items[self.graph.function(callee).output.start].ty;
         const layout = types.fields(self.graph, allocation_type) orelse return error.InvalidAllocationPrimitive;

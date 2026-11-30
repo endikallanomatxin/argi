@@ -3726,16 +3726,16 @@ pub const SafetyChecker = struct {
                 state.tracker.roots.items[@intFromEnum(root)].owned_resource = true;
                 const shape = primitive_transfer.AllocationTransfer;
                 const fields = try self.allocator.alloc(facts.FieldFacts, try shape.fieldCount(self.graph, callee));
-                const origins = if (values.len != 0) try self.acquisitionOrigins(values[0]) else &.{};
+                const origins = if (values.len > shape.origin_input) try self.acquisitionOrigins(values[shape.origin_input]) else &.{};
                 for (fields, 0..) |*field, index| {
                     const value = try self.allocator.create(facts.ValueFacts);
-                    value.* = if (index == shape.backing_reference_field)
-                        .{ .variants = try self.allocator.dupe(facts.VariantFacts, &.{.{ .index = 1, .value = try self.allocationBackingReference(root, origins) }}) }
-                    else if (index == shape.data_field or index == shape.storage_address_field)
-                        .{ .dependencies = try self.oneDependency(root), .acquisition_origins = origins }
-                    else
-                        .{};
-                    if (index == shape.data_field) {
+                    const backing = shape.backingField(index);
+                    value.* = switch (backing) {
+                        .reference => .{ .variants = try self.allocator.dupe(facts.VariantFacts, &.{.{ .index = 1, .value = try self.allocationBackingReference(root, origins) }}) },
+                        .address, .observed_address => .{ .dependencies = try self.oneDependency(root), .acquisition_origins = origins },
+                        .none => .{},
+                    };
+                    if (backing == .observed_address) {
                         const allocation_type = self.graph.fields.items[self.graph.function(callee).output.start].ty;
                         if (self.fieldTypeAt(allocation_type, @intCast(index))) |data_type| {
                             if (@import("../global/c_abi.zig").isRawPointer(self.graph, data_type)) {
