@@ -285,6 +285,32 @@ pub const Product = struct {
         return true;
     }
 
+    /// Verify a contract only on admitted entries. Both the body and
+    /// promised outcomes are in the same frame, with implicit identity
+    /// on cells outside their factors.
+    pub fn checkContract(
+        self: Product,
+        accepts: decision.Formula,
+        outcomes: Product,
+        context: *decision.Context,
+    ) !?decision.Contract.Failure {
+        if (try context.select(accepts, self.violates, .no) != .no)
+            return .stronger_requirement;
+        if (accepts == .no or !self.hasNormalReturn()) return null;
+
+        var work = std.heap.ArenaAllocator.init(context.allocator);
+        defer work.deinit();
+        const arena = work.allocator();
+        const scope = try decision.Relation.entrySupport(accepts, context, arena);
+        const guard = try (decision.Relation{ .returns = accepts }).frame(scope, context);
+        const admission = try fromRelation(guard, scope, context, arena);
+        var implementation = self;
+        implementation.violates = .no;
+        const admitted = try admission.then(implementation, context, arena);
+        if (!try outcomes.covers(admitted, context)) return .unexpected_return;
+        return null;
+    }
+
     /// Compare denotations, including differently partitioned products.
     /// A required factor only has to be checked against incoming factors
     /// sharing its cells. Other nonempty factors cannot affect implication.

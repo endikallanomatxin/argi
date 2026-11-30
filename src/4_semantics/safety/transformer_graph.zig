@@ -1979,6 +1979,35 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(domain_cells.len, modular.width);
     try std.testing.expectEqual(@as(usize, 2), modular.effect.factors.items.len);
     try std.testing.expectEqualDeep(serial, try modular.effect.materialize(domain_cells, &context, published_arena.allocator()));
+
+    // A region contract publishes a live destination and transfers
+    // cleanup custody. Its admission is expressed in entry coordinates.
+    const admitted = try context.select(
+        try context.variable(decision.Relation.coordinate(domain_cells[0], .input)),
+        try context.select(try context.variable(decision.Relation.coordinate(domain_cells[1], .input)), .no, .yes),
+        .no,
+    );
+    const custody = try decision.Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = domain_cells[0], .value = .no },
+        .{ .slot = domain_cells[1], .value = .yes },
+    } }, domain_cells[0..2], &context);
+    const custody_post = try Product.fromRelation(custody, domain_cells[0..2], &context, published_arena.allocator());
+    const dependency_post = try Product.retention(dependent.opaque_retention[0].dependencies, &context, published_arena.allocator());
+    const promised = try custody_post.then(dependency_post, &context, published_arena.allocator());
+    try std.testing.expectEqual(null, try modular.effect.checkContract(admitted, promised, &context));
+    try std.testing.expectEqual(
+        decision.Contract.Failure.stronger_requirement,
+        (try modular.effect.checkContract(.yes, promised, &context)).?,
+    );
+
+    // Publishing success without executing the insertion leaves the
+    // destination empty, violating the same storage contract.
+    const bypass: Product = .{};
+    try std.testing.expectEqual(
+        decision.Contract.Failure.unexpected_return,
+        (try bypass.checkContract(admitted, promised, &context)).?,
+    );
+
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
         @enumFromInt(0),

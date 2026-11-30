@@ -2773,3 +2773,14 @@ retains two decision nodes. The initial nonreturning approximation
 has no output frame, so it cannot read an overwritten result cell
 through implicit identity. Its separate violation predicate can
 still read entry cells. The product regression checks both cases.
+
+Contract refinement can now compare the inferred and promised
+factored effects directly. It checks all reachable violations
+against admission, then composes an entry filter with the body and
+checks containment of the resulting returns. The opaque insertion
+graph test composes a custody postcondition with a separate
+dependency postcondition. It rejects a body that leaves the
+destination empty and a declaration that admits entries on which
+the move would fail. This checks the generic slot effect given
+explicit region evidence. Establishing that a library's checked
+position denotes that slot remains a separate proof obligation.
