@@ -3505,3 +3505,22 @@ receipt. A metadata write therefore needs an additional verified
 backing relation before it can be framed as a write through a
 fresh, disjoint allocation. The existing audit reports that gap
 without changing the contract or backend semantics.
+
+A direct-versus-erased PageAllocator comparison exposes a second
+loss of exact backing evidence. With a direct provider, its method
+and `allocate_bytes` both retain exact backing on success, but the
+typed wrapper loses it. Erasing the same provider loses the fact
+already at `allocate_bytes`.
+
+The direct case reduces to a single early return in a copied,
+unbounded core. The typed wrapper returns out-of-memory for
+`count == 0` and otherwise calls `allocate_bytes`. Directly
+forwarding its result preserves exact backing. Matching the result
+and reconstructing each variant from the moved payload loses exact
+backing when the early error return is present. Without the early
+return, the forwarding match preserves it. All three reduced
+controls pass the reference checker. No metadata primitive or
+typed receipt transformation is needed for this precision loss.
+This isolates a test for the shared semantics: forwarding a tagged
+value and unpacking then repacking its unchanged payload must
+preserve the same conditional custody relation.
