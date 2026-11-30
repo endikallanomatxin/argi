@@ -4,7 +4,7 @@ const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order, retention_factored };
+const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order, retention_factored, retention_call_full, retention_call_mixed, retention_call_factored };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
         .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
         .correlated_local => try correlatedRelations(arena.allocator(), &context, width, .local, &roots),
         .correlated_product => try correlatedRelations(arena.allocator(), &context, width, .product, &roots),
-        .retention_batched, .retention_serial, .retention_split_order, .retention_factored => try retentionRelations(&context, width, mode, &roots),
+        .retention_batched, .retention_serial, .retention_split_order, .retention_factored, .retention_call_full, .retention_call_mixed, .retention_call_factored => try retentionRelations(&context, width, mode, &roots),
         .deferred_apply => unreachable,
     };
     const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
@@ -66,17 +66,41 @@ fn retentionRelations(
     const dependencies = try allocator.alloc(decision.Relation.Dependency, width);
     defer allocator.free(dependencies);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    const split = switch (mode) {
+        .retention_batched, .retention_serial => false,
+        else => true,
+    };
     for (dependencies, 0..) |*dependency, index| {
-        dependency.* = if (mode == .retention_split_order or mode == .retention_factored)
+        dependency.* = if (split)
             .{ .value = footprint[index], .domain = footprint[@as(usize, width) + index] }
         else
             .{ .value = footprint[index * 2], .domain = footprint[index * 2 + 1] };
     }
-    if (mode == .retention_factored) {
-        const product = try Product.retention(dependencies, context, allocator);
-        try roots.append(std.heap.page_allocator, product.violates);
-        for (product.factors.items) |factor| try roots.append(std.heap.page_allocator, factor.relation.returns);
-        return product.factors.items.len;
+    switch (mode) {
+        .retention_call_full => {
+            const callee = try decision.Relation.retainDependencies(dependencies, footprint, context);
+            const twice = try callee.then(callee, context);
+            if (!std.meta.eql(callee, twice)) return error.UnexpectedBenchmarkResult;
+            try roots.appendSlice(std.heap.page_allocator, &.{ twice.returns, twice.violates });
+            return dependencies.len;
+        },
+        .retention_call_mixed => {
+            const callee = try Product.retention(dependencies, context, allocator);
+            const entry = try decision.Relation.fromTransformer(.{}, footprint, context);
+            const once = try callee.applySymbolic(entry, footprint, context);
+            const twice = try callee.applySymbolic(once, footprint, context);
+            if (!std.meta.eql(once, twice)) return error.UnexpectedBenchmarkResult;
+            try roots.appendSlice(std.heap.page_allocator, &.{ twice.returns, twice.violates });
+            return dependencies.len;
+        },
+        .retention_factored, .retention_call_factored => {
+            const callee = try Product.retention(dependencies, context, allocator);
+            const product = if (mode == .retention_call_factored) try callee.then(callee, context, allocator) else callee;
+            try roots.append(std.heap.page_allocator, product.violates);
+            for (product.factors.items) |factor| try roots.append(std.heap.page_allocator, factor.relation.returns);
+            return product.factors.items.len;
+        },
+        else => {},
     }
     const relation = if (mode != .retention_serial)
         try decision.Relation.retainDependencies(dependencies, footprint, context)

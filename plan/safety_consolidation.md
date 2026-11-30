@@ -2694,3 +2694,27 @@ checks the case with simultaneous possible returns and failures.
 The caller still stores a monolithic relation, so intermediate or
 final caller relations can grow. Inference does not yet publish
 products for the collection bodies automatically.
+
+The split-order call benchmark composes two invocations of the same
+retention effect. The full mode constructs a monolithic callee
+and composes it with itself. Mixed mode publishes a factored callee
+and uses the graph call path's symbolic application to a monolithic
+caller. Factored mode keeps both caller and callee as products.
+The benchmark checks idempotence in the two monolithic result modes.
+
+| Pairs | Caller and callee representation | Construction | Working arena | Retained decision nodes |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | Full | 1.284 ms | 1,094,916 B | 1,530 |
+| 8 | Mixed | 3.186 ms | 634,200 B | 1,530 |
+| 8 | Factored | 0.125 ms | 46,826 B | 48 |
+| 10 | Full | 8.414 ms | 4,910,428 B | 6,138 |
+| 10 | Mixed | 19.551 ms | 2,471,192 B | 6,138 |
+| 10 | Factored | 0.132 ms | 47,866 B | 60 |
+
+These are single ReleaseFast runs, including callee construction
+and both applications. They show that the mixed graph path does
+not preserve the output size advantage and can be slower despite
+using less construction arena capacity. For this workload,
+component independence must survive in the caller. The benchmark
+has no correlated control-flow joins and cannot yet predict
+performance on a collection body.
