@@ -22,6 +22,13 @@ allocate_repacked := (.provider: $&PageAllocator, .count: UIntNative) -> (
     }
 }
 
+allocate_moved := (.provider: $&PageAllocator, .count: UIntNative) -> (
+    .result: Errable#(Allocation, (..out_of_memory))
+) {
+    allocated ::= allocate_bytes(.self = provider, .size = count).result
+    result = ~allocated
+}
+
 main := (.system: System) -> () {
     provider ::= PageAllocator(.memory = system.memory)
     forwarded_zero ::= allocate_forwarded(.provider = $&provider, .count = 0)
@@ -32,4 +39,6 @@ main := (.system: System) -> () {
     deinit($&first)
     second ::= unwrap_or_abort(allocate_repacked(.provider = $&provider, .count = 1))
     deinit($&second)
+    third ::= unwrap_or_abort(allocate_moved(.provider = $&provider, .count = 1))
+    deinit($&third)
 }

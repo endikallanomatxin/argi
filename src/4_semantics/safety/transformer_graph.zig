@@ -1485,6 +1485,15 @@ const Domain = struct {
             return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission, .payload = payload });
         }
         const literal = self.semantic.node(rhs).content;
+        if (literal == .move_value) {
+            const selected = self.semantic.node(literal.move_value).content;
+            if (selected != .binding_use) return error.UnsupportedTransformerNode;
+            for (self.choice_payloads) |source| {
+                if (source.binding != selected.binding_use) continue;
+                return self.moveChoice(state, source, payload, permission);
+            }
+            return error.UnsupportedTransformerNode;
+        }
         if (literal != .choice_literal or !types.equal(self.semantic, ty, literal.choice_literal.choice_type))
             return error.UnsupportedTransformerNode;
         const choice = literal.choice_literal;
@@ -1523,6 +1532,47 @@ const Domain = struct {
         const tag = decision.Write{ .slot = destination, .value = variant };
         const initialized = decision.Write{ .slot = payload.initialized, .value = .yes };
         return self.apply(installed, .yes, &.{ tag, initialized });
+    }
+
+    fn moveChoice(self: Domain, state: State, source: Evidence.ChoicePayload, destination: Evidence.ChoicePayload, permission: decision.Formula) !State {
+        const ty = self.semantic.binding(source.binding).ty;
+        if (!types.equal(self.semantic, ty, self.semantic.binding(destination.binding).ty) or source.variant != destination.variant)
+            return error.UnsupportedTransformerNode;
+        if (source.binding == destination.binding) return error.UnprovedSeparation;
+        const source_tag = try self.coordinate(source.binding);
+        const destination_tag = try self.coordinate(destination.binding);
+        const tag = try self.context.variable(source_tag);
+        const owner_tag = try variantBit(types.variants(self.semantic, ty).?, source.variant);
+        var ready = try self.context.select(permission, try self.context.variable(source.initialized), .no);
+        ready = try self.context.select(ready, try self.access(source_tag, false), .no);
+        ready = try self.context.select(ready, try self.access(source_tag, true), .no);
+        const checked = try self.apply(state, ready, &.{});
+
+        var writes: [2]decision.Write = undefined;
+        const owner_move = try decision.Relation.custodyMoveEffect(source.occupied, destination.occupied, .yes, &writes, self.context);
+        const owner_effect = try Product.fromTransformer(owner_move, self.context, self.arena);
+        const destination_vacant = try self.context.select(try self.context.variable(destination.occupied), .no, .yes);
+        const empty = try self.context.select(try self.context.variable(source.occupied), .no, destination_vacant);
+        const non_owner = try Product.fromTransformer(.{
+            .returns = empty,
+            .violates = try self.context.select(empty, .no, .yes),
+        }, self.context, self.arena);
+        const tag_entry = try self.context.variable(decision.Relation.coordinate(source_tag, .input));
+        const owner_entry = if (owner_tag == .yes) tag_entry else try self.context.select(tag_entry, .no, .yes);
+        const effect = try Product.branch(owner_entry, owner_effect, non_owner, self.context, self.arena);
+        const moved = try checked.then(effect, self.context, self.arena);
+        var updates = [_]decision.Write{
+            .{ .slot = destination_tag, .value = tag },
+            .{ .slot = source.initialized, .value = .no },
+            .{ .slot = destination.initialized, .value = .yes },
+        };
+        std.mem.sortUnstable(decision.Write, &updates, {}, struct {
+            fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
+                return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+            }
+        }.lessThan);
+        const installed = try self.apply(moved, .yes, &updates);
+        return self.retireCustodyObservations(installed, source.binding, destination.binding, .yes);
     }
 
     fn moveChoicePayload(self: Domain, state: State, payload: Evidence.ChoicePayload, target: graph.GlobalBindingId) !State {
@@ -4289,4 +4339,38 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const repeat = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{}, evidence, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(.no, try context.select(entry_tag, .no, try repeat.effect.returnDomain(&context)));
     try std.testing.expectEqual(.no, try context.select(expected_error, try context.select(repeat.effect.violates, .no, .yes), .no));
+
+    const destination: graph.GlobalBindingId = @enumFromInt(semantic.bindings.items.len);
+    try semantic.bindings.append(a, .{ .name = name, .source = source, .ty = choice_type, .mutability = .variable });
+    const move_node: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = source, .ty = choice_type, .content = .{ .move_value = @enumFromInt(0) } });
+    const assignment_node: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = source, .ty = null, .content = .{ .assignment = .{ .binding = destination, .value = move_node } } });
+    const start: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.appendSlice(a, &.{ assignment_node, assignment_node });
+    semantic.blocks.items[0].nodes = .{ .start = start, .len = 1 };
+    const forwarding: Evidence = .{
+        .extra_slots = 4,
+        .choice_payloads = &.{
+            .{ .binding = choice, .variant = @enumFromInt(1), .initialized = @enumFromInt(2), .occupied = @enumFromInt(3) },
+            .{ .binding = destination, .variant = @enumFromInt(1), .initialized = @enumFromInt(4), .occupied = @enumFromInt(5) },
+        },
+    };
+    const forwarded_choice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, forwarding, &context, arena.allocator(), .{})).?;
+    const forwarded_tag = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+    const target_vacant = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(5), .input)), .no, .yes);
+    const removed = try context.select(was_initialized, .no, try context.select(old_occupied, .no, .yes));
+    for ([_]bool{ false, true }) |owns| {
+        const source_ready = try context.select(entry_tag, if (owns) old_occupied else .no, if (owns) .no else try context.select(old_occupied, .no, .yes));
+        const pre = try context.select(source_ready, try context.select(was_initialized, target_vacant, .no), .no);
+        const payload_ready = if (owns) try context.select(target_vacant, .no, .yes) else target_vacant;
+        const result_ready = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input)), payload_ready, .no);
+        const post = try context.select(removed, try context.select(forwarded_tag, if (owns) result_ready else .no, if (owns) .no else result_ready), .no);
+        try std.testing.expectEqual(.no, try context.select(try forwarded_choice.effect.returnDomain(&context), .no, pre));
+        try std.testing.expect(try forwarded_choice.effect.establishes(pre, post, &context));
+    }
+    semantic.blocks.items[0].nodes.len = 2;
+    const forwarded_twice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, forwarding, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(.no, try forwarded_twice.effect.returnDomain(&context));
+    try std.testing.expectEqual(.yes, forwarded_twice.effect.violates);
 }

@@ -268,7 +268,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
-        try measureOwningMatch(semantic, function, allocator);
+        try measureOwningChoiceTransfers(semantic, function, allocator);
         try measureProjectedLifecycle(semantic, id, function, allocator);
         try measureOpaqueRelocation(io, semantic, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
@@ -376,9 +376,9 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
     std.debug.print("finite_graph_us={d}\n", .{@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000)});
 }
 
-// Compare the actual match fragment against its incoming and outgoing
+// Compare the actual transfer fragment against its incoming and outgoing
 // occupancy invariant. The scrutinee is supplied at the call boundary.
-fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph, function: @import("4_semantics/global/graph.zig").Function, allocator: std.mem.Allocator) !void {
+fn measureOwningChoiceTransfers(semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph, function: @import("4_semantics/global/graph.zig").Function, allocator: std.mem.Allocator) !void {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
     if (function.output_bindings.len != 1) return;
@@ -390,11 +390,22 @@ fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").G
     const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];
     if (statements.len != 0) try measureOwningEarlyReturn(semantic, function, body_id, statements[0], output, owner, allocator);
     for (statements) |statement| {
-        const match = semantic.node(statement).content;
-        if (match != .switch_statement) continue;
-        const selection = semantic.switches.items[@intFromEnum(match.switch_statement)];
-        if (!selection.exhaustive or selection.cases.len != 2 or selection.default_block != null) continue;
-        const scrutinee = semantic.node(selection.expression).content;
+        const node = semantic.node(statement).content;
+        const source = switch (node) {
+            .switch_statement => |id| blk: {
+                const selection = semantic.switches.items[@intFromEnum(id)];
+                if (!selection.exhaustive or selection.cases.len != 2 or selection.default_block != null) continue;
+                break :blk selection.expression;
+            },
+            .assignment => |assignment| blk: {
+                if (assignment.binding != output) continue;
+                const move = semantic.node(assignment.value).content;
+                if (move != .move_value) continue;
+                break :blk move.move_value;
+            },
+            else => continue,
+        };
+        const scrutinee = semantic.node(source).content;
         if (scrutinee != .binding_use or scrutinee.binding_use == output) continue;
         if (!@import("4_semantics/global/types.zig").equal(semantic, ty, semantic.binding(scrutinee.binding_use).ty)) continue;
 
@@ -440,6 +451,12 @@ fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").G
             const post = try context.select(published, outgoing, .no);
             if (try context.select(returned, .no, pre) != .no or !try inferred.effect.establishes(pre, post, &context)) break;
         } else {
+            if (node == .assignment) {
+                std.debug.print("compiled_owning_move function={s} tag_and_custody_transferred=true\n", .{
+                    semantic.text(semantic.declaration(function.declaration).name),
+                });
+                continue;
+            }
             std.debug.print("compiled_owning_match function={s} success_and_error_repacked=true\n", .{
                 semantic.text(semantic.declaration(function.declaration).name),
             });
