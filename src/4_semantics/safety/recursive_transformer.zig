@@ -67,6 +67,8 @@ pub fn solve(
 
 /// The evaluator must be monotone in the summaries it reads. Caller
 /// lists are fixed and include every dependency used by evaluation.
+/// An optional retain method publishes a candidate before the next evaluation,
+/// allowing evaluators to reuse candidate storage.
 pub fn solveWorklist(
     callers: []const std.ArrayList(usize),
     results: anytype,
@@ -96,7 +98,7 @@ pub fn solveWorklist(
         else
             std.meta.eql(results[index], next);
         if (covered) continue;
-        results[index] = next;
+        results[index] = if (@hasDecl(Evaluator, "retain")) try evaluator.retain(index, next) else next;
         for (callers[index].items) |caller| {
             if (queued[caller]) continue;
             pending[count] = caller;

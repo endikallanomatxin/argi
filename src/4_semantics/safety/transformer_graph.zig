@@ -721,6 +721,12 @@ pub fn inferProductGroup(
         for (deps.items, frame.*) |callee, *call| call.* = recipes[callee];
     }
 
+    var candidates = std.heap.ArenaAllocator.init(allocator);
+    defer candidates.deinit();
+    const summaries = try work.alloc(std.heap.ArenaAllocator, members.len);
+    for (summaries) |*summary| summary.* = std.heap.ArenaAllocator.init(allocator);
+    defer for (summaries) |*summary| summary.deinit();
+
     const Evaluator = struct {
         graph_ref: *const graph.GlobalSemanticGraph,
         ordered_bindings: []const graph.GlobalBindingId,
@@ -731,7 +737,8 @@ pub fn inferProductGroup(
         flows: []const flow_mod.Flow,
         decision_context: *decision.Context,
         token: Cancellation,
-        work: std.mem.Allocator,
+        candidates: *std.heap.ArenaAllocator,
+        summaries: []std.heap.ArenaAllocator,
         initial: Product,
 
         pub fn bottom(self: @This()) error{}!Product {
@@ -742,7 +749,15 @@ pub fn inferProductGroup(
             return old.covers(next, self.decision_context);
         }
 
+        pub fn retain(self: @This(), index: usize, next: Product) !Product {
+            const storage = &self.summaries[index];
+            _ = storage.reset(.free_all);
+            const width = self.group[index].publishedWidth(self.graph_ref, self.ordered_bindings);
+            return next.project(width, self.decision_context, storage.allocator());
+        }
+
         pub fn evaluate(self: @This(), index: usize, current: []const Product) !Product {
+            _ = self.candidates.reset(.retain_capacity);
             const calls = self.call_frames[index];
             for (self.deps[index].items, calls) |callee, *call| call.factored_effect = current[callee];
             const member = self.group[index];
@@ -768,7 +783,7 @@ pub fn inferProductGroup(
                 calls,
                 evidence,
                 self.decision_context,
-                self.work,
+                self.candidates.allocator(),
                 self.token,
                 null,
             )) orelse return self.initial;
@@ -787,7 +802,8 @@ pub fn inferProductGroup(
         .flows = flows,
         .decision_context = context,
         .token = cancellation,
-        .work = work,
+        .candidates = &candidates,
+        .summaries = summaries,
         .initial = initial,
     });
     for (members, current, results) |member, product, *result| {
