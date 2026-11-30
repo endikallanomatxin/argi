@@ -1819,7 +1819,11 @@ const Domain = struct {
         const occupied = try self.context.variable(choice.occupied);
         const initialized = try self.context.variable(choice.initialized);
         const expects_owner = if (owner_tag == .yes) tag else try self.context.select(tag, .no, .yes);
-        const consistent = try self.context.select(expects_owner, occupied, try self.context.select(occupied, .no, .yes));
+        var vacant = try self.context.select(occupied, .no, .yes);
+        for (self.originClasses(choice.binding)) |origin| {
+            vacant = try self.context.select(try self.context.variable(origin), .no, vacant);
+        }
+        const consistent = try self.context.select(expects_owner, occupied, vacant);
         return self.context.select(initialized, consistent, .no);
     }
 
@@ -4786,6 +4790,12 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     );
     try std.testing.expectEqual(empty_entry, try selected_result.returnDomain(&context));
     try std.testing.expect(try selected_result.establishes(empty_entry, try context.variable(decision.Relation.coordinate(scope[3], .input)), &context));
+    var stray_origin_call = origin_call;
+    stray_origin_call.factored_effect = try returns_empty.then(produce_origin, &context, arena.allocator());
+    const stray_origin = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{stray_origin_call}, tracked_evidence, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(.no, try stray_origin.effect.returnDomain(&context));
+    try std.testing.expectEqual(.yes, stray_origin.effect.violates);
+
     var inconsistent_call = call;
     inconsistent_call.factored_effect = try Product.fromTransformer(.{ .writes = &.{
         .{ .slot = @enumFromInt(0), .value = .yes },
