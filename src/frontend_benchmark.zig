@@ -1082,7 +1082,29 @@ fn measureCheckedReservation(
                         if (try complete_fragment.returnDomain(&context) != metadata_entry or
                             !try complete_fragment.establishes(metadata_entry, try context.select(installed, separated, .no), &context))
                             return error.CompiledReservationMismatch;
-                        std.debug.print("compiled_reservation_prepared_result function={s} checked_metadata_path_composed=true\n", .{
+                        // This fragment starts after acquisition has bound
+                        // the local owner and before a result has been stored.
+                        const entry = try SafetyProduct.fromTransformer(.{ .writes = &.{
+                            .{ .slot = @enumFromInt(1), .value = .yes },
+                            .{ .slot = @enumFromInt(9), .value = .no },
+                        } }, &context, arena);
+                        const scoped = try entry.then(complete_fragment, &context, arena);
+                        const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
+                        const actuals: []const Slot = &.{
+                            @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5),
+                            @enumFromInt(6), @enumFromInt(7), @enumFromInt(8), @enumFromInt(9),
+                        };
+                        const compact = try scoped.projectCoordinates(&.{
+                            null,            null,            @enumFromInt(0), @enumFromInt(1), @enumFromInt(2),
+                            @enumFromInt(3), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(7),
+                        }, &context, arena);
+                        const instantiated = try compact.rebase(actuals, 10, &context, arena);
+                        const caller_ready = try context.select(live, try context.select(authorized, backing_writable, .no), .no);
+                        if (try instantiated.returnDomain(&context) != caller_ready or
+                            instantiated.violates != try context.select(caller_ready, .no, .yes) or
+                            !try instantiated.establishes(caller_ready, try context.select(packed_result, separated, .no), &context))
+                            return error.CompiledReservationMismatch;
+                        std.debug.print("compiled_reservation_prepared_result function={s} checked_metadata_path_composed=true private_owner_projected=true caller_obligations_preserved=true\n", .{
                             semantic.text(semantic.declaration(function.declaration).name),
                         });
                     }
