@@ -491,6 +491,20 @@ pub const Product = struct {
         return (decision.Relation{ .violates = self.violates }).readsEntry(slot, context, allocator);
     }
 
+    /// A saved observation may be retired, but never renewed by a
+    /// summary that received it from the caller.
+    pub fn cannotRenewCell(self: Product, slot: Slot, context: *decision.Context) !bool {
+        if (!self.hasNormalReturn()) return true;
+        for (self.factors.items) |factor| {
+            if (std.mem.indexOfScalar(Slot, factor.footprint, slot) == null) continue;
+            const entry = try context.variable(decision.Relation.coordinate(slot, .input));
+            const exit = try context.variable(decision.Relation.coordinate(slot, .output));
+            const revived = try context.select(entry, .no, exit);
+            return (try context.select(revived, factor.relation.returns, .no)) == .no;
+        }
+        return true;
+    }
+
     /// Test a frame obligation without combining independent factors.
     pub fn preservesCell(self: Product, slot: Slot, context: *decision.Context) !bool {
         if (!self.hasNormalReturn()) return true;

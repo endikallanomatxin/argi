@@ -3049,3 +3049,13 @@ the benchmark identifies the projected backing as field zero of
 the `self` borrow in `push_assume_capacity`, alongside the
 forwarded `offset`. It does not yet infer the observed generation
 or the collection-wide custody invariant from that path.
+
+An exported backing observation may now be retired by a callee.
+The instantiator checks that no normal outcome turns an invalid
+entry observation into a live one. The graph regression retires
+a projected backing in one call, then observes it through a
+second call. The composition produces an unconditional violation
+and no normal return. A callee that revives the caller's saved
+coordinate is rejected at instantiation. This tests temporal
+transport between calls. Lowering the collection's concrete
+destruction and reinitialization into these effects remains open.

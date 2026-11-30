@@ -1456,7 +1456,7 @@ const Domain = struct {
                     const actual = self.semantic.value_fields.items[fields.start + ordinal].value;
                     const argument = self.semantic.node(actual).content;
                     const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                    if (!try product.preservesCell(@enumFromInt(coordinate_index), self.context))
+                    if (!try product.cannotRenewCell(@enumFromInt(coordinate_index), self.context))
                         return error.InvalidEvidenceCoordinate;
                     if (borrowedField(self.semantic, actual)) |projection| {
                         output.* = try self.observedBacking(projection.binding, projection.field);
@@ -3290,6 +3290,50 @@ test "safety graph unsigned range guards constrain all normal returns" {
         caller_body,
         &.{ index, limit },
         &.{checked_call},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    ));
+
+    field_evidence.observed_backings = &.{.{ .binding = index, .live = backing_slot, .field = 0 }};
+    const retired_fn: graph.GlobalFunctionId = @enumFromInt(1);
+    const retire_call: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(allocator, .{ .source = source, .ty = null, .content = .{
+        .function_call = .{ .callee = retired_fn, .input = input },
+    } });
+    const sequence: u32 = @intCast(semantic.node_refs.items.len);
+    try semantic.node_refs.appendSlice(allocator, &.{ retire_call, call });
+    semantic.blocks.items[@intFromEnum(caller_body)].nodes = .{ .start = sequence, .len = 2 };
+    var retire_backing = checked_call;
+    retire_backing.callee = retired_fn;
+    retire_backing.factored_effect = try Product.fromTransformer(.{ .writes = &.{.{
+        .slot = backing_slot,
+        .value = .no,
+    }} }, &wide_context, arena.allocator());
+    const old_view = (try inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{ retire_backing, checked_call },
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    const rejection = try old_view.effect.materialize(&.{}, &wide_context, arena.allocator());
+    try std.testing.expectEqual(.yes, rejection.violates);
+    try std.testing.expectEqual(.no, rejection.returns);
+
+    retire_backing.factored_effect = try Product.fromTransformer(.{ .writes = &.{.{
+        .slot = backing_slot,
+        .value = .yes,
+    }} }, &wide_context, arena.allocator());
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{ retire_backing, checked_call },
         field_evidence,
         &wide_context,
         arena.allocator(),
