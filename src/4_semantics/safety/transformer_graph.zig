@@ -1813,8 +1813,12 @@ const Domain = struct {
 
     fn choiceVacant(self: Domain, choice: Evidence.ChoicePayload) !decision.Formula {
         const occupied = try self.context.variable(choice.occupied);
+        return self.custodyVacant(choice.binding, occupied);
+    }
+
+    fn custodyVacant(self: Domain, binding: graph.GlobalBindingId, occupied: decision.Formula) !decision.Formula {
         var vacant = try self.context.select(occupied, .no, .yes);
-        for (self.originClasses(choice.binding)) |origin| {
+        for (self.originClasses(binding)) |origin| {
             vacant = try self.context.select(try self.context.variable(origin), .no, vacant);
         }
         return vacant;
@@ -2374,10 +2378,10 @@ const Domain = struct {
                 var completed = returned;
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
-                    const vacant = try self.context.select(try self.context.variable(mapping[index].?), .no, .yes);
-                    completed = try self.apply(completed, vacant, &.{});
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
                     const binding = self.semantic.node(moved).content.binding_use;
+                    const occupied = try self.context.variable(mapping[index].?);
+                    completed = try self.apply(completed, try self.custodyVacant(binding, occupied), &.{});
                     completed = try self.retireCustodyObservations(completed, binding, binding, .yes);
                 }
                 if (result) |target| {
