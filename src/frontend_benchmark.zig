@@ -1119,11 +1119,28 @@ fn measureCheckedReservation(
                                 if (std.mem.indexOfScalar(graph.GlobalNodeId, statements, error_node.*) != null)
                                     break @enumFromInt(index);
                             } else continue;
-                            const is_matched_payload = for (semantic.switch_cases.items) |case| {
-                                if (case.body == error_block and case.payload_binding == source.binding_use and case.payload_mode == .move)
-                                    break true;
-                            } else false;
-                            if (!is_matched_payload) continue;
+                            const owner_initializer = semantic.binding(owner.binding_use).initialization;
+                            const payload_owner = if (owner_initializer) |initializer| blk: {
+                                const move = semantic.node(initializer).content;
+                                if (move != .move_value) break :blk owner.binding_use;
+                                const binding = semantic.node(move.move_value).content;
+                                break :blk if (binding == .binding_use) binding.binding_use else owner.binding_use;
+                            } else owner.binding_use;
+                            const selector = for (semantic.switches.items) |selection| {
+                                if (!selection.exhaustive or selection.cases.len != 2 or selection.default_block != null) continue;
+                                const arms = semantic.switch_cases.items[selection.cases.start..][0..2];
+                                for (arms, 0..) |arm, index| {
+                                    if (arm.body != error_block or arm.payload_binding != source.binding_use or arm.payload_mode != .move) continue;
+                                    const success = arms[1 - index];
+                                    if (success.payload_binding == payload_owner and success.payload_mode == .move)
+                                        break;
+                                } else continue;
+                                const ty = semantic.node(selection.expression).ty orelse continue;
+                                const input_variants = @import("4_semantics/global/types.zig").variants(semantic, ty) orelse continue;
+                                if (input_variants.len != 2) continue;
+                                const owning_arm = if (arms[0].payload_binding == payload_owner) arms[0] else arms[1];
+                                break @intFromEnum(owning_arm.variant) != input_variants.start;
+                            } else continue;
                             const failed = (inference.inferStatementSequence(semantic, error_block, &.{error_node.*}, &.{ output, source.binding_use }, &.{}, .{
                                 .extra_slots = 2,
                                 .plain_payload_inputs = &.{source.binding_use},
@@ -1143,14 +1160,20 @@ fn measureCheckedReservation(
                             if (!try forwarded.establishes(.yes, try context.select(payload_live, .no, .yes), &context))
                                 return error.CompiledReservationMismatch;
                             const failed_result = try forwarded.project(10, &context, arena);
-                            const alternatives = try instantiated.join(failed_result, &context, arena);
+                            const outcome: Slot = @enumFromInt(10);
+                            const input_tag = try context.variable(SafetyDecision.Relation.coordinate(outcome, .input));
+                            const success_entry = if (selector) input_tag else try context.select(input_tag, .no, .yes);
+                            const alternatives = try SafetyProduct.branch(success_entry, instantiated, failed_result, &context, arena);
+                            const error_entry = try context.select(success_entry, .no, .yes);
                             const error_result = try context.select(owning_tag, .no, try context.select(result_initialized, try context.select(result_occupied, .no, .yes), .no));
-                            const expected = try context.select(separated, packed_result, error_result);
-                            if (try failed_result.returnDomain(&context) != .yes or
-                                !try failed_result.establishes(.yes, try context.select(separated, .no, error_result), &context) or
-                                !try alternatives.establishes(caller_ready, expected, &context))
+                            const expected_domain = try context.select(success_entry, caller_ready, .yes);
+                            const admitted_success = try context.select(success_entry, caller_ready, .no);
+                            if (try alternatives.returnDomain(&context) != expected_domain or
+                                alternatives.violates != try context.select(expected_domain, .no, .yes) or
+                                !try alternatives.establishes(error_entry, try context.select(separated, .no, error_result), &context) or
+                                !try alternatives.establishes(admitted_success, try context.select(separated, packed_result, .no), &context))
                                 return error.CompiledReservationMismatch;
-                            std.debug.print("compiled_reservation_outcomes function={s} checked_success_and_matched_error_joined=true\n", .{
+                            std.debug.print("compiled_reservation_outcomes function={s} matched_outcome_controls_separation_and_admission=true\n", .{
                                 semantic.text(semantic.declaration(function.declaration).name),
                             });
                             break;
