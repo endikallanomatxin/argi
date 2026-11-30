@@ -299,6 +299,33 @@ pub fn inferGroup(
 ) !void {
     if (members.len != results.len) return error.InvalidRecursiveGroup;
     const allocator = context.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const storage = arena.allocator();
+    const products = try storage.alloc(Product, results.len);
+    try inferProductGroup(semantic, bindings, members, products, context, storage, cancellation);
+    for (members, products, results) |member, product, *result| {
+        const width = (member.formals orelse bindings).len;
+        const footprint = try allocator.alloc(Slot, width);
+        defer allocator.free(footprint);
+        for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+        result.* = try product.materialize(footprint, context, storage);
+    }
+}
+
+/// Solve recursive equations over products in each member's own frame.
+/// As with inferProduct, the supplied arena owns the returned factors.
+pub fn inferProductGroup(
+    semantic: *const graph.GlobalSemanticGraph,
+    bindings: []const graph.GlobalBindingId,
+    members: []const GroupMember,
+    results: []Product,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+    cancellation: Cancellation,
+) !void {
+    if (members.len != results.len) return error.InvalidRecursiveGroup;
+    const allocator = context.allocator;
     const Lists = std.ArrayList(usize);
     const callers = try allocator.alloc(Lists, members.len);
     defer allocator.free(callers);
@@ -348,8 +375,18 @@ pub fn inferGroup(
         deps: []const Lists,
         decision_context: *decision.Context,
         token: Cancellation,
+        work: std.mem.Allocator,
+        initial: Product,
 
-        pub fn evaluate(self: @This(), index: usize, current: []const decision.Relation) !decision.Relation {
+        pub fn bottom(self: @This()) error{}!Product {
+            return self.initial;
+        }
+
+        pub fn covers(self: @This(), old: Product, next: Product) !bool {
+            return old.covers(next, self.decision_context);
+        }
+
+        pub fn evaluate(self: @This(), index: usize, current: []const Product) !Product {
             const allocator_inner = self.decision_context.allocator;
             const calls = try allocator_inner.alloc(ResolvedCall, self.deps[index].items.len);
             defer allocator_inner.free(calls);
@@ -357,31 +394,43 @@ pub fn inferGroup(
                 const member = self.group[callee];
                 resolved.* = .{
                     .callee = member.function,
-                    .effect = current[callee],
+                    .factored_effect = current[callee],
                     .formal_count = if (member.formals) |formals| formals.len - @intFromBool(member.result != null) else null,
                     .result_type = if (member.result) |result| self.graph_ref.binding(result).ty else null,
                 };
             }
             const member = self.group[index];
-            return (try inferWithEvidence(
+            const inferred = (try inferProduct(
                 self.graph_ref,
                 member.body,
                 member.formals orelse self.ordered_bindings,
                 calls,
                 .{ .exact_referents = member.exact_referents },
                 self.decision_context,
+                self.work,
                 self.token,
-            )) orelse .{};
+            )) orelse return self.initial;
+            return inferred.effect;
         }
     };
-    try @import("recursive_transformer.zig").solveWorklist(callers, results, allocator, cancellation, Evaluator{
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const work = workspace.allocator();
+    const current = try work.alloc(Product, members.len);
+    const initial = try Product.fromRelation(.{}, &.{}, context, work);
+    try @import("recursive_transformer.zig").solveWorklist(callers, current, allocator, cancellation, Evaluator{
         .graph_ref = semantic,
         .ordered_bindings = bindings,
         .group = members,
         .deps = dependencies,
         .decision_context = context,
         .token = cancellation,
+        .work = work,
+        .initial = initial,
     });
+    for (members, current, results) |member, product, *result| {
+        result.* = try product.project((member.formals orelse bindings).len, context, arena);
+    }
 }
 
 /// A fresh address has no saved observation to revalidate. Stored
@@ -914,7 +963,8 @@ const Domain = struct {
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
-            if (fields.len != 0 or result != null or resolved.factored_effect != null) return error.UnsupportedTransformerNode;
+            if (fields.len != 0 or result != null) return error.UnsupportedTransformerNode;
+            if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
             return self.composeRelation(state, resolved.effect, self.footprint);
         }
         return error.MissingCallTransformer;
@@ -1534,6 +1584,18 @@ test "safety transformer infers mutually recursive semantic graph bodies" {
     try std.testing.expectEqualDeep(results[0], mapped[0]);
     const forwarded = try mapped[1].instantiate(&.{ @enumFromInt(1), @enumFromInt(0) }, &.{ @enumFromInt(0), @enumFromInt(1) }, &context);
     try std.testing.expectEqualDeep(results[1], forwarded);
+
+    // Removing the base case leaves a cycle with no normal return.
+    // This is bottom, even though the frame itself is nonempty.
+    semantic.node_refs.items[0] = @enumFromInt(7);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diverging: [2]Product = undefined;
+    try inferProductGroup(&semantic, &.{}, &.{
+        .{ .function = first, .body = @enumFromInt(0), .formals = &.{ flag, output } },
+        .{ .function = second, .body = @enumFromInt(2), .formals = &.{ output, flag } },
+    }, &diverging, &context, arena.allocator(), .{});
+    for (diverging) |product| try std.testing.expect(product.isBottom());
 }
 
 test "safety graph choice assignments correlate canonical results with state changes" {

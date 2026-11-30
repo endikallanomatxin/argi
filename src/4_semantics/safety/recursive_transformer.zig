@@ -75,7 +75,8 @@ pub fn solveWorklist(
     evaluator: anytype,
 ) !void {
     std.debug.assert(callers.len == results.len);
-    @memset(results, .{});
+    const Evaluator = @TypeOf(evaluator);
+    @memset(results, if (@hasDecl(Evaluator, "bottom")) try evaluator.bottom() else .{});
     const queued = try allocator.alloc(bool, results.len);
     defer allocator.free(queued);
     @memset(queued, true);
@@ -90,8 +91,11 @@ pub fn solveWorklist(
         queued[index] = false;
         const next = try evaluator.evaluate(index, results);
 
-        // Canonical roots are the complete return and violation relations.
-        if (std.meta.eql(results[index], next)) continue;
+        const covered = if (@hasDecl(Evaluator, "covers"))
+            try evaluator.covers(results[index], next)
+        else
+            std.meta.eql(results[index], next);
+        if (covered) continue;
         results[index] = next;
         for (callers[index].items) |caller| {
             if (queued[caller]) continue;

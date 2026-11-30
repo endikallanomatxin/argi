@@ -2753,7 +2753,23 @@ The worklist uses semantic coverage at each edge. Callee-local
 publication projects private cells independently in each factor and
 copies the remaining footprints out of the worklist arena. The
 relation-returning compatibility entry point materializes only at
-publication. Recursive group inference still uses that interface
-between functions. This experiment leaves region and position
-evidence explicit. It neither infers the library contract for
-DynamicArray nor measures compilation of the complete collection.
+publication. Region and position evidence is still explicit, so
+this path cannot yet infer the library contract for DynamicArray.
+
+Recursive group inference now starts from an empty return relation
+and propagates factored summaries in member-local coordinates. A
+member is reevaluated when a callee gains normal outcomes or entry
+violations, using the same semantic coverage as the loop worklist.
+The mutual recursion regression checks different coordinate
+orders and a cycle with no base case. Only the compatibility API
+materializes the final summaries. The group retains intermediate
+decision nodes until the context is released, so the size of the
+published product does not bound peak memory.
+
+The compiled `decision_outcome` module was rerun with one frontend
+worker in Debug. All four entries of `claim_recursive` still give the
+single accepted row with no violation. The compatibility relation
+retains two decision nodes. The initial nonreturning approximation
+has no output frame, so it cannot read an overwritten result cell
+through implicit identity. Its separate violation predicate can
+still read entry cells. The product regression checks both cases.

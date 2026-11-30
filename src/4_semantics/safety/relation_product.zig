@@ -275,11 +275,14 @@ pub const Product = struct {
     }
 
     pub fn isBottom(self: Product) bool {
-        if (self.violates != .no) return false;
+        return self.violates == .no and !self.hasNormalReturn();
+    }
+
+    fn hasNormalReturn(self: Product) bool {
         for (self.factors.items) |factor| {
-            if (factor.return_domain == .no) return true;
+            if (factor.return_domain == .no) return false;
         }
-        return false;
+        return true;
     }
 
     /// Compare denotations, including differently partitioned products.
@@ -401,6 +404,7 @@ pub const Product = struct {
 
     pub fn readsEntry(self: Product, slot: Slot, context: *const decision.Context, allocator: std.mem.Allocator) !bool {
         if (try (decision.Relation{ .violates = self.violates }).readsEntry(slot, context, allocator)) return true;
+        if (!self.hasNormalReturn()) return false;
         for (self.factors.items) |factor| {
             if (std.mem.indexOfScalar(Slot, factor.footprint, slot) != null)
                 return factor.relation.readsEntry(slot, context, allocator);
@@ -699,4 +703,13 @@ test "safety a factored loop stops at semantic coverage across partitions" {
     try std.testing.expect(try body.covers(monolithic, &context));
     monolithic.violates = .yes;
     try std.testing.expect(!try body.covers(monolithic, &context));
+
+    // A nonreturning approximation has no output frame to read.
+    // Failures can nevertheless depend on entry coordinates.
+    const bottom = try Product.fromRelation(.{}, &.{}, &context, allocator);
+    try std.testing.expect(!try bottom.readsEntry(slots[0], &context, allocator));
+    var failing = bottom;
+    failing.violates = try context.variable(decision.Relation.coordinate(slots[0], .input));
+    try std.testing.expect(try failing.readsEntry(slots[0], &context, allocator));
+    try std.testing.expect(!try failing.readsEntry(slots[1], &context, allocator));
 }
