@@ -2604,6 +2604,18 @@ test "safety graph choice assignments correlate canonical results with state cha
     const factored = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
     try std.testing.expectEqualDeep(called, factored);
 
+    // The caller snapshots the returned tag before replacing its slot.
+    // Filtering on that snapshot must retain the frame of the skipped write.
+    const caller_scope: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const caller_effect = try Product.fromRelation(factored, caller_scope, &context, arena.allocator());
+    const saved_tag = try context.variable(decision.Relation.coordinate(caller_scope[3], .input));
+    const skipped_write = try caller_effect.selectOutcome(try context.select(saved_tag, .no, .yes), &context, arena.allocator());
+    try std.testing.expect(try skipped_write.preservesCell(caller_scope[2], &context));
+    const taken_write = try caller_effect.selectOutcome(saved_tag, &context, arena.allocator());
+    try std.testing.expect(!try taken_write.preservesCell(caller_scope[2], &context));
+    const selected_exits = try skipped_write.join(taken_write, &context, arena.allocator());
+    try std.testing.expectEqualDeep(factored, try selected_exits.materialize(caller_scope, &context, arena.allocator()));
+
     // Discharge a callee-local contract, then transport its admission
     // and correlated return through an ordinary call in the caller.
     const admission = try context.variable(decision.Relation.coordinate(formal_scope[0], .input));
@@ -2613,6 +2625,10 @@ test "safety graph choice assignments correlate canonical results with state cha
     try std.testing.expectEqual(admission, try contracted.returnDomain(&context));
     try std.testing.expectEqual(try context.select(admission, .no, .yes), contracted.violates);
     try std.testing.expectEqual(try context.select(admission, called.returns, .no), contracted.returns);
+    const contracted_caller = try Product.fromRelation(contracted, caller_scope, &context, arena.allocator());
+    const impossible_return = try contracted_caller.selectOutcome(try context.select(saved_tag, .no, .yes), &context, arena.allocator());
+    try std.testing.expectEqual(.no, try impossible_return.returnDomain(&context));
+    try std.testing.expectEqual(contracted.violates, impossible_return.violates);
 
     const write_permission: Slot = @enumFromInt(4);
     const guarded_call = (try inferWithEvidence(
