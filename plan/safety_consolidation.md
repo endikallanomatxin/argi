@@ -3524,3 +3524,13 @@ typed receipt transformation is needed for this precision loss.
 This isolates a test for the shared semantics: forwarding a tagged
 value and unpacking then repacking its unchanged payload must
 preserve the same conditional custody relation.
+
+The same discrepancy is reproducible against unmodified core with
+`plan/safety_repros/allocation_outcome_forwarding`. Run the frontend
+benchmark with `--safety-footprint 1`. Both wrappers have a known
+input footprint and the success payload owns one fresh root.
+Only `allocate_forwarded` retains exact backing on success. The
+ordinary output visitor merges a returning branch's value into its
+fallthrough approximation. A subsequent match can carry that
+approximation into every arm. The reproducer isolates this boundary
+without requiring a change to the allocator contract.
