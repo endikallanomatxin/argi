@@ -338,6 +338,11 @@ fn inferProductFlow(
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer custody.deinit(allocator);
     try custody.appendSlice(allocator, evidence.custody);
+    var choice_payloads: std.ArrayList(Evidence.ChoicePayload) = .empty;
+    defer choice_payloads.deinit(allocator);
+    try choice_payloads.appendSlice(allocator, evidence.choice_payloads);
+    var local_choices: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer local_choices.deinit(allocator);
     var unsigned_locals: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer unsigned_locals.deinit(allocator);
     var scalar_locals: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -361,6 +366,13 @@ fn inferProductFlow(
                     try scalar_locals.append(allocator, id);
                 continue;
             }
+            if (node == .binding_declaration and owningChoiceVariant(semantic, local.ty) != null) {
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null) {
+                    try scalar_locals.append(allocator, id);
+                    try local_choices.append(allocator, id);
+                }
+                continue;
+            }
             if (node == .binding_declaration and local.mutability == .constant and evidence.model_unsigned_locals) {
                 if (unsignedWidth(semantic, local.ty)) |_| {
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, unsigned_locals.items, id) == null)
@@ -377,6 +389,29 @@ fn inferProductFlow(
                 break;
             }
         }
+    }
+    var case_owners: std.ArrayList(graph.GlobalSwitchCaseId) = .empty;
+    defer case_owners.deinit(allocator);
+    for (flow.blocks) |block| {
+        if (block.action != .switch_case) continue;
+        const id = block.action.switch_case.case;
+        const case = semantic.switch_cases.items[@intFromEnum(id)];
+        const target = case.payload_binding orelse continue;
+        if (case.payload_mode != .move or std.mem.indexOfScalar(graph.GlobalBindingId, bindings, target) != null) continue;
+        const selection = semantic.switches.items[@intFromEnum(block.action.switch_case.selection)];
+        const scrutinee = semantic.node(selection.expression).content;
+        if (scrutinee != .binding_use) continue;
+        const variant = for (evidence.choice_payloads) |payload| {
+            if (payload.binding == scrutinee.binding_use) break payload.variant;
+        } else if (std.mem.indexOfScalar(graph.GlobalBindingId, local_choices.items, scrutinee.binding_use) != null)
+            owningChoiceVariant(semantic, semantic.binding(scrutinee.binding_use).ty).?
+        else
+            continue;
+        if (case.variant != variant) continue;
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, target) == null)
+            try custody.append(allocator, target);
+        if (std.mem.indexOfScalar(graph.GlobalSwitchCaseId, case_owners.items, id) == null)
+            try case_owners.append(allocator, id);
     }
     const local_owners = custody.items[evidence.custody.len..];
     const scalar_start = try std.math.add(usize, published_width, local_owners.len);
@@ -401,6 +436,16 @@ fn inferProductFlow(
                 width = try std.math.add(usize, width, 1);
             }
         }
+    }
+    for (local_choices.items) |binding| {
+        const end = try std.math.add(usize, width, 2);
+        try choice_payloads.append(allocator, .{
+            .binding = binding,
+            .variant = owningChoiceVariant(semantic, semantic.binding(binding).ty).?,
+            .initialized = @enumFromInt(width),
+            .occupied = @enumFromInt(width + 1),
+        });
+        width = end;
     }
     var workspace = std.heap.ArenaAllocator.init(allocator);
     defer workspace.deinit();
@@ -427,7 +472,9 @@ fn inferProductFlow(
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
         .custody = custody.items,
-        .choice_payloads = evidence.choice_payloads,
+        .choice_payloads = choice_payloads.items,
+        .explicit_choice_payloads = evidence.choice_payloads.len,
+        .case_owners = case_owners.items,
         .local_owners = local_owners,
         .local_start = published_width,
         .scalar_start = scalar_start,
@@ -879,6 +926,19 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
     };
 }
 
+fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
+    const range = types.variants(semantic, ty) orelse return null;
+    if (range.len != 2) return null;
+    var owner: ?graph.GlobalVariantId = null;
+    for (semantic.variants.items[range.start..][0..range.len], range.start..) |variant, index| {
+        if (variant.payload_type) |payload| {
+            if (owner != null or !types.hasDestructor(semantic, payload)) return null;
+            owner = @enumFromInt(index);
+        }
+    }
+    return owner;
+}
+
 fn binaryChoiceRange(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {
     const variants = types.variants(semantic, ty) orelse return null;
     if (variants.len != 2) return null;
@@ -911,6 +971,8 @@ const Domain = struct {
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
     choice_payloads: []const Evidence.ChoicePayload,
+    explicit_choice_payloads: usize,
+    case_owners: []const graph.GlobalSwitchCaseId,
     opaque_retention: []const Evidence.OpaqueRetention,
     relocations: []const Evidence.Relocation,
     observed_backings: []const Evidence.ObservedBacking,
@@ -923,8 +985,10 @@ const Domain = struct {
     fn validateEvidence(self: Domain) !void {
         for (self.choice_payloads, 0..) |payload, index| {
             _ = try self.coordinate(payload.binding);
-            try self.validateDependencySlot(payload.initialized);
-            try self.validateDependencySlot(payload.occupied);
+            if (index < self.explicit_choice_payloads) {
+                try self.validateDependencySlot(payload.initialized);
+                try self.validateDependencySlot(payload.occupied);
+            }
             if (payload.initialized == payload.occupied) return error.InvalidEvidenceCoordinate;
             for (self.choice_payloads[0..index]) |other| {
                 if (other.binding == payload.binding or
@@ -1351,7 +1415,7 @@ const Domain = struct {
                 return .{
                     .tag = .{
                         .value = try self.context.variable(slot),
-                        .safe = try self.context.select(try self.access(slot, false), try self.evidenceBit(payload.initialized), .no),
+                        .safe = try self.context.select(try self.access(slot, false), try self.context.variable(payload.initialized), .no),
                     },
                     .variants = types.variants(self.semantic, ty).?,
                     .owner = payload,
@@ -1394,7 +1458,7 @@ const Domain = struct {
             break :blk try self.retireCustodyObservations(moved, source_binding, payload.binding, .yes);
         } else blk: {
             if (choice.variant == payload.variant) return error.UnsupportedTransformerNode;
-            const occupied = try self.evidenceBit(payload.occupied);
+            const occupied = try self.context.variable(payload.occupied);
             break :blk try self.apply(state, try self.context.select(occupied, .no, permission), &.{});
         };
         // Publish the tag only after transferring the payload. The moved
@@ -1811,7 +1875,7 @@ const Domain = struct {
                         // A direct result store cannot implicitly destroy an
                         // existing owner. The projected destination must be
                         // vacant before the call can bind its result cells.
-                        authority = try self.context.select(try self.evidenceBit(payload.occupied), .no, authority);
+                        authority = try self.context.select(try self.context.variable(payload.occupied), .no, authority);
                         mapping[argument_width + 1] = payload.initialized;
                         mapping[argument_width + 2] = payload.occupied;
                     }
@@ -2159,6 +2223,21 @@ const Domain = struct {
                     const occupied = try self.context.variable(try self.coordinate(node.binding_declaration));
                     safe = try self.context.select(occupied, .no, safe);
                 }
+                for (self.case_owners) |case_id| {
+                    const case = self.semantic.switch_cases.items[@intFromEnum(case_id)];
+                    if (case.body != block) continue;
+                    const occupied = try self.context.variable(try self.coordinate(case.payload_binding.?));
+                    safe = try self.context.select(occupied, .no, safe);
+                }
+                for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
+                    for (statements) |id| {
+                        const node = self.semantic.node(id).content;
+                        if (node != .binding_declaration or node.binding_declaration != choice.binding) continue;
+                        const occupied = try self.context.variable(choice.occupied);
+                        safe = try self.context.select(occupied, .no, safe);
+                        break;
+                    }
+                }
                 for (self.custody_observations[self.explicit_custody_observations..]) |local| {
                     for (statements) |id| {
                         const node = self.semantic.node(id).content;
@@ -2225,6 +2304,9 @@ const Domain = struct {
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
+                        for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
+                            if (choice.binding == binding) return try self.packChoice(state, choice, initializer, .yes);
+                        }
                         if (binaryChoiceRange(self.semantic, declaration.ty) != null)
                             return try self.storeChoice(state, try self.coordinate(binding), declaration.ty, initializer, .yes);
                         const value = try self.expression(initializer);
@@ -4048,6 +4130,29 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     }, &context, arena.allocator());
     try std.testing.expect(try direct.covers(repacked.effect, &context));
     try std.testing.expect(try repacked.effect.covers(direct, &context));
+
+    const private_binding_evidence: Evidence = .{
+        .extra_slots = 2,
+        .choice_payloads = &.{.{ .binding = choice, .variant = @enumFromInt(1), .initialized = scope[1], .occupied = scope[2] }},
+    };
+    const private_binding = (try inferProduct(&semantic, @enumFromInt(0), &.{choice}, &.{}, private_binding_evidence, &context, arena.allocator(), .{})).?;
+    const private_ready = try context.select(
+        try context.variable(scope[1]),
+        try context.select(tag, try context.variable(scope[2]), .yes),
+        .no,
+    );
+    const expected_private = try Product.fromTransformer(.{
+        .returns = private_ready,
+        .violates = try context.select(private_ready, .no, .yes),
+    }, &context, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 3), private_binding.width);
+    try std.testing.expect(try expected_private.covers(private_binding.effect, &context));
+    try std.testing.expect(try private_binding.effect.covers(expected_private, &context));
+
+    semantic.blocks.items[1].nodes.len = 0;
+    const unreleased = (try inferProduct(&semantic, @enumFromInt(0), &.{choice}, &.{}, private_binding_evidence, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(.no, try context.select(entry_tag, try unreleased.effect.returnDomain(&context), .no));
+    semantic.blocks.items[1].nodes.len = 1;
 
     const callee: graph.GlobalFunctionId = @enumFromInt(0);
     try semantic.nodes.appendSlice(a, &.{
