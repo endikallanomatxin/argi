@@ -2991,3 +2991,14 @@ generation retirement before insertion in the graph regression
 yields a violation and no normal return for either index branch.
 Instantiation still requires the caller to bind this coordinate
 to the actual allocation observation.
+
+Direct factored calls can now bind an exported backing-generation
+coordinate to the observation carried by an actual reference.
+The call rejects missing evidence and a callee that would rewrite
+that coordinate. Indexed opaque insertion looks the generation up
+by its allocation reference instead of receiving a freestanding
+bit. The graph regression carries this observation across a call
+alongside a borrowed scalar field and a copied index, and checks
+that the caller inherits the stale-generation violation. The
+prototype still relies on explicit entry descriptors to associate
+references with their observed allocation generations.

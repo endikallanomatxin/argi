@@ -30,6 +30,9 @@ pub const ResolvedCall = struct {
     formal_count: ?usize = null,
     /// Exact unsigned field coordinates exported after ordinary formals.
     unsigned_fields: []const UnsignedField = &.{},
+    /// Argument ordinals whose observed generations occupy extra
+    /// coordinates immediately after the formal bindings.
+    backing_arguments: []const usize = &.{},
 
     /// The last formal cell is a fresh coordinate for the sole result tag.
     result_type: ?graph.GlobalTypeId = null,
@@ -82,6 +85,7 @@ pub const Evidence = struct {
     custody: []const graph.GlobalBindingId = &.{},
     custody_observations: []const CustodyObservation = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
+    observed_backings: []const ObservedBacking = &.{},
     // Tests can inspect the inferred local observation bits on return.
     retain_local_observations: bool = false,
 
@@ -110,13 +114,13 @@ pub const Evidence = struct {
 
         pub const IndexProjection = struct {
             queried: graph.GlobalNodeId,
-            /// Validity of the observed backing generation, independent
-            /// of the index, destination occupancy and retained facts.
-            backing_live: Slot,
             /// Omit to recover the validated index from allocation-slot establishment.
             written: ?graph.GlobalNodeId = null,
         };
     };
+
+    /// A saved generation carried by an allocation reference.
+    pub const ObservedBacking = struct { binding: graph.GlobalBindingId, live: Slot };
 
     pub const CustodyObservation = struct {
         binding: graph.GlobalBindingId,
@@ -305,6 +309,7 @@ pub fn inferProduct(
         .scalar_locals = scalar_locals.items,
         .custody_observations = observations.items,
         .opaque_retention = evidence.opaque_retention,
+        .observed_backings = evidence.observed_backings,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
@@ -723,6 +728,7 @@ const Domain = struct {
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
     opaque_retention: []const Evidence.OpaqueRetention,
+    observed_backings: []const Evidence.ObservedBacking,
     explicit_custody_observations: usize,
 
     authority: []const Evidence.Authority,
@@ -730,6 +736,15 @@ const Domain = struct {
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.observed_backings, 0..) |backing, index| {
+            try self.validateDependencySlot(backing.live);
+            if (self.semantic.semanticType(self.semantic.binding(backing.binding).ty) != .pointer)
+                return error.InvalidEvidenceCoordinate;
+            for (self.observed_backings[0..index]) |previous| {
+                if (previous.binding == backing.binding or previous.live == backing.live)
+                    return error.InvalidEvidenceCoordinate;
+            }
+        }
         for (self.custody_observations, 0..) |observation, index| {
             if (index < self.explicit_custody_observations) _ = try self.coordinate(observation.binding);
             try self.validateEvidenceSlot(observation.live);
@@ -808,6 +823,13 @@ const Domain = struct {
         const index = @intFromEnum(slot);
         if (index >= self.unsigned_start and index < self.local_start) return error.InvalidEvidenceCoordinate;
         if (index < self.bindings.len or index >= self.footprint.len) return error.InvalidEvidenceCoordinate;
+    }
+
+    fn observedBacking(self: Domain, binding: graph.GlobalBindingId) !Slot {
+        for (self.observed_backings) |backing| {
+            if (backing.binding == binding) return backing.live;
+        }
+        return error.UnrepresentedObservation;
     }
 
     fn evidenceBit(self: Domain, slot: ?Slot) !decision.Formula {
@@ -1336,8 +1358,9 @@ const Domain = struct {
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
-                if (resolved.unsigned_fields.len != 0 and result != null) return error.UnsupportedTransformerNode;
-                var mapping_width = count + @intFromBool(result != null);
+                if ((resolved.unsigned_fields.len != 0 or resolved.backing_arguments.len != 0) and result != null) return error.UnsupportedTransformerNode;
+                const scalar_start = try std.math.add(usize, count, resolved.backing_arguments.len);
+                var mapping_width = scalar_start + @intFromBool(result != null);
                 for (resolved.unsigned_fields) |field| {
                     if (field.argument >= count) return error.InvalidEvidenceCoordinate;
                     mapping_width = try std.math.add(usize, mapping_width, try unsignedWidth(self.semantic, field.ty));
@@ -1385,6 +1408,15 @@ const Domain = struct {
                     authority = try self.context.select(authority, try self.access(out.*, false), .no);
                     if (!by_value) authority = try self.context.select(authority, try self.access(out.*, true), .no);
                 }
+                for (resolved.backing_arguments, mapping[count..scalar_start], count..) |ordinal, *output, coordinate_index| {
+                    if (ordinal >= count) return error.InvalidEvidenceCoordinate;
+                    const argument = self.semantic.node(self.semantic.value_fields.items[fields.start + ordinal].value).content;
+                    if (argument != .binding_use) return error.UnsupportedTransformerNode;
+                    const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                    if (!try product.preservesCell(@enumFromInt(coordinate_index), self.context))
+                        return error.InvalidEvidenceCoordinate;
+                    output.* = try self.observedBacking(argument.binding_use);
+                }
                 if (resolved.unsigned_fields.len != 0) {
                     const actual_fields = try allocator.alloc([64]Slot, resolved.unsigned_fields.len);
                     defer allocator.free(actual_fields);
@@ -1403,7 +1435,7 @@ const Domain = struct {
                         max_width = @max(max_width, width.*);
                         actual.* = try self.unsignedCells(cell, width.*);
                     }
-                    var cursor = count;
+                    var cursor = scalar_start;
                     for (0..max_width) |bit| {
                         for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, width| {
                             if (bit >= width) continue;
@@ -1436,7 +1468,7 @@ const Domain = struct {
                 if (result) |target| return self.apply(returned, target.permission, &.{});
                 return returned;
             }
-            if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0) return error.UnsupportedTransformerNode;
+            if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.backing_arguments.len != 0) return error.UnsupportedTransformerNode;
             if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
             return self.composeRelation(state, resolved.effect, self.footprint);
         }
@@ -1476,6 +1508,10 @@ const Domain = struct {
         }
         const retention = projection orelse return error.UnsupportedTransformerNode;
         for (retention.dependencies) |dependency| {
+            for (self.observed_backings) |backing| {
+                if (dependency.value == backing.live or dependency.domain == backing.live)
+                    return error.InvalidEvidenceCoordinate;
+            }
             try self.validateDependencySlot(dependency.value);
             try self.validateDependencySlot(dependency.domain);
             for (retention.dependencies) |other| {
@@ -1490,12 +1526,8 @@ const Domain = struct {
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
                 break :capture slot.index;
             };
-            try self.validateDependencySlot(indices.backing_live);
-            for (retention.dependencies) |dependency| {
-                if (dependency.value == indices.backing_live or dependency.domain == indices.backing_live)
-                    return error.InvalidEvidenceCoordinate;
-            }
-            const ready = try self.apply(state, try self.evidenceBit(indices.backing_live), &.{});
+            const backing = try self.observedBacking(anchor.binding_use);
+            const ready = try self.apply(state, try self.evidenceBit(backing), &.{});
             break :blk try self.moveIntoProjectedSlot(ready, destination, actuals[2].value, source.binding_use, indices.queried, written);
         } else try self.custodyMove(state, destination, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
@@ -2636,6 +2668,7 @@ test "safety graph moves consume custody through the decision relation" {
     const backing: Slot = @enumFromInt(3);
     const indexed: Evidence = .{
         .extra_slots = 1,
+        .observed_backings = &.{.{ .binding = saved, .live = backing }},
         .custody = both.custody,
         .unsigned_cells = &.{.{ .binding = queried }},
         .opaque_retention = &.{.{
@@ -2643,7 +2676,7 @@ test "safety graph moves consume custody through the decision relation" {
             .source = source,
             .destination = target,
             .dependencies = &.{},
-            .index = .{ .queried = query, .written = zero, .backing_live = backing },
+            .index = .{ .queried = query, .written = zero },
         }},
     };
     const indexed_move = (try inferProduct(
@@ -3131,6 +3164,53 @@ test "safety graph unsigned range guards constrain all normal returns" {
         &.{invalid_copy},
         field_evidence,
         &wide_context,
+        .{},
+    ));
+
+    // The callee observes its formal backing coordinate. The caller
+    // maps it to the generation carried by the reference argument.
+    const backing_slot: Slot = @enumFromInt(2);
+    field_evidence.extra_slots = 1;
+    field_evidence.observed_backings = &.{.{ .binding = index, .live = backing_slot }};
+    const backing_callee = (try inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    const live_generation = try wide_context.variable(backing_slot);
+    const admission_effect = try Product.fromTransformer(.{
+        .returns = live_generation,
+        .violates = try wide_context.select(live_generation, .no, .yes),
+    }, &wide_context, arena.allocator());
+    var checked_call = copy_resolved;
+    checked_call.backing_arguments = &.{0};
+    checked_call.factored_effect = try admission_effect.then(backing_callee.effect, &wide_context, arena.allocator());
+    const backing_caller = (try inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{checked_call},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
+        .{},
+    )).?;
+    const entry_live = try wide_context.variable(decision.Relation.coordinate(backing_slot, .input));
+    try std.testing.expectEqual(try wide_context.select(entry_live, .no, .yes), backing_caller.effect.violates);
+    field_evidence.observed_backings = &.{};
+    try std.testing.expectError(error.UnrepresentedObservation, inferProduct(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{checked_call},
+        field_evidence,
+        &wide_context,
+        arena.allocator(),
         .{},
     ));
 }
