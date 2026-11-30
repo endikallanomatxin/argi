@@ -3565,3 +3565,12 @@ share the same rules as other value records. The reported proof
 starts with an initialized scrutinee whose custody agrees with its
 tag and an empty output slot. Allocation, the early return and the
 exact physical backing of the result remain outside this fragment.
+
+The match benchmark identifies its compiled producer and composes an
+explicit two-outcome custody projection before the match. After hiding
+the temporary result, mutual coverage shows that the repacking effect
+is equivalent to publishing the same projected outcome directly. Both
+effects retain the violation for an occupied output slot. The measured
+producer is `allocate_bytes`. Its modeled result is a premise, and this
+composition makes no claim about accesses, freshness, or violations
+inside the allocator itself.

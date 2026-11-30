@@ -441,8 +441,51 @@ fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").G
             std.debug.print("compiled_owning_match function={s} success_and_error_repacked=true\n", .{
                 semantic.text(semantic.declaration(function.declaration).name),
             });
+            const initializer = semantic.binding(scrutinee.binding_use).initialization orelse continue;
+            const call_node = switch (semantic.node(initializer).content) {
+                .struct_field_access => |field| if (field.field_index == 0) field.value else continue,
+                .function_call => initializer,
+                else => continue,
+            };
+            const call = semantic.node(call_node).content;
+            if (call != .function_call or call.function_call.callee_value != null) continue;
+            // Compare the compiled continuation with direct forwarding
+            // under the same abstract producer. The producer's tag and
+            // custody are correlated, with both outcomes admitted.
+            const produce = try abstractOwningReturn(slots[0], slots[2], slots[3], owner_is_first, &context, arena);
+            const forwarded = try abstractOwningReturn(slots[1], slots[4], slots[5], owner_is_first, &context, arena);
+            const repacked = try produce.then(inferred.effect, &context, arena);
+            const projection: []const ?Slot = &.{ null, slots[0], null, null, slots[1], slots[2] };
+            const vacant = try context.select(try context.variable(slots[5]), .no, .yes);
+            const admission = try SafetyProduct.fromTransformer(.{
+                .returns = vacant,
+                .violates = try context.select(vacant, .no, .yes),
+            }, &context, arena);
+            const direct = try admission.then(forwarded, &context, arena);
+            const call_frame = try repacked.projectCoordinates(projection, &context, arena);
+            const direct_frame = try direct.projectCoordinates(projection, &context, arena);
+            if (!try call_frame.covers(direct_frame, &context) or !try direct_frame.covers(call_frame, &context)) continue;
+            std.debug.print("compiled_owning_match_forwarding producer={s} abstract_producer=true equivalent_returns=true occupied_output_rejected=true\n", .{
+                semantic.text(semantic.declaration(semantic.function(call.function_call.callee).declaration).name),
+            });
         }
     }
+}
+
+fn abstractOwningReturn(tag: @import("4_semantics/safety/guarded_transformer.zig").Slot, initialized: @TypeOf(tag), occupied: @TypeOf(tag), owner_is_first: bool, context: *SafetyDecision.Context, arena: std.mem.Allocator) !SafetyProduct {
+    const non_owner_tag: SafetyDecision.Formula = if (owner_is_first) .yes else .no;
+    const owner_tag: SafetyDecision.Formula = if (owner_is_first) .no else .yes;
+    const owner = try SafetyProduct.fromTransformer(.{ .writes = &.{
+        .{ .slot = tag, .value = owner_tag },
+        .{ .slot = initialized, .value = .yes },
+        .{ .slot = occupied, .value = .yes },
+    } }, context, arena);
+    const empty = try SafetyProduct.fromTransformer(.{ .writes = &.{
+        .{ .slot = tag, .value = non_owner_tag },
+        .{ .slot = initialized, .value = .yes },
+        .{ .slot = occupied, .value = .no },
+    } }, context, arena);
+    return owner.join(empty, context, arena);
 }
 
 // Compare the observation projection only. The benchmark keeps the
