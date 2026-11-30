@@ -3250,3 +3250,12 @@ no violation. The old backing read fails on every normal relocation
 outcome. Retirement is supplied as a separate transformer here.
 The loop still needs to prove that all source slots have been moved
 before this retirement is allowed.
+
+The compiled growth audit now follows both relocation slot
+descriptors through their constructors to the cursor binding
+used by the loop guard in `_grow_dynamic_array`. Explicit
+scalar arguments retain their forwarding proof when unrelated
+assumed arguments are present. This identifies the two operand
+expressions. A loop proof must still establish cursor stability
+between captures, bounds at the relocation call and conservation
+of custody across the complete range.

@@ -203,7 +203,9 @@ pub fn forwardedUnsignedArgument(
     const callee = graph.function(value.function_call.callee);
     if (callee.output_bindings.len != 1) return null;
     const input = graph.node(value.function_call.input).content;
-    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
+    // The forwarded formal must have an explicit named actual. Other
+    // assumed arguments carry no evidence for this value identity.
+    if (input != .struct_value_literal) return null;
     const actuals = input.struct_value_literal.fields;
     const formals = graph.binding_refs.items[callee.input_bindings.start..][0..callee.input_bindings.len];
     for (formals, 0..) |formal, index| {

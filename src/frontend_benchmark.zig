@@ -583,8 +583,10 @@ fn measureOpaqueRelocation(
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2) continue;
         const actuals = semantic.value_fields.items[input.struct_value_literal.fields.start..][0..2];
         var backings: [2]inference.Evidence.ObservedBacking = undefined;
-        for (actuals, &backings, 0..) |actual, *backing, index| {
+        var indices: [2]graph.GlobalNodeId = undefined;
+        for (actuals, &backings, &indices, 0..) |actual, *backing, *slot_index, index| {
             const acquired = inference.slotAcquisition(semantic, body_id, statement, actual.value) orelse break;
+            slot_index.* = acquired.index;
             const base = semantic.node(acquired.allocation).content;
             if (base != .binding_use) break;
             backing.* = .{ .binding = base.binding_use, .live = @enumFromInt(index + 4) };
@@ -637,6 +639,75 @@ fn measureOpaqueRelocation(
                 semantic.text(semantic.declaration(function.declaration).name),
             });
             try measureRelocationContinuation(semantic, function, effect.effect, scope, admitted, &context, arena);
+            const callee_id = for (semantic.functions.items, 0..) |candidate, ordinal| {
+                if (candidate.body == body_id) break @as(graph.GlobalFunctionId, @enumFromInt(ordinal));
+            } else continue;
+            try measureRelocationLoopIndices(semantic, callee_id, indices, allocator);
+        }
+    }
+}
+
+fn measureRelocationLoopIndices(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    callee: @import("4_semantics/global/graph.zig").GlobalFunctionId,
+    indices: [2]@import("4_semantics/global/graph.zig").GlobalNodeId,
+    allocator: std.mem.Allocator,
+) !void {
+    const graph = @import("4_semantics/global/graph.zig");
+    const flow_mod = @import("4_semantics/safety/structured_flow.zig");
+    const forwarding = @import("4_semantics/safety/lexical_forwarding.zig");
+    const formals = semantic.function(callee).input_bindings;
+    const bindings = semantic.binding_refs.items[formals.start..][0..formals.len];
+    var paths: [2]IndexedInput = undefined;
+    for (indices, &paths) |index, *path| {
+        const projection = semantic.node(index).content;
+        if (projection != .struct_field_access) return;
+        const record = semantic.node(projection.struct_field_access.value).content;
+        if (record != .binding_use) return;
+        path.* = .{
+            .argument = std.mem.indexOfScalar(graph.GlobalBindingId, bindings, record.binding_use) orelse return,
+            .field = projection.struct_field_access.field_index,
+        };
+    }
+    for (semantic.functions.items) |caller| {
+        const body = caller.body orelse continue;
+        const flow = try flow_mod.Flow.lower(allocator, semantic, body);
+        defer flow.deinit(allocator);
+        for (flow.blocks) |block| {
+            if (block.action != .condition) continue;
+            const loop = semantic.node(block.action.condition.statement).content;
+            if (loop != .while_statement) continue;
+            const condition = semantic.node(loop.while_statement.condition).content;
+            if (condition != .comparison or condition.comparison.operator != .less_than) continue;
+            const cursor = semantic.node(condition.comparison.left).content;
+            if (cursor != .binding_use) continue;
+            const scope = semantic.blocks.items[@intFromEnum(loop.while_statement.body)];
+            for (semantic.node_refs.items[scope.nodes.start..][0..scope.nodes.len]) |statement| {
+                const node = semantic.node(statement).content;
+                if (node != .function_call or node.function_call.callee_value != null or node.function_call.callee != callee) continue;
+                const input = semantic.node(node.function_call.input).content;
+                if (input != .struct_value_literal) continue;
+                const fields = input.struct_value_literal.fields;
+                const actuals = semantic.value_fields.items[fields.start..][0..fields.len];
+                for (paths) |path| {
+                    const name = semantic.binding(bindings[path.argument]).name;
+                    const actual = @import("4_semantics/safety/ordered_observation.zig").namedActual(semantic, actuals, name) orelse break;
+                    const forwarded = (try forwarding.forwardedUnsignedArgument(
+                        allocator,
+                        semantic,
+                        loop.while_statement.body,
+                        statement,
+                        actual,
+                        path.field,
+                    )) orelse break;
+                    const origin = semantic.node(forwarded).content;
+                    if (origin != .binding_use or origin.binding_use != cursor.binding_use) break;
+                } else {
+                    std.debug.print("compiled_relocation_loop_indices function={s} source_and_destination_read_guard_cursor=true\n", .{
+                        semantic.text(semantic.declaration(caller.declaration).name),
+                    });
+                }
+            }
         }
     }
 }
