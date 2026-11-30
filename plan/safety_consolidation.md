@@ -2784,3 +2784,12 @@ destination empty and a declaration that admits entries on which
 the move would fail. This checks the generic slot effect given
 explicit region evidence. Establishing that a library's checked
 position denotes that slot remains a separate proof obligation.
+
+Checked publication turns the declaration into a callable product
+only after the inferred implementation refines it. The entry guard
+restricts normal returns and becomes an ordered caller obligation.
+A graph call test rebases the published contract and checks the
+result correlation and rejected entries. The opaque slot test also
+checks that the published effect agrees with the primitive
+composition and that a body that bypasses insertion cannot publish
+the contract.

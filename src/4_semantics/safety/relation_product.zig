@@ -301,14 +301,40 @@ pub const Product = struct {
         var work = std.heap.ArenaAllocator.init(context.allocator);
         defer work.deinit();
         const arena = work.allocator();
-        const scope = try decision.Relation.entrySupport(accepts, context, arena);
-        const guard = try (decision.Relation{ .returns = accepts }).frame(scope, context);
-        const admission = try fromRelation(guard, scope, context, arena);
+        const admission = try entryFilter(accepts, context, arena);
         var implementation = self;
         implementation.violates = .no;
         const admitted = try admission.then(implementation, context, arena);
         if (!try outcomes.covers(admitted, context)) return .unexpected_return;
         return null;
+    }
+
+    /// Construct the call effect of a verified contract. Admission
+    /// failures remain observable even where the contract has no return.
+    pub fn publishContract(
+        implementation: Product,
+        accepts: decision.Formula,
+        outcomes: Product,
+        context: *decision.Context,
+        arena: std.mem.Allocator,
+    ) !Product {
+        if (try implementation.checkContract(accepts, outcomes, context)) |failure| switch (failure) {
+            .stronger_requirement => return error.ContractRequiresMoreThanDeclared,
+            .unexpected_return => return error.ContractReturnsOutsideDeclaration,
+        };
+        const admission = try entryFilter(accepts, context, arena);
+        var normal = outcomes;
+        normal.violates = .no;
+        var call = try admission.then(normal, context, arena);
+        call.violates = try context.select(accepts, .no, .yes);
+        return call;
+    }
+
+    fn entryFilter(accepts: decision.Formula, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        if (accepts == .yes) return .{};
+        const scope = try decision.Relation.entrySupport(accepts, context, arena);
+        const guard = try (decision.Relation{ .returns = accepts }).frame(scope, context);
+        return fromRelation(guard, scope, context, arena);
     }
 
     /// Compare denotations, including differently partitioned products.

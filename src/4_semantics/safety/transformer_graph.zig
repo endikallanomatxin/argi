@@ -1698,6 +1698,16 @@ test "safety graph choice assignments correlate canonical results with state cha
     const factored = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
     try std.testing.expectEqualDeep(called, factored);
 
+    // Discharge a callee-local contract, then transport its admission
+    // and correlated return through an ordinary call in the caller.
+    const admission = try context.variable(decision.Relation.coordinate(formal_scope[0], .input));
+    try std.testing.expectEqual(null, try product.checkContract(admission, product, &context));
+    factored_call.factored_effect = try product.publishContract(admission, product, &context, arena.allocator());
+    const contracted = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
+    try std.testing.expectEqual(admission, try contracted.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(admission, .no, .yes), contracted.violates);
+    try std.testing.expectEqual(try context.select(admission, called.returns, .no), contracted.returns);
+
     const write_permission: Slot = @enumFromInt(4);
     const guarded_call = (try inferWithEvidence(
         &semantic,
@@ -1995,6 +2005,8 @@ test "safety graph moves consume custody through the decision relation" {
     const dependency_post = try Product.retention(dependent.opaque_retention[0].dependencies, &context, published_arena.allocator());
     const promised = try custody_post.then(dependency_post, &context, published_arena.allocator());
     try std.testing.expectEqual(null, try modular.effect.checkContract(admitted, promised, &context));
+    const checked_call = try modular.effect.publishContract(admitted, promised, &context, published_arena.allocator());
+    try std.testing.expectEqualDeep(serial, try checked_call.materialize(domain_cells, &context, published_arena.allocator()));
     try std.testing.expectEqual(
         decision.Contract.Failure.stronger_requirement,
         (try modular.effect.checkContract(.yes, promised, &context)).?,
@@ -2003,6 +2015,7 @@ test "safety graph moves consume custody through the decision relation" {
     // Publishing success without executing the insertion leaves the
     // destination empty, violating the same storage contract.
     const bypass: Product = .{};
+    try std.testing.expectError(error.ContractReturnsOutsideDeclaration, bypass.publishContract(admitted, promised, &context, published_arena.allocator()));
     try std.testing.expectEqual(
         decision.Contract.Failure.unexpected_return,
         (try bypass.checkContract(admitted, promised, &context)).?,
