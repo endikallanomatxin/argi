@@ -843,6 +843,8 @@ fn measureOpaqueRelocation(
             backing.* = .{ .binding = base.binding_use, .live = @enumFromInt(index + 4) };
         } else {
             if (backings[0].binding == backings[1].binding) continue;
+            // Distinct bindings let this experiment name two coordinates.
+            // Physical separation is a premise of the fragment experiment.
             var context: SafetyDecision.Context = .{ .allocator = allocator };
             defer context.deinit();
             var workspace = std.heap.ArenaAllocator.init(allocator);
@@ -886,7 +888,7 @@ fn measureOpaqueRelocation(
             const matches = try context.select(actual, expected, try context.select(expected, .no, .yes));
             if (try context.select(matches, .no, relation.returns) != .no)
                 return error.CompiledRelocationMismatch;
-            std.debug.print("compiled_opaque_relocation function={s} custody_transferred=true backing_and_admission_checked=true dependencies_retained=true\n", .{
+            std.debug.print("compiled_opaque_relocation function={s} separation=assumed custody_transferred=true conditional_admission_checked=true dependencies_retained=true\n", .{
                 semantic.text(semantic.declaration(function.declaration).name),
             });
             try measureRelocationContinuation(semantic, function, effect.effect, scope, admitted, &context, arena);

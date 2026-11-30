@@ -3643,3 +3643,22 @@ requested 270954 bytes and interned 981 decisions in every run.
 Whole-process peak RSS ranged from 112160 to 112292 KiB. This case
 shows no measurable gain and supplies no reason to prioritize
 further tuning of sparse rebasing over collection coverage.
+
+
+The owning-growth failure fixture also ran through the installed reference
+compiler with one frontend worker and exited 0 (0.56 s wall time, 104860 KiB
+peak RSS for the CLI and its children). The fixture's second allocation
+fails. It checks that length, capacity and the retained element are
+unchanged, that the rejected element is destroyed once, and that array
+destruction releases the retained element and backing once. This validates
+the reference fixture and gives a runtime oracle for later end-to-end
+compositional checks.
+
+The relocation benchmark labels separation as an assumption. Its two stable
+binding names are coordinates for the fragment, and the graph can contain
+aliases under different names. The compositional call boundary needs to
+prove that the two observed ranges are disjoint, using the acquisition
+origin and range evidence carried through the call. For an unresolved
+provider, separation needs a checked contract or must remain an unresolved
+obligation. This also keeps error continuations independent of the success
+arm's acquisition and authority.
