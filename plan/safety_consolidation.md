@@ -3179,3 +3179,20 @@ abort guard and the initialization requirement at invalidation.
 The benchmark composes these two intervals directly. This checks
 the bookkeeping around the insertion. The intervening constructor
 and ownership transfer remain outside this composed effect.
+
+The compiled append experiment now composes all three checked
+effects in their source order: the capacity and snapshot prefix,
+the matching-index custody contract, and the invalidation and
+length-update suffix. It matches the middle call in the compiled
+body and uses the forwarding proof to bind its selected index to
+the captured length. The resulting relation checks the exact
+return domain and entry violations. Every normal return has
+transferred source custody, published the incremented length and
+retired the previous shape observation.
+
+This is a conditional proof of the append path. The benchmark
+supplies the constructor's normal completion and the destination
+backing, vacancy, authority, separation and dependency premises.
+It does not infer these from the enclosing collection invariant
+or model the growing allocation path. Checker replacement and a
+whole-program timing comparison still require those proofs.

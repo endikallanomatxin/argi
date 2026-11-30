@@ -244,7 +244,14 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         try measureProjectedLifecycle(semantic, id, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
-        if (try measureEstablishedSlotIndex(semantic, function, allocator)) |entry| try indexed_inputs.put(allocator, id, entry);
+        {
+            var context: SafetyDecision.Context = .{ .allocator = allocator };
+            defer context.deinit();
+            var workspace = std.heap.ArenaAllocator.init(allocator);
+            defer workspace.deinit();
+            if (try measureEstablishedSlotIndex(semantic, function, &context, workspace.allocator())) |entry|
+                try indexed_inputs.put(allocator, id, .{ .argument = entry.argument, .field = entry.field });
+        }
         try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group, outcome_frames.allocator());
         pending.set(index);
         counts.bodies += 1;
@@ -373,7 +380,9 @@ fn measureDecisionOutcomeGroup(
     }
 }
 
-const IndexedInput = struct { argument: usize, field: u32 };
+const SafetyProduct = @import("4_semantics/safety/relation_product.zig").Product;
+const SafetyDecision = @import("4_semantics/safety/decision_transformer.zig");
+const IndexedInput = struct { argument: usize, field: u32, contract: ?SafetyProduct = null };
 
 fn measureForwardedSlotCalls(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
@@ -416,7 +425,8 @@ fn measureForwardedSlotCalls(
 fn measureEstablishedSlotIndex(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     function: @import("4_semantics/global/graph.zig").Function,
-    allocator: std.mem.Allocator,
+    context: *SafetyDecision.Context,
+    arena: std.mem.Allocator,
 ) !?IndexedInput {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const body = semantic.blocks.items[@intFromEnum(function.body orelse return null)];
@@ -438,12 +448,13 @@ fn measureEstablishedSlotIndex(
         if (origin != .binding_use) continue;
         const formals = function.input_bindings;
         const ordinal = std.mem.indexOfScalar(@TypeOf(origin.binding_use), semantic.binding_refs.items[formals.start..][0..formals.len], origin.binding_use) orelse continue;
+        var contract: ?SafetyProduct = null;
         const move = semantic.node(args[2].value).content;
         if (move == .move_value) {
             const owner = semantic.node(move.move_value).content;
-            if (owner == .binding_use) try measureIndexedTransfer(semantic, function, id, allocation.binding_use, owner.binding_use, origin.binding_use, field.struct_field_access.field_index, slot.index, allocator);
+            if (owner == .binding_use) contract = try measureIndexedTransfer(semantic, function, id, allocation.binding_use, owner.binding_use, origin.binding_use, field.struct_field_access.field_index, slot.index, context, arena);
         }
-        return .{ .argument = ordinal, .field = field.struct_field_access.field_index };
+        return .{ .argument = ordinal, .field = field.struct_field_access.field_index, .contract = contract };
     }
     return null;
 }
@@ -457,14 +468,11 @@ fn measureIndexedTransfer(
     record: @import("4_semantics/global/graph.zig").GlobalBindingId,
     field: u32,
     index: @import("4_semantics/global/graph.zig").GlobalNodeId,
-    allocator: std.mem.Allocator,
-) !void {
+    context: *SafetyDecision.Context,
+    arena: std.mem.Allocator,
+) !?SafetyProduct {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const decision = @import("4_semantics/safety/decision_transformer.zig");
-    var context: decision.Context = .{ .allocator = allocator };
-    defer context.deinit();
-    var workspace = std.heap.ArenaAllocator.init(allocator);
-    defer workspace.deinit();
     const inferred = (inference.inferCallEffect(semantic, function.body.?, call, &.{ source, record }, &.{}, .{
         .extra_slots = 4,
         .custody = &.{source},
@@ -476,23 +484,22 @@ fn measureIndexedTransfer(
             .dependencies = &.{},
             .index = .{ .queried = index, .resident = @enumFromInt(3), .write = @enumFromInt(4), .other_vacant = @enumFromInt(5) },
         }},
-    }, &context, workspace.allocator()) catch |err| switch (err) {
-        error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate, error.UnrepresentedObservation => return,
+    }, context, arena) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate, error.UnrepresentedObservation => return null,
         else => return err,
-    }) orelse return;
+    }) orelse return null;
     // Publish only the formal resource state of this matching-index
     // projection. The constructor and position identity are premises
     // of the cut point, so its scalar bits are private to this proof.
     const products = @import("4_semantics/safety/relation_product.zig").Product;
     const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
-    const arena = workspace.allocator();
     const mapping = try arena.alloc(?Slot, inferred.width);
     @memset(mapping, null);
     mapping[0] = @enumFromInt(0);
     mapping[2] = @enumFromInt(1);
     mapping[3] = @enumFromInt(2);
     mapping[4] = @enumFromInt(3);
-    const projected = try inferred.effect.projectCoordinates(mapping, &context, arena);
+    const projected = try inferred.effect.projectCoordinates(mapping, context, arena);
     const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
     const entry_backing = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
     const entry_resident = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
@@ -501,14 +508,14 @@ fn measureIndexedTransfer(
     const contract_post = try products.fromTransformer(.{ .writes = &.{
         .{ .slot = @enumFromInt(0), .value = .no },
         .{ .slot = @enumFromInt(2), .value = .yes },
-    } }, &context, arena);
-    const published = try projected.publishContract(contract_pre, contract_post, &context, arena);
-    if (!try published.covers(projected, &context) or !try projected.covers(published, &context))
+    } }, context, arena);
+    const published = try projected.publishContract(contract_pre, contract_post, context, arena);
+    if (!try published.covers(projected, context) or !try projected.covers(published, context))
         return error.IndexedTransferContractMismatch;
     // Exercise the published contract in another frame and compose
     // the caller's subsequent observation of the destination.
     const actuals: []const Slot = &.{ @enumFromInt(4), @enumFromInt(2), @enumFromInt(0), @enumFromInt(5) };
-    const applied = try published.rebase(actuals, 6, &context, arena);
+    const applied = try published.rebase(actuals, 6, context, arena);
     const caller_owned = try context.variable(decision.Relation.coordinate(actuals[0], .input));
     const caller_live = try context.variable(decision.Relation.coordinate(actuals[1], .input));
     const caller_resident = try context.variable(decision.Relation.coordinate(actuals[2], .input));
@@ -518,18 +525,19 @@ fn measureIndexedTransfer(
     const entry = try context.select(caller_live, writable, .no);
     const readable = try context.select(caller_live, caller_resident, .no);
     const observe: products = .{ .violates = try context.select(readable, .no, .yes) };
-    const use = try applied.then(observe, &context, arena);
-    if (!try use.establishes(entry, readable, &context) or
+    const use = try applied.then(observe, context, arena);
+    if (!try use.establishes(entry, readable, context) or
         use.violates != try context.select(entry, .no, .yes))
         return error.IndexedTransferContractMismatch;
     const alias: []const Slot = &.{ actuals[2], actuals[1], actuals[2], actuals[3] };
-    if (published.rebase(alias, 6, &context, arena)) |_| {
+    if (published.rebase(alias, 6, context, arena)) |_| {
         return error.IndexedTransferContractMismatch;
     } else |err| {
         if (err != error.UnprovedSeparation) return err;
     }
     const name = semantic.text(semantic.declaration(function.declaration).name);
     std.debug.print("indexed_transfer function={s} custody_transferred=true stale_occupied_or_unauthorized_rejected=true contract_published=true caller_observation_proved=true overlapping_mapping_rejected=true\n", .{name});
+    return published;
 }
 
 fn measureUnsignedFieldForwarding(
@@ -727,7 +735,8 @@ fn measureScalarCapacityGuard(
     const decision = @import("4_semantics/safety/decision_transformer.zig");
     const body = semantic.blocks.items[@intFromEnum(caller.body.?)];
     if (body.nodes.len < 2) return;
-    const prefix = semantic.node_refs.items[body.nodes.start..][0..2];
+    const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];
+    const prefix = statements[0..2];
     const declaration = semantic.node(prefix[1]).content;
     if (declaration != .binding_declaration or declaration.binding_declaration != snapshot) return;
     const statement = prefix[0];
@@ -803,6 +812,75 @@ fn measureScalarCapacityGuard(
         try context.select(post, .no, result.returns) != .no) return error.CompiledBookkeepingCompositionMismatch;
     std.debug.print("compiled_bookkeeping_composition function={s} increments_entry_counter=true retires_saved_observation=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name),
+    });
+
+    // Bind the compact transfer only when the actual middle call
+    // receives a constructor result forwarding this exact snapshot.
+    if (statements.len != 6) return;
+    const insertion = semantic.node(statements[3]).content;
+    if (insertion != .function_call or insertion.function_call.callee_value != null) return;
+    const target = semantic.function(insertion.function_call.callee);
+    const indexed = (try measureEstablishedSlotIndex(semantic, target, context, arena)) orelse return;
+    const contract = indexed.contract orelse return;
+    const args = semantic.node(insertion.function_call.input).content;
+    if (args != .struct_value_literal or args.struct_value_literal.assumed_fields.len != 0) return;
+    const range = args.struct_value_literal.fields;
+    const formal = semantic.binding_refs.items[target.input_bindings.start + indexed.argument];
+    const name = semantic.text(semantic.binding(formal).name);
+    const actuals = semantic.value_fields.items[range.start..][0..range.len];
+    const record = for (actuals) |actual| {
+        if (std.mem.eql(u8, semantic.text(actual.name), name)) break actual.value;
+    } else return;
+    const constructor = semantic.node(statements[2]).content;
+    const record_node = semantic.node(record).content;
+    if (constructor != .binding_declaration or record_node != .binding_use or
+        constructor.binding_declaration != record_node.binding_use) return;
+    const forwarded = (try @import("4_semantics/safety/lexical_forwarding.zig").forwardedUnsignedArgument(
+        context.allocator,
+        semantic,
+        caller.body.?,
+        statements[3],
+        record,
+        indexed.field,
+    )) orelse return;
+    const origin = semantic.node(forwarded).content;
+    if (origin != .binding_use or origin.binding_use != snapshot) return;
+    const allocation = for (actuals) |actual| {
+        if (std.mem.eql(u8, semantic.text(actual.name), "allocation")) break actual.value;
+    } else return;
+    const backing_projection = inference.borrowedField(semantic, allocation) orelse return;
+    if (backing_projection.binding != reference) return;
+    const owner = for (actuals) |actual| {
+        if (std.mem.eql(u8, semantic.text(actual.name), "value")) break semantic.node(actual.value).content;
+    } else return;
+    if (owner != .move_value or semantic.node(owner.move_value).content != .binding_use) return;
+
+    // These four coordinates describe the owner's custody and the
+    // destination's backing, occupancy and write authority at the cut.
+    const storage: [4]@import("4_semantics/safety/guarded_transformer.zig").Slot = .{
+        @enumFromInt(inferred.width),     @enumFromInt(inferred.width + 1),
+        @enumFromInt(inferred.width + 2), @enumFromInt(inferred.width + 3),
+    };
+    const transfer = try contract.rebase(&storage, inferred.width + storage.len, context, arena);
+    const full = try (try inferred.effect.then(transfer, context, arena)).then(suffix_effect, context, arena);
+    const entry_owner = try context.variable(decision.Relation.coordinate(storage[0], .input));
+    const entry_backing = try context.variable(decision.Relation.coordinate(storage[1], .input));
+    const entry_resident = try context.variable(decision.Relation.coordinate(storage[2], .input));
+    const entry_write = try context.variable(decision.Relation.coordinate(storage[3], .input));
+    const room_for_owner = try context.select(entry_resident, .no, entry_owner);
+    const can_insert = try context.select(entry_backing, try context.select(entry_write, room_for_owner, .no), .no);
+    const ready = try context.select(can_insert, initialized, .no);
+    const failure = try context.select(less, try context.select(ready, .no, .yes), .no);
+    const completed = try context.select(try context.variable(decision.Relation.coordinate(storage[0], .output)), .no, try context.variable(decision.Relation.coordinate(storage[2], .output)));
+    const full_post = try context.select(post, completed, .no);
+    const full_scope = try std.mem.concat(arena, @TypeOf(storage[0]), &.{ footprint, &storage });
+    const full_relation = try full.materialize(full_scope, context, arena);
+    if (full_relation.violates != failure or
+        try full_relation.returnDomain(context) != try context.select(less, ready, .no) or
+        try context.select(full_post, .no, full_relation.returns) != .no)
+        return error.CompiledAppendCompositionMismatch;
+    std.debug.print("compiled_append_composition function={s} backing_field={d} custody_transferred=true length_incremented=true saved_view_retired=true\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name), backing_projection.field,
     });
 }
 
