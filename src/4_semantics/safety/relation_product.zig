@@ -474,6 +474,43 @@ pub const Product = struct {
             if (@intFromEnum(slot) > (std.math.maxInt(u32) - 2) / 3) return error.InvalidFootprint;
         }
         _ = try self.bind(context, mapping, mapped);
+        return self.rename(mapping, context, arena);
+    }
+
+    /// Rebase explicitly retained cells. A missing actual is permitted
+    /// only for a formal outside the normal and violation supports.
+    pub fn rebaseSparse(self: Product, mapping: []const ?Slot, caller_width: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const scratch = context.allocator;
+        const dense = try scratch.alloc(Slot, mapping.len);
+        defer scratch.free(dense);
+        const used = try scratch.alloc(bool, caller_width);
+        defer scratch.free(used);
+        @memset(used, false);
+        for (mapping, dense) |actual, *slot| {
+            slot.* = actual orelse @enumFromInt(0);
+            if (actual == null) continue;
+            const index = @intFromEnum(slot.*);
+            if (index >= caller_width) return error.MissingCoordinate;
+            if (index > (std.math.maxInt(u32) - 2) / 3) return error.InvalidFootprint;
+            if (used[index]) return error.UnprovedSeparation;
+            used[index] = true;
+        }
+        for (self.factors.items) |factor| {
+            for (factor.footprint) |slot| {
+                const index = @intFromEnum(slot);
+                if (index >= mapping.len or mapping[index] == null) return error.MissingCoordinate;
+            }
+        }
+        const failures = try decision.Relation.entrySupport(self.violates, context, scratch);
+        defer scratch.free(failures);
+        for (failures) |slot| {
+            const index = @intFromEnum(slot);
+            if (index >= mapping.len or mapping[index] == null) return error.MissingCoordinate;
+        }
+        return self.rename(dense, context, arena);
+    }
+
+    fn rename(self: Product, mapping: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !Product {
         const failure = try (decision.Relation{ .violates = self.violates }).renameCoordinates(mapping, context);
         var result: Product = .{ .violates = failure.violates };
         try result.factors.ensureTotalCapacity(arena, self.factors.items.len);
@@ -985,4 +1022,24 @@ test "safety repacking a selected owner preserves the direct return relation" {
     const invalid = try (try empty_temporary.then(invalid_match, &context, arena)).project(3, &context, arena);
     const selected_error = try invalid.selectOutcome(try context.select(selected, .no, .yes), &context, arena);
     try std.testing.expectEqual(try context.variable(decision.Relation.coordinate(tag, .input)), selected_error.violates);
+}
+
+test "safety sparse rebasing requires every normal and violation coordinate" {
+    const a = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var work = std.heap.ArenaAllocator.init(a);
+    defer work.deinit();
+    const arena = work.allocator();
+    const result: Slot = @enumFromInt(1);
+    const caller: Slot = @enumFromInt(0);
+    var effect = try Product.fromTransformer(.{ .writes = &.{.{ .slot = result, .value = .yes }} }, &context, arena);
+    const actual = try effect.rebaseSparse(&.{ null, caller }, 1, &context, arena);
+    const expected = try Product.fromTransformer(.{ .writes = &.{.{ .slot = caller, .value = .yes }} }, &context, arena);
+    try std.testing.expect(try actual.covers(expected, &context));
+    try std.testing.expect(try expected.covers(actual, &context));
+    try std.testing.expectError(error.MissingCoordinate, effect.rebaseSparse(&.{ null, null }, 1, &context, arena));
+    effect.violates = try context.variable(decision.Relation.coordinate(caller, .input));
+    try std.testing.expectError(error.MissingCoordinate, effect.rebaseSparse(&.{ null, caller }, 1, &context, arena));
+    try std.testing.expectError(error.UnprovedSeparation, effect.rebaseSparse(&.{ caller, caller }, 1, &context, arena));
 }
