@@ -621,7 +621,7 @@ fn measureDecisionOutcomeGroup(
         for (slots, 0..) |*slot, i| slot.* = @enumFromInt(i);
         const relation = try product.materialize(slots, &context, arena);
         var reads_old_output = false;
-        for (member.formals.?.len - 1..cells) |slot| {
+        for (member.formals.?.len - 1..member.resultEnd(semantic, &.{})) |slot| {
             reads_old_output = reads_old_output or try relation.readsEntry(@enumFromInt(slot), &context, allocator);
         }
         std.debug.print("decision_outcome_group function={s} possible_violation={} reads_old_output={} retained_decision_nodes={d}\n", .{
@@ -1978,7 +1978,7 @@ fn printDecisionRows(
     name: []const u8,
     cells: usize,
 ) void {
-    if (cells <= 4) {
+    if (cells <= 6) {
         const Valuation = struct {
             entry: usize,
             exit: usize,
@@ -1991,10 +1991,10 @@ fn printDecisionRows(
         };
         const count = @as(usize, 1) << @as(u3, @intCast(cells));
         for (0..count) |entry| {
-            var returns: u16 = 0;
+            var returns: u64 = 0;
             for (0..count) |exit| {
                 if (context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }))
-                    returns |= @as(u16, 1) << @as(u4, @intCast(exit));
+                    returns |= @as(u64, 1) << @as(u6, @intCast(exit));
             }
             const violates = context.evaluate(relation.violates, Valuation{ .entry = entry, .exit = 0 });
             std.debug.print("decision_outcome_row function={s} entry={d} returns={x} violates={}\n", .{ name, entry, returns, violates });

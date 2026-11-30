@@ -40,6 +40,8 @@ pub const ResolvedCall = struct {
     result_payload: ?graph.GlobalVariantId = null,
     /// Provenance coordinates follow the ordinary result payload cells.
     result_origin_count: usize = 0,
+    /// Each owning argument contributes this many coordinates after the result.
+    argument_origin_count: usize = 0,
     owning_arguments: []const usize = &.{},
     boolean_arguments: []const usize = &.{},
     pub const Observation = struct {
@@ -679,8 +681,12 @@ pub const GroupMember = struct {
         };
     }
 
+    pub fn resultEnd(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
+        return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 3 else 0);
+    }
+
     pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 2 else 0);
+        return self.resultEnd(semantic, shared) + self.custody.len;
     }
 
     fn owningResult(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) ?graph.GlobalVariantId {
@@ -808,6 +814,8 @@ pub fn inferProductGroup(
             .formal_count = if (member.formals != null) arity else null,
             .result_type = if (member.result) |result| semantic.binding(result).ty else null,
             .result_payload = member.owningResult(semantic),
+            .result_origin_count = @intFromBool(member.owningResult(semantic) != null),
+            .argument_origin_count = @intFromBool(member.custody.len != 0),
         };
     }
     const call_frames = try work.alloc([]ResolvedCall, members.len);
@@ -857,6 +865,10 @@ pub fn inferProductGroup(
             for (self.deps[index].items, calls) |callee, *call| call.factored_effect = current[callee];
             const member = self.group[index];
             var result_payload: Evidence.ChoicePayload = undefined;
+            var frame = std.heap.ArenaAllocator.init(self.decision_context.allocator);
+            defer frame.deinit();
+            const frame_allocator = frame.allocator();
+            var origins: std.ArrayList(Evidence.CustodyOrigins) = .empty;
             var evidence: Evidence = .{ .exact_referents = member.exact_referents, .custody = member.custody };
             if (self.recipes[index].result_payload) |variant| {
                 const width = member.formals.?.len;
@@ -866,10 +878,23 @@ pub fn inferProductGroup(
                     .initialized = @enumFromInt(width),
                     .occupied = @enumFromInt(width + 1),
                 };
-                evidence.extra_slots = 2;
+                evidence.extra_slots = 3;
                 evidence.choice_payloads = &.{result_payload};
                 evidence.fresh_result = member.result;
+                try origins.append(frame_allocator, .{
+                    .binding = member.result.?,
+                    .classes = try frame_allocator.dupe(Slot, &.{@enumFromInt(width + 2)}),
+                });
             }
+            const first_origin = (member.formals orelse self.ordered_bindings).len + evidence.extra_slots;
+            for (member.custody, first_origin..) |binding, cell_index| {
+                try origins.append(frame_allocator, .{
+                    .binding = binding,
+                    .classes = try frame_allocator.dupe(Slot, &.{@enumFromInt(cell_index)}),
+                });
+            }
+            evidence.extra_slots += member.custody.len;
+            evidence.custody_origins = origins.items;
             const inferred = (try inferProductFlow(
                 self.graph_ref,
                 member.body,
@@ -2122,19 +2147,25 @@ const Domain = struct {
                     (if (target.payload != null) try std.math.add(usize, 3, result_origins.len) else 1)
                 else
                     0;
-                const mapping = try allocator.alloc(?Slot, try std.math.add(usize, argument_width, result_width));
+                const result_end = try std.math.add(usize, argument_width, result_width);
+                const origins_width = try std.math.mul(usize, resolved.argument_origin_count, resolved.owning_arguments.len);
+                const mapping = try allocator.alloc(?Slot, try std.math.add(usize, result_end, origins_width));
                 defer allocator.free(mapping);
+                @memset(mapping, null);
                 var authority: decision.Formula = .yes;
                 var constants: std.ArrayList(decision.Write) = .empty;
                 defer constants.deinit(allocator);
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
                     const argument = self.semantic.node(field.value).content;
-                    if (std.mem.indexOfScalar(usize, resolved.owning_arguments, argument_index) != null) {
+                    if (std.mem.indexOfScalar(usize, resolved.owning_arguments, argument_index)) |owner_index| {
                         if (argument != .move_value) return error.UnsupportedTransformerNode;
                         const moved = self.semantic.node(argument.move_value).content;
                         if (moved != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, moved.binding_use) == null)
                             return error.UnsupportedTransformerNode;
-                        if (self.originClasses(moved.binding_use).len != 0) return error.UnrepresentedObservation;
+                        const origins = self.originClasses(moved.binding_use);
+                        if (origins.len != resolved.argument_origin_count) return error.UnrepresentedObservation;
+                        const start = result_end + owner_index * origins.len;
+                        for (origins, mapping[start..][0..origins.len]) |origin, *actual| actual.* = origin;
                         out.* = try self.coordinate(moved.binding_use);
                         authority = try self.context.select(authority, try self.context.variable(out.*.?), .no);
                         authority = try self.context.select(authority, try self.access(out.*.?, false), .no);
@@ -2301,9 +2332,9 @@ const Domain = struct {
                         authority = try self.context.select(try self.context.variable(payload.occupied), .no, authority);
                         mapping[argument_width + 1] = payload.initialized;
                         mapping[argument_width + 2] = payload.occupied;
-                        for (result_origins, mapping[argument_width + 3 ..]) |origin, *mapped| mapped.* = origin;
+                        for (result_origins, mapping[argument_width + 3 .. result_end]) |origin, *mapped| mapped.* = origin;
                     }
-                    for (argument_width..mapping.len) |index| {
+                    for (argument_width..result_end) |index| {
                         const slot: Slot = @enumFromInt(index);
                         const reads_old_result = if (resolved.factored_effect) |product|
                             try product.readsEntry(slot, self.context, allocator)
@@ -2350,7 +2381,8 @@ const Domain = struct {
                 }
                 return completed;
             }
-            if (self.custody_origins.len != 0 or resolved.result_origin_count != 0) return error.UnrepresentedObservation;
+            if (self.custody_origins.len != 0 or resolved.result_origin_count != 0 or resolved.argument_origin_count != 0)
+                return error.UnrepresentedObservation;
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
             if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
             return self.composeRelation(state, resolved.effect, self.footprint);
