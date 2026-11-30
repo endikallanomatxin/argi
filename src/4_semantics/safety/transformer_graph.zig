@@ -536,7 +536,7 @@ fn inferProductFlow(
     try domain.validateEvidence();
     if (evidence.custody_origins.len != 0 and
         (calls.len != 0 or evidence.virtual_methods.len != 0 or evidence.opaque_retention.len != 0 or
-            evidence.relocations.len != 0 or domain.choice_payloads.len != 0))
+            evidence.relocations.len != 0))
         return error.UnrepresentedObservation;
     var entry: Product = .{};
     for (unsigned_order[published_width..]) |slot| {
@@ -1183,7 +1183,11 @@ const Domain = struct {
 
     fn validateEvidence(self: Domain) !void {
         for (self.custody_origins, 0..) |origin, ordinal| {
-            if (origin.classes.len == 0 or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, origin.binding) == null)
+            const choice_owner = for (self.choice_payloads) |choice| {
+                if (choice.binding == origin.binding) break true;
+            } else false;
+            if (origin.classes.len == 0 or
+                (!choice_owner and std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, origin.binding) == null))
                 return error.InvalidEvidenceCoordinate;
             for (self.custody_origins[0..ordinal]) |previous| {
                 if (previous.binding == origin.binding) return error.InvalidEvidenceCoordinate;
@@ -1455,6 +1459,18 @@ const Domain = struct {
         return &.{};
     }
 
+    fn custodyTransfer(self: Domain, from: graph.GlobalBindingId, source: Slot, to: graph.GlobalBindingId, destination: Slot, authority: decision.Formula) !Product {
+        const origins = self.originClasses(from);
+        const received = self.originClasses(to);
+        if (origins.len != received.len) return error.UnrepresentedObservation;
+        const mappings = try self.context.allocator.alloc(Product.ProvenanceMove, origins.len);
+        defer self.context.allocator.free(mappings);
+        for (origins, received, mappings) |before, after, *mapping| {
+            mapping.* = .{ .source = before, .destination = after };
+        }
+        return Product.moveCustody(source, destination, authority, mappings, self.context, self.arena);
+    }
+
     fn custodyMove(self: Domain, state: State, target: CustodyTarget, rhs: graph.GlobalNodeId) !State {
         const move = self.semantic.node(rhs).content;
         if (move != .move_value) return error.UnsupportedTransformerNode;
@@ -1472,15 +1488,7 @@ const Domain = struct {
         authority = try self.context.select(authority, try self.access(source, false), .no);
         authority = try self.context.select(authority, try self.access(source, true), .no);
         authority = try self.context.select(authority, try self.access(destination, true), .no);
-        const origins = self.originClasses(source_target.binding);
-        const received = self.originClasses(target.binding);
-        if (origins.len != received.len) return error.UnrepresentedObservation;
-        const mappings = try self.context.allocator.alloc(Product.ProvenanceMove, origins.len);
-        defer self.context.allocator.free(mappings);
-        for (origins, received, mappings) |before, after, *mapping| {
-            mapping.* = .{ .source = before, .destination = after };
-        }
-        const effect = try Product.moveCustody(source, destination, authority, mappings, self.context, self.arena);
+        const effect = try self.custodyTransfer(source_target.binding, source, target.binding, destination, authority);
         const moved = try state.then(effect, self.context, self.arena);
         return self.retireCustodyObservations(moved, source_target.binding, target.binding, .yes);
     }
@@ -1737,9 +1745,8 @@ const Domain = struct {
             const source = try self.coordinate(source_binding);
             var authority = try self.context.select(permission, try self.access(source, false), .no);
             authority = try self.context.select(authority, try self.access(source, true), .no);
-            var writes: [2]decision.Write = undefined;
-            const effect = try decision.Relation.custodyMoveEffect(source, payload.occupied, authority, &writes, self.context);
-            const moved = try self.applyEffect(state, effect);
+            const effect = try self.custodyTransfer(source_binding, source, payload.binding, payload.occupied, authority);
+            const moved = try state.then(effect, self.context, self.arena);
             break :blk try self.retireCustodyObservations(moved, source_binding, payload.binding, .yes);
         } else blk: {
             const evaluated = if (choice.payload) |value| try self.evaluatePlainPayload(state, value) else state;
@@ -1778,9 +1785,7 @@ const Domain = struct {
         ready = try self.context.select(ready, try self.access(source_tag, true), .no);
         const checked = try self.apply(state, ready, &.{});
 
-        var writes: [2]decision.Write = undefined;
-        const owner_move = try decision.Relation.custodyMoveEffect(source.occupied, destination.occupied, .yes, &writes, self.context);
-        const owner_effect = try Product.fromTransformer(owner_move, self.context, self.arena);
+        const owner_effect = try self.custodyTransfer(source.binding, source.occupied, destination.binding, destination.occupied, .yes);
         const destination_vacant = try self.context.select(try self.context.variable(destination.occupied), .no, .yes);
         const empty = try self.context.select(try self.context.variable(source.occupied), .no, destination_vacant);
         const non_owner = try Product.fromTransformer(.{
@@ -1813,9 +1818,8 @@ const Domain = struct {
         const source = try self.coordinate(payload.binding);
         const destination = try self.coordinate(target);
         const authority = try self.context.select(try self.access(source, true), try self.access(destination, true), .no);
-        var writes: [2]decision.Write = undefined;
-        const move = try decision.Relation.custodyMoveEffect(payload.occupied, destination, authority, &writes, self.context);
-        const moved = try self.applyEffect(state, move);
+        const move = try self.custodyTransfer(payload.binding, payload.occupied, target, destination, authority);
+        const moved = try state.then(move, self.context, self.arena);
         const consumed = try self.apply(moved, .yes, &.{.{ .slot = payload.initialized, .value = .no }});
         return self.retireCustodyObservations(consumed, payload.binding, target, .yes);
     }
@@ -4600,6 +4604,21 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     }, &context, arena.allocator());
     try std.testing.expect(try direct.covers(repacked.effect, &context));
     try std.testing.expect(try repacked.effect.covers(direct, &context));
+
+    const packed_origin: Slot = @enumFromInt(4);
+    const unpacked_origin: Slot = @enumFromInt(5);
+    var tracked_evidence = evidence;
+    tracked_evidence.extra_slots = 4;
+    tracked_evidence.custody_origins = &.{
+        .{ .binding = choice, .classes = &.{packed_origin} },
+        .{ .binding = owner, .classes = &.{unpacked_origin} },
+    };
+    const with_origin = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{}, tracked_evidence, &context, .{})).?;
+    const before = try context.variable(decision.Relation.coordinate(packed_origin, .input));
+    const after = try context.variable(decision.Relation.coordinate(packed_origin, .output));
+    const changed = try context.select(before, try context.select(after, .no, .yes), after);
+    try std.testing.expectEqual(.no, try context.select(changed, with_origin.returns, .no));
+    try std.testing.expectEqual(try direct.returnDomain(&context), try with_origin.returnDomain(&context));
 
     const private_binding_evidence: Evidence = .{
         .extra_slots = 2,
