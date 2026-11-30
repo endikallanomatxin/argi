@@ -35,10 +35,23 @@ allocate_bytes := #(.SelfType: Type: Allocator#(SelfType)) (
     }
 }
 
+-- Check both authenticated storage extents and the extents passed to
+-- cleanup. A provider still owns any effects beyond those bounds.
+_require_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> () {
+    first_size ::= first&._storage_size
+    if first&._release_size > first_size { first_size = first&._release_size }
+    second_size ::= second&._storage_size
+    if second&._release_size > second_size { second_size = second&._release_size }
+    _require_disjoint_byte_ranges(
+        .first = first&._storage_address, .first_size = first_size,
+        .second = second&._storage_address, .second_size = second_size
+    )
+}
+
 -- Validate the complete typed reservation before calling the provider, including
 -- element bytes and companion metadata. Containers need only check their shape.
 allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
-    .self: $&SelfType, .count: UIntNative = 1
+    .self: $&SelfType, .count: UIntNative = 1, .preserve: ?&Allocation = ..none
 ) -> (.result: Errable#(Allocation, (..out_of_memory))) {
 
     element_size ::= size_of(.type = t)
@@ -114,6 +127,10 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
     match tagged {
         ..error ~failure { result = ..error ~failure }
         ..ok ~allocation {
+            match preserve {
+                ..some existing { _require_disjoint_allocations(.first = existing.value, .second = &allocation) }
+                ..none {}
+            }
             if prefix != 0 {
                 allocation._slot_state = _prepare_allocation_metadata#(.t: t)(
                     .allocation = &allocation

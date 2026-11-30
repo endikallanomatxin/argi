@@ -206,7 +206,8 @@ _grow_dynamic_array := #(.t: Type) (
     if new_capacity < min_capacity { new_capacity = min_capacity }
     if new_capacity > maximum { new_capacity = maximum }
     -- Relocation needs the same typed slot metadata as initial construction.
-    allocate_result ::= allocate#(.t: t)(.self = $&allocator, .count = new_capacity)
+    preserve: ?&Allocation = ..some(.value = &array&._allocation)
+    allocate_result ::= allocate#(.t: t)(.self = $&allocator, .count = new_capacity, .preserve = preserve)
 
     match allocate_result {
         ..ok ~payload {
