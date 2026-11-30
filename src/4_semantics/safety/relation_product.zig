@@ -541,10 +541,22 @@ pub const Product = struct {
             if (used[index]) return error.UnprovedSeparation;
             used[index] = true;
         }
-        var retained: ?[]?Slot = null;
-        defer if (retained) |slots| scratch.free(slots);
+        const failures = try decision.Relation.entrySupport(self.violates, context, scratch);
+        defer scratch.free(failures);
+        for (failures) |slot| {
+            const index = @intFromEnum(slot);
+            if (index >= mapping.len or mapping[index] == null) return error.MissingCoordinate;
+        }
+
+        const failure = try (decision.Relation{ .violates = self.violates }).renameCoordinates(dense, context);
+        var result: Product = .{ .violates = failure.violates };
+        try result.factors.ensureTotalCapacity(arena, self.factors.items.len);
+        var projection: ?[]?Slot = null;
+        defer if (projection) |slots| scratch.free(slots);
         var omitted: std.ArrayList(Slot) = .empty;
         defer omitted.deinit(scratch);
+        var retained: std.ArrayList(Slot) = .empty;
+        defer retained.deinit(scratch);
         for (self.factors.items) |factor| {
             omitted.clearRetainingCapacity();
             for (factor.footprint) |slot| {
@@ -552,28 +564,27 @@ pub const Product = struct {
                 if (index >= mapping.len) return error.MissingCoordinate;
                 if (mapping[index] == null) try omitted.append(scratch, slot);
             }
-            if (omitted.items.len == 0) continue;
-            if (retained == null) {
+            if (omitted.items.len == 0) {
+                try result.appendRenamedFactor(factor.footprint, factor.relation, dense, context, arena);
+                continue;
+            }
+            if (projection == null) {
                 const slots = try scratch.alloc(?Slot, mapping.len);
                 for (mapping, slots, 0..) |actual, *slot, index|
                     slot.* = if (actual != null) @enumFromInt(index) else null;
-                retained = slots;
+                projection = slots;
             }
-            const projected = try factor.relation.projectCoordinates(retained.?, context);
+            const projected = try factor.relation.projectCoordinates(projection.?, context);
             const restored = try projected.frame(omitted.items, context);
             if (restored.returns != factor.relation.returns) return error.MissingCoordinate;
+            retained.clearRetainingCapacity();
+            for (factor.footprint) |slot| {
+                if (mapping[@intFromEnum(slot)] != null) try retained.append(scratch, slot);
+            }
+            if (try isImplicitFrame(projected, retained.items, context)) continue;
+            try result.appendRenamedFactor(retained.items, projected, dense, context, arena);
         }
-        const failures = try decision.Relation.entrySupport(self.violates, context, scratch);
-        defer scratch.free(failures);
-        for (failures) |slot| {
-            const index = @intFromEnum(slot);
-            if (index >= mapping.len or mapping[index] == null) return error.MissingCoordinate;
-        }
-        if (retained) |slots| {
-            const projected = try self.projectCoordinates(slots, context, arena);
-            return projected.rename(dense, context, arena);
-        }
-        return self.rename(dense, context, arena);
+        return result;
     }
 
     fn rename(self: Product, mapping: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !Product {
@@ -581,21 +592,25 @@ pub const Product = struct {
         var result: Product = .{ .violates = failure.violates };
         try result.factors.ensureTotalCapacity(arena, self.factors.items.len);
         for (self.factors.items) |factor| {
-            const scope = try arena.alloc(Slot, factor.footprint.len);
-            for (factor.footprint, scope) |formal, *actual| actual.* = mapping[@intFromEnum(formal)];
-            std.mem.sortUnstable(Slot, scope, {}, struct {
-                fn lessThan(_: void, left: Slot, right: Slot) bool {
-                    return @intFromEnum(left) < @intFromEnum(right);
-                }
-            }.lessThan);
-            const relation = try factor.relation.renameCoordinates(mapping, context);
-            result.factors.appendAssumeCapacity(.{
-                .footprint = scope,
-                .relation = relation,
-                .return_domain = try relation.returnDomain(context),
-            });
+            try result.appendRenamedFactor(factor.footprint, factor.relation, mapping, context, arena);
         }
         return result;
+    }
+
+    fn appendRenamedFactor(self: *Product, footprint: []const Slot, effect: decision.Relation, mapping: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !void {
+        const scope = try arena.alloc(Slot, footprint.len);
+        for (footprint, scope) |formal, *actual| actual.* = mapping[@intFromEnum(formal)];
+        std.mem.sortUnstable(Slot, scope, {}, struct {
+            fn lessThan(_: void, left: Slot, right: Slot) bool {
+                return @intFromEnum(left) < @intFromEnum(right);
+            }
+        }.lessThan);
+        const relation = try effect.renameCoordinates(mapping, context);
+        self.factors.appendAssumeCapacity(.{
+            .footprint = scope,
+            .relation = relation,
+            .return_domain = try relation.returnDomain(context),
+        });
     }
 
     /// Compose with a symbolic caller without constructing a complete
