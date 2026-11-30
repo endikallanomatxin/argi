@@ -2718,3 +2718,13 @@ using less construction arena capacity. For this workload,
 component independence must survive in the caller. The benchmark
 has no correlated control-flow joins and cannot yet predict
 performance on a collection body.
+
+Product joins now retain exact common factors and join the remaining
+relations over the union of their footprints. Joining the changed
+cells one by one would lose branch correlations. The regression
+joins two branches that write different but correlated bits,
+with unchanged retention on a separate pair and a possible
+violation in one branch. It compares the result with the full
+relation and checks idempotence. This exact reduction still
+materializes all differences together and is not wired into the
+graph worklist.

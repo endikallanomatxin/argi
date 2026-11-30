@@ -184,6 +184,55 @@ pub const Product = struct {
         return result;
     }
 
+    /// Exact union of normal outcomes, retaining identical conjuncts.
+    /// The changing factors must be joined together because the choice
+    /// of predecessor can correlate otherwise disjoint coordinates.
+    pub fn join(first: Product, second: Product, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const scratch = context.allocator;
+        const matched = try scratch.alloc(bool, second.factors.items.len);
+        defer scratch.free(matched);
+        @memset(matched, false);
+        var result: Product = .{ .violates = try context.select(first.violates, .yes, second.violates) };
+        var left: Product = .{};
+        defer left.factors.deinit(scratch);
+        var right: Product = .{};
+        defer right.factors.deinit(scratch);
+        for (first.factors.items) |factor| {
+            for (second.factors.items, matched) |other, *used| {
+                if (used.* or !std.meta.eql(factor.relation, other.relation) or
+                    !std.mem.eql(Slot, factor.footprint, other.footprint)) continue;
+                used.* = true;
+                try result.factors.append(arena, factor);
+                break;
+            } else try left.factors.append(scratch, factor);
+        }
+        for (second.factors.items, matched) |factor, used| {
+            if (!used) try right.factors.append(scratch, factor);
+        }
+        if (left.factors.items.len == 0 and right.factors.items.len == 0) return result;
+
+        var scope: []const Slot = &.{};
+        defer scratch.free(scope);
+        for ([_]Product{ left, right }) |remainder| {
+            for (remainder.factors.items) |factor| {
+                const expanded = try merge(scratch, scope, factor.footprint, .union_set);
+                scratch.free(scope);
+                scope = expanded;
+            }
+        }
+        var temporary = std.heap.ArenaAllocator.init(scratch);
+        defer temporary.deinit();
+        const left_relation = try left.materialize(scope, context, temporary.allocator());
+        const right_relation = try right.materialize(scope, context, temporary.allocator());
+        const union_relation = try left_relation.join(right_relation, context);
+        try result.factors.append(arena, .{
+            .footprint = try arena.dupe(Slot, scope),
+            .relation = union_relation,
+            .return_domain = try union_relation.returnDomain(context),
+        });
+        return result;
+    }
+
     /// Borrow an immutable product and a remapping of full logical frames.
     /// A relation over distinct cells requires an injective mapping.
     /// Scratch records which caller cells require an unchanged frame.
@@ -468,4 +517,37 @@ test "safety factored retention preserves a split-order dependency relation" {
     const applied = try may_fail.applySymbolic(expected, cells, &context);
     try std.testing.expect(applied.violates != .no and applied.returns != .no);
     try std.testing.expectEqualDeep(try expected.then(full, &context), applied);
+}
+
+test "safety product join keeps common factors without losing branch correlation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const slots: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const common = try Product.retention(&.{.{ .value = slots[0], .domain = slots[3] }}, &context, allocator);
+    var yes: Product = .{};
+    var no: Product = .{};
+    try yes.factors.appendSlice(allocator, common.factors.items);
+    try no.factors.appendSlice(allocator, common.factors.items);
+    for (slots[1..3]) |slot| {
+        const scope = try allocator.dupe(Slot, &.{slot});
+        const set = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = slot, .value = .yes }} }, scope, &context);
+        const clear = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = slot, .value = .no }} }, scope, &context);
+        try yes.append(.{ .footprint = scope, .relation = set }, &context, allocator);
+        try no.append(.{ .footprint = scope, .relation = clear }, &context, allocator);
+    }
+    no.violates = try context.variable(decision.Relation.coordinate(slots[0], .input));
+    const joined = try yes.join(no, &context, allocator);
+    try std.testing.expectEqual(@as(usize, 2), joined.factors.items.len);
+    try std.testing.expectEqualSlices(Slot, &.{ slots[0], slots[3] }, joined.factors.items[0].footprint);
+    try std.testing.expectEqualSlices(Slot, slots[1..3], joined.factors.items[1].footprint);
+
+    const full_yes = try yes.materialize(slots, &context, allocator);
+    const full_no = try no.materialize(slots, &context, allocator);
+    const expected = try full_yes.join(full_no, &context);
+    try std.testing.expectEqualDeep(expected, try joined.materialize(slots, &context, allocator));
+    const idempotent = try joined.join(joined, &context, allocator);
+    try std.testing.expectEqualDeep(joined.factors.items, idempotent.factors.items);
 }
