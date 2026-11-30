@@ -2349,7 +2349,7 @@ const Domain = struct {
                         // A direct result store cannot implicitly destroy an
                         // existing owner. The projected destination must be
                         // vacant before the call can bind its result cells.
-                        authority = try self.context.select(try self.context.variable(payload.occupied), .no, authority);
+                        authority = try self.context.select(try self.choiceVacant(payload), authority, .no);
                         mapping[argument_width + 1] = payload.initialized;
                         mapping[argument_width + 2] = payload.occupied;
                         for (result_origins, mapping[argument_width + 3 .. result_end]) |origin, *mapped| mapped.* = origin;
@@ -4797,6 +4797,10 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const returning = try tagged_result.returnDomain(&context);
     try std.testing.expect(returning != .no);
     try std.testing.expect(try tagged_result.establishes(returning, output_origin, &context));
+    // A caller slot with residual provenance is not vacant even when its
+    // custody bit is clear. Result installation must not overwrite it.
+    try std.testing.expectEqual(.no, try context.select(output_origin, returning, .no));
+    try std.testing.expect(!try tagged_result.establishes(output_origin, .yes, &context));
     try std.testing.expectError(error.UnrepresentedObservation, inferProduct(
         &semantic,
         @enumFromInt(0),
