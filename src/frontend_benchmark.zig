@@ -871,7 +871,7 @@ fn reachesBefore(
     return false;
 }
 
-fn verifyReservationAccessOrder(
+fn verifyCheckedBranchOrder(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     body: @import("4_semantics/global/graph.zig").GlobalBlockId,
     guard_body: @TypeOf(body),
@@ -908,6 +908,22 @@ fn verifyReservationAccessOrder(
     const excluded = check orelse return false;
     return try reachesBefore(flow, entry, target, null, allocator) and
         !try reachesBefore(flow, entry, target, excluded, allocator);
+}
+
+fn returnsMovedBinding(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    output: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    owner: @TypeOf(output),
+) bool {
+    const node = semantic.node(statement).content;
+    if (node != .assignment or node.assignment.binding != output) return false;
+    const value = semantic.node(node.assignment.value).content;
+    if (value != .choice_literal) return false;
+    const payload = semantic.node(value.choice_literal.payload orelse return false).content;
+    if (payload != .move_value) return false;
+    const source = semantic.node(payload.move_value).content;
+    return source == .binding_use and source.binding_use == owner;
 }
 
 fn measureCheckedReservation(
@@ -1004,11 +1020,22 @@ fn measureCheckedReservation(
                 guarded.violates != try context.select(admitted, .no, .yes) or
                 !try guarded.establishes(admitted, separated, &context))
                 return error.CompiledReservationMismatch;
-            const ordered = try verifyReservationAccessOrder(semantic, body, block_id, statement, candidate.*, allocator);
+            const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, allocator);
             std.debug.print("compiled_reservation_metadata_access function={s} checked_receipt_matches_write=true guard_then_access_verified=true checked_branch_order_verified={}\n", .{
                 semantic.text(semantic.declaration(function.declaration).name), ordered,
             });
             break;
+        }
+        if (function.output_bindings.len == 1) {
+            const output = semantic.binding_refs.items[function.output_bindings.start];
+            var returns = nodes.keyIterator();
+            while (returns.next()) |candidate| {
+                if (!returnsMovedBinding(semantic, candidate.*, output, owner.binding_use)) continue;
+                const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, allocator);
+                std.debug.print("compiled_reservation_result function={s} checked_receipt_moved_into_result=true checked_branch_order_verified={}\n", .{
+                    semantic.text(semantic.declaration(function.declaration).name), ordered,
+                });
+            }
         }
         std.debug.print("compiled_reservation_check function={s} live_receipt_and_custody_required=true read_authority_required=true separates_on_normal_return=true\n", .{
             semantic.text(semantic.declaration(function.declaration).name),
