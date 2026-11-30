@@ -23,7 +23,7 @@ const Builder = struct {
         for (allowed.dependencies) |path| try dependencies.append(self.allocator, .{ .path = path, .validity_only = true });
         for (allowed.ownership_transfers) |path| try dependencies.append(self.allocator, .{ .path = path, .transfers_ownership = true });
         if (allowed.referent) |referent| {
-            for (dependencies.items) |*dependency| if (dependency.path.input_index == referent.input_index and dependency.path.projections.len == referent.projections.len) {
+            for (dependencies.items) |*dependency| if (dependency.path.eql(referent)) {
                 dependency.validity_only = false;
             };
         }
@@ -88,3 +88,22 @@ const Builder = struct {
         return result;
     }
 };
+
+test "contract referent authority is limited to the exact dependency path" {
+    const a = std.testing.allocator;
+    var workspace = std.heap.ArenaAllocator.init(a);
+    defer workspace.deinit();
+    var graph: graph_mod.GlobalSemanticGraph = .{};
+    defer graph.deinit(a);
+    try graph.types.append(a, .{ .builtin = .UInt8 });
+    try graph.types.append(a, .{ .pointer = .{ .child = @enumFromInt(0), .mutability = .read_only } });
+    const selected: facts.InputPath = .{ .input_index = 0, .projections = &.{.{ .field = 0 }} };
+    const sibling: facts.InputPath = .{ .input_index = 0, .projections = &.{.{ .field = 1 }} };
+    const result = try build(workspace.allocator(), &graph, @enumFromInt(1), .{
+        .referent = selected,
+        .dependencies = &.{ sibling, selected },
+    }, 0);
+    try std.testing.expect(result.input_dependencies[0].validity_only);
+    try std.testing.expect(!result.input_dependencies[1].validity_only);
+    try std.testing.expect(result.reference_relation.?.source.eql(selected));
+}
