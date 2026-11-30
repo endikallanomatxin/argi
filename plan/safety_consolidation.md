@@ -2836,3 +2836,13 @@ return domain after updating the index before a range test,
 including wrap from 255 to zero. The scalar test still uses
 lexical cells. Aggregate field resolution and the connection
 between the index and opaque slot custody remain open.
+
+Scalar snapshots can now name a structural field reached through
+an exact live entry borrow. The graph resolves projected reads and
+field stores to the same scalar cell, checking mutability and access
+authority before the update. The regression substitutes a field
+for the lexical counter and checks equality of the entire inferred
+relation. Dropping the exact-reference evidence rejects the body.
+The current experiment tracks fields of one borrowed record and
+excludes overlapping union fields. General call projection and
+the proof linking a dynamic index to opaque custody remain open.
