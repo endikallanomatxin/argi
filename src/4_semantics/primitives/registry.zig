@@ -38,6 +38,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .establish_inherited_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_establish_inherited_reference", .signatures = &.{"#(.t: Type)(.raw: RawPointer#(.t: t), .root: &Any) -> (.reference: $&t)"} },
     .{ .primitive = .require_storage_capability, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_require_storage_capability", .signatures = &.{"(.address: UIntNative) -> ()"} },
     .{ .primitive = .establish_inherited_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_establish_inherited_storage", .signatures = &.{"(.address: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
+    .{ .primitive = .require_disjoint_byte_ranges, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_require_disjoint_byte_ranges", .signatures = &.{"(.first: UIntNative, .first_size: UIntNative, .second: UIntNative, .second_size: UIntNative) -> ()"} },
     .{ .primitive = .reference_offset, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reference_offset", .signatures = &.{"#(.t: Type)(.base: &t, .elements: UIntNative) -> (.reference: &t)"} },
     .{ .primitive = .mutable_reference_offset, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_mutable_reference_offset", .signatures = &.{"#(.t: Type)(.base: $&t, .elements: UIntNative) -> (.reference: $&t)"} },
     .{ .primitive = .reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: &from) -> (.reference: &to)"} },
@@ -207,6 +208,13 @@ pub const Transfer = struct {
     requires_storage_input: ?u32 = null,
     input: Input = .none,
     opaque_state: Opaque = .none,
+    normal_return_check: ?NormalReturnCheck = null,
+
+    pub const NormalReturnCheck = union(enum) {
+        disjoint_byte_ranges: [2]ByteRange,
+
+        pub const ByteRange = struct { address_input: u32, length_input: u32 };
+    };
 
     pub const Value = enum {
         empty,
@@ -259,6 +267,10 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
         .establish_allocation => .{ .value = .allocation, .consumes_storage_input = AllocationTransfer.origin_input },
         .establish_allocation_slot => .{ .value = .allocation_slot },
+        .require_disjoint_byte_ranges => .{ .value = .empty, .normal_return_check = .{ .disjoint_byte_ranges = .{
+            .{ .address_input = 0, .length_input = 1 },
+            .{ .address_input = 2, .length_input = 3 },
+        } } },
         .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference => .{ .value = .reference_view },
         .read_reference => .{ .value = .reference_copy },
         .restrict_reference => .{ .value = .restrict_reference },
@@ -313,6 +325,7 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
         .recover_task_output_evidence,
         .bind_task_output,
         .trusted_opaque_mark_empty,
+        .require_disjoint_byte_ranges,
         => &.{},
         // Both native page acquisition adapters select fresh OS storage.
         // Their scalar inputs cannot designate a range owned by the caller.
@@ -366,6 +379,7 @@ pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").Gl
 /// Operand roles of checked slot establishment in the completed call record.
 pub const AllocationSlotTransfer = struct {
     pub const backing_input = 0;
+    pub const raw_slot_input = 1;
     pub const anchor_input = 2;
     pub const index_input = 3;
 };

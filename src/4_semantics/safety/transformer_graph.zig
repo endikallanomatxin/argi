@@ -977,8 +977,38 @@ fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.Globa
     return @import("lexical_forwarding.zig").initializerBeforeUse(semantic, body, consumer, node.binding_use) orelse value;
 }
 
+pub const CheckedByteRange = struct {
+    address: graph.GlobalNodeId,
+    length: graph.GlobalNodeId,
+};
+
+/// Resolve the operands of the registered runtime check. The result
+/// describes the evaluated call, and only its normal edge certifies separation.
+pub fn checkedByteRanges(semantic: *const graph.GlobalSemanticGraph, statement: graph.GlobalNodeId) ?[2]CheckedByteRange {
+    const node = semantic.node(statement).content;
+    if (node != .function_call or node.function_call.callee_value != null) return null;
+    const call = node.function_call;
+    const callee = semantic.function(call.callee);
+    const registry = @import("../primitives/registry.zig");
+    const check = registry.forPrimitive(callee.safety_primitive).normal_return_check orelse return null;
+    const input = semantic.node(call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
+    const fields = input.struct_value_literal.fields;
+    if (fields.len != callee.input.len) return null;
+    var result: [2]CheckedByteRange = undefined;
+    for (check.disjoint_byte_ranges, &result) |range, *out| {
+        if (range.address_input >= fields.len or range.length_input >= fields.len) return null;
+        out.* = .{
+            .address = semantic.value_fields.items[fields.start + range.address_input].value,
+            .length = semantic.value_fields.items[fields.start + range.length_input].value,
+        };
+    }
+    return result;
+}
+
 pub const EstablishedSlot = struct {
     allocation: graph.GlobalNodeId,
+    raw_slot: graph.GlobalNodeId,
     index_evaluation: graph.GlobalNodeId,
     evaluation: graph.GlobalNodeId,
     index: graph.GlobalNodeId,
@@ -1073,10 +1103,48 @@ pub fn slotAcquisition(
     } else evaluation;
     return .{
         .allocation = allocation,
+        .raw_slot = semantic.value_fields.items[fields.start + roles.raw_slot_input].value,
         .index = result,
         .index_evaluation = index_evaluation,
         .evaluation = evaluation,
         .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
+    };
+}
+
+/// Match a range check against the actual immutable slot operands and
+/// their nonempty layout. This is a value match, not a dominance proof.
+pub fn checkedSlotRanges(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    check: graph.GlobalNodeId,
+    slots: [2]EstablishedSlot,
+    element_type: graph.GlobalTypeId,
+) bool {
+    const size = types.sizeOf(semantic, element_type) catch return false;
+    if (size == 0) return false;
+    const ranges = checkedByteRanges(semantic, check) orelse return false;
+    for (ranges, slots) |range, slot| {
+        const raw_type = semantic.node(slot.raw_slot).ty orelse return false;
+        if (!@import("../global/c_abi.zig").isRawPointer(semantic, raw_type)) return false;
+        const address = semantic.node(range.address).content;
+        if (address != .struct_field_access or address.struct_field_access.field_index != 0) return false;
+        if (!sameImmutableValue(semantic, address.struct_field_access.value, slot.raw_slot)) return false;
+        const length = semantic.node(slotInitializer(semantic, body, check, range.length)).content;
+        if (length != .int_literal or length.int_literal != size) return false;
+    }
+    return true;
+}
+
+fn sameImmutableValue(semantic: *const graph.GlobalSemanticGraph, a: graph.GlobalNodeId, b: graph.GlobalNodeId) bool {
+    const left = semantic.node(a).content;
+    const right = semantic.node(b).content;
+    return switch (left) {
+        .binding_use => |binding| right == .binding_use and right.binding_use == binding and
+            semantic.binding(binding).mutability == .constant,
+        .struct_field_access => |field| right == .struct_field_access and
+            right.struct_field_access.field_index == field.field_index and
+            sameImmutableValue(semantic, field.value, right.struct_field_access.value),
+        else => false,
     };
 }
 
@@ -5078,6 +5146,7 @@ test "safety checked indices prove separation only within the same backing snaps
     const actual: graph.ValueField = .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(2) };
     const backing: graph.GlobalBindingId = @enumFromInt(0);
     const first: EstablishedSlot = .{
+        .raw_slot = @enumFromInt(2),
         .allocation = @enumFromInt(2),
         .index = @enumFromInt(0),
         .index_evaluation = @enumFromInt(2),

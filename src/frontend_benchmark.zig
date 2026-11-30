@@ -859,7 +859,8 @@ fn measureOpaqueRelocation(
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const body_id = function.body orelse return;
     const body = semantic.blocks.items[@intFromEnum(body_id)];
-    for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |statement| {
+    const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];
+    for (statements, 0..) |statement, statement_index| {
         const node = semantic.node(statement).content;
         if (node != .function_call or node.function_call.callee_value != null or
             semantic.function(node.function_call.callee).safety_primitive != .trusted_opaque_relocate) continue;
@@ -867,9 +868,11 @@ fn measureOpaqueRelocation(
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2) continue;
         const actuals = semantic.value_fields.items[input.struct_value_literal.fields.start..][0..2];
         var backings: [2]inference.Evidence.ObservedBacking = undefined;
+        var acquisitions: [2]inference.EstablishedSlot = undefined;
         var indices: [2]graph.GlobalNodeId = undefined;
-        for (actuals, &backings, &indices, 0..) |actual, *backing, *slot_index, index| {
+        for (actuals, &backings, &indices, &acquisitions, 0..) |actual, *backing, *slot_index, *acquisition, index| {
             const acquired = inference.slotAcquisition(semantic, body_id, statement, actual.value) orelse break;
+            acquisition.* = acquired;
             slot_index.* = acquired.index;
             const base = semantic.node(acquired.allocation).content;
             if (base != .binding_use) break;
@@ -927,8 +930,17 @@ fn measureOpaqueRelocation(
             const matches = try context.select(actual, expected, try context.select(expected, .no, .yes));
             if (try context.select(matches, .no, relation.returns) != .no)
                 return error.CompiledRelocationMismatch;
-            std.debug.print("compiled_opaque_relocation function={s} separation=assumed custody_transferred=true conditional_admission_checked=true dependencies_retained=true\n", .{
-                semantic.text(semantic.declaration(function.declaration).name),
+            const pointer_type = semantic.semanticType(semantic.node(actuals[0].value).ty orelse continue);
+            if (pointer_type != .pointer) continue;
+            const checked_operands = statement_index != 0 and inference.checkedSlotRanges(
+                semantic,
+                body_id,
+                statements[statement_index - 1],
+                acquisitions,
+                pointer_type.pointer.child,
+            );
+            std.debug.print("compiled_opaque_relocation function={s} separation=assumed runtime_check_matches_operands={} custody_transferred=true conditional_admission_checked=true dependencies_retained=true\n", .{
+                semantic.text(semantic.declaration(function.declaration).name), checked_operands,
             });
             try measureRelocationContinuation(semantic, function, effect.effect, scope, admitted, &context, arena);
             const callee_id = for (semantic.functions.items, 0..) |candidate, ordinal| {
