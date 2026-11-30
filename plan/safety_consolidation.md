@@ -3386,3 +3386,18 @@ retires the old allocation and shape observations separately while
 preserving destination custody and current shape initialization.
 Allocation release remains modeled at the cut point. The verified
 replacement operand is not yet interpreted as an installing effect.
+
+The growth exit composition now includes a projected publication
+effect once the verified replacement binds the destination owner
+to the published field. Release consumes the field's old owner,
+and the ordinary custody move transfers the candidate owner into
+that field. The proof checks that the candidate is consumed, the
+installed owner and its backing remain live, destination element
+custody survives, and both old observations stay retired. An
+attempt to install before the old owner has been released fails.
+
+This is a projection of the compiled success exit. It supplies
+the allocation authority and owner coordinates and models only
+the ownership-bearing field of the replacement. It leaves
+allocator dispatch, the other field effects and the error path
+outside this proof.

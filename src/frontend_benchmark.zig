@@ -983,6 +983,35 @@ fn proveRelocationInduction(
                 try context.select(returning_exit, .no, entry) != .no)
                 return error.CompiledRelocationInvariantMismatch;
             std.debug.print("compiled_growth_exit_effects allocation_retired=true shape_retired=true destination_custody_preserved=true\n", .{});
+            if (release.publication) {
+                const installed: Slot = @enumFromInt(frame_width + 2);
+                const candidate: Slot = @enumFromInt(frame_width + 3);
+                const installed_value = try context.variable(installed);
+                const release_owner = try SafetyProduct.fromTransformer(.{
+                    .returns = installed_value,
+                    .violates = try context.select(installed_value, .no, .yes),
+                    .writes = &.{.{ .slot = installed, .value = .no }},
+                }, context, arena);
+                var writes: [2]SafetyDecision.Write = undefined;
+                const publication = try SafetyProduct.fromTransformer(
+                    try SafetyDecision.Relation.custodyMoveEffect(candidate, installed, .yes, &writes, context),
+                    context,
+                    arena,
+                );
+                const installed_entry = try context.variable(SafetyDecision.Relation.coordinate(installed, .input));
+                const candidate_entry = try context.variable(SafetyDecision.Relation.coordinate(candidate, .input));
+                const new_backing = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(5), .input));
+                const owners = try context.select(installed_entry, candidate_entry, .no);
+                const admitted_exit = try context.select(entry, try context.select(new_backing, owners, .no), .no);
+                const published = try (try (try retire.then(release_owner, context, arena)).then(effect, context, arena)).then(publication, context, arena);
+                const switched = try context.select(installed_entry, try context.select(candidate_entry, .no, new_backing), .no);
+                const publish_post = try context.select(post, switched, .no);
+                if (admitted_exit == .no or !try published.establishes(admitted_exit, publish_post, context) or
+                    try context.select(try published.returnDomain(context), .no, admitted_exit) != .no or
+                    try publication.establishes(admitted_exit, publish_post, context))
+                    return error.CompiledRelocationInvariantMismatch;
+                std.debug.print("compiled_growth_publication_effect installed_owner_transferred=true old_observations_retired=true early_install_rejected=true\n", .{});
+            }
         }
     }
     const elapsed = std.Io.Timestamp.now(experiment.io, .boot).nanoseconds - start;
