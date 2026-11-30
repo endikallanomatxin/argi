@@ -3162,3 +3162,11 @@ that the published contract preserves exactly the normal effects
 and entry violations of this projected compiled call. Its cut
 point still assumes the evaluated destination is the tracked
 position. The constructor and caller must establish that premise.
+
+The compiled transfer contract is also instantiated in a reordered
+caller frame and composed with an explicit subsequent observation.
+The composition proves live backing and resident custody and retains
+the exact entry violation predicate. Binding source and destination
+to the same caller coordinate fails the separation check. This
+experiment supplies the caller mapping and observation rather than
+deriving them from the complete append call site.

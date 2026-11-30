@@ -505,8 +505,31 @@ fn measureIndexedTransfer(
     const published = try projected.publishContract(contract_pre, contract_post, &context, arena);
     if (!try published.covers(projected, &context) or !try projected.covers(published, &context))
         return error.IndexedTransferContractMismatch;
+    // Exercise the published contract in another frame and compose
+    // the caller's subsequent observation of the destination.
+    const actuals: []const Slot = &.{ @enumFromInt(4), @enumFromInt(2), @enumFromInt(0), @enumFromInt(5) };
+    const applied = try published.rebase(actuals, 6, &context, arena);
+    const caller_owned = try context.variable(decision.Relation.coordinate(actuals[0], .input));
+    const caller_live = try context.variable(decision.Relation.coordinate(actuals[1], .input));
+    const caller_resident = try context.variable(decision.Relation.coordinate(actuals[2], .input));
+    const caller_write = try context.variable(decision.Relation.coordinate(actuals[3], .input));
+    const vacant_owner = try context.select(caller_resident, .no, caller_owned);
+    const writable = try context.select(caller_write, vacant_owner, .no);
+    const entry = try context.select(caller_live, writable, .no);
+    const readable = try context.select(caller_live, caller_resident, .no);
+    const observe: products = .{ .violates = try context.select(readable, .no, .yes) };
+    const use = try applied.then(observe, &context, arena);
+    if (!try use.establishes(entry, readable, &context) or
+        use.violates != try context.select(entry, .no, .yes))
+        return error.IndexedTransferContractMismatch;
+    const alias: []const Slot = &.{ actuals[2], actuals[1], actuals[2], actuals[3] };
+    if (published.rebase(alias, 6, &context, arena)) |_| {
+        return error.IndexedTransferContractMismatch;
+    } else |err| {
+        if (err != error.UnprovedSeparation) return err;
+    }
     const name = semantic.text(semantic.declaration(function.declaration).name);
-    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_occupied_or_unauthorized_rejected=true contract_published=true\n", .{name});
+    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_occupied_or_unauthorized_rejected=true contract_published=true caller_observation_proved=true overlapping_mapping_rejected=true\n", .{name});
 }
 
 fn measureUnsignedFieldForwarding(
