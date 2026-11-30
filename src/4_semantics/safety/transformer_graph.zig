@@ -1381,6 +1381,14 @@ const Domain = struct {
     fn validateEvidence(self: Domain) !void {
         for (self.reservation_checks, 0..) |check, index| {
             try self.validateIndependentEvidenceSlot(check.separated, &.{});
+            for (self.choice_payloads) |payload| {
+                if (payload.initialized == check.separated or payload.occupied == check.separated)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            for (self.custody_origins) |origin| {
+                if (std.mem.indexOfScalar(Slot, origin.classes, check.separated) != null)
+                    return error.InvalidEvidenceCoordinate;
+            }
             for (self.reservation_checks[0..index]) |previous| {
                 if (previous.statement == check.statement or previous.separated == check.separated)
                     return error.InvalidEvidenceCoordinate;
@@ -5402,6 +5410,26 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(lexical_ready, try lexical_effect.returnDomain(&context));
     try std.testing.expectEqual(try context.select(lexical_ready, .no, .yes), lexical_effect.violates);
     try std.testing.expect(try lexical_effect.establishes(lexical_ready, separates, &context));
+
+    const caller_owner: Slot = @enumFromInt(0);
+    const caller_proof: Slot = @enumFromInt(1);
+    const caller_live: Slot = @enumFromInt(2);
+    const instantiated = try lexical_effect.rebaseSparse(
+        &.{ null, caller_owner, caller_live, null, caller_proof },
+        3,
+        &context,
+        arena.allocator(),
+    );
+    const present = try context.variable(decision.Relation.coordinate(caller_owner, .input));
+    const valid = try context.variable(decision.Relation.coordinate(caller_live, .input));
+    const proved = try context.variable(decision.Relation.coordinate(caller_proof, .input));
+    const callable = try context.select(present, valid, .no);
+    try std.testing.expectEqual(callable, try instantiated.returnDomain(&context));
+    try std.testing.expect(try instantiated.establishes(callable, proved, &context));
+    const stale = try Product.fromTransformer(.{ .writes = &.{.{ .slot = caller_live, .value = .no }} }, &context, arena.allocator());
+    const after_retirement = try stale.then(instantiated, &context, arena.allocator());
+    try std.testing.expectEqual(decision.Formula.no, try after_retirement.returnDomain(&context));
+    try std.testing.expectEqual(decision.Formula.yes, after_retirement.violates);
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
