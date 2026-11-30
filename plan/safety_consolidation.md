@@ -3358,3 +3358,13 @@ The reported relation retains the same 6,021 nodes. End-to-end
 time (1.97–2.00 s) and peak RSS (216,548 KiB) were essentially
 unchanged. The lower proof number includes excluding the reporting
 materialization, so it is not a like-for-like process speedup.
+
+Invariant checking now reuses the violation pullback from ordinary
+composition and intersects its result with admission. It avoids
+building and composing an admission transition. The check retains
+earlier body violations as well as postcondition failures on
+normal outcomes. In three like-for-like Debug runs the relocation
+proof took 379.3–381.9 ms, down from 453.8–457.1 ms, with 193,782
+new decisions instead of 204,650. The iteration relation still
+retains 6,021 nodes. Whole-process peak RSS was 206,312–206,692 KiB
+and includes the production checker and reporting materialization.

@@ -192,37 +192,39 @@ pub const Product = struct {
     /// Both operands use the same frame and decision context. The result
     /// borrows their footprint slices and owns its factor list in arena.
     pub fn then(first: Product, second: Product, context: *decision.Context, arena: std.mem.Allocator) !Product {
-        var result: Product = .{ .violates = first.violates };
+        var result: Product = .{ .violates = try first.violationsThrough(second.violates, context) };
         try result.factors.appendSlice(arena, first.factors.items);
-        if (second.violates != .no) {
-            const scratch = context.allocator;
-            const support = try decision.Relation.entrySupport(second.violates, context, scratch);
-            defer scratch.free(support);
-            var selected_scope: []const Slot = &.{};
-            defer scratch.free(selected_scope);
-            var prefix: decision.Relation = .{ .returns = .yes };
-            var unrelated_domain: decision.Formula = .yes;
-            for (first.factors.items) |factor| {
-                if (overlap(support, factor.footprint)) {
-                    const expanded = try merge(scratch, selected_scope, factor.footprint, .union_set);
-                    scratch.free(selected_scope);
-                    selected_scope = expanded;
-                    prefix.returns = try context.select(prefix.returns, factor.relation.returns, .no);
-                } else {
-                    unrelated_domain = try context.select(unrelated_domain, factor.return_domain, .no);
-                }
-            }
-            const untouched = try merge(scratch, support, selected_scope, .difference);
-            defer scratch.free(untouched);
-            prefix = try prefix.frame(untouched, context);
-            const pulled = try prefix.then(.{ .violates = second.violates }, context);
-            const reachable = try context.select(unrelated_domain, pulled.violates, .no);
-            result.violates = try context.select(result.violates, .yes, reachable);
-        }
         for (second.factors.items) |factor| {
             try result.append(.{ .footprint = factor.footprint, .relation = factor.relation }, context, arena);
         }
         return result;
+    }
+
+    fn violationsThrough(first: Product, next_violation: decision.Formula, context: *decision.Context) !decision.Formula {
+        if (next_violation == .no or first.violates == .yes) return first.violates;
+        const scratch = context.allocator;
+        const support = try decision.Relation.entrySupport(next_violation, context, scratch);
+        defer scratch.free(support);
+        var selected_scope: []const Slot = &.{};
+        defer scratch.free(selected_scope);
+        var prefix: decision.Relation = .{ .returns = .yes };
+        var unrelated_domain: decision.Formula = .yes;
+        for (first.factors.items) |factor| {
+            if (overlap(support, factor.footprint)) {
+                const expanded = try merge(scratch, selected_scope, factor.footprint, .union_set);
+                scratch.free(selected_scope);
+                selected_scope = expanded;
+                prefix.returns = try context.select(prefix.returns, factor.relation.returns, .no);
+            } else {
+                unrelated_domain = try context.select(unrelated_domain, factor.return_domain, .no);
+            }
+        }
+        const untouched = try merge(scratch, support, selected_scope, .difference);
+        defer scratch.free(untouched);
+        prefix = try prefix.frame(untouched, context);
+        const pulled = try prefix.then(.{ .violates = next_violation }, context);
+        const reachable = try context.select(unrelated_domain, pulled.violates, .no);
+        return context.select(first.violates, .yes, reachable);
     }
 
     /// Exact union of normal outcomes, retaining identical conjuncts.
@@ -315,13 +317,11 @@ pub const Product = struct {
     /// convention. Composition pulls the exit check back through the
     /// body without materializing its return relation.
     pub fn establishes(self: Product, pre: decision.Formula, post: decision.Formula, context: *decision.Context) !bool {
-        var work = std.heap.ArenaAllocator.init(context.allocator);
-        defer work.deinit();
-        const arena = work.allocator();
-        const entry = try entryFilter(pre, context, arena);
-        const admitted = try entry.then(self, context, arena);
-        const probe: Product = .{ .violates = try context.select(post, .no, .yes) };
-        return (try admitted.then(probe, context, arena)).violates == .no;
+        if (pre == .no) return true;
+        if (try context.select(pre, self.violates, .no) != .no) return false;
+        const failed_post = try context.select(post, .no, .yes);
+        const violations = try self.violationsThrough(failed_post, context);
+        return (try context.select(pre, violations, .no)) == .no;
     }
 
     /// Verify a contract only on admitted entries. Both the body and
