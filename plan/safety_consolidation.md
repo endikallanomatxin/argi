@@ -3410,3 +3410,14 @@ two distinct choice types. There are no collection mutations
 inside that arm. This establishes the arm-local effect. Preserving
 the collection across the allocator invocation that precedes the
 switch still requires its contract and the caller binding.
+
+The production access-footprint audit now prints the allocation
+wrappers separately. In the owning String reproducer both
+`allocate` and `allocate_bytes` report unknown access, with zero
+explicit input writes and zero recorded global accesses. The
+owning growth helper also reports unknown access. The allocator
+contract declares ownership and dependencies on success and has
+an error outcome, but declares no access bound on either.
+The empty recorded write set is therefore insufficient to frame
+collection storage across allocation failure. The compiled error
+arm only establishes preservation starting after the call.

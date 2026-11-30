@@ -125,6 +125,20 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
         const function = graph.function(row.key_ptr.*);
         if (function.body == null or function.safety_primitive != .none) continue;
         const summary = row.value_ptr;
+        const name = graph.text(graph.declaration(function.declaration).name);
+        if (std.mem.eql(u8, name, "allocate") or std.mem.eql(u8, name, "allocate_bytes") or
+            std.mem.eql(u8, name, "_grow_dynamic_array"))
+        {
+            var writes: usize = 0;
+            var indirect_or_backing: usize = 0;
+            for (summary.input_accesses) |access| {
+                writes += @intFromBool(access.mode == .write);
+                indirect_or_backing += @intFromBool(access.backing or access.virtual_method != null or access.target.storage_domain != null);
+            }
+            std.debug.print("allocation_access_footprint function={s} unknown={} input_writes={d} indirect_or_backing={d} globals={d}\n", .{
+                name, summary.unknown_access, writes, indirect_or_backing, summary.global_accesses.len,
+            });
+        }
         counts.summaries += 1;
         counts.unknown_access += @intFromBool(summary.unknown_access);
         counts.global_access += summary.global_accesses.len;
