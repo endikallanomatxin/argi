@@ -770,6 +770,7 @@ fn measureScalarCapacityGuard(
     var all_ones: decision.Formula = .yes;
     var same_snapshot: decision.Formula = .yes;
     var incremented: decision.Formula = .yes;
+    var saved_index_in_range: decision.Formula = .no;
     var carry: decision.Formula = .yes;
     const mapping = try arena.alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, suffix.width);
     @memcpy(mapping[0..4], footprint[0..4]);
@@ -783,6 +784,13 @@ fn measureScalarCapacityGuard(
         const capacity = try context.variable(decision.Relation.coordinate(footprint[5 + 3 * bit], .input));
         const saved = try context.variable(decision.Relation.coordinate(snapshot_slot, .output));
         const output = try context.variable(decision.Relation.coordinate(counter, .output));
+        const current_counter = try context.variable(decision.Relation.coordinate(counter, .input));
+        const observed_index = try context.variable(decision.Relation.coordinate(snapshot_slot, .input));
+        saved_index_in_range = try context.select(
+            observed_index,
+            try context.select(current_counter, saved_index_in_range, .no),
+            try context.select(current_counter, .yes, saved_index_in_range),
+        );
         const sum = try context.select(count, try context.select(carry, .no, .yes), carry);
         const correct = try context.select(output, sum, try context.select(sum, .no, .yes));
         incremented = try context.select(correct, incremented, .no);
@@ -879,7 +887,16 @@ fn measureScalarCapacityGuard(
         try full_relation.returnDomain(context) != try context.select(less, ready, .no) or
         try context.select(full_post, .no, full_relation.returns) != .no)
         return error.CompiledAppendCompositionMismatch;
-    std.debug.print("compiled_append_composition function={s} backing_field={d} custody_transferred=true length_incremented=true saved_view_retired=true\n", .{
+    const fresh_read = try context.select(saved_index_in_range, try context.select(entry_backing, entry_resident, .no), .no);
+    const fresh_probe: SafetyProduct = .{ .violates = try context.select(fresh_read, .no, .yes) };
+    const with_fresh_read = try full.then(fresh_probe, context, arena);
+    if (with_fresh_read.violates != failure) return error.CompiledAppendCompositionMismatch;
+
+    const saved_view = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+    const saved_probe: SafetyProduct = .{ .violates = try context.select(saved_view, .no, .yes) };
+    const with_saved_read = try full.then(saved_probe, context, arena);
+    if (with_saved_read.violates != less) return error.CompiledAppendCompositionMismatch;
+    std.debug.print("compiled_append_composition function={s} backing_field={d} custody_transferred=true length_incremented=true saved_view_retired=true fresh_read_proved=true saved_read_rejected=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), backing_projection.field,
     });
 }

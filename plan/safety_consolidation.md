@@ -3196,3 +3196,11 @@ backing, vacancy, authority, separation and dependency premises.
 It does not infer these from the enclosing collection invariant
 or model the growing allocation path. Checker replacement and a
 whole-program timing comparison still require those proofs.
+
+Two continuation obligations now exercise the composed compiled
+append. A fresh read at the captured index requires current bounds,
+resident custody and live backing. It introduces no new violation.
+A read through the saved shape-dependent view fails on every normal
+outcome of append. These are observation predicates in the composed
+frame. The public getter and relocation paths are still outside
+this experiment.
