@@ -39,6 +39,7 @@ pub const ResolvedCall = struct {
     /// If present, initializedness and payload custody follow the tag.
     result_payload: ?graph.GlobalVariantId = null,
     owning_arguments: []const usize = &.{},
+    boolean_arguments: []const usize = &.{},
     pub const Observation = struct {
         argument: usize,
         field: ?u32 = null,
@@ -707,8 +708,15 @@ pub fn inferProductGroup(
             ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
             if (std.mem.indexOfScalar(usize, owning[0..index], ordinal.*) != null) return error.InvalidRecursiveGroup;
         }
+        var boolean_arguments: std.ArrayList(usize) = .empty;
+        for (formals[0..arity], 0..) |binding, index| {
+            if (std.mem.indexOfScalar(usize, owning, index) == null and
+                types.isBuiltin(semantic, semantic.binding(binding).ty, .Bool))
+                try boolean_arguments.append(work, index);
+        }
         recipe.* = .{
             .callee = member.function,
+            .boolean_arguments = boolean_arguments.items,
             .owning_arguments = owning,
             .formal_count = if (member.formals != null) arity else null,
             .result_type = if (member.result) |result| semantic.binding(result).ty else null,
@@ -1967,6 +1975,8 @@ const Domain = struct {
                 const mapping = try allocator.alloc(?Slot, try std.math.add(usize, argument_width, result_width));
                 defer allocator.free(mapping);
                 var authority: decision.Formula = .yes;
+                var constants: std.ArrayList(decision.Write) = .empty;
+                defer constants.deinit(allocator);
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
                     const argument = self.semantic.node(field.value).content;
                     if (std.mem.indexOfScalar(usize, resolved.owning_arguments, argument_index) != null) {
@@ -1994,6 +2004,14 @@ const Domain = struct {
                             }
                             for (resolved.unsigned_fields) |projection| {
                                 if (projection.argument == argument_index) return error.UnsupportedTransformerNode;
+                            }
+                            if (argument == .bool_literal and
+                                std.mem.indexOfScalar(usize, resolved.boolean_arguments, argument_index) != null)
+                            {
+                                try constants.append(allocator, .{
+                                    .slot = @enumFromInt(argument_index),
+                                    .value = if (argument.bool_literal) .yes else .no,
+                                });
                             }
                             out.* = null;
                             continue;
@@ -2137,7 +2155,16 @@ const Domain = struct {
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
                 const returned = if (resolved.factored_effect) |product| blk: {
-                    const rebased = try product.rebaseSparse(mapping, self.footprint.len, self.context, self.arena);
+                    const specialized = if (constants.items.len == 0) product else specialization: {
+                        const initialize = try Product.fromTransformer(.{ .writes = constants.items }, self.context, self.arena);
+                        const initialized = try initialize.then(product, self.context, self.arena);
+                        const projected = try allocator.alloc(?Slot, mapping.len);
+                        defer allocator.free(projected);
+                        for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
+                        for (constants.items) |constant| projected[@intFromEnum(constant.slot)] = null;
+                        break :specialization try initialized.projectCoordinates(projected, self.context, self.arena);
+                    };
+                    const rebased = try specialized.rebaseSparse(mapping, self.footprint.len, self.context, self.arena);
                     break :blk try authorized_entry.then(rebased, self.context, self.arena);
                 } else blk: {
                     const dense = try allocator.alloc(Slot, mapping.len);
@@ -3159,6 +3186,16 @@ test "safety graph choice assignments correlate canonical results with state cha
         &context,
         .{},
     ));
+    var constant_call = factored_call;
+    constant_call.boolean_arguments = &.{0};
+    var guarded_literal = product;
+    guarded_literal.violates = try context.variable(decision.Relation.coordinate(formal_scope[0], .input));
+    constant_call.factored_effect = guarded_literal;
+    const true_actual = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{constant_call}, &context, .{})).?;
+    try std.testing.expectEqual(.yes, true_actual.violates);
+    semantic.nodes.items[13].content = .{ .bool_literal = false };
+    const false_actual = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{constant_call}, &context, .{})).?;
+    try std.testing.expectEqual(.no, false_actual.violates);
     semantic.nodes.items[13] = address_argument;
 
     // The caller snapshots the returned tag before replacing its slot.

@@ -30,7 +30,11 @@ allocate_moved := (.provider: $&PageAllocator, .count: UIntNative) -> (
 }
 
 allocation_error := (.requested: Bool) -> (.result: Errable#(Allocation, (..out_of_memory))) {
-    result = ..error(.reason = ..out_of_memory)
+    if requested {
+        result = ..error(.reason = ..out_of_memory)
+        return
+    }
+    abort
 }
 
 forward_allocation_error := () -> (.result: Errable#(Allocation, (..out_of_memory))) {
