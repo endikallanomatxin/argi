@@ -3632,3 +3632,14 @@ then consume the same published effect. Report whole-collection
 coverage only when that effect is inferred or contract-verified and
 the caller loop closes using the resulting summary. The table
 compares costs of different amounts of analysis.
+
+Five paired serial Debug runs of `allocation_outcome_forwarding`
+compared sparse rebasing before and after projection reuse
+(`ead1ba2b6`). Both binaries used the same compiler sources apart
+from that change and the same installed core. Every reported result
+row agreed. Inference medians were 5078 µs before and 5008 µs after,
+with ranges of 4805–5297 µs and 4874–5256 µs respectively. Both
+requested 270954 bytes and interned 981 decisions in every run.
+Whole-process peak RSS ranged from 112160 to 112292 KiB. This case
+shows no measurable gain and supplies no reason to prioritize
+further tuning of sparse rebasing over collection coverage.
