@@ -3116,3 +3116,16 @@ captures the entry length. This establishes the arithmetic
 premise for the later increment. Constructor and insertion
 effects still need to connect this prefix to the verified
 invalidation and scalar-update suffix.
+
+The indexed custody transfer can use a pointwise storage cell
+without a lexical binding for the element. This form requires the
+actual destination's checked establishment to supply its index.
+The compiled `_trusted_uninit_write` audit now interprets its
+actual opaque move call. With the query selecting the written
+index, its normal-return domain requires an owned source, a live
+observed backing and an empty slot. It then clears source custody
+and establishes resident custody. The benchmark supplies the
+allocation observation, the pointwise slot and an empty hidden
+dependency projection as input evidence. It checks the move at
+its call site, before composing the constructor and append caller
+as a whole.

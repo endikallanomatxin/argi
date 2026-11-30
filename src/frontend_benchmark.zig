@@ -244,7 +244,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         try measureProjectedLifecycle(semantic, id, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
-        if (measureEstablishedSlotIndex(semantic, function)) |entry| try indexed_inputs.put(allocator, id, entry);
+        if (try measureEstablishedSlotIndex(semantic, function, allocator)) |entry| try indexed_inputs.put(allocator, id, entry);
         try measureDecisionOutcomes(semantic, id, function, allocator, &outcome_group, outcome_frames.allocator());
         pending.set(index);
         counts.bodies += 1;
@@ -416,7 +416,8 @@ fn measureForwardedSlotCalls(
 fn measureEstablishedSlotIndex(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     function: @import("4_semantics/global/graph.zig").Function,
-) ?IndexedInput {
+    allocator: std.mem.Allocator,
+) !?IndexedInput {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const body = semantic.blocks.items[@intFromEnum(function.body orelse return null)];
     for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |id| {
@@ -437,9 +438,61 @@ fn measureEstablishedSlotIndex(
         if (origin != .binding_use) continue;
         const formals = function.input_bindings;
         const ordinal = std.mem.indexOfScalar(@TypeOf(origin.binding_use), semantic.binding_refs.items[formals.start..][0..formals.len], origin.binding_use) orelse continue;
+        const move = semantic.node(args[2].value).content;
+        if (move == .move_value) {
+            const owner = semantic.node(move.move_value).content;
+            if (owner == .binding_use) try measureIndexedTransfer(semantic, function, id, allocation.binding_use, owner.binding_use, origin.binding_use, field.struct_field_access.field_index, slot.index, allocator);
+        }
         return .{ .argument = ordinal, .field = field.struct_field_access.field_index };
     }
     return null;
+}
+
+fn measureIndexedTransfer(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    call: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    allocation: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    source: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    record: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    field: u32,
+    index: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    allocator: std.mem.Allocator,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const decision = @import("4_semantics/safety/decision_transformer.zig");
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const inferred = (inference.inferCallEffect(semantic, function.body.?, call, &.{ source, record }, &.{}, .{
+        .extra_slots = 2,
+        .custody = &.{source},
+        .observed_backings = &.{.{ .binding = allocation, .live = @enumFromInt(2) }},
+        .unsigned_cells = &.{.{ .binding = record, .field = field }},
+        .opaque_retention = &.{.{
+            .anchor = allocation,
+            .source = source,
+            .dependencies = &.{},
+            .index = .{ .queried = index, .resident = @enumFromInt(3) },
+        }},
+    }, &context, workspace.allocator()) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.InvalidEvidenceCoordinate, error.UnrepresentedObservation => return,
+        else => return err,
+    }) orelse return;
+    const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+    const backing = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+    const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const pre = try context.select(backing, try context.select(occupied, .no, owned), .no);
+    const post = try context.select(owned, .no, occupied);
+    if (!try inferred.effect.establishes(pre, post, &context) or
+        inferred.effect.violates != try context.select(pre, .no, .yes)) return;
+    const scope = try workspace.allocator().alloc(@import("4_semantics/safety/guarded_transformer.zig").Slot, inferred.width);
+    for (scope, 0..) |*slot, ordinal| slot.* = @enumFromInt(ordinal);
+    const relation = try inferred.effect.materialize(scope, &context, workspace.allocator());
+    if (try relation.returnDomain(&context) != pre) return;
+    const name = semantic.text(semantic.declaration(function.declaration).name);
+    std.debug.print("indexed_transfer function={s} custody_transferred=true stale_or_occupied_rejected=true\n", .{name});
 }
 
 fn measureUnsignedFieldForwarding(

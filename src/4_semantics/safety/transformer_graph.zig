@@ -110,7 +110,7 @@ pub const Evidence = struct {
     pub const OpaqueRetention = struct {
         anchor: graph.GlobalBindingId,
         source: graph.GlobalBindingId,
-        destination: graph.GlobalBindingId,
+        destination: ?graph.GlobalBindingId = null,
         dependencies: []const decision.Relation.Dependency,
         /// When present, destination is the queried slot. The provider
         /// certifies that written is the evaluated index of the actual
@@ -120,6 +120,9 @@ pub const Evidence = struct {
 
         pub const IndexProjection = struct {
             queried: graph.GlobalNodeId,
+            /// Pointwise custody cell when the selected position has
+            /// no lexical binding in the semantic graph.
+            resident: ?Slot = null,
             /// Omit to recover the validated index from allocation-slot establishment.
             written: ?graph.GlobalNodeId = null,
         };
@@ -1632,11 +1635,11 @@ const Domain = struct {
         if (anchor != .binding_use or moved != .move_value) return error.UnsupportedTransformerNode;
         const source = self.semantic.node(moved.move_value).content;
         if (source != .binding_use) return error.UnsupportedTransformerNode;
-        const destination = (try self.indirectCustodyTarget(actuals[1].value, .read_write)) orelse return error.UnsupportedTransformerNode;
+        const destination = try self.indirectCustodyTarget(actuals[1].value, .read_write);
         var projection: ?Evidence.OpaqueRetention = null;
         for (self.opaque_retention) |item| {
             if (item.anchor != anchor.binding_use or item.source != source.binding_use or
-                item.destination != destination.binding) continue;
+                item.destination != (if (destination) |target| @as(?graph.GlobalBindingId, target.binding) else null)) continue;
             if (projection != null) return error.InvalidEvidenceCoordinate;
             projection = item;
         }
@@ -1655,7 +1658,10 @@ const Domain = struct {
         }
 
         const transferred = if (retention.index) |indices| blk: {
-            const written = indices.written orelse capture: {
+            if (indices.written != null and destination == null) return error.InvalidEvidenceCoordinate;
+            const written = if (indices.written != null)
+                indices.written.?
+            else capture: {
                 const slot = establishedSlot(self.semantic, self.body, consumer, actuals[1].value, anchor.binding_use) orelse
                     return error.UnresolvedReferenceTarget;
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
@@ -1663,8 +1669,19 @@ const Domain = struct {
             };
             const backing = try self.findObservedBacking(anchor.binding_use, null);
             const ready = try self.apply(state, try self.evidenceBit(backing.live), &.{});
-            break :blk try self.moveIntoProjectedSlot(ready, destination, actuals[2].value, source.binding_use, indices.queried, written);
-        } else try self.custodyMove(state, destination, actuals[2].value);
+            const abstract = indices.resident;
+            if ((destination == null) != (abstract != null)) return error.InvalidEvidenceCoordinate;
+            if (abstract) |cell| {
+                try self.validateDependencySlot(cell);
+                for (self.observed_backings) |observation| {
+                    if (cell == observation.live or cell == observation.initialized) return error.InvalidEvidenceCoordinate;
+                }
+                for (retention.dependencies) |dependency| {
+                    if (cell == dependency.value or cell == dependency.domain) return error.InvalidEvidenceCoordinate;
+                }
+            }
+            break :blk try self.moveIntoProjectedSlot(ready, destination, abstract, actuals[2].value, source.binding_use, indices.queried, written);
+        } else try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, actuals[2].value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
         return transferred.then(retain, self.context, self.arena);
@@ -1673,7 +1690,8 @@ const Domain = struct {
     fn moveIntoProjectedSlot(
         self: Domain,
         state: State,
-        destination: CustodyTarget,
+        destination: ?CustodyTarget,
+        resident: ?Slot,
         moved: graph.GlobalNodeId,
         source: graph.GlobalBindingId,
         queried: graph.GlobalNodeId,
@@ -1682,13 +1700,23 @@ const Domain = struct {
         const comparison_result = try self.comparison(.{ .operator = .equal, .left = queried, .right = written });
         const checked = try self.apply(state, comparison_result.safe, &.{});
         const matching = try self.applyEffect(checked, .{ .returns = comparison_result.value });
-        const into_slot = try self.custodyMove(matching, destination, moved);
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, source) == null)
+            return error.UnrepresentedObservation;
+        const source_slot = try self.coordinate(source);
+        const writable = if (destination) |target| target.ready else .yes;
+        var authority = try self.context.select(writable, try self.access(source_slot, false), .no);
+        authority = try self.context.select(authority, try self.access(source_slot, true), .no);
+        const into_slot = if (destination) |target|
+            try self.custodyMove(matching, target, moved)
+        else blk: {
+            var writes: [2]decision.Write = undefined;
+            const move = try decision.Relation.custodyMoveEffect(source_slot, resident.?, authority, &writes, self.context);
+            const transferred = try self.applyEffect(matching, move);
+            break :blk try self.retireCustodyObservations(transferred, source, source, .yes);
+        };
 
         const separate = try self.applyEffect(checked, .{ .returns = try self.context.select(comparison_result.value, .no, .yes) });
-        const source_slot = try self.coordinate(source);
-        var ready = try self.context.select(destination.ready, try self.context.variable(source_slot), .no);
-        ready = try self.context.select(ready, try self.access(source_slot, false), .no);
-        ready = try self.context.select(ready, try self.access(source_slot, true), .no);
+        const ready = try self.context.select(authority, try self.context.variable(source_slot), .no);
         const consumed = try self.apply(separate, ready, &.{.{ .slot = source_slot, .value = .no }});
         const retired = try self.retireCustodyObservations(consumed, source, source, .yes);
         return into_slot.join(retired, self.context, self.arena);
