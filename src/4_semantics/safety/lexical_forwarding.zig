@@ -163,6 +163,45 @@ pub fn initializerBeforeUse(
     return null;
 }
 
+/// Recover the actual argument whose evaluated value was copied into
+/// a returned record field. The caller still has to analyze the
+/// constructor call and preserve the argument snapshot at its site.
+pub fn forwardedUnsignedArgument(
+    allocator: std.mem.Allocator,
+    graph: *const graph_mod.GlobalSemanticGraph,
+    body: graph_mod.GlobalBlockId,
+    consumer: graph_mod.GlobalNodeId,
+    record: graph_mod.GlobalNodeId,
+    field: usize,
+) !?graph_mod.GlobalNodeId {
+    var value = graph.node(record).content;
+    if (value == .binding_use) {
+        const initializer = initializerBeforeUse(graph, body, consumer, value.binding_use) orelse return null;
+        value = graph.node(initializer).content;
+    }
+    var output: usize = 0;
+    if (value == .struct_field_access) {
+        output = value.struct_field_access.field_index;
+        value = graph.node(value.struct_field_access.value).content;
+    }
+    if (value != .function_call or value.function_call.callee_value != null or
+        @intFromEnum(value.function_call.callee) >= graph.functions.items.len) return null;
+    const callee = graph.function(value.function_call.callee);
+    if (callee.output_bindings.len != 1) return null;
+    const input = graph.node(value.function_call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
+    const actuals = input.struct_value_literal.fields;
+    const formals = graph.binding_refs.items[callee.input_bindings.start..][0..callee.input_bindings.len];
+    for (formals, 0..) |formal, index| {
+        if (!try provesUnsignedField(allocator, graph, callee, index, output, field)) continue;
+        const name = graph.text(graph.binding(formal).name);
+        for (graph.value_fields.items[actuals.start..][0..actuals.len]) |argument| {
+            if (std.mem.eql(u8, name, graph.text(argument.name))) return argument.value;
+        }
+    }
+    return null;
+}
+
 fn branchMovesToOutput(graph: *const graph_mod.GlobalSemanticGraph, id: graph_mod.GlobalBlockId, output: graph_mod.GlobalBindingId, links: []const graph_mod.GlobalBindingId, calls: []const ForwardedCall) bool {
     const block = graph.blocks.items[@intFromEnum(id)];
     if (block.nodes.len != 1) return false;

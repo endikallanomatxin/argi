@@ -2958,3 +2958,16 @@ to the copied index is rejected. The current call layout binds
 existing immutable arguments. Substitution from a freshly
 constructed result record still needs the checked forwarding
 fact to be carried at that call site.
+
+The benchmark now composes the established-slot position with
+the checked forwarding proof at the caller. It finds that the
+specialized `push_assume_capacity` passes the evaluated local
+`offset` through the slot constructor to the indexed insertion.
+The proof follows the record initializer only when its storage
+cannot be rewritten or escape before the consuming call.
+The constructor still executes and may have effects. This
+experiment certifies its scalar transport without replacing the
+constructor with that scalar. The stale-view companion still
+reports an ended root in the production checker. A complete
+collection proof still has to compose the allocation-generation,
+vacancy and custody obligations across these calls.
