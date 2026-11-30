@@ -285,6 +285,20 @@ pub const Product = struct {
         return true;
     }
 
+    /// Prove safety on the admitted entries and a predicate on every
+    /// normal exit. Both predicates use the same input-coordinate
+    /// convention. Composition pulls the exit check back through the
+    /// body without materializing its return relation.
+    pub fn establishes(self: Product, pre: decision.Formula, post: decision.Formula, context: *decision.Context) !bool {
+        var work = std.heap.ArenaAllocator.init(context.allocator);
+        defer work.deinit();
+        const arena = work.allocator();
+        const entry = try entryFilter(pre, context, arena);
+        const admitted = try entry.then(self, context, arena);
+        const probe: Product = .{ .violates = try context.select(post, .no, .yes) };
+        return (try admitted.then(probe, context, arena)).violates == .no;
+    }
+
     /// Verify a contract only on admitted entries. Both the body and
     /// promised outcomes are in the same frame, with implicit identity
     /// on cells outside their factors.

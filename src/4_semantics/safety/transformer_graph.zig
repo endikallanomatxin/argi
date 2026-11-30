@@ -2088,6 +2088,26 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(null, try modular.effect.checkContract(admitted, promised, &context));
     const checked_call = try modular.effect.publishContract(admitted, promised, &context, published_arena.allocator());
     try std.testing.expectEqualDeep(serial, try checked_call.materialize(domain_cells, &context, published_arena.allocator()));
+
+    // Check a library representation invariant for one arbitrary
+    // selected slot. The independent visibility cell abstracts whether
+    // the slot is exposed by the library's own range check.
+    const visible_slot: Slot = @enumFromInt(domain_cells.len);
+    const visible = try context.variable(decision.Relation.coordinate(visible_slot, .input));
+    const occupied = try context.variable(decision.Relation.coordinate(domain_cells[1], .input));
+    const invariant = try context.select(visible, occupied, .yes);
+    const begin = try context.select(visible, .no, admitted);
+    const reveal = try Product.fromTransformer(.{ .writes = &.{.{ .slot = visible_slot, .value = .yes }} }, &context, published_arena.allocator());
+    const insert_then_reveal = try checked_call.then(reveal, &context, published_arena.allocator());
+    try std.testing.expect(try insert_then_reveal.establishes(begin, invariant, &context));
+    try std.testing.expect(!try reveal.establishes(begin, invariant, &context));
+
+    // A final invariant cannot justify an observation that was unsafe
+    // before initialization.
+    const observe: Product = .{ .violates = try context.select(invariant, .no, .yes) };
+    const premature = try (try reveal.then(observe, &context, published_arena.allocator())).then(checked_call, &context, published_arena.allocator());
+    try std.testing.expect(!try premature.establishes(begin, invariant, &context));
+
     try std.testing.expectEqual(
         decision.Contract.Failure.stronger_requirement,
         (try modular.effect.checkContract(.yes, promised, &context)).?,

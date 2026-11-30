@@ -2802,3 +2802,16 @@ writable target. A fresh read-only observation of a refilled slot
 succeeds, while converting a stale mutable observation of the same
 slot fails. This covers the conversion used by the owning array
 element accessor once the slot selection itself is proved.
+
+A factored transformer can also prove a predicate on every normal
+exit from admitted entries. It composes the predicate as an exit
+obligation, so dependence on the result is pulled back by the same
+algorithm as a subsequent call. This includes failures on
+intermediate paths, even when the final state would meet the
+predicate. The opaque insertion graph test uses that operation to
+prove that exposing a selected slot after insertion preserves the
+implication from visibility to occupancy. Exposing it without
+insertion or observing it before insertion fails. Visibility is
+an explicit Boolean coordinate in this experiment. The translation
+from a concrete library's arithmetic guards and updates to that
+coordinate remains to be proved.
