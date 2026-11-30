@@ -2021,6 +2021,28 @@ const Domain = struct {
                 if (safe != .yes or retired.items.len != 0) return try self.apply(state, safe, retired.items);
                 return state;
             },
+            .switch_value => |id| {
+                const selection = self.semantic.switches.items[@intFromEnum(id)];
+                const ty = self.semantic.node(selection.expression).ty orelse return error.UnsupportedTransformerNode;
+                const scrutinee = try self.choiceValue(selection.expression, ty);
+                return try self.apply(state, scrutinee.safe, &.{});
+            },
+            .switch_case => |test_case| {
+                const selection = self.semantic.switches.items[@intFromEnum(test_case.selection)];
+                const arm = self.semantic.switch_cases.items[@intFromEnum(test_case.case)];
+                if (arm.payload_binding != null) return error.UnsupportedTransformerNode;
+                const ty = self.semantic.node(selection.expression).ty orelse return error.UnsupportedTransformerNode;
+                const scrutinee = try self.choiceValue(selection.expression, ty);
+                const variant = try variantBit(try self.binaryChoice(ty), arm.variant);
+                // No arm body runs along the unmatched chain, so the slot
+                // still holds the tag read at switch entry.
+                const passes = if ((variant == .yes) == (edge.outcome == .matched))
+                    scrutinee.value
+                else
+                    try self.context.select(scrutinee.value, .no, .yes);
+                const next = try self.applyEffect(state, .{ .returns = passes });
+                return if (next.isBottom()) null else next;
+            },
             .condition => |condition| {
                 const predicate = try self.choicePredicate(condition);
                 const passes = if (edge.outcome == .matched) predicate.value else try self.context.select(predicate.value, .no, .yes);
@@ -2116,7 +2138,6 @@ const Domain = struct {
                 .abort_statement => return null,
                 else => return error.UnsupportedTransformerNode,
             },
-            else => return error.UnsupportedTransformerNode,
         }
     }
 
@@ -2574,6 +2595,23 @@ test "safety graph choice assignments correlate canonical results with state cha
             try std.testing.expectEqual(expected == exit, context.evaluate(body.returns, Valuation{ .entry = entry, .exit = @intCast(exit) }));
         }
     }
+
+    // Matching a saved tag selects the same effects as testing it.
+    try semantic.switch_cases.append(a, .{
+        .value = @enumFromInt(2),
+        .variant = @enumFromInt(1),
+        .body = @enumFromInt(3),
+        .payload_binding = null,
+    });
+    try semantic.switches.append(a, .{
+        .expression = @enumFromInt(12),
+        .cases = .{ .start = 0, .len = 1 },
+        .default_block = null,
+        .exhaustive = false,
+    });
+    semantic.nodes.items[9].content = .{ .switch_statement = @enumFromInt(0) };
+    const matched = (try infer(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &context, .{})).?;
+    try std.testing.expectEqualDeep(body, matched);
 
     // Replace the local choice construction with a call exposing the
     // same correlation in its own two-coordinate frame.
