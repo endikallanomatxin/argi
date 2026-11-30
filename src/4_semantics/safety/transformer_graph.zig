@@ -941,7 +941,7 @@ fn plainPayloadType(semantic: *const graph.GlobalSemanticGraph, ty: graph.Global
     return !types.hasDestructor(semantic, ty) and @import("finite_graph.zig").isPlainValue(semantic, ty);
 }
 
-fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
+pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
     const range = types.variants(semantic, ty) orelse return null;
     if (range.len != 2) return null;
     var owner: ?graph.GlobalVariantId = null;

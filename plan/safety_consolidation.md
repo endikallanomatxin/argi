@@ -3553,3 +3553,15 @@ at the function boundary while branches and loop backedges compose
 only with their reachable fallthrough relations. This retains the
 success payload relation without turning any possible acquisition
 into definite backing ownership.
+
+The finite-graph benchmark now interprets the compiled `match` in
+`allocate_repacked` from an explicit cut point after `allocate_bytes`.
+For both incoming tags it checks returning feasibility, consumption of
+the scrutinee, and the corresponding tag, initialization and custody
+of the outgoing value. The match bindings are inferred and projected
+out. The plain-data classifier follows the layout and members of
+specialized generic records, allowing the bundled error payload to
+share the same rules as other value records. The reported proof
+starts with an initialized scrutinee whose custody agrees with its
+tag and an empty output slot. Allocation, the early return and the
+exact physical backing of the result remain outside this fragment.

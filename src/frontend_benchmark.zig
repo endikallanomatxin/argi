@@ -268,6 +268,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             continue;
         }
         if (function.body == null) continue;
+        try measureOwningMatch(semantic, function, allocator);
         try measureProjectedLifecycle(semantic, id, function, allocator);
         try measureOpaqueRelocation(io, semantic, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
@@ -373,6 +374,75 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         if (count != 0) std.debug.print("reachable_primitive_{s}={d}\n", .{ @tagName(primitive), count });
     }
     std.debug.print("finite_graph_us={d}\n", .{@divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000)});
+}
+
+// Compare the actual match fragment against its incoming and outgoing
+// occupancy invariant. The scrutinee is supplied at the call boundary.
+fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph, function: @import("4_semantics/global/graph.zig").Function, allocator: std.mem.Allocator) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
+    if (function.output_bindings.len != 1) return;
+    const output = semantic.binding_refs.items[function.output_bindings.start];
+    const ty = semantic.binding(output).ty;
+    const owner = inference.owningChoiceVariant(semantic, ty) orelse return;
+    const body_id = function.body orelse return;
+    const body = semantic.blocks.items[@intFromEnum(body_id)];
+    for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |statement| {
+        const match = semantic.node(statement).content;
+        if (match != .switch_statement) continue;
+        const selection = semantic.switches.items[@intFromEnum(match.switch_statement)];
+        if (!selection.exhaustive or selection.cases.len != 2 or selection.default_block != null) continue;
+        const scrutinee = semantic.node(selection.expression).content;
+        if (scrutinee != .binding_use or scrutinee.binding_use == output) continue;
+        if (!@import("4_semantics/global/types.zig").equal(semantic, ty, semantic.binding(scrutinee.binding_use).ty)) continue;
+
+        var context: SafetyDecision.Context = .{ .allocator = allocator };
+        defer context.deinit();
+        var workspace = std.heap.ArenaAllocator.init(allocator);
+        defer workspace.deinit();
+        const arena = workspace.allocator();
+        const slots: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3), @enumFromInt(4), @enumFromInt(5) };
+        const inferred = (inference.inferStatementSequence(semantic, body_id, &.{statement}, &.{ scrutinee.binding_use, output }, &.{}, .{
+            .extra_slots = 4,
+            .choice_payloads = &.{
+                .{ .binding = scrutinee.binding_use, .variant = owner, .initialized = slots[2], .occupied = slots[3] },
+                .{ .binding = output, .variant = owner, .initialized = slots[4], .occupied = slots[5] },
+            },
+        }, &context, arena) catch |err| switch (err) {
+            error.UnsupportedTransformerNode, error.UnresolvedReferenceTarget, error.MissingCallTransformer => continue,
+            else => return err,
+        }) orelse continue;
+        const variant_range = @import("4_semantics/global/types.zig").variants(semantic, ty).?;
+        const owner_is_first = @intFromEnum(owner) == variant_range.start;
+        const input_tag = try context.variable(SafetyDecision.Relation.coordinate(slots[0], .input));
+        const input_tag_owns = if (owner_is_first) try context.select(input_tag, .no, .yes) else input_tag;
+        const output_tag = try context.variable(SafetyDecision.Relation.coordinate(slots[1], .input));
+        const output_tag_owns = if (owner_is_first) try context.select(output_tag, .no, .yes) else output_tag;
+        const input_initialized = try context.variable(SafetyDecision.Relation.coordinate(slots[2], .input));
+        const input_occupied = try context.variable(SafetyDecision.Relation.coordinate(slots[3], .input));
+        const output_initialized = try context.variable(SafetyDecision.Relation.coordinate(slots[4], .input));
+        const output_occupied = try context.variable(SafetyDecision.Relation.coordinate(slots[5], .input));
+        const admitted = try context.select(input_initialized, try context.select(output_occupied, .no, .yes), .no);
+        const returned = try inferred.effect.returnDomain(&context);
+        const input_empty = try context.select(input_occupied, .no, .yes);
+        const consumed = try context.select(input_initialized, .no, input_empty);
+        const published = try context.select(output_initialized, consumed, .no);
+        for ([_]bool{ false, true }) |owns| {
+            const input_variant = if (owns) input_tag_owns else try context.select(input_tag_owns, .no, .yes);
+            const input_payload = if (owns) input_occupied else input_empty;
+            const incoming = try context.select(input_variant, input_payload, .no);
+            const pre = try context.select(admitted, incoming, .no);
+            const output_variant = if (owns) output_tag_owns else try context.select(output_tag_owns, .no, .yes);
+            const output_payload = if (owns) output_occupied else try context.select(output_occupied, .no, .yes);
+            const outgoing = try context.select(output_variant, output_payload, .no);
+            const post = try context.select(published, outgoing, .no);
+            if (try context.select(returned, .no, pre) != .no or !try inferred.effect.establishes(pre, post, &context)) break;
+        } else {
+            std.debug.print("compiled_owning_match function={s} success_and_error_repacked=true\n", .{
+                semantic.text(semantic.declaration(function.declaration).name),
+            });
+        }
+    }
 }
 
 // Compare the observation projection only. The benchmark keeps the

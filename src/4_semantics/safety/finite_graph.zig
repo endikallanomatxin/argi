@@ -202,6 +202,10 @@ fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
     const layout = switch (shape) {
         .structural => |record| record.layout,
         .nominal => |declaration| semantic.typeDefinition(declaration).struct_layout,
+        .generic => if (types.genericInstance(semantic, ty)) |instance| switch (instance.shape) {
+            .structure => |record| record.layout,
+            else => return false,
+        } else return false,
         else => return false,
     };
     if (layout != .regular or types.hasDestructor(semantic, ty)) return false;
