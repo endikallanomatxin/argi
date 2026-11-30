@@ -636,8 +636,37 @@ fn measureOpaqueRelocation(
             std.debug.print("compiled_opaque_relocation function={s} custody_transferred=true backing_and_admission_checked=true dependencies_retained=true\n", .{
                 semantic.text(semantic.declaration(function.declaration).name),
             });
+            try measureRelocationContinuation(semantic, function, effect.effect, scope, admitted, &context, arena);
         }
     }
+}
+
+fn measureRelocationContinuation(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    effect: SafetyProduct,
+    scope: []const @import("4_semantics/safety/guarded_transformer.zig").Slot,
+    admitted: SafetyDecision.Formula,
+    context: *SafetyDecision.Context,
+    arena: std.mem.Allocator,
+) !void {
+    const retire = try SafetyProduct.fromTransformer(.{ .writes = &.{.{ .slot = scope[4], .value = .no }} }, context, arena);
+    const relocated = try effect.then(retire, context, arena);
+    const new_owner = try context.variable(SafetyDecision.Relation.coordinate(scope[1], .input));
+    const new_backing = try context.variable(SafetyDecision.Relation.coordinate(scope[5], .input));
+    const old_backing = try context.variable(SafetyDecision.Relation.coordinate(scope[4], .input));
+    const readable = try context.select(new_owner, new_backing, .no);
+    const fresh: SafetyProduct = .{ .violates = try context.select(readable, .no, .yes) };
+    const saved: SafetyProduct = .{ .violates = try context.select(old_backing, .no, .yes) };
+    const fresh_result = try relocated.then(fresh, context, arena);
+    const saved_result = try relocated.then(saved, context, arena);
+    const fresh_relation = try fresh_result.materialize(scope, context, arena);
+    if (try fresh_relation.returnDomain(context) != admitted or
+        fresh_result.violates != effect.violates or saved_result.violates != .yes)
+        return error.CompiledRelocationMismatch;
+    std.debug.print("compiled_relocation_continuation function={s} fresh_read_proved=true saved_read_rejected=true\n", .{
+        semantic.text(semantic.declaration(function.declaration).name),
+    });
 }
 
 fn measureProjectedLifecycle(

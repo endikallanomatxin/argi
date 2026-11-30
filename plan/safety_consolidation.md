@@ -3242,3 +3242,11 @@ the union of its entry dependencies and those contributed by the
 moved value. The source domain remains conservative until it is
 certified empty. Deriving that certificate and proving relocation
 over the entire populated range are still pending.
+
+A continuation of the compiled opaque relocation now retires the
+source backing and checks both observations. The fresh destination
+read has exactly the admitted return domain of relocation and adds
+no violation. The old backing read fails on every normal relocation
+outcome. Retirement is supplied as a separate transformer here.
+The loop still needs to prove that all source slots have been moved
+before this retirement is allowed.
