@@ -119,8 +119,7 @@ pub const Evidence = struct {
 
     pub const ReservationCheck = struct {
         statement: graph.GlobalNodeId,
-        /// Coordinate for the pair of entry observations, in call order.
-        bindings: [2]graph.GlobalBindingId,
+        /// Predicate on the pair of observations evaluated by statement.
         separated: Slot,
     };
 
@@ -1376,6 +1375,13 @@ const Domain = struct {
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.reservation_checks, 0..) |check, index| {
+            try self.validateIndependentEvidenceSlot(check.separated, &.{});
+            for (self.reservation_checks[0..index]) |previous| {
+                if (previous.statement == check.statement or previous.separated == check.separated)
+                    return error.InvalidEvidenceCoordinate;
+            }
+        }
         for (self.custody_origins, 0..) |origin, ordinal| {
             const choice_owner = for (self.choice_payloads) |choice| {
                 if (choice.binding == origin.binding) break true;
@@ -2622,11 +2628,12 @@ const Domain = struct {
         const proof = for (self.reservation_checks) |candidate| {
             if (candidate.statement == statement) break candidate;
         } else return error.UnrepresentedObservation;
-        try self.validateIndependentEvidenceSlot(proof.separated, &.{});
         var ready: decision.Formula = .yes;
-        for (operands.allocations, proof.bindings) |operand, binding| {
+        for (operands.allocations) |operand| {
             const actual = self.semantic.node(operand).content;
-            if (actual != .binding_use or actual.binding_use != binding or self.semantic.binding(binding).mutability != .constant)
+            if (actual != .binding_use) return error.UnrepresentedObservation;
+            const binding = actual.binding_use;
+            if (self.semantic.binding(binding).mutability != .constant)
                 return error.UnrepresentedObservation;
             const observation = try self.findObservedBacking(binding, null);
             const readable = try self.access(try self.coordinate(binding), false);
@@ -5336,7 +5343,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
             .{ .binding = bindings[0], .live = left_live },
             .{ .binding = bindings[1], .live = right_live },
         },
-        .reservation_checks = &.{.{ .statement = call, .bindings = .{ bindings[0], bindings[1] }, .separated = separated }},
+        .reservation_checks = &.{.{ .statement = call, .separated = separated }},
     };
     var context: decision.Context = .{ .allocator = a };
     defer context.deinit();
