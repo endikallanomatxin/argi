@@ -1962,7 +1962,7 @@ fn measureDecisionOutcomes(
         }
     };
     if (!has_choice) return;
-    if (reference_inputs and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
+    if ((reference_inputs or owning_result) and outgoing.len == 1 and !function.flags.is_once and !function.flags.is_c_abi) {
         const cells = try std.mem.concat(frame_allocator, graph.GlobalBindingId, &.{ incoming, outgoing });
         try group.append(allocator, .{
             .function = id,

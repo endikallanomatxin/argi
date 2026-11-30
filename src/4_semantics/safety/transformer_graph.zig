@@ -1964,7 +1964,7 @@ const Domain = struct {
                     argument_width = try std.math.add(usize, argument_width, try unsignedWidth(self.semantic, field.ty));
                 }
                 const result_width: usize = if (result) |target| (if (target.payload != null) 3 else 1) else 0;
-                const mapping = try allocator.alloc(Slot, try std.math.add(usize, argument_width, result_width));
+                const mapping = try allocator.alloc(?Slot, try std.math.add(usize, argument_width, result_width));
                 defer allocator.free(mapping);
                 var authority: decision.Formula = .yes;
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
@@ -1975,14 +1975,31 @@ const Domain = struct {
                         if (moved != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, moved.binding_use) == null)
                             return error.UnsupportedTransformerNode;
                         out.* = try self.coordinate(moved.binding_use);
-                        authority = try self.context.select(authority, try self.context.variable(out.*), .no);
-                        authority = try self.context.select(authority, try self.access(out.*, false), .no);
-                        authority = try self.context.select(authority, try self.access(out.*, true), .no);
+                        authority = try self.context.select(authority, try self.context.variable(out.*.?), .no);
+                        authority = try self.context.select(authority, try self.access(out.*.?, false), .no);
+                        authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
                         continue;
                     }
                     const by_value = for (resolved.unsigned_fields) |projection| {
                         if (projection.argument == argument_index and projection.by_value) break true;
                     } else false;
+                    switch (argument) {
+                        .int_literal, .float_literal, .bool_literal, .char_literal => {
+                            // A literal has no argument-evaluation effect. Its
+                            // coordinate may be absent only if the relation
+                            // and its obligations are independent of it.
+                            if (by_value or resolved.factored_effect == null) return error.UnsupportedTransformerNode;
+                            for (resolved.observations) |observation| {
+                                if (observation.argument == argument_index) return error.UnsupportedTransformerNode;
+                            }
+                            for (resolved.unsigned_fields) |projection| {
+                                if (projection.argument == argument_index) return error.UnsupportedTransformerNode;
+                            }
+                            out.* = null;
+                            continue;
+                        },
+                        else => {},
+                    }
                     const temporal_only = for (resolved.observations) |observation| {
                         if (observation.argument == argument_index and observation.field != null) break true;
                     } else false;
@@ -2039,8 +2056,8 @@ const Domain = struct {
                     };
                     // Effects do not yet carry a may-access footprint. A
                     // mutable argument can be read or written before return.
-                    authority = try self.context.select(authority, try self.access(out.*, false), .no);
-                    if (!by_value) authority = try self.context.select(authority, try self.access(out.*, true), .no);
+                    authority = try self.context.select(authority, try self.access(out.*.?, false), .no);
+                    if (!by_value) authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
                 }
                 var observation_index = count;
                 for (resolved.observations) |observation| {
@@ -2120,13 +2137,18 @@ const Domain = struct {
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
                 const returned = if (resolved.factored_effect) |product| blk: {
-                    const rebased = try product.rebase(mapping, self.footprint.len, self.context, self.arena);
+                    const rebased = try product.rebaseSparse(mapping, self.footprint.len, self.context, self.arena);
                     break :blk try authorized_entry.then(rebased, self.context, self.arena);
-                } else try self.composeRelation(authorized_entry, try resolved.effect.instantiate(mapping, self.footprint, self.context), self.footprint);
+                } else blk: {
+                    const dense = try allocator.alloc(Slot, mapping.len);
+                    defer allocator.free(dense);
+                    for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
+                    break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
+                };
                 var completed = returned;
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
-                    const vacant = try self.context.select(try self.context.variable(mapping[index]), .no, .yes);
+                    const vacant = try self.context.select(try self.context.variable(mapping[index].?), .no, .yes);
                     completed = try self.apply(completed, vacant, &.{});
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
                     const binding = self.semantic.node(moved).content.binding_use;
@@ -3125,6 +3147,19 @@ test "safety graph choice assignments correlate canonical results with state cha
     factored_call.factored_effect = product;
     const factored = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
     try std.testing.expectEqualDeep(called, factored);
+
+    const address_argument = semantic.nodes.items[13];
+    semantic.nodes.items[13].content = .{ .bool_literal = true };
+    semantic.nodes.items[13].ty = bool_type;
+    try std.testing.expectError(error.MissingCoordinate, inferWithCalls(
+        &semantic,
+        @enumFromInt(0),
+        &.{ flag, result, resident, saved },
+        &.{factored_call},
+        &context,
+        .{},
+    ));
+    semantic.nodes.items[13] = address_argument;
 
     // The caller snapshots the returned tag before replacing its slot.
     // Filtering on that snapshot must retain the frame of the skipped write.
