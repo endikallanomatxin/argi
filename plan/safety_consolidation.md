@@ -3435,18 +3435,23 @@ two distinct boundaries to resolve before using a frame rule
 across allocation failure. The experiment did not change core.
 
 An always-failing provider separates concrete effects from the
-wrapper's conservative approximation. In the copied core with
-`writes(self)`, the provider summary has no unknown access or writes.
-Passing the provider directly preserves known access through
-`allocate_bytes`; passing it through a borrowed Virtual leaves
-`allocate_bytes` unknown. Changing the copied declaration to
-`no_access()` still leaves the Virtual wrapper unknown. The typed
-`allocate#(String)` summary is unknown with either binding.
-As a diagnostic ablation, removing the metadata preparation call in
-the copied core leaves these results unchanged. The metadata call is
-therefore insufficient to explain the loss of precision. The
-ablation was restored and cannot serve as a model of successful
-allocation.
+wrapper's conservative approximation. Run the copied benchmark from
+the directory containing the copied core. The development fallback
+resolves `core` against the working directory. Earlier runs from
+the repository root instead used the repository core, so they did
+not test the contract edits or the metadata ablation.
+
+With the copied `writes(self)` contract, the provider summary has no
+unknown access or writes. Both calls to `allocate_bytes` have known
+access. The direct binding records no input write, while the
+Virtual binding records one write to its receiver region. The copied
+`no_access()` declaration removes that write from the Virtual wrapper.
+The typed `allocate#(String)` summary remains unknown with either
+binding. Removing only the metadata preparation call from the copied
+core makes the typed summary known in the direct case. A second
+control that replaces the typed wrapper with a direct return of
+`allocate_bytes` also has known access. These are compiler-analysis
+ablations and were restored after measurement.
 
 The native metadata primitive reads the receipt and initializes its
 reserved backing prefix. Any future footprint for it must describe
