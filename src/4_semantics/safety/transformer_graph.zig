@@ -165,6 +165,9 @@ pub const Evidence = struct {
             /// Coordinates from a certified partition of the evaluated
             /// ranges. An origin label alone cannot certify this partition.
             partition: []const Product.RangeMembership,
+            /// Use the checked indices of two equal-layout slots of the
+            /// same immutable backing snapshot.
+            evaluated_indices,
         },
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
@@ -977,6 +980,7 @@ fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.Globa
 pub const EstablishedSlot = struct {
     allocation: graph.GlobalNodeId,
     index_evaluation: graph.GlobalNodeId,
+    evaluation: graph.GlobalNodeId,
     index: graph.GlobalNodeId,
     /// No other statement can execute between acquisition and use.
     uninterrupted: bool,
@@ -1071,6 +1075,7 @@ pub fn slotAcquisition(
         .allocation = allocation,
         .index = result,
         .index_evaluation = index_evaluation,
+        .evaluation = evaluation,
         .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
     };
 }
@@ -2466,11 +2471,31 @@ const Domain = struct {
         const actuals = self.semantic.value_fields.items[fields.start..][0..2];
         var ready = try self.context.select(try self.evidenceBit(evidence.authority), try self.evidenceBit(evidence.relocatable), .no);
         const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable };
+        for (coordinates, 0..) |cell, index| {
+            try self.validateDependencySlot(cell);
+            if (std.mem.indexOfScalar(Slot, coordinates[0..index], cell) != null) return error.UnprovedSeparation;
+            for (self.observed_backings) |backing| {
+                if (cell == backing.live or cell == backing.initialized) return error.InvalidEvidenceCoordinate;
+            }
+        }
+        var acquisitions: [2]EstablishedSlot = undefined;
+        var backing_bindings: [2]graph.GlobalBindingId = undefined;
+        for (actuals, &acquisitions, &backing_bindings) |argument, *slot, *binding| {
+            const acquisition = slotAcquisition(self.semantic, self.body, statement, argument.value) orelse return error.UnresolvedReferenceTarget;
+            const allocation = self.semantic.node(acquisition.allocation).content;
+            if (allocation != .binding_use or self.semantic.binding(allocation.binding_use).mutability != .constant)
+                return error.UnresolvedReferenceTarget;
+            slot.* = acquisition;
+            binding.* = allocation.binding_use;
+            const backing = try self.findObservedBacking(allocation.binding_use, null);
+            ready = try self.context.select(ready, try self.evidenceBit(backing.live), .no);
+        }
         const separation = switch (evidence.separation) {
             .obligation => |cell| blk: {
                 try self.validateIndependentEvidenceSlot(cell, &coordinates);
                 break :blk try self.evidenceBit(cell);
             },
+            .evaluated_indices => try self.separateIndexedSlots(actuals, backing_bindings, acquisitions),
             .partition => |cells| blk: {
                 for (cells) |cell| {
                     try self.validateIndependentEvidenceSlot(cell.source, &coordinates);
@@ -2480,26 +2505,39 @@ const Domain = struct {
             },
         };
         ready = try self.context.select(separation, ready, .no);
-        for (coordinates, 0..) |cell, index| {
-            try self.validateDependencySlot(cell);
-            if (std.mem.indexOfScalar(Slot, coordinates[0..index], cell) != null) return error.UnprovedSeparation;
-            for (self.observed_backings) |backing| {
-                if (cell == backing.live or cell == backing.initialized) return error.InvalidEvidenceCoordinate;
-            }
-        }
-        for (actuals) |argument| {
-            const acquisition = slotAcquisition(self.semantic, self.body, statement, argument.value) orelse return error.UnresolvedReferenceTarget;
-            const allocation = self.semantic.node(acquisition.allocation).content;
-            if (allocation != .binding_use or self.semantic.binding(allocation.binding_use).mutability != .constant)
-                return error.UnresolvedReferenceTarget;
-            const backing = try self.findObservedBacking(allocation.binding_use, null);
-            ready = try self.context.select(ready, try self.evidenceBit(backing.live), .no);
-        }
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
         const moved = try self.applyEffect(state, move);
         try self.validateRetention(evidence.dependencies, &coordinates);
         return moved.then(try Product.retention(evidence.dependencies, self.context, self.arena), self.context, self.arena);
+    }
+
+    fn separateIndexedSlots(
+        self: Domain,
+        actuals: []const graph.ValueField,
+        bindings: [2]graph.GlobalBindingId,
+        slots: [2]EstablishedSlot,
+    ) !decision.Formula {
+        if (bindings[0] != bindings[1] or
+            !stableIndexExpression(self.semantic, slots[0]) or !stableIndexExpression(self.semantic, slots[1]))
+            return error.UnprovedSeparation;
+        const adjacent = @import("lexical_forwarding.zig").consecutiveStatements;
+        // The checked acquisitions may be adjacent to each other, with
+        // the second immediately before the relocation.
+        if (!(slots[0].uninterrupted and slots[1].uninterrupted) and
+            !(slots[1].uninterrupted and adjacent(self.semantic, self.body, slots[0].evaluation, slots[1].evaluation)) and
+            !(slots[0].uninterrupted and adjacent(self.semantic, self.body, slots[1].evaluation, slots[0].evaluation)))
+            return error.UnprovedSeparation;
+        const left_type = self.semantic.semanticType(self.semantic.node(actuals[0].value).ty orelse return error.UnsupportedTransformerNode);
+        const right_type = self.semantic.semanticType(self.semantic.node(actuals[1].value).ty orelse return error.UnsupportedTransformerNode);
+        if (left_type != .pointer or right_type != .pointer or
+            !types.equal(self.semantic, left_type.pointer.child, right_type.pointer.child))
+            return error.UnprovedSeparation;
+        // Byte disjointness cannot distinguish the custody of zero-size values.
+        if ((types.sizeOf(self.semantic, left_type.pointer.child) catch return error.UnprovedSeparation) == 0)
+            return error.UnprovedSeparation;
+        const equal = try self.comparison(.{ .operator = .equal, .left = slots[0].index, .right = slots[1].index });
+        return self.context.select(equal.safe, try self.context.select(equal.value, .no, .yes), .no);
     }
 
     fn exactOpaqueMove(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
@@ -4985,4 +5023,46 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const forwarded_twice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, destination }, &.{}, forwarding, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(.no, try forwarded_twice.effect.returnDomain(&context));
     try std.testing.expectEqual(.yes, forwarded_twice.effect.violates);
+}
+
+test "safety checked indices prove separation only within the same backing snapshot" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const location: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const index_type: graph.GlobalTypeId = @enumFromInt(0);
+    const reference_type: graph.GlobalTypeId = @enumFromInt(1);
+    try semantic.types.appendSlice(a, &.{
+        .{ .builtin = .UIntNative },
+        .{ .pointer = .{ .child = index_type, .mutability = .read_write } },
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = index_type, .content = .{ .int_literal = 0 } },
+        .{ .source = location, .ty = index_type, .content = .{ .int_literal = 1 } },
+        .{ .source = location, .ty = reference_type, .content = .{ .binding_use = @enumFromInt(0) } },
+    });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    // Literal comparisons need only the graph and decision context.
+    var domain: Domain = undefined;
+    domain.semantic = &semantic;
+    domain.context = &context;
+    const actual: graph.ValueField = .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(2) };
+    const backing: graph.GlobalBindingId = @enumFromInt(0);
+    const first: EstablishedSlot = .{
+        .allocation = @enumFromInt(2),
+        .index = @enumFromInt(0),
+        .index_evaluation = @enumFromInt(2),
+        .evaluation = @enumFromInt(2),
+        .uninterrupted = true,
+    };
+    var second = first;
+    second.index = @enumFromInt(1);
+    try std.testing.expectEqual(decision.Formula.yes, try domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ first, second }));
+    try std.testing.expectEqual(decision.Formula.no, try domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ first, first }));
+    try std.testing.expectError(error.UnprovedSeparation, domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, @enumFromInt(1) }, .{ first, second }));
+    var interrupted = first;
+    interrupted.uninterrupted = false;
+    second.uninterrupted = false;
+    try std.testing.expectError(error.UnprovedSeparation, domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ interrupted, second }));
 }
