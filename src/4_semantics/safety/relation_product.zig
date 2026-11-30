@@ -213,6 +213,37 @@ pub const Product = struct {
         return .{ .product = self, .context = context, .mapping = formal_to_caller, .written_frame = mapped };
     }
 
+    /// Rebase a product for further symbolic composition. Concrete
+    /// application can instead borrow the mapping through bind.
+    pub fn rebase(self: Product, mapping: []const Slot, caller_width: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const scratch = context.allocator;
+        const mapped = try scratch.alloc(bool, caller_width);
+        defer scratch.free(mapped);
+        for (mapping) |slot| {
+            if (@intFromEnum(slot) > (std.math.maxInt(u32) - 2) / 3) return error.InvalidFootprint;
+        }
+        _ = try self.bind(context, mapping, mapped);
+        const failure = try (decision.Relation{ .violates = self.violates }).renameCoordinates(mapping, context);
+        var result: Product = .{ .violates = failure.violates };
+        try result.factors.ensureTotalCapacity(arena, self.factors.items.len);
+        for (self.factors.items) |factor| {
+            const scope = try arena.alloc(Slot, factor.footprint.len);
+            for (factor.footprint, scope) |formal, *actual| actual.* = mapping[@intFromEnum(formal)];
+            std.mem.sortUnstable(Slot, scope, {}, struct {
+                fn lessThan(_: void, left: Slot, right: Slot) bool {
+                    return @intFromEnum(left) < @intFromEnum(right);
+                }
+            }.lessThan);
+            const relation = try factor.relation.renameCoordinates(mapping, context);
+            result.factors.appendAssumeCapacity(.{
+                .footprint = scope,
+                .relation = relation,
+                .return_domain = try relation.returnDomain(context),
+            });
+        }
+        return result;
+    }
+
     pub const Bound = struct {
         product: Product,
         context: *const decision.Context,
@@ -391,4 +422,18 @@ test "safety factored retention preserves a split-order dependency relation" {
     try std.testing.expectEqual(@as(usize, 1), merged.factors.items.len);
     const expected = try decision.Relation.retainDependencies(&connected, cells, &context);
     try std.testing.expectEqualDeep(expected, try merged.materialize(cells, &context, allocator));
+
+    const mapping: []const Slot = &.{ cells[3], cells[1], cells[2], cells[0] };
+    const rebound = try product.rebase(mapping, cells.len, &context, allocator);
+    try std.testing.expectEqual(@as(usize, 2), rebound.factors.items.len);
+    const expected_rebound = try direct.instantiate(mapping, cells, &context);
+    try std.testing.expectEqualDeep(expected_rebound, try rebound.materialize(cells, &context, allocator));
+    try std.testing.expectError(error.UnprovedSeparation, product.rebase(
+        &.{ cells[0], cells[1], cells[2], cells[0] },
+        cells.len,
+        &context,
+        allocator,
+    ));
+    const subsequent = try merged.then(rebound, &context, allocator);
+    try std.testing.expectEqualDeep(try expected.then(expected_rebound, &context), try subsequent.materialize(cells, &context, allocator));
 }

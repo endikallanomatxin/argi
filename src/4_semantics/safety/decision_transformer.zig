@@ -252,12 +252,15 @@ pub const Transformer = struct {
 const Renaming = struct {
     context: *Context,
     mapping: []const Slot,
+    phased: bool = false,
     memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty,
 
     fn resolve(self: *const Renaming, slot: Slot) error{MissingCoordinate}!Slot {
         const index = @intFromEnum(slot);
-        if (index >= self.mapping.len) return error.MissingCoordinate;
-        return self.mapping[index];
+        const cell = if (self.phased) index / 3 else index;
+        if (cell >= self.mapping.len) return error.MissingCoordinate;
+        const mapped = self.mapping[cell];
+        return if (self.phased) Relation.coordinate(mapped, @enumFromInt(index % 3)) else mapped;
     }
 
     fn precedes(self: *const Renaming, slot: Slot, child: Formula) bool {
@@ -422,20 +425,19 @@ pub const Relation = struct {
         }
         if (matched != formal_to_caller.len) return error.MissingCoordinate;
 
-        const mapping = try allocator.alloc(Slot, try std.math.mul(usize, formal_to_caller.len, 3));
-        defer allocator.free(mapping);
-        for (formal_to_caller, 0..) |slot, index| {
-            mapping[index * 3] = coordinate(slot, .input);
-            mapping[index * 3 + 1] = coordinate(slot, .intermediate);
-            mapping[index * 3 + 2] = coordinate(slot, .output);
-        }
-        var renaming: Renaming = .{ .context = context, .mapping = mapping };
+        return (try self.renameCoordinates(formal_to_caller, context)).frame(untouched.items, context);
+    }
+
+    /// Rename a relation under a mapping whose range and separation
+    /// have been checked by its caller. Frame cells are handled separately.
+    pub fn renameCoordinates(self: Relation, formal_to_caller: []const Slot, context: *Context) !Relation {
+        const allocator = context.allocator;
+        var renaming: Renaming = .{ .context = context, .mapping = formal_to_caller, .phased = true };
         defer renaming.memo.deinit(allocator);
-        const bound_relation: Relation = .{
+        return .{
             .returns = try renaming.apply(self.returns),
             .violates = try renaming.apply(self.violates),
         };
-        return bound_relation.frame(untouched.items, context);
     }
 
     pub fn join(a: Relation, b: Relation, context: *Context) !Relation {

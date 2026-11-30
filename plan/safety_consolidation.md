@@ -2676,3 +2676,11 @@ The revised 64-pair benchmark derived 64 factors and retained
 384 nodes in 0.278 ms with 192,288 B of working arena capacity
 in one ReleaseFast run. The graph still needs to carry the
 components across calls without materializing the product.
+
+Products can now rebase into a caller frame for further symbolic
+composition. Each factor and the violation predicate use the
+same phased coordinate mapping, without expanding the mapping
+into three copies or materializing their conjunction. The graph
+call path still uses monolithic relations. The product regression
+compares rebasing and subsequent composition against monolithic
+instantiation and rejects a noninjective mapping.
