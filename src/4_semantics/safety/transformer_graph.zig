@@ -608,6 +608,8 @@ fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.Globa
 }
 
 pub const EstablishedSlot = struct {
+    allocation: graph.GlobalNodeId,
+    index_evaluation: graph.GlobalNodeId,
     index: graph.GlobalNodeId,
     /// No other statement can execute between acquisition and use.
     uninterrupted: bool,
@@ -625,6 +627,35 @@ pub fn establishedSlot(
     allocation: graph.GlobalBindingId,
 ) ?EstablishedSlot {
     if (semantic.binding(allocation).mutability != .constant) return null;
+    const result = slotAcquisition(semantic, body, consumer, pointer) orelse return null;
+    const selected = semantic.node(result.allocation).content;
+    if (selected != .binding_use or selected.binding_use != allocation) return null;
+    if (!stableIndexExpression(semantic, result)) return null;
+    return result;
+}
+
+fn stableIndexExpression(semantic: *const graph.GlobalSemanticGraph, witness: EstablishedSlot) bool {
+    const snapshot = semantic.node(witness.index).content;
+    switch (snapshot) {
+        .int_literal => {},
+        .binding_use => |binding| if (semantic.binding(binding).mutability != .constant) return false,
+        .struct_field_access => |field| {
+            const base = semantic.node(field.value).content;
+            if (base != .binding_use or semantic.binding(base.binding_use).mutability != .constant or
+                semantic.semanticType(semantic.binding(base.binding_use).ty) == .pointer) return false;
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// Identify the allocation and index operands of the checked primitive.
+pub fn slotAcquisition(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    consumer: graph.GlobalNodeId,
+    pointer: graph.GlobalNodeId,
+) ?EstablishedSlot {
     const value = semantic.node(slotInitializer(semantic, body, consumer, pointer)).content;
     const call = switch (value) {
         .function_call => value,
@@ -639,17 +670,13 @@ pub fn establishedSlot(
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
     const fields = input.struct_value_literal.fields;
     const actual = semantic.value_fields.items[fields.start..][0..fields.len];
-    var same_allocation = false;
+    var allocation: ?graph.GlobalNodeId = null;
     var index: ?graph.GlobalNodeId = null;
     for (actual) |argument| {
         const name = semantic.text(argument.name);
-        if (std.mem.eql(u8, name, "allocation")) {
-            const selected = semantic.node(argument.value).content;
-            same_allocation = selected == .binding_use and selected.binding_use == allocation;
-        }
+        if (std.mem.eql(u8, name, "allocation")) allocation = argument.value;
         if (std.mem.eql(u8, name, "index")) index = argument.value;
     }
-    if (!same_allocation) return null;
     const pointer_node = semantic.node(pointer).content;
     const evaluation = if (pointer_node == .binding_use) blk: {
         const block = semantic.blocks.items[@intFromEnum(body)];
@@ -667,32 +694,37 @@ pub fn establishedSlot(
         return null;
     const result = semantic.value_fields.items[payload.struct_value_literal.fields.start].value;
     if (!types.isBuiltin(semantic, semantic.node(result).ty orelse return null, .UIntNative)) return null;
-    const snapshot = semantic.node(result).content;
-    switch (snapshot) {
-        .int_literal => {},
-        .binding_use => |binding| if (semantic.binding(binding).mutability != .constant) return null,
-        .struct_field_access => |field| {
-            const base = semantic.node(field.value).content;
-            if (base != .binding_use or semantic.binding(base.binding_use).mutability != .constant or
-                semantic.semanticType(semantic.binding(base.binding_use).ty) == .pointer) return null;
-        },
-        else => return null,
-    }
+    const index_value = semantic.node(index.?).content;
+    const index_evaluation = if (index_value == .binding_use) blk: {
+        const block = semantic.blocks.items[@intFromEnum(body)];
+        for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+            const statement = semantic.node(id).content;
+            if (statement == .binding_declaration and statement.binding_declaration == index_value.binding_use)
+                break :blk id;
+        }
+        return null;
+    } else evaluation;
     return .{
+        .allocation = allocation orelse return null,
         .index = result,
+        .index_evaluation = index_evaluation,
         .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
     };
 }
 
 /// Read-only conversion preserves the observation of its evaluated
 /// argument. Match the registered operation and its sole result field.
-fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?graph.GlobalNodeId {
-    const field = semantic.node(expression).content;
-    if (field != .struct_field_access or field.struct_field_access.field_index != 0) return null;
-    const call = semantic.node(field.struct_field_access.value).content;
+pub fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?graph.GlobalNodeId {
+    const value = semantic.node(expression).content;
+    const call = switch (value) {
+        .function_call => value,
+        .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,
+        else => return null,
+    };
     if (call != .function_call or call.function_call.callee_value != null or
         @intFromEnum(call.function_call.callee) >= semantic.functions.items.len or
-        semantic.function(call.function_call.callee).safety_primitive != .read_reference) return null;
+        semantic.function(call.function_call.callee).safety_primitive != .read_reference or
+        semantic.function(call.function_call.callee).output.len != 1) return null;
     const input = semantic.node(call.function_call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0 or
         input.struct_value_literal.fields.len != 1) return null;

@@ -887,7 +887,7 @@ fn measureScalarCapacityGuard(
         try full_relation.returnDomain(context) != try context.select(less, ready, .no) or
         try context.select(full_post, .no, full_relation.returns) != .no)
         return error.CompiledAppendCompositionMismatch;
-    const read_guard = try inferElementRangeGuard(semantic, reference, counter_field, context, arena) orelse return;
+    const read_guard = try inferElementRangeGuard(semantic, reference, counter_field, backing_projection.field, context, arena) orelse return;
     const read_mapping = try arena.alloc(@TypeOf(storage[0]), read_guard.width);
     @memcpy(read_mapping[0..2], footprint[0..2]);
     for (0..width) |bit| {
@@ -920,6 +920,7 @@ fn inferElementRangeGuard(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     reference: @import("4_semantics/global/graph.zig").GlobalBindingId,
     counter_field: u32,
+    backing_field: u32,
     context: *SafetyDecision.Context,
     arena: std.mem.Allocator,
 ) !?@import("4_semantics/safety/transformer_graph.zig").InferredProduct {
@@ -959,7 +960,27 @@ fn inferElementRangeGuard(
             error.UnsupportedTransformerNode, error.InvalidEvidenceCoordinate, error.UnresolvedReferenceTarget => continue,
             else => return err,
         }) orelse continue;
-        std.debug.print("compiled_element_range_guard function={s}\n", .{semantic.text(semantic.declaration(function.declaration).name)});
+        const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];
+        const assignment = semantic.node(statements[statements.len - 1]).content;
+        if (assignment != .assignment or assignment.assignment.binding != output) continue;
+        const mutable = inference.readReferenceBase(semantic, assignment.assignment.value) orelse continue;
+        const acquisition = inference.slotAcquisition(semantic, body_id, statements[statements.len - 1], mutable) orelse continue;
+        if (!acquisition.uninterrupted) continue;
+        const allocation = inference.borrowedField(semantic, acquisition.allocation) orelse continue;
+        if (allocation.binding != bindings[0] or allocation.field != backing_field) continue;
+        const slot_index = semantic.node(acquisition.index).content;
+        if (slot_index != .struct_field_access) continue;
+        const actual_index = (try @import("4_semantics/safety/lexical_forwarding.zig").forwardedUnsignedArgument(
+            context.allocator,
+            semantic,
+            body_id,
+            acquisition.index_evaluation,
+            slot_index.struct_field_access.value,
+            slot_index.struct_field_access.field_index,
+        )) orelse continue;
+        const selected = semantic.node(actual_index).content;
+        if (selected != .binding_use or selected.binding_use != bindings[1]) continue;
+        std.debug.print("compiled_element_range_guard function={s} acquisition_index_matches=true read_only_result=true\n", .{semantic.text(semantic.declaration(function.declaration).name)});
         return result;
     }
     return null;

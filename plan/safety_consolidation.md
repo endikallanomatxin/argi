@@ -3212,3 +3212,13 @@ that the guard forwards every normal append outcome. It then checks
 resident custody and backing validity as explicit observation
 obligations. The accessor's address construction, slot acquisition
 and returned reference remain outside this continuation.
+
+The read-only accessor audit now follows the actual returned value
+back through the registered read-reference conversion and adjacent
+checked slot acquisition. It checks that acquisition uses the same
+allocation field as insertion and the same captured input as the
+bounds check. The forwarding proof is evaluated at the index capture,
+so a mutable local descriptor is not read again after acquisition.
+This certifies the selection and read-only conversion path. The
+continuation still supplies the occupancy and backing obligations
+explicitly and does not infer the public getter or relocation.
