@@ -242,7 +242,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         }
         if (function.body == null) continue;
         try measureProjectedLifecycle(semantic, id, function, allocator);
-        try measureOpaqueRelocation(semantic, function, allocator);
+        try measureOpaqueRelocation(io, semantic, function, allocator);
         try measureDecisionCustody(semantic, function, owned_types.items, allocator);
         try measureUnsignedFieldForwarding(semantic, function, allocator);
         {
@@ -567,6 +567,7 @@ fn measureUnsignedFieldForwarding(
 }
 
 fn measureOpaqueRelocation(
+    io: std.Io,
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
     function: @import("4_semantics/global/graph.zig").Function,
     allocator: std.mem.Allocator,
@@ -642,7 +643,7 @@ fn measureOpaqueRelocation(
             const callee_id = for (semantic.functions.items, 0..) |candidate, ordinal| {
                 if (candidate.body == body_id) break @as(graph.GlobalFunctionId, @enumFromInt(ordinal));
             } else continue;
-            try measureRelocationLoopIndices(semantic, callee_id, indices, backings[0].binding, .{ .effect = effect.effect, .context = &context, .arena = arena });
+            try measureRelocationLoopIndices(semantic, callee_id, indices, backings[0].binding, .{ .effect = effect.effect, .context = &context, .workspace = &workspace, .io = io });
         }
     }
 }
@@ -650,7 +651,8 @@ fn measureOpaqueRelocation(
 const RelocationExperiment = struct {
     effect: SafetyProduct,
     context: *SafetyDecision.Context,
-    arena: std.mem.Allocator,
+    workspace: *std.heap.ArenaAllocator,
+    io: std.Io,
 };
 
 fn measureRelocationLoopIndices(
@@ -803,7 +805,10 @@ fn proveRelocationInduction(
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const Slot = @import("4_semantics/safety/guarded_transformer.zig").Slot;
     const context = experiment.context;
-    const arena = experiment.arena;
+    const arena = experiment.workspace.allocator();
+    const start = std.Io.Timestamp.now(experiment.io, .boot).nanoseconds;
+    const entry_nodes = context.nodes.count();
+    const entry_capacity = experiment.workspace.queryCapacity();
     const assignment = semantic.node(advance).content;
     if (assignment != .assignment or assignment.assignment.binding != cursor) return;
     const update = (inference.inferStatementSequence(semantic, body, &.{advance}, &.{cursor}, &.{}, .{
@@ -910,6 +915,15 @@ fn proveRelocationInduction(
         return error.CompiledRelocationInvariantMismatch;
     std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true compiled_release_matches_source={}\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), release,
+    });
+    const elapsed = std.Io.Timestamp.now(experiment.io, .boot).nanoseconds - start;
+    const published_nodes = try iteration_relation.reachableNodeCount(context, context.allocator);
+    std.debug.print("compiled_relocation_cost function={s} elapsed_us={d} allocated_nodes={d} reachable_iteration_nodes={d} added_arena_capacity_bytes={d}\n", .{
+        semantic.text(semantic.declaration(caller.declaration).name),
+        @divTrunc(elapsed, 1000),
+        context.nodes.count() - entry_nodes,
+        published_nodes,
+        experiment.workspace.queryCapacity() - entry_capacity,
     });
 }
 

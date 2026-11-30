@@ -3317,3 +3317,20 @@ from the exit invariant, retires the old backing and preserves
 destination custody. Both early and repeated release fail. The
 destructor's identity and operand come from the compiled graph.
 Its release semantics remain an explicit model at this cut point.
+
+A focused timer now measures the compiled projected relocation
+induction, including scalar guard and increment lowering, rebasing,
+composition and the implication checks. In three serial Debug
+runs of `array_owned_strings_straight`, this section took
+527.0–537.1 ms and added 209,908 decision nodes. Only 6,021
+nodes were reachable from the materialized iteration relation.
+The projection arena grew by 25,200 bytes. Decision nodes and
+decision caches are allocated separately from that arena.
+
+The production safety phase of the same runs took 130.0–131.0 ms.
+Whole-process peak RSS, including both phases and all other audits,
+was 216,796–216,804 KiB. A local execution-loan checker edit was
+present as in the previous audit. These are measurements of
+different scopes. The large gap between allocated and reachable
+nodes motivates measuring transient decision allocations when
+comparing representations for native-width scalar relations.
