@@ -3377,3 +3377,12 @@ same field after the release call and an intervening call. This
 checks the storage identities and ownership operand of publication.
 The release, intervening invalidation and whole-record replacement
 still need to be composed as effects to verify the complete exit.
+
+The exit audit now infers the lifecycle effect of the actual call
+following release and composes it with projected allocation retirement.
+The call receives the same borrowed record, and the inferred lifecycle
+projection is a different field from the allocation. The composition
+retires the old allocation and shape observations separately while
+preserving destination custody and current shape initialization.
+Allocation release remains modeled at the cut point. The verified
+replacement operand is not yet interpreted as an installing effect.

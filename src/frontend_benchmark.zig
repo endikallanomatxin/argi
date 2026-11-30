@@ -711,7 +711,12 @@ fn measureRelocationLoopIndices(
     }
 }
 
-const RelocationExit = struct { release: bool = false, publication: bool = false };
+const RelocationExit = struct {
+    release: bool = false,
+    publication: bool = false,
+    backing_field: ?u32 = null,
+    invalidation: ?@import("4_semantics/global/graph.zig").GlobalFunctionId = null,
+};
 
 fn inspectRelocationExit(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
@@ -742,6 +747,7 @@ fn inspectRelocationExit(
     result.release = before.binding == after.binding and before.field == after.field and
         pointer == .pointer and @import("4_semantics/global/types.zig").equal(semantic, pointer.pointer.child, destroyed);
     if (!result.release) return result;
+    result.backing_field = before.field;
     const destination = namedActual(semantic, semantic.value_fields.items[fields.start..][0..fields.len], semantic.binding(formals[1]).name) orelse return result;
     const destination_node = semantic.node(destination).content;
     if (destination_node != .address_of) return result;
@@ -751,6 +757,15 @@ fn inspectRelocationExit(
     const invalidation = flow.blocks[release_block.successors[0] orelse return result];
     if (invalidation.action != .statement or semantic.node(invalidation.action.statement).content != .function_call)
         return result;
+    const invalidation_call = semantic.node(invalidation.action.statement).content.function_call;
+    if (invalidation_call.callee_value != null) return result;
+    const invalidation_input = semantic.node(invalidation_call.input).content;
+    if (invalidation_input != .struct_value_literal or invalidation_input.struct_value_literal.fields.len != 1 or
+        semantic.function(invalidation_call.callee).input_bindings.len != 1) return result;
+    const base_value = semantic.value_fields.items[invalidation_input.struct_value_literal.fields.start].value;
+    const base_argument = semantic.node(base_value).content;
+    if (base_argument != .binding_use or base_argument.binding_use != before.binding) return result;
+    result.invalidation = invalidation_call.callee;
     const commit = flow.blocks[invalidation.successors[0] orelse return result].action;
     if (commit != .statement or semantic.node(commit.statement).content != .replacement) return result;
     const plan = @import("4_semantics/global/replacement.zig").plan(semantic, commit.statement) catch return result;
@@ -952,6 +967,24 @@ fn proveRelocationInduction(
     std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true compiled_release_matches_source={} compiled_publication_matches_destination={}\n", .{
         semantic.text(semantic.declaration(caller.declaration).name), release.release, release.publication,
     });
+    if (release.invalidation) |callee| {
+        if (try inferProjectedLifecycle(semantic, semantic.function(callee), context, arena)) |lifecycle| {
+            if (release.backing_field == lifecycle.field) return error.CompiledRelocationInvariantMismatch;
+            const shape: Slot = @enumFromInt(frame_width);
+            const shape_initialized: Slot = @enumFromInt(frame_width + 1);
+            const effect = try lifecycle.effect.rebase(&.{ @enumFromInt(8), shape, shape_initialized }, frame_width + 2, context, arena);
+            const after_release = try retire.then(effect, context, arena);
+            const current_shape = try context.variable(SafetyDecision.Relation.coordinate(shape_initialized, .input));
+            const old_shape = try context.variable(SafetyDecision.Relation.coordinate(shape, .input));
+            const entry = try context.select(current_shape, live_exit, .no);
+            const post = try context.select(old_shape, .no, try context.select(current_shape, retired, .no));
+            const returning_exit = try after_release.returnDomain(context);
+            if (!try after_release.establishes(entry, post, context) or
+                try context.select(returning_exit, .no, entry) != .no)
+                return error.CompiledRelocationInvariantMismatch;
+            std.debug.print("compiled_growth_exit_effects allocation_retired=true shape_retired=true destination_custody_preserved=true\n", .{});
+        }
+    }
     const elapsed = std.Io.Timestamp.now(experiment.io, .boot).nanoseconds - start;
     const allocated_nodes = context.nodes.count() - entry_nodes;
     const added_arena_capacity = experiment.workspace.queryCapacity() - entry_capacity;
@@ -1019,16 +1052,18 @@ fn measureRelocationContinuation(
     });
 }
 
-fn measureProjectedLifecycle(
+const ProjectedLifecycle = struct { field: u32, effect: SafetyProduct };
+
+fn inferProjectedLifecycle(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
-    function_id: @import("4_semantics/global/graph.zig").GlobalFunctionId,
     function: @import("4_semantics/global/graph.zig").Function,
-    allocator: std.mem.Allocator,
-) !void {
+    context: *SafetyDecision.Context,
+    arena: std.mem.Allocator,
+) !?ProjectedLifecycle {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
-    const decision = @import("4_semantics/safety/decision_transformer.zig");
-    const body = function.body orelse return;
-    if (function.input_bindings.len != 1 or function.output_bindings.len != 0) return;
+    const decision = SafetyDecision;
+    const body = function.body orelse return null;
+    if (function.input_bindings.len != 1 or function.output_bindings.len != 0) return null;
     const block = semantic.blocks.items[@intFromEnum(body)];
     const binding = semantic.binding_refs.items[function.input_bindings.start];
     var candidate: ?u32 = null;
@@ -1038,33 +1073,46 @@ fn measureProjectedLifecycle(
         const local = semantic.binding(node.binding_declaration);
         const projected = inference.borrowedField(semantic, local.initialization orelse continue) orelse continue;
         if (projected.binding != binding) continue;
-        if (candidate != null) return;
+        if (candidate != null) return null;
         candidate = projected.field;
     }
-    const field = candidate orelse return;
-    var context: decision.Context = .{ .allocator = allocator };
-    defer context.deinit();
-    var workspace = std.heap.ArenaAllocator.init(allocator);
-    defer workspace.deinit();
+    const field = candidate orelse return null;
     const inferred = (inference.inferProduct(semantic, body, &.{binding}, &.{}, .{
         .extra_slots = 2,
         .exact_referents = &.{binding},
         .observed_backings = &.{.{ .binding = binding, .field = field, .live = @enumFromInt(1), .initialized = @enumFromInt(2) }},
-    }, &context, workspace.allocator(), .{}) catch |err| switch (err) {
-        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingCoordinate, error.InvalidEvidenceCoordinate => return,
+    }, context, arena, .{}) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingCoordinate, error.InvalidEvidenceCoordinate => return null,
         else => return err,
-    }) orelse return;
+    }) orelse return null;
     const current = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
     const old = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
     const post = try context.select(old, .no, current);
-    if (!try inferred.effect.establishes(current, post, &context)) return;
-    const relation = try inferred.effect.materialize(&.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) }, &context, workspace.allocator());
-    if (try relation.returnDomain(&context) != current) return;
+    if (!try inferred.effect.establishes(current, post, context)) return null;
+    const relation = try inferred.effect.materialize(&.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) }, context, arena);
+    if (try relation.returnDomain(context) != current) return null;
+    return .{ .field = field, .effect = inferred.effect };
+}
+
+fn measureProjectedLifecycle(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function_id: @import("4_semantics/global/graph.zig").GlobalFunctionId,
+    function: @import("4_semantics/global/graph.zig").Function,
+    allocator: std.mem.Allocator,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const decision = SafetyDecision;
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const lifecycle = try inferProjectedLifecycle(semantic, function, &context, workspace.allocator()) orelse return;
+    const field = lifecycle.field;
     const name = semantic.text(semantic.declaration(function.declaration).name);
     std.debug.print("projected_lifecycle function={s} field={d} saved_generation_retired=true current_initialized=true\n", .{ name, field });
     const resolved: inference.ResolvedCall = .{
         .callee = function_id,
-        .factored_effect = inferred.effect,
+        .factored_effect = lifecycle.effect,
         .formal_count = 1,
         .observations = &.{.{ .argument = 0, .field = field, .initialized = true }},
     };
