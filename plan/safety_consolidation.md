@@ -3300,3 +3300,11 @@ taken edge before custody transfer and cursor advancement. This
 checks the bound at the header. Preservation of the corresponding
 borrowed field across the complete loop and actual allocation
 release still require separate evidence.
+
+The compiled projected iteration now also proves progress. Its
+admission predicate is satisfiable, every admitted entry has a
+normal outcome, and every such outcome advances the cursor strictly
+without exceeding the entry bound. Together with the checked exit
+implication this excludes stalled or wrapping iterates in the
+projected model. The result remains conditional on preserving the
+bound and the allocation premises across real iterations.

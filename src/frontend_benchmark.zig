@@ -812,6 +812,7 @@ fn proveRelocationInduction(
     var in_range: SafetyDecision.Formula = .no;
     var zero: SafetyDecision.Formula = .yes;
     var within_limit: SafetyDecision.Formula = .yes;
+    var strict_advance: SafetyDecision.Formula = .no;
     for (0..width) |bit| {
         mapping[1 + bit] = @enumFromInt(9 + 3 * bit);
         guard_mapping[2 + 2 * bit] = mapping[1 + bit];
@@ -824,6 +825,7 @@ fn proveRelocationInduction(
         before = try unsignedLessBit(context, query, current, before);
         guard = try unsignedLessBit(context, current, limit, guard);
         const next = try context.variable(SafetyDecision.Relation.coordinate(mapping[1 + bit], .output));
+        strict_advance = try unsignedLessBit(context, current, next, strict_advance);
         within_limit = try context.select(next, try context.select(limit, within_limit, .no), try context.select(limit, .yes, within_limit));
         zero = try context.select(current, .no, zero);
         in_range = try unsignedLessBit(context, query, limit, in_range);
@@ -855,10 +857,14 @@ fn proveRelocationInduction(
     const retire: SafetyProduct = .{ .violates = source };
     if (!try retire.establishes(exit, moved, context) or try retire.establishes(initial, moved, context))
         return error.CompiledRelocationInvariantMismatch;
-    const update_relation = try advance_effect.materialize(frame, context, arena);
-    if (try context.select(guard, try context.select(within_limit, .no, update_relation.returns), .no) != .no)
+    const iteration_relation = try iteration.materialize(frame, context, arena);
+    const progress = try context.select(strict_advance, within_limit, .no);
+    const returning = try iteration_relation.returnDomain(context);
+    // Invariant preservation alone also holds for a nonreturning step.
+    if (pre == .no or try context.select(returning, .no, pre) != .no or
+        try context.select(pre, try context.select(progress, .no, iteration_relation.returns), .no) != .no)
         return error.CompiledRelocationInvariantMismatch;
-    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true\n", .{
+    std.debug.print("compiled_relocation_induction function={s} pointwise_custody_preserved=true skipped_move_rejected=true source_empty_at_exit=true early_retirement_rejected=true compiled_guard_checked=true bounded_progress_proved=true\n", .{
         semantic.text(semantic.declaration(caller.declaration).name),
     });
 }
