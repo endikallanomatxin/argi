@@ -24,6 +24,10 @@ allocate_repacked := (.provider: $&PageAllocator, .count: UIntNative) -> (
 
 main := (.system: System) -> () {
     provider ::= PageAllocator(.memory = system.memory)
+    forwarded_zero ::= allocate_forwarded(.provider = $&provider, .count = 0)
+    if is(.value = forwarded_zero, .variant = ..ok) { abort }
+    repacked_zero ::= allocate_repacked(.provider = $&provider, .count = 0)
+    if is(.value = repacked_zero, .variant = ..ok) { abort }
     first ::= unwrap_or_abort(allocate_forwarded(.provider = $&provider, .count = 1))
     deinit($&first)
     second ::= unwrap_or_abort(allocate_repacked(.provider = $&provider, .count = 1))

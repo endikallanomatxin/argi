@@ -387,7 +387,9 @@ fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").G
     const owner = inference.owningChoiceVariant(semantic, ty) orelse return;
     const body_id = function.body orelse return;
     const body = semantic.blocks.items[@intFromEnum(body_id)];
-    for (semantic.node_refs.items[body.nodes.start..][0..body.nodes.len]) |statement| {
+    const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];
+    if (statements.len != 0) try measureOwningEarlyReturn(semantic, function, body_id, statements[0], output, owner, allocator);
+    for (statements) |statement| {
         const match = semantic.node(statement).content;
         if (match != .switch_statement) continue;
         const selection = semantic.switches.items[@intFromEnum(match.switch_statement)];
@@ -470,6 +472,75 @@ fn measureOwningMatch(semantic: *const @import("4_semantics/global/graph.zig").G
             });
         }
     }
+}
+
+// Check a zero guard using the compiled comparison and return statements,
+// including the normal continuation when the guard is false.
+fn measureOwningEarlyReturn(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    body: @import("4_semantics/global/graph.zig").GlobalBlockId,
+    statement: @import("4_semantics/global/graph.zig").GlobalNodeId,
+    output: @import("4_semantics/global/graph.zig").GlobalBindingId,
+    owner: @import("4_semantics/global/graph.zig").GlobalVariantId,
+    allocator: std.mem.Allocator,
+) !void {
+    const types = @import("4_semantics/global/types.zig");
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const branch = semantic.node(statement).content;
+    if (branch != .if_statement or branch.if_statement.else_block != null) return;
+    const comparison = semantic.node(branch.if_statement.condition).content;
+    if (comparison != .comparison or comparison.comparison.operator != .equal) return;
+    const left = semantic.node(comparison.comparison.left).content;
+    const right = semantic.node(comparison.comparison.right).content;
+    if (left != .binding_use or right != .int_literal or right.int_literal != 0) return;
+    const count = left.binding_use;
+    const count_type = semantic.binding(count).ty;
+    if (!types.isBuiltin(semantic, count_type, .UIntNative)) return;
+    const arm = semantic.blocks.items[@intFromEnum(branch.if_statement.then_block)];
+    if (arm.nodes.len == 0) return;
+    if (semantic.node(semantic.node_refs.items[arm.nodes.start + arm.nodes.len - 1]).content != .return_statement) return;
+
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const arena = workspace.allocator();
+    var context: SafetyDecision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const proof = (inference.inferStatementSequence(semantic, body, &.{statement}, &.{ count, output }, &.{}, .{
+        .extra_slots = 2,
+        .unsigned_cells = &.{.{ .binding = count }},
+        .choice_payloads = &.{.{ .binding = output, .variant = owner, .initialized = @enumFromInt(2), .occupied = @enumFromInt(3) }},
+    }, &context, arena) catch |err| switch (err) {
+        error.UnsupportedTransformerNode, error.MissingCoordinate, error.MissingCallTransformer => return,
+        else => return err,
+    }) orelse return;
+    const tag = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(1), .input));
+    const initialized = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(2), .input));
+    const occupied = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(3), .input));
+    const vacant = try context.select(occupied, .no, .yes);
+    var zero: SafetyDecision.Formula = .yes;
+    for (4..proof.width) |index| {
+        const bit = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(index), .input));
+        zero = try context.select(bit, .no, zero);
+    }
+    const pre = try context.select(zero, vacant, .no);
+    const variants = types.variants(semantic, semantic.binding(output).ty).?;
+    const error_tag = if (@intFromEnum(owner) == variants.start) tag else try context.select(tag, .no, .yes);
+    const post = try context.select(error_tag, try context.select(initialized, vacant, .no), .no);
+    const returned = try proof.effect.returnDomain(&context);
+    if (try context.select(returned, .no, pre) != .no or !try proof.effect.establishes(pre, post, &context)) return;
+
+    const nonzero = try context.select(zero, .no, .yes);
+    const unreachable_exit = try SafetyProduct.fromRelation(.{ .returns = .no }, &.{}, &context, arena);
+    const identity = try SafetyProduct.branch(zero, unreachable_exit, .{}, &context, arena);
+    const continued = try identity.then(proof.effect, &context, arena);
+    if (continued.violates != .no or try continued.returnDomain(&context) != nonzero) return;
+    for (0..proof.width) |index| {
+        if (!try continued.preservesCell(@enumFromInt(index), &context)) return;
+    }
+    std.debug.print("compiled_owning_early_return function={s} zero_returns_error=true nonzero_preserves_frame=true\n", .{
+        semantic.text(semantic.declaration(function.declaration).name),
+    });
 }
 
 fn abstractOwningReturn(tag: @import("4_semantics/safety/guarded_transformer.zig").Slot, initialized: @TypeOf(tag), occupied: @TypeOf(tag), owner_is_first: bool, context: *SafetyDecision.Context, arena: std.mem.Allocator) !SafetyProduct {
