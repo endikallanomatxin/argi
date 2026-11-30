@@ -3145,3 +3145,10 @@ tracked point is vacant and the other destination is occupied.
 The compiled matching-index witness remains valid independently
 of the other coordinate. This coordinate still requires a checked
 caller binding to the evaluated slot.
+
+All indexed insertion projections now require explicit write authority
+for the evaluated destination, including when the tracked position
+has a lexical binding. The graph regression checks denied authority
+on both index branches. It also supplies a fresh owner before
+repeating the same disjoint insertion and proves that the second
+move fails because the first consumed the destination's vacancy.

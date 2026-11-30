@@ -124,7 +124,7 @@ pub const Evidence = struct {
             /// no lexical binding in the semantic graph.
             resident: ?Slot = null,
             /// Write authority for the evaluated indexed destination.
-            write: ?Slot = null,
+            write: Slot,
             /// Vacancy of the evaluated destination when it is outside
             /// the tracked point. Required only on the unequal branch.
             other_vacant: Slot,
@@ -1676,8 +1676,7 @@ const Domain = struct {
             const ready = try self.apply(state, try self.evidenceBit(backing.live), &.{});
             const abstract = indices.resident;
             if ((destination == null) != (abstract != null)) return error.InvalidEvidenceCoordinate;
-            if (abstract != null and indices.write == null) return error.InvalidEvidenceCoordinate;
-            if (indices.write == abstract and abstract != null or indices.write == indices.other_vacant or abstract == indices.other_vacant)
+            if (abstract == indices.write or indices.write == indices.other_vacant or abstract == indices.other_vacant)
                 return error.InvalidEvidenceCoordinate;
             for ([_]?Slot{ indices.write, abstract, indices.other_vacant }) |evidence_slot| {
                 const cell = evidence_slot orelse continue;
@@ -2908,7 +2907,7 @@ test "safety graph moves consume custody through the decision relation" {
     });
     const backing: Slot = @enumFromInt(3);
     const indexed: Evidence = .{
-        .extra_slots = 2,
+        .extra_slots = 3,
         .observed_backings = &.{.{ .binding = saved, .live = backing }},
         .custody = both.custody,
         .unsigned_cells = &.{.{ .binding = queried }},
@@ -2917,7 +2916,7 @@ test "safety graph moves consume custody through the decision relation" {
             .source = source,
             .destination = target,
             .dependencies = &.{},
-            .index = .{ .queried = query, .written = zero, .other_vacant = @enumFromInt(4) },
+            .index = .{ .queried = query, .written = zero, .other_vacant = @enumFromInt(4), .write = @enumFromInt(5) },
         }},
     };
     const indexed_move = (try inferProduct(
@@ -2931,7 +2930,7 @@ test "safety graph moves consume custody through the decision relation" {
         .{},
     )).?;
     var matches: decision.Formula = .yes;
-    for (5..13) |bit| {
+    for (6..14) |bit| {
         const value = try context.variable(decision.Relation.coordinate(@enumFromInt(bit), .input));
         matches = try context.select(value, .no, matches);
     }
@@ -2940,12 +2939,21 @@ test "safety graph moves consume custody through the decision relation" {
     const expected_occupancy = try context.select(matches, occupied, only_destination_occupied);
     const source_consumed = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input)), .no, expected_occupancy);
     const backing_live = try context.variable(decision.Relation.coordinate(backing, .input));
-    const live_entry = try context.select(backing_live, admitted, .no);
+    const writable = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .input));
+    const live_entry = try context.select(backing_live, try context.select(writable, admitted, .no), .no);
     const vacant_entry = try context.select(vacant_elsewhere, live_entry, .no);
     const occupied_elsewhere = try context.select(vacant_elsewhere, .no, live_entry);
     try std.testing.expect(try indexed_move.effect.establishes(try context.select(matches, occupied_elsewhere, .no), source_consumed, &context));
     try std.testing.expect(!try indexed_move.effect.establishes(try context.select(matches, .no, occupied_elsewhere), .yes, &context));
     try std.testing.expect(try indexed_move.effect.establishes(vacant_entry, source_consumed, &context));
+    const no_authority = try context.select(writable, .no, try context.select(backing_live, admitted, .no));
+    try std.testing.expect(!try indexed_move.effect.establishes(try context.select(matches, no_authority, .no), .yes, &context));
+    try std.testing.expect(!try indexed_move.effect.establishes(try context.select(matches, .no, no_authority), .yes, &context));
+
+    const fresh_source = try Product.fromTransformer(.{ .writes = &.{.{ .slot = @enumFromInt(0), .value = .yes }} }, &context, published_arena.allocator());
+    const repeated = try (try indexed_move.effect.then(fresh_source, &context, published_arena.allocator())).then(indexed_move.effect, &context, published_arena.allocator());
+    const disjoint_entry = try context.select(matches, .no, vacant_entry);
+    try std.testing.expectEqual(disjoint_entry, try context.select(disjoint_entry, repeated.violates, .no));
     const retire = try Product.fromTransformer(.{ .writes = &.{.{ .slot = backing, .value = .no }} }, &context, published_arena.allocator());
     const stale_indexed_move = try retire.then(indexed_move.effect, &context, published_arena.allocator());
     try std.testing.expect(!try stale_indexed_move.establishes(live_entry, .yes, &context));
