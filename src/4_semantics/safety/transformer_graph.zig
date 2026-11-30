@@ -495,6 +495,27 @@ fn inferProductFlow(
     var workspace = std.heap.ArenaAllocator.init(allocator);
     defer workspace.deinit();
     const scratch = workspace.allocator();
+    var origins: std.ArrayList(Evidence.CustodyOrigins) = .empty;
+    try origins.appendSlice(scratch, evidence.custody_origins);
+    if (evidence.custody_origins.len != 0) {
+        const classes = evidence.custody_origins[0].classes.len;
+        for (evidence.custody_origins) |origin| {
+            if (origin.classes.len != classes) return error.InvalidEvidenceCoordinate;
+        }
+        for ([_][]const graph.GlobalBindingId{ local_owners, local_choices.items }) |locals| {
+            for (locals) |binding| {
+                for (evidence.custody_origins) |origin| {
+                    if (origin.binding == binding) break;
+                } else {
+                    const end = try std.math.add(usize, width, classes);
+                    const cells = try scratch.alloc(Slot, classes);
+                    for (cells, width..end) |*cell, index| cell.* = @enumFromInt(index);
+                    try origins.append(scratch, .{ .binding = binding, .classes = cells });
+                    width = end;
+                }
+            }
+        }
+    }
     const footprint = try scratch.alloc(Slot, width);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const unsigned_order = if (unsigned_locals.items.len == 0)
@@ -517,7 +538,8 @@ fn inferProductFlow(
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
         .custody = custody.items,
-        .custody_origins = evidence.custody_origins,
+        .custody_origins = origins.items,
+        .explicit_custody_origins = evidence.custody_origins.len,
         .choice_payloads = choice_payloads.items,
         .explicit_choice_payloads = evidence.choice_payloads.len,
         .case_owners = case_owners.items,
@@ -561,6 +583,8 @@ fn inferProductFlow(
             .{ .slot = payload.initialized, .value = .no },
             .{ .slot = payload.occupied, .value = .no },
         });
+        for (domain.originClasses(payload.binding)) |origin|
+            entry = try domain.apply(entry, .yes, &.{.{ .slot = origin, .value = .no }});
     }
     try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     var normal = headers[flow.normal_exit];
@@ -1170,6 +1194,7 @@ const Domain = struct {
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
     custody_origins: []const Evidence.CustodyOrigins,
+    explicit_custody_origins: usize,
     choice_payloads: []const Evidence.ChoicePayload,
     explicit_choice_payloads: usize,
     case_owners: []const graph.GlobalSwitchCaseId,
@@ -1195,7 +1220,7 @@ const Domain = struct {
                 if (previous.binding == origin.binding) return error.InvalidEvidenceCoordinate;
             }
             for (origin.classes, 0..) |cell, index| {
-                try self.validateDependencySlot(cell);
+                if (ordinal < self.explicit_custody_origins) try self.validateDependencySlot(cell);
                 if (std.mem.indexOfScalar(Slot, origin.classes[0..index], cell) != null)
                     return error.InvalidEvidenceCoordinate;
                 for (self.custody_origins[0..ordinal]) |previous| {
@@ -4650,6 +4675,14 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     try std.testing.expectEqual(@as(usize, 3), private_binding.width);
     try std.testing.expect(try expected_private.covers(private_binding.effect, &context));
     try std.testing.expect(try private_binding.effect.covers(expected_private, &context));
+
+    var inferred_origins = private_binding_evidence;
+    inferred_origins.extra_slots = 3;
+    inferred_origins.custody_origins = &.{.{ .binding = choice, .classes = &.{@enumFromInt(3)} }};
+    const hidden_origin = (try inferProduct(&semantic, @enumFromInt(0), &.{choice}, &.{}, inferred_origins, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(@as(usize, 4), hidden_origin.width);
+    try std.testing.expect(try hidden_origin.effect.preservesCell(@enumFromInt(3), &context));
+    try std.testing.expectEqual(try private_binding.effect.returnDomain(&context), try hidden_origin.effect.returnDomain(&context));
 
     semantic.blocks.items[1].nodes.len = 0;
     const unreleased = (try inferProduct(&semantic, @enumFromInt(0), &.{choice}, &.{}, private_binding_evidence, &context, arena.allocator(), .{})).?;
