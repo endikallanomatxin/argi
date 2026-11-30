@@ -2556,6 +2556,30 @@ const Domain = struct {
         return if (index != 0) statements[index - 1] else null;
     }
 
+    fn checkedRangeReturn(self: Domain, state: State, id: graph.GlobalNodeId) !State {
+        // Unsupported operands must still be rejected. A
+        // registered guard may abort; allowing an extra
+        // normal outcome conservatively overapproximates
+        // reachability in the address-independent frame.
+        const ranges = checkedByteRanges(self.semantic, id) orelse return error.UnsupportedTransformerNode;
+        for (ranges) |range| {
+            if (!sameImmutableValue(self.semantic, range.address, range.address))
+                return error.UnsupportedTransformerNode;
+            const length = self.semantic.node(slotInitializer(self.semantic, self.body, id, range.length)).content;
+            if (length != .int_literal) return error.UnsupportedTransformerNode;
+        }
+        var matched = false;
+        var next = state;
+        for (self.relocations) |relocation| {
+            if (relocation.separation != .runtime_check) continue;
+            if (self.precedingStatement(relocation.statement) != id) continue;
+            next = try self.apply(next, .yes, &.{.{ .slot = self.runtimeProof(relocation.statement).?, .value = .yes }});
+            matched = true;
+        }
+        if (!matched) return error.UnsupportedTransformerNode;
+        return next;
+    }
+
     fn runtimeProof(self: Domain, consumer: graph.GlobalNodeId) ?Slot {
         var index = self.runtime_proof_start;
         for (self.relocations) |relocation| {
@@ -3099,30 +3123,11 @@ const Domain = struct {
                 .function_call => |call| {
                     if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len) {
                         const callee = self.semantic.function(call.callee);
+                        const semantics = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
+                        if (semantics.normal_return_check) |check| switch (check) {
+                            .disjoint_byte_ranges => return try self.checkedRangeReturn(state, id),
+                        };
                         switch (callee.safety_primitive) {
-                            .require_disjoint_byte_ranges => {
-                                // Unsupported operands must still be rejected. A
-                                // registered guard may abort; allowing an extra
-                                // normal outcome conservatively overapproximates
-                                // reachability in the address-independent frame.
-                                const ranges = checkedByteRanges(self.semantic, id) orelse return error.UnsupportedTransformerNode;
-                                for (ranges) |range| {
-                                    if (!sameImmutableValue(self.semantic, range.address, range.address))
-                                        return error.UnsupportedTransformerNode;
-                                    const length = self.semantic.node(slotInitializer(self.semantic, self.body, id, range.length)).content;
-                                    if (length != .int_literal) return error.UnsupportedTransformerNode;
-                                }
-                                var matched = false;
-                                var next = state;
-                                for (self.relocations) |relocation| {
-                                    if (relocation.separation != .runtime_check) continue;
-                                    if (self.precedingStatement(relocation.statement) != id) continue;
-                                    next = try self.apply(next, .yes, &.{.{ .slot = self.runtimeProof(relocation.statement).?, .value = .yes }});
-                                    matched = true;
-                                }
-                                if (!matched) return error.UnsupportedTransformerNode;
-                                return next;
-                            },
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
                             .trusted_opaque_relocate => return try self.relocateOpaqueSlots(state, id, call.input),
                             .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
