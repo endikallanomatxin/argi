@@ -2420,8 +2420,15 @@ const Domain = struct {
     fn cleanupCustody(self: Domain, state: State, cleanup_id: graph.GlobalAutoDeinitId) !State {
         const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
         const binding = cleanup.ownerBinding() orelse return error.UnsupportedTransformerNode;
-        if (cleanup.storage != .binding or
-            std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
+        if (cleanup.storage != .binding) return error.UnsupportedTransformerNode;
+        for (self.choice_payloads) |choice| {
+            if (choice.binding != binding) continue;
+            const occupied = try self.context.variable(choice.occupied);
+            // A vacant payload has no cleanup effects. An occupied payload
+            // needs a destructor effect before it can leave the frame.
+            return self.apply(state, try self.context.select(occupied, .no, .yes), &.{});
+        }
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
             return error.UnsupportedTransformerNode;
         const slot = try self.coordinate(binding);
         const occupied = try self.context.variable(slot);
@@ -2429,7 +2436,11 @@ const Domain = struct {
         if (cleanup.fields.len == 0 and cleanup.self_field_index == 0) {
             if (cleanup.deinit_fn) |destructor| {
                 if (@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor)) {
-                    const receiver = try self.destructorReceiver(cleanup.input orelse return error.UnsupportedTransformerNode);
+                    const input = cleanup.input orelse return self.apply(state, empty, &.{});
+                    const receiver = self.destructorReceiver(input) catch |err| switch (err) {
+                        error.UnsupportedTransformerNode => return self.apply(state, empty, &.{}),
+                        else => return err,
+                    };
                     if (receiver.binding != binding) return error.UnsupportedTransformerNode;
                     return try self.destroyCustody(state, receiver, true);
                 }

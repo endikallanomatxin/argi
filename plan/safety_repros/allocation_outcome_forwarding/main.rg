@@ -52,7 +52,11 @@ counter_success := (.counter: OwnedCounter) -> (.result: Errable#(OwnedCounter, 
 }
 
 forward_counter_success := (.counter: OwnedCounter) -> (.result: Errable#(OwnedCounter, (..out_of_memory))) {
-    result = counter_success(.counter = ~counter).result
+    intermediate ::= counter_success(.counter = ~counter).result
+    match intermediate {
+        ..error ~failure { result = ..error ~failure }
+        ..ok ~payload { result = ..ok ~payload }
+    }
 }
 
 main := (.system: System) -> () {
