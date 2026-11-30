@@ -2935,3 +2935,14 @@ The recovered expression states the selected position. It grants
 no liveness or occupancy. The experiment still needs to bind the
 by-value input field to caller coordinates and track the resulting
 allocation observation through the graph's primitive declaration.
+
+Unsigned field coordinates now also model immutable records
+received by value. A structural field read uses the entry
+snapshot of the record and the existing scalar interpretation.
+The regression replaces the comparison's scalar index input with
+a by-value record field and obtains the same 64-bit relation in
+the presence of an unrelated borrowed-field update. Mutable
+by-value record bindings are rejected by this fragment. This
+gives the recovered index expression a representation in the
+callee, while substituting it from the caller's record
+construction and validating allocation custody are still open.

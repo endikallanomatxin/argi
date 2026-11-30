@@ -94,7 +94,7 @@ pub const Evidence = struct {
     /// membership and a conservative dependency for the moved value.
     pub const UnsignedCell = struct {
         binding: graph.GlobalBindingId,
-        /// One field reached through an exact, live entry reference.
+        /// One immutable value field, or a field of an exact live entry borrow.
         field: ?u32 = null,
     };
 
@@ -195,11 +195,14 @@ pub fn inferProduct(
             unsignedCellIndex(evidence.unsigned_cells[0..index], cell) != null)
             return error.InvalidEvidenceCoordinate;
         if (cell.field != null) {
-            if (semantic.binding(cell.binding).mutability != .constant or
-                std.mem.indexOfScalar(graph.GlobalBindingId, evidence.exact_referents, cell.binding) == null or
-                (scalar_record != null and scalar_record.? != cell.binding))
-                return error.InvalidEvidenceCoordinate;
-            scalar_record = cell.binding;
+            const binding = semantic.binding(cell.binding);
+            if (binding.mutability != .constant) return error.InvalidEvidenceCoordinate;
+            if (semantic.semanticType(binding.ty) == .pointer) {
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, evidence.exact_referents, cell.binding) == null or
+                    (scalar_record != null and scalar_record.? != cell.binding))
+                    return error.InvalidEvidenceCoordinate;
+                scalar_record = cell.binding;
+            }
         }
         published_width = try std.math.add(usize, published_width, try unsignedWidth(semantic, try unsignedCellType(semantic, cell)));
     }
@@ -665,9 +668,10 @@ fn unsignedCellIndex(cells: []const Evidence.UnsignedCell, target: Evidence.Unsi
 fn unsignedCellType(semantic: *const graph.GlobalSemanticGraph, cell: Evidence.UnsignedCell) !graph.GlobalTypeId {
     const ty = semantic.binding(cell.binding).ty;
     const field = cell.field orelse return ty;
-    const reference = semantic.semanticType(ty);
-    if (reference != .pointer or types.isCUnion(semantic, reference.pointer.child)) return error.UnsupportedTransformerNode;
-    const fields = types.fields(semantic, reference.pointer.child) orelse return error.UnsupportedTransformerNode;
+    const base = semantic.semanticType(ty);
+    const record = if (base == .pointer) base.pointer.child else ty;
+    if (types.isCUnion(semantic, record)) return error.UnsupportedTransformerNode;
+    const fields = types.fields(semantic, record) orelse return error.UnsupportedTransformerNode;
     if (field >= fields.len) return error.UnsupportedTransformerNode;
     return semantic.fields.items[fields.start + field].ty;
 }
@@ -1165,9 +1169,19 @@ const Domain = struct {
             },
             .binding_use => |binding| return self.loadUnsigned(.{ .binding = binding }, node.ty orelse return error.UnsupportedTransformerNode, width),
             .struct_field_access => |field| {
-                const base = self.semantic.node(field.value).content;
-                if (base != .dereference) return error.UnsupportedTransformerNode;
-                const cell = try self.fieldCell(base.dereference.pointer, field.field_index, false);
+                const base_node = self.semantic.node(field.value);
+                const base = base_node.content;
+                const cell: Evidence.UnsignedCell = switch (base) {
+                    .dereference => |read| try self.fieldCell(read.pointer, field.field_index, false),
+                    .binding_use => |binding| blk: {
+                        const base_type = base_node.ty orelse return error.UnsupportedTransformerNode;
+                        if (self.semantic.semanticType(base_type) == .pointer or
+                            !types.equal(self.semantic, base_type, self.semantic.binding(binding).ty))
+                            return error.UnsupportedTransformerNode;
+                        break :blk .{ .binding = binding, .field = field.field_index };
+                    },
+                    else => return error.UnsupportedTransformerNode,
+                };
                 return self.loadUnsigned(cell, node.ty orelse return error.UnsupportedTransformerNode, width);
             },
             .binary_operation => |op| {
@@ -2988,4 +3002,39 @@ test "safety graph unsigned range guards constrain all normal returns" {
     const observe: Product = .{ .violates = try wide_context.select(visible, try wide_context.select(live, .no, .yes), .no) };
     const premature = try grow.effect.then(observe, &wide_context, arena.allocator());
     try std.testing.expect(!try premature.establishes(pre, .yes, &wide_context));
+
+    const value_field_base: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(allocator, .{ .source = source, .ty = record, .content = .{ .binding_use = limit } });
+    semantic.bindings.items[@intFromEnum(limit)].ty = record;
+    semantic.nodes.items[1].content = .{ .struct_field_access = .{
+        .value = value_field_base,
+        .field_name = .{ .start = 0, .len = 0 },
+        .field_index = 0,
+    } };
+    semantic.nodes.items[2].content.comparison.left = saved_use;
+    semantic.nodes.items[2].content.comparison.operator = .greater_than_or_equal;
+    semantic.blocks.items[0].nodes = .{ .start = snapshot_start, .len = 3 };
+    field_evidence.extra_slots = 0;
+    field_evidence.model_unsigned_locals = true;
+    field_evidence.unsigned_cells = &.{ .{ .binding = index, .field = 0 }, .{ .binding = limit, .field = 0 } };
+    const record_snapshot = (try inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?;
+    try std.testing.expectEqualDeep(wide, record_snapshot);
+    semantic.bindings.items[@intFromEnum(limit)].mutability = .variable;
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferWithEvidence(
+        &semantic,
+        @enumFromInt(0),
+        &.{ index, limit },
+        &.{},
+        field_evidence,
+        &wide_context,
+        .{},
+    ));
 }
