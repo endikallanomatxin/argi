@@ -1032,8 +1032,34 @@ fn measureCheckedReservation(
             while (returns.next()) |candidate| {
                 if (!returnsMovedBinding(semantic, candidate.*, output, owner.binding_use)) continue;
                 const ordered = try verifyCheckedBranchOrder(semantic, body, block_id, statement, candidate.*, allocator);
-                std.debug.print("compiled_reservation_result function={s} checked_receipt_moved_into_result=true checked_branch_order_verified={}\n", .{
-                    semantic.text(semantic.declaration(function.declaration).name), ordered,
+                if (!ordered) continue;
+                const variant = inference.owningChoiceVariant(semantic, semantic.binding(output).ty) orelse continue;
+                const result_block: graph.GlobalBlockId = for (semantic.blocks.items, 0..) |block, index| {
+                    const statements = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+                    if (std.mem.indexOfScalar(graph.GlobalNodeId, statements, candidate.*) != null)
+                        break @enumFromInt(index);
+                } else continue;
+                const arena = workspace.allocator();
+                const moved = (try inference.inferStatementSequence(semantic, result_block, &.{candidate.*}, &.{ bindings[1], output }, &.{}, .{
+                    .extra_slots = 2,
+                    .custody = bindings[1..],
+                    .choice_payloads = &.{.{ .binding = output, .variant = variant, .initialized = @enumFromInt(2), .occupied = @enumFromInt(3) }},
+                }, &context, arena)) orelse return error.CompiledReservationMismatch;
+                const result_effect = try moved.effect.rebase(&.{ @enumFromInt(1), @enumFromInt(7), @enumFromInt(8), @enumFromInt(9) }, 10, &context, arena);
+                const composed = try summary.effect.then(result_effect, &context, arena);
+                const result_occupied = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(9), .input));
+                const result_initialized = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(8), .input));
+                const admitted = try context.select(result_occupied, .no, ready);
+                const variants = @import("4_semantics/global/types.zig").variants(semantic, semantic.binding(output).ty).?;
+                const tag = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(7), .input));
+                const owning_tag = if (@intFromEnum(variant) == variants.start) try context.select(tag, .no, .yes) else tag;
+                const packed = try context.select(owning_tag, try context.select(result_initialized, result_occupied, .no), .no);
+                const installed = try context.select(occupied, .no, packed);
+                if (try composed.returnDomain(&context) != admitted or
+                    !try composed.establishes(admitted, try context.select(installed, separated, .no), &context))
+                    return error.CompiledReservationMismatch;
+                std.debug.print("compiled_reservation_result function={s} checked_receipt_moved_into_result=true guard_and_payload_move_composed=true\n", .{
+                    semantic.text(semantic.declaration(function.declaration).name),
                 });
             }
         }
