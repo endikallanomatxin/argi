@@ -2208,6 +2208,9 @@ pub const CodeGenerator = struct {
         if (shape.reference_leaves != 0) {
             const stride = try std.math.mul(u64, shape.reference_leaves, shape.reference_bytes);
             const reference_start = c.LLVMBuildAnd(self.builder, c.LLVMBuildAdd(self.builder, flags_bytes, c.LLVMConstInt(word, 7, 0), "metadata.references.padding"), c.LLVMConstInt(word, @bitCast(@as(i64, -8)), 0), "metadata.references.start");
+            // The unpadded cleanup flags must precede the reference cells.
+            // A wrapped alignment could otherwise pass the upper bound.
+            try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntUGE, reference_start, flags_bytes, "metadata.references.no_wrap"));
             try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, reference_start, payload_prefix, "metadata.references.prefix"));
             const available = c.LLVMBuildSub(self.builder, payload_prefix, reference_start, "metadata.references.available");
             try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.state[1], c.LLVMBuildUDiv(self.builder, available, c.LLVMConstInt(word, stride, 0), "metadata.reference.capacity"), "metadata.references.bounded"));

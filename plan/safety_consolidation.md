@@ -3745,3 +3745,11 @@ those writes must hold before preparation. The release footprint also
 uses the private release extent, which can exceed the exposed payload
 extent. A proof for two selected element ranges cannot discharge either
 of these obligations.
+
+Native metadata preparation writes the prefix from the authenticated
+storage base to the payload start. Its runtime bounds checks now reject
+wraparound when aligning the reference cells after the cleanup flags,
+matching the checked addition on the VM path. These checks certify the
+geometry inside one reservation. Publishing a bounded write effect
+still requires evidence that the reservation is live and writable,
+including separation from any caller storage that must be framed.
