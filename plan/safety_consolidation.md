@@ -2728,3 +2728,12 @@ violation in one branch. It compares the result with the full
 relation and checks idempotence. This exact reduction still
 materializes all differences together and is not wired into the
 graph worklist.
+
+Product coverage now compares meanings across partitions. It checks
+entry violations independently, then proves each required factor
+using only intersecting incoming factors and the implicit identity
+on untouched cells. A nonreturning incoming factor makes return
+containment vacuous. The loop regression stops when its current
+product covers an additional iteration, even after join merges
+the two independent body factors. It agrees with the monolithic
+closure. The graph worklist still uses the monolithic domain.

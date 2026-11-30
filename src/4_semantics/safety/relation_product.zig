@@ -233,6 +233,47 @@ pub const Product = struct {
         return result;
     }
 
+    /// Compare denotations, including differently partitioned products.
+    /// A required factor only has to be checked against incoming factors
+    /// sharing its cells. Other nonempty factors cannot affect implication.
+    pub fn covers(self: Product, incoming: Product, context: *decision.Context) !bool {
+        if (try context.select(self.violates, .no, incoming.violates) != .no) return false;
+        for (incoming.factors.items) |factor| {
+            if (factor.relation.returns == .no) return true;
+        }
+        const scratch = context.allocator;
+        for (self.factors.items) |required| {
+            var premise: decision.Relation = .{ .returns = .yes };
+            var untouched: []const Slot = try scratch.dupe(Slot, required.footprint);
+            defer scratch.free(untouched);
+            for (incoming.factors.items) |factor| {
+                if (!overlap(required.footprint, factor.footprint)) continue;
+                const remaining = try merge(scratch, untouched, factor.footprint, .difference);
+                scratch.free(untouched);
+                untouched = remaining;
+                premise.returns = try context.select(premise.returns, factor.relation.returns, .no);
+            }
+            premise = try premise.frame(untouched, context);
+            if (try context.select(required.relation.returns, .no, premise.returns) != .no) return false;
+        }
+
+        // Cells outside the covering product are implicitly unchanged.
+        for (incoming.factors.items) |factor| {
+            var untouched: []const Slot = try scratch.dupe(Slot, factor.footprint);
+            defer scratch.free(untouched);
+            for (self.factors.items) |required| {
+                if (!overlap(required.footprint, untouched)) continue;
+                const remaining = try merge(scratch, untouched, required.footprint, .difference);
+                scratch.free(untouched);
+                untouched = remaining;
+            }
+            if (untouched.len == 0) continue;
+            const identity = try (decision.Relation{ .returns = .yes }).frame(untouched, context);
+            if (try context.select(identity.returns, .no, factor.relation.returns) != .no) return false;
+        }
+        return true;
+    }
+
     /// Borrow an immutable product and a remapping of full logical frames.
     /// A relation over distinct cells requires an injective mapping.
     /// Scratch records which caller cells require an unchanged frame.
@@ -550,4 +591,39 @@ test "safety product join keeps common factors without losing branch correlation
     try std.testing.expectEqualDeep(expected, try joined.materialize(slots, &context, allocator));
     const idempotent = try joined.join(joined, &context, allocator);
     try std.testing.expectEqualDeep(joined.factors.items, idempotent.factors.items);
+}
+
+test "safety a factored loop stops at semantic coverage across partitions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    const slots: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const body = try Product.retention(&.{
+        .{ .value = slots[0], .domain = slots[2] },
+        .{ .value = slots[1], .domain = slots[3] },
+    }, &context, allocator);
+    const identity: Product = .{};
+    try std.testing.expect(!try identity.covers(body, &context));
+    try std.testing.expect(!try body.covers(identity, &context));
+    var header = identity;
+    var rounds: usize = 0;
+    while (true) : (rounds += 1) {
+        const next = try header.then(body, &context, allocator);
+        if (try header.covers(next, &context)) break;
+        header = try header.join(next, &context, allocator);
+        try std.testing.expect(rounds < 3);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rounds);
+    const explicit_body = try body.materialize(slots, &context, allocator);
+    const explicit_identity = try decision.Relation.fromTransformer(.{}, slots, &context);
+    const expected = try explicit_identity.join(explicit_body, &context);
+    try std.testing.expectEqualDeep(expected, try header.materialize(slots, &context, allocator));
+    var monolithic: Product = .{};
+    try monolithic.append(.{ .footprint = slots, .relation = explicit_body }, &context, allocator);
+    try std.testing.expect(try monolithic.covers(body, &context));
+    try std.testing.expect(try body.covers(monolithic, &context));
+    monolithic.violates = .yes;
+    try std.testing.expect(!try body.covers(monolithic, &context));
 }
