@@ -231,18 +231,24 @@ pub const Storage = struct {
     // shapes must not issue independent cleanup state for intersecting slots.
     // This check rejects aliases; it never recovers a capability from an address.
     fn requireUnreservedAcquiredSlots(self: *const Storage, proposed: AcquiredView) !void {
+        const proposed_range = try acquiredReservationRange(proposed);
         var entries = self.acquired_views.valueIterator();
         while (entries.next()) |existing| {
             if (!std.meta.eql(existing.handle, proposed.handle)) continue;
             if (existing.logical_index) |previous| {
                 if (existing.receipt_origin == proposed.receipt_origin and acquired.extentsOverlap(previous, existing.count, proposed.logical_index.?, proposed.count)) return error.ExecutionInitializedStorage;
             }
-            const previous_bytes = std.math.mul(usize, existing.count, existing.layout.size) catch return error.ExecutionInvalidReference;
-            const proposed_bytes = std.math.mul(usize, proposed.count, proposed.layout.size) catch return error.ExecutionInvalidReference;
-            const previous_range: acquired.Range = .{ .handle = existing.handle, .offset = existing.offset, .length = previous_bytes };
-            if (previous_range.overlaps(.{ .handle = proposed.handle, .offset = proposed.offset, .length = proposed_bytes }))
+            if ((try acquiredReservationRange(existing.*)).overlaps(proposed_range))
                 return error.ExecutionInitializedStorage;
         }
+    }
+
+    fn acquiredReservationRange(view: AcquiredView) !acquired.Range {
+        const payload = std.math.mul(usize, view.count, view.layout.size) catch return error.ExecutionInvalidReference;
+        const start = view.receipt_origin orelse view.offset;
+        // Companion metadata occupies the prefix before the payload.
+        const length = std.math.add(usize, view.offset - start, payload) catch return error.ExecutionInvalidReference;
+        return .{ .handle = view.handle, .offset = start, .length = length };
     }
 
     /// Project a previously reserved identity without allocating. The lowering
@@ -2673,6 +2679,7 @@ test "distinct acquired receipts retain independent zero-sized slot namespaces" 
     const logical: partial.Layout = .{ .nodes = &.{.{}} };
     const cleanup: cleanup_layout.Layout = .{ .is_record = true };
     const first = try storage.reserveAcquiredReceipt(handle, 8, &physical, .little, logical, &cleanup, 2, 0);
+    try std.testing.expectError(error.ExecutionInitializedStorage, storage.reserveAcquiredReceipt(handle, 16, &physical, .little, logical, &cleanup, 2, 4));
     const second = try storage.reserveAcquiredReceipt(handle, 16, &physical, .little, logical, &cleanup, 2, 8);
     try std.testing.expect(first.frame != second.frame);
     const left = try storage.borrowAcquiredElement(first, 0, .read_write);
