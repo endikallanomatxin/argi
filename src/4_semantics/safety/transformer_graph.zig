@@ -3084,8 +3084,8 @@ const Domain = struct {
                 return error.UnresolvedReferenceTarget;
             slot.* = acquisition;
             binding.* = allocation.binding_use;
-            const backing = try self.findObservedBacking(allocation.binding_use, null);
-            ready = try self.context.select(ready, try self.evidenceBit(backing.live), .no);
+            _ = try self.findObservedBacking(binding.*, null);
+            ready = try self.context.select(ready, try self.enclosingAccess(binding.*, false), .no);
         }
         const separation = switch (evidence.separation) {
             .obligation => |cell| blk: {

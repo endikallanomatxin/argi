@@ -408,6 +408,23 @@ test "safety relocation consumes local trust and publishes custody" {
                     try std.testing.expect(admitted_unrelated != .no);
                     try std.testing.expect(try effect.establishes(admitted_unrelated, unrelated, &context));
                     try std.testing.expectError(error.UnprovedSeparation, inference.inferCallEffect(graph, body, statement, &bindings, &.{}, evidence, &context, arena));
+
+                    // Isolate the relocation from the guard's own metadata reads.
+                    // Slot authority and separation cannot authorize traversing
+                    // a reservation whose receipt has no read permission.
+                    var bounded = evidence;
+                    bounded.extra_slots = 11;
+                    bounded.authority = &.{.{ .binding = bindings[0], .read = @enumFromInt(12) }};
+                    var relocation = evidence.relocations[0];
+                    relocation.separation = .{ .obligation = @enumFromInt(11) };
+                    bounded.relocations = &.{relocation};
+                    const bounded_effect = (try inference.inferCallEffect(graph, body, statement, &bindings, &.{}, bounded, &context, arena)).?.effect;
+                    const separated = try context.variable(decision.Relation.coordinate(@enumFromInt(11), .input));
+                    const readable = try context.variable(decision.Relation.coordinate(@enumFromInt(12), .input));
+                    const bounded_ready = try context.select(separated, try context.select(readable, ready, .no), .no);
+                    try std.testing.expectEqual(bounded_ready, try bounded_effect.returnDomain(&context));
+                    try std.testing.expectEqual(try context.select(bounded_ready, .no, .yes), bounded_effect.violates);
+
                     return;
                 }
             }
