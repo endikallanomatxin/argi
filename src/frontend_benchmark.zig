@@ -74,7 +74,7 @@ fn benchmark(io: std.Io, files: []const sf.SourceFile, name: []const u8, edit: ?
 
 // Measure the shapes that a replacement call binder must handle. This
 // samples inference before temporal body feedback and measures static rows.
-const SafetyExperiment = enum { footprint, finite_graph };
+const SafetyExperiment = enum { footprint, finite_graph, transformers };
 
 fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize, experiment: SafetyExperiment) !void {
     var diagnostics = try diag.Diagnostics.init(&allocator, files);
@@ -93,7 +93,11 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
         @divTrunc(std.Io.Timestamp.now(io, .boot).nanoseconds - start, 1000),
         pipeline.safety_ns / 1000,
     });
-    if (experiment == .finite_graph) return measureFiniteGraph(io, allocator, &pipeline);
+    switch (experiment) {
+        .finite_graph => return measureFiniteGraph(io, allocator, &pipeline),
+        .transformers => return measureTransformers(io, allocator, &pipeline),
+        .footprint => {},
+    }
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -216,6 +220,63 @@ fn signatureShape(semantic: *const @import("4_semantics/global/graph.zig").Globa
         .record => .record,
         .opaque_value => if (semantic.semanticType(id) == .builtin) .builtin else .other,
     };
+}
+
+fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    const graph = &pipeline.global_graph.?;
+    var requested_bytes: u64 = 0;
+    var allocations: @import("1_base/profile.zig").AllocationCounter = .{
+        .child = allocator,
+        .requested_bytes = &requested_bytes,
+    };
+    var context: SafetyDecision.Context = .{ .allocator = allocations.allocator() };
+    defer context.deinit();
+    var storage = std.heap.ArenaAllocator.init(context.allocator);
+    defer storage.deinit();
+    var session: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = storage.allocator() };
+    defer session.deinit();
+
+    const start = std.Io.Clock.awake.now(io);
+    var inferred: usize = 0;
+    var unsupported: usize = 0;
+    for (graph.functions.items, 0..) |function, index| {
+        const id: @import("4_semantics/global/graph.zig").GlobalFunctionId = @enumFromInt(index);
+        if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
+        if (function.body == null or function.safety_primitive != .none) continue;
+        const name = graph.text(graph.declarationSourceName(function.declaration));
+        const summary = session.infer(id) catch |err| switch (err) {
+            error.MissingCallTransformer,
+            error.MissingCoordinate,
+            error.MissingVirtualReceiver,
+            error.UnprovedSeparation,
+            error.UnrepresentedObservation,
+            error.UnresolvedReferenceTarget,
+            error.UnsupportedTransformerNode,
+            => {
+                unsupported += 1;
+                std.debug.print("transformer_unsupported function={s} id={d} reason={s}\n", .{ name, index, @errorName(err) });
+                continue;
+            },
+            else => return err,
+        };
+        if (summary == null) {
+            unsupported += 1;
+            std.debug.print("transformer_unsupported function={s} id={d} reason=no_summary\n", .{ name, index });
+            continue;
+        }
+        inferred += 1;
+        std.debug.print("transformer_inferred function={s} id={d} result={} conditional_safety={}\n", .{
+            name, index, summary.?.result_type != null, summary.?.factored_effect.?.violates != .no,
+        });
+    }
+    std.debug.print("transformer_coverage inferred={d} unsupported={d} wall_us={d} requested_bytes={d} interned_nodes={d}\n", .{
+        inferred,
+        unsupported,
+        @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000),
+        requested_bytes,
+        context.nodes.count(),
+    });
 }
 
 fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
@@ -2208,7 +2269,7 @@ pub fn main(init: std.process.Init) !void {
     var allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len < 2 or args.len > 4) {
-        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--finite-graph] [frontend-jobs]\n", .{});
+        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--finite-graph|--transformers] [frontend-jobs]\n", .{});
         return error.InvalidArguments;
     }
     const experiment: ?SafetyExperiment = if (args.len < 3)
@@ -2217,6 +2278,8 @@ pub fn main(init: std.process.Init) !void {
         .footprint
     else if (std.mem.eql(u8, args[2], "--finite-graph"))
         .finite_graph
+    else if (std.mem.eql(u8, args[2], "--transformers"))
+        .transformers
     else
         null;
     const iterations = if (args.len >= 3 and experiment == null) try std.fmt.parseInt(usize, args[2], 10) else 10;
