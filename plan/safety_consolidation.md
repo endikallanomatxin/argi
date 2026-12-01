@@ -4159,3 +4159,21 @@ current three collection fixtures measured:
 The two columns measure allocations for different amounts of analysis.
 They are useful as separate baselines until the transformer covers the
 same proof obligations.
+
+### Allocator coverage and baseline verdicts
+
+Serial Debug samples at `9311ffa14`, with the local backedge-loan change
+present in the production checker:
+
+| System fixture | Production verdict | Inferred / eligible | Transformer time | Production safety time | Transformer / production peak live bytes |
+|---|---|---:|---:|---:|---:|
+| 30 PageAllocator | Accept | 10 / 32 | 19.8 ms | 35.9 ms | 298,557 / 1,672,156 |
+| 32 PageAllocator through Virtual | Accept | 10 / 33 | 22.3 ms | 29.0 ms | 303,364 / 1,189,876 |
+| 41 GeneralPurposeAllocator | Reject (loop convergence) | 18 / 59 | 30.8 ms | 207.0 ms | 426,702 / 8,683,414 |
+| 49X GeneralPurposeAllocator after arena reset | Reject (ended root) | 14 / 58 | 14.4 ms | 79.9 ms | 203,220 / 2,635,908 |
+
+Both PageAllocator fixtures stop at an unrepresented storage capability
+in `allocate_bytes`. The prototype produces no entry-point summary for
+any of these fixtures. Fixture 41 is a positive fixture, so the baseline
+verdict needs an independent reproduction before treating it as an
+expected rejection. Times and allocator peaks describe different coverage.
