@@ -3820,3 +3820,65 @@ address arithmetic. Keep the existing runtime check and its
 `preserve` argument until the acquisition boundary supplies equivalent
 evidence. The current guard cannot justify provider effects that occur
 before it runs.
+
+### Explicit safety guarantees
+
+Start with two explicit producers of the same typed separation fact.
+`require_disjoint(source, destination)` checks the evaluated regions
+and establishes the fact on normal return. A failed check has no
+returning successor. `trust_disjoint(source, destination)` assumes that
+same fact at the call site and emits no runtime check. A false assumption
+can compromise memory safety. An undischarged obligation remains a
+diagnostic. The compiler never inserts a check or assumes a fact on the
+programmer's behalf.
+
+Represent both producers as the same refinement of the normal
+successor in the safety algebra. Keep enforcement mode and source
+location at the declaration and call site for lowering and audit.
+Summaries compose the fact in local coordinates, using the evaluated
+region identities and their lifetime evidence. Substitution does not
+retarget an earlier fact when a reference slot is overwritten. A join
+keeps it only where it holds on every incoming path or where a retained
+guard proves it. Release and changes to the observed extent end the
+fact. A move of the same reservation can carry its evidence. A fact
+established after a call cannot discharge an obligation for an earlier
+effect of that call.
+
+Use the existing checked range and allocation operations as the first
+producers. Keep the existing primitive registration boundary until the
+explicit source-level trust boundary is designed. Separate that
+classification from operations that change state. For example,
+`trusted_establish_allocation` creates an owning receipt under a trusted
+provider contract. A range check cannot authenticate external ownership
+or the right to release a mapping. The slot establishment primitive
+already checks range and alignment and introduces a reference. It
+provides no initialization guarantee. Opaque moves and drops change
+custody and initialization and must retain their existing obligations.
+
+Keep the vocabulary tied to properties that safety operations consume.
+
+- Separation applies to authenticated live regions and their relevant
+  access or release extents. A general acquisition contract can supply
+  it when the acquisition mechanism guarantees disjoint live reservations.
+  A pairwise assertion proves only the named pair.
+- Containment and alignment can use checked range selection or an
+  explicit assumption about the same live extent. Keep arithmetic
+  evidence local to the checked result and its operands. Physical byte
+  containment and logical slot bounds are distinct for zero-sized types.
+- Initialization needs evidence of typed construction or authenticated
+  initialization metadata. A checked query can consult that metadata
+  where it exists. Arbitrary bytes cannot prove that a value is valid or
+  that an owner exists. Keep trusted initialization behind the relevant
+  construction boundary, with independent custody checks.
+- Provenance comes from a live receipt and a checked or trusted relation
+  to its range. Importing foreign storage requires a trusted producer
+  with a contract for lifetime and release. A numeric address alone
+  grants neither.
+
+Test the shared transfer with the same callers for both modes. Cover
+a missing fact, fact loss after release, snapshot substitution, and
+obligations preceding the producer. Exercise overlapping ranges on the
+checked path and verify in native and VM lowering that the trusted
+producer emits no check. Then run the same real collection through
+inferred provider and consumer summaries to measure proof coverage,
+compile time and peak memory.
