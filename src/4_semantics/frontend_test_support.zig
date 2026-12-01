@@ -243,6 +243,10 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_same_flag := (.left: Bool, .right: Bool) -> () {
         \\    if left != right { abort }
         \\}
+        \\proof_test_flag_outcome := (.flag: Bool) -> (.result: (..accepted, ..skipped)) {
+        \\    proof_test_same_flag(.left = flag, .right = true)
+        \\    result = ..accepted
+        \\}
         \\proof_test_shared_flag := (.flag: Bool) -> () {
         \\    proof_test_same_flag(.left = flag, .right = flag)
         \\}
@@ -302,6 +306,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward(.first = &first, .second = &second, .pass = true)
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
+        \\    proof_test_flag_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
         \\    proof_test_capacity_forward(.allocation = $&first)
@@ -336,6 +341,13 @@ test "safety projects local trust while preserving compiled procedure obligation
                 // The runtime arithmetic is opaque here. The abstract
                 // normal edge retains only the shared liveness requirement.
                 try std.testing.expectEqual(shared_live, try shared_relation.returnDomain(&context));
+                const outcome_id = try find(graph, "proof_test_flag_outcome");
+                const member = (try inference.GroupMember.fromFunction(graph, outcome_id, storage.allocator())).?;
+                var products: [1]@import("safety/relation_product.zig").Product = undefined;
+                try inference.inferProductGroup(graph, &.{}, &.{member}, &products, &context, storage.allocator(), .{});
+                const allowed = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+                try std.testing.expectEqual(allowed, try products[0].returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, products[0].violates);
                 const shared_flag = (try summaries.infer(try find(graph, "proof_test_shared_flag"))).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);

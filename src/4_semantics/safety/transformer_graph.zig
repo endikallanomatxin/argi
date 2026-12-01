@@ -1068,6 +1068,13 @@ pub fn inferProductGroup(
     var workspace = std.heap.ArenaAllocator.init(allocator);
     defer workspace.deinit();
     const work = workspace.allocator();
+    var procedures: ProcedureSummaries = .{
+        .semantic = semantic,
+        .context = context,
+        .arena = work,
+        .cancellation = cancellation,
+    };
+    defer procedures.deinit();
     const recipes = try work.alloc(ResolvedCall, members.len);
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
@@ -1123,6 +1130,7 @@ pub fn inferProductGroup(
         token: Cancellation,
         candidates: *std.heap.ArenaAllocator,
         summaries: []std.heap.ArenaAllocator,
+        procedures: *ProcedureSummaries,
         initial: Product,
 
         pub fn bottom(self: @This()) error{}!Product {
@@ -1155,6 +1163,7 @@ pub fn inferProductGroup(
             const opaque_inputs = try frame_allocator.alloc(graph.GlobalBindingId, scalar_arguments.len);
             for (scalar_arguments, opaque_inputs) |ordinal, *input| input.* = formals[ordinal];
             var evidence: Evidence = .{
+                .procedure_summaries = self.procedures,
                 .exact_referents = member.exact_referents,
                 .custody = member.custody,
                 .consumed_formals = member.custody,
@@ -1215,6 +1224,7 @@ pub fn inferProductGroup(
         .token = cancellation,
         .candidates = &candidates,
         .summaries = summaries,
+        .procedures = &procedures,
         .initial = initial,
     });
     for (members, current, results) |member, product, *result| {
