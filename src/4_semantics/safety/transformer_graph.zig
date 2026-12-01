@@ -266,6 +266,7 @@ pub const ReservationCheck = struct {
 };
 
 pub const InferredProduct = struct {
+    solve_stats: @import("finite_dataflow.zig").SolveStats,
     effect: Product,
     width: usize,
     /// Diagnostic-only checks retained with local observations.
@@ -770,7 +771,7 @@ fn inferProductFlow(
     for (runtime_proof_start..width) |index| {
         entry = try domain.apply(entry, .yes, &.{.{ .slot = @enumFromInt(index), .value = .no }});
     }
-    try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
+    const solve_stats = try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     var normal = headers[flow.normal_exit];
     var explicit = if (flow.return_exit) |exit| headers[exit] else null;
     var exit_ready: decision.Formula = .yes;
@@ -817,6 +818,7 @@ fn inferProductFlow(
     return .{
         .effect = try publishFlowExit(result, mapping, result_width, context, arena),
         .width = result_width,
+        .solve_stats = solve_stats,
         .reservation_checks = if (evidence.retain_local_observations) try arena.dupe(ReservationCheck, reservation_checks.items) else &.{},
     };
 }

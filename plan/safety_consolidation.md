@@ -3904,3 +3904,13 @@ fixtures ran successfully. The negative fixture was rejected at the
 saved dereference because its root had ended. The original loop bridge
 and the pre-reserved control both failed to converge in the production
 checker. The two-push straight-line control compiled and ran.
+
+The finite worklist now counts block visits, edge transfers and header
+joins. The graph inference result exposes those counts to callers. The
+backedge test exercises a state change at an already visited header.
+
+The owning growth benchmark now reports its relocation fragment as
+unsupported. Its frame supplies a live bit for each reservation but
+omits the bindings needed to verify receipt read authority. Comparisons
+against the earlier fragment timing require restoring equivalent proof
+coverage first.

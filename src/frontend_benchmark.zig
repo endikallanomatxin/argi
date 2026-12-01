@@ -897,7 +897,15 @@ fn measureOpaqueRelocation(
                     .dependencies = &.{.{ .value = @enumFromInt(6), .domain = @enumFromInt(7) }},
                 }},
             };
-            const effect = (try inference.inferStatementSequence(semantic, body_id, &.{ guard, statement }, &.{}, &.{}, evidence, &context, arena)) orelse return error.CompiledRelocationMismatch;
+            const effect = (inference.inferStatementSequence(semantic, body_id, &.{ guard, statement }, &.{}, &.{}, evidence, &context, arena) catch |err| switch (err) {
+                error.MissingCoordinate => {
+                    std.debug.print("compiled_opaque_relocation_unsupported function={s} error={s}\n", .{
+                        semantic.text(semantic.declaration(function.declaration).name), @errorName(err),
+                    });
+                    continue;
+                },
+                else => return err,
+            }) orelse return error.CompiledRelocationMismatch;
             const unchecked = (try inference.inferCallEffect(semantic, body_id, statement, &.{}, &.{}, evidence, &context, arena)) orelse return error.CompiledRelocationMismatch;
             if (unchecked.effect.violates != .yes or try unchecked.effect.returnDomain(&context) != .no)
                 return error.CompiledRelocationMismatch;
@@ -1441,7 +1449,11 @@ fn measureRelocationContinuation(
     });
 }
 
-const ProjectedLifecycle = struct { field: u32, effect: SafetyProduct };
+const ProjectedLifecycle = struct {
+    field: u32,
+    effect: SafetyProduct,
+    solve_stats: @import("4_semantics/safety/finite_dataflow.zig").SolveStats,
+};
 
 fn inferProjectedLifecycle(
     semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
@@ -1480,7 +1492,7 @@ fn inferProjectedLifecycle(
     if (!try inferred.effect.establishes(current, post, context)) return null;
     const relation = try inferred.effect.materialize(&.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) }, context, arena);
     if (try relation.returnDomain(context) != current) return null;
-    return .{ .field = field, .effect = inferred.effect };
+    return .{ .field = field, .effect = inferred.effect, .solve_stats = inferred.solve_stats };
 }
 
 fn measureProjectedLifecycle(
@@ -1498,7 +1510,9 @@ fn measureProjectedLifecycle(
     const lifecycle = try inferProjectedLifecycle(semantic, function, &context, workspace.allocator()) orelse return;
     const field = lifecycle.field;
     const name = semantic.text(semantic.declaration(function.declaration).name);
-    std.debug.print("projected_lifecycle function={s} field={d} saved_generation_retired=true current_initialized=true\n", .{ name, field });
+    std.debug.print("projected_lifecycle function={s} field={d} saved_generation_retired=true current_initialized=true block_visits={d} edge_transfers={d} header_joins={d}\n", .{
+        name, field, lifecycle.solve_stats.block_visits, lifecycle.solve_stats.edge_transfers, lifecycle.solve_stats.header_joins,
+    });
     const resolved: inference.ResolvedCall = .{
         .callee = function_id,
         .factored_effect = lifecycle.effect,

@@ -79,6 +79,12 @@ test "safety loop control separates entry, backedge and break effects" {
     try std.testing.expectEqualDeep([2]@TypeOf(loop).Step{ .none, .none }, loop.steps(.loop_break));
 }
 
+pub const SolveStats = struct {
+    block_visits: usize = 0,
+    edge_transfers: usize = 0,
+    header_joins: usize = 0,
+};
+
 /// Reachability is represented by optional headers. The caller supplies
 /// empty headers, an entry state, and fixed successors for each block.
 /// Transfer takes a read-only snapshot and returns an independently
@@ -94,7 +100,7 @@ pub fn solve(
     initial: Domain.State,
     domain: Domain,
     cancellation: Cancellation,
-) !void {
+) !SolveStats {
     headers[entry] = initial;
     try cancellation.check();
     const queued = try allocator.alloc(bool, headers.len);
@@ -106,7 +112,9 @@ pub fn solve(
     pending[0] = entry;
     queued[entry] = true;
 
+    var stats: SolveStats = .{};
     while (count != 0) {
+        stats.block_visits += 1;
         try cancellation.check();
         count -= 1;
         const block = pending[count];
@@ -115,12 +123,14 @@ pub fn solve(
         var replaced_input = false;
         defer if (replaced_input) domain.release(input);
         for (domain.successors(block)) |edge| {
+            stats.edge_transfers += 1;
             const successor = domain.target(edge);
             var next = (try domain.transfer(block, edge, input)) orelse continue;
             var next_owned = true;
             defer if (next_owned) domain.release(next);
             if (headers[successor]) |*previous| {
                 if (try domain.covers(previous.*, next)) continue;
+                stats.header_joins += 1;
                 if (successor == block and !replaced_input) {
                     // Other edges still read the original header. Reuse
                     // the incoming allocation as its replacement.
@@ -141,6 +151,7 @@ pub fn solve(
             count += 1;
         }
     }
+    return stats;
 }
 
 test "finite safety worklist covers a backedge and preserves its stale observation" {
@@ -191,7 +202,10 @@ test "finite safety worklist covers a backedge and preserves its stale observati
 
     var headers: [3]?Domain.State = @splat(null);
     const domain: Domain = .{};
-    try solve(Domain, std.testing.allocator, &headers, 0, .{}, domain, .{});
+    const stats = try solve(Domain, std.testing.allocator, &headers, 0, .{}, domain, .{});
+    try std.testing.expect(stats.block_visits > headers.len);
+    try std.testing.expect(stats.edge_transfers > 3);
+    try std.testing.expect(stats.header_joins > 0);
     const header = headers[1].?;
     const after = headers[2].?;
     try std.testing.expect(try domain.covers(header, (try domain.transfer(1, 1, header)).?));

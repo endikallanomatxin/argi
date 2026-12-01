@@ -89,7 +89,7 @@ pub const Flow = struct {
     /// Solve a lowered body using the operation semantics of a finite
     /// domain. The transfer receives the selected edge, including its
     /// polarity, and can omit an infeasible successor.
-    pub fn solve(self: Flow, comptime Domain: type, allocator: std.mem.Allocator, headers: []?Domain.State, initial: Domain.State, domain: Domain, cancellation: @import("finite_dataflow.zig").Cancellation) !void {
+    pub fn solve(self: Flow, comptime Domain: type, allocator: std.mem.Allocator, headers: []?Domain.State, initial: Domain.State, domain: Domain, cancellation: @import("finite_dataflow.zig").Cancellation) !@import("finite_dataflow.zig").SolveStats {
         const Adapter = struct {
             const Self = @This();
             pub const State = Domain.State;
@@ -132,7 +132,7 @@ pub const Flow = struct {
         };
         var buffer: [2]Edge = undefined;
         const adapter: Adapter = .{ .flow = self, .semantics = domain, .buffer = &buffer };
-        try @import("finite_dataflow.zig").solve(Adapter, allocator, headers, self.entry, initial, adapter, cancellation);
+        return @import("finite_dataflow.zig").solve(Adapter, allocator, headers, self.entry, initial, adapter, cancellation);
     }
 
     pub const ResolvedEdge = struct {
@@ -537,7 +537,7 @@ test "safety structured flow solves only feasible branch edges" {
         .{ .action = .none, .successors = .{ null, null } },
     } };
     var headers: [3]?Domain.State = @splat(null);
-    try flow.solve(Domain, std.testing.allocator, &headers, 1, .{}, .{});
+    _ = try flow.solve(Domain, std.testing.allocator, &headers, 1, .{}, .{});
     try std.testing.expectEqual([3]?Domain.State{ 3, 3, null }, headers);
 }
 

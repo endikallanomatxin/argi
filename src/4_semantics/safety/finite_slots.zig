@@ -1376,7 +1376,7 @@ pub const Program = struct {
             self.release(initial);
             return err;
         };
-        try @import("finite_dataflow.zig").solve(Program, self.allocator, headers, entry, initial, self, self.cancellation);
+        _ = try @import("finite_dataflow.zig").solve(Program, self.allocator, headers, entry, initial, self, self.cancellation);
         for (headers, self.edges_by_block, 0..) |header, edges, block_index| {
             const state = header orelse continue;
             try self.cancellation.check();
