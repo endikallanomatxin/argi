@@ -1001,7 +1001,7 @@ const GroupMember = struct {
             const shape = value_shape.describe(semantic, ty);
             if (shape == .reference) {
                 if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
-                if (result != null and shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
+                if (shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
                     try referents.append(arena, binding);
                 } else {
                     // A mutable handle can satisfy an observation-only

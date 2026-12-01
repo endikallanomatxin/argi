@@ -250,8 +250,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_outcome := (.flag: Bool) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_flag_outcome(.flag = flag)
         \\}
-        \\proof_test_snapshot := (.before: Bool, .target: $&Bool, .copy: Bool) -> (.result: (..accepted, ..skipped)) {
+        \\proof_test_clear := (.target: $&Bool) -> () {
         \\    target& = false
+        \\}
+        \\proof_test_snapshot := (.before: Bool, .target: $&Bool, .copy: Bool) -> (.result: (..accepted, ..skipped)) {
+        \\    proof_test_clear(.target = target)
         \\    if before != copy { abort }
         \\    if before { result = ..accepted } else { result = ..skipped }
         \\}
@@ -695,7 +698,9 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const safe = try context.select(enabled, loop_live, .yes);
                 try std.testing.expectEqual(safe, try loop.effect.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(safe, .no, .yes), loop.effect.violates);
-                try std.testing.expectError(error.UnresolvedReferenceTarget, summaries.infer(try find(graph, "proof_test_write")));
+                const write = (try summaries.infer(try find(graph, "proof_test_write"))).?.effect;
+                try std.testing.expectEqual(decision.Formula.yes, try write.returnDomain(&context));
+                try std.testing.expect(try write.establishes(.yes, allowed, &context));
                 const stopping = (try summaries.infer(try find(graph, "proof_test_stopping_read"))).?.effect;
                 const stopping_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(decision.Formula.no, try stopping.returnDomain(&context));
