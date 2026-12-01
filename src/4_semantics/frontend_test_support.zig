@@ -260,6 +260,12 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    result = proof_test_snapshot(.before = flag, .target = $&flag, .copy = flag)
         \\    if flag { abort }
         \\}
+        \\proof_test_count_outcome := (.count: UIntNative) -> (.result: (..accepted, ..skipped)) {
+        \\    if count == 0 { result = ..skipped } else { result = ..accepted }
+        \\}
+        \\proof_test_forward_count := (.count: UIntNative) -> (.result: (..accepted, ..skipped)) {
+        \\    result = proof_test_count_outcome(.count = count)
+        \\}
         \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    if allocation&._storage_size == 0 { abort }
         \\    result = ..accepted
@@ -461,6 +467,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_snapshot_alias(.initial = first.size != 0)
+        \\    proof_test_forward_count(.count = first.size)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
@@ -512,6 +519,13 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(decision.Formula.no, snapshot.violates);
                 try std.testing.expect(try snapshot.establishes(allowed, try context.select(tag, .no, .yes), &context));
                 try std.testing.expect(try snapshot.establishes(try context.select(allowed, .no, .yes), tag, &context));
+                const count = (try summaries.infer(try find(graph, "proof_test_forward_count"))).?;
+                try std.testing.expectEqualSlices(usize, &.{0}, count.untracked_scalar_arguments);
+                try std.testing.expectEqual(decision.Formula.yes, try count.effect.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, count.effect.violates);
+                try std.testing.expect(!try count.effect.referencesCell(@enumFromInt(0), &context, context.allocator));
+                try std.testing.expect(!try count.effect.establishes(.yes, tag, &context));
+                try std.testing.expect(!try count.effect.establishes(.yes, try context.select(tag, .no, .yes), &context));
                 const observed_id = try find(graph, "proof_test_observed_outcome");
                 const observed = (try summaries.infer(observed_id)).?.effect;
                 const forwarded_observation_id = try find(graph, "proof_test_forward_observation");

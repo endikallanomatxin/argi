@@ -993,11 +993,13 @@ const GroupMember = struct {
                 try boolean_arguments.append(arena, ordinal);
                 continue;
             }
-            if (untrackedUnsigned(semantic, ty) and (owns or unsigned_result or result == null)) continue;
+            if (untrackedUnsigned(semantic, ty)) {
+                if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
+                continue;
+            }
             const shape = value_shape.describe(semantic, ty);
             if (shape == .reference) {
-                if (semantic.binding(binding).mutability != .constant or semantic.binding(binding).deferred_initialization)
-                    return null;
+                if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
                 if (result != null and shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
                     try referents.append(arena, binding);
                 } else {
