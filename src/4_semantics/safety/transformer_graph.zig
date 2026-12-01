@@ -2390,8 +2390,10 @@ const Domain = struct {
                 const binding = pointer.content.binding_use;
                 const parameter = self.semantic.binding(binding);
                 const reference = self.semantic.semanticType(parameter.ty);
-                if (reference != .pointer or reference.pointer.mutability != .read_only or
-                    parameter.mutability != .constant or parameter.deferred_initialization) break :blk null;
+                if (reference != .pointer or parameter.mutability != .constant or
+                    parameter.deferred_initialization) break :blk null;
+                if (unsignedCellIndex(self.unsigned_cells, .{ .binding = binding, .field = field.field_index }) != null)
+                    break :blk null;
                 _ = self.findObservedBacking(binding, null) catch break :blk null;
                 break :blk try self.enclosingAccess(binding, false);
             },

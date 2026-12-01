@@ -246,6 +246,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_shared_flag := (.flag: Bool) -> () {
         \\    proof_test_same_flag(.left = flag, .right = flag)
         \\}
+        \\proof_test_capacity := (.allocation: $&Allocation) -> () {
+        \\    capacity :: UIntNative = allocation&._storage_size
+        \\    capacity = capacity + 1
+        \\    if capacity < allocation&._release_size { abort }
+        \\}
         \\proof_test_loop := (.allocation: &Allocation, .enabled: Bool) -> () {
         \\    pending :: Bool = enabled
         \\    second :: Bool = false
@@ -278,6 +283,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
+        \\    proof_test_capacity(.allocation = $&first)
         \\}
         }},
         .check_graph = struct {
@@ -316,6 +322,20 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const safe = try context.select(enabled, loop_live, .yes);
                 try std.testing.expectEqual(safe, try loop.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(safe, .no, .yes), loop.factored_effect.?.violates);
+                const capacity = graph.function(try find(graph, "proof_test_capacity"));
+                const allocation = graph.binding_refs.items[capacity.input_bindings.start];
+                const capacity_effect = (try inference.inferProduct(graph, capacity.body.?, &.{allocation}, &.{}, .{
+                    .extra_slots = 2,
+                    .observed_backings = &.{.{ .binding = allocation, .live = @enumFromInt(1) }},
+                    .authority = &.{.{ .binding = allocation, .read = @enumFromInt(2) }},
+                    .opaque_unsigned_reads = true,
+                }, &context, storage.allocator(), .{})).?;
+                const capacity_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                const capacity_read = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const capacity_safe = try context.select(capacity_live, capacity_read, .no);
+                try std.testing.expectEqual(capacity_safe, try capacity_effect.effect.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(capacity_safe, .no, .yes), capacity_effect.effect.violates);
+                try std.testing.expectEqual(@as(usize, 3), capacity_effect.width);
                 const relation = forward.factored_effect.?;
                 const pass = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 const first_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
