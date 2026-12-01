@@ -2716,12 +2716,22 @@ const Domain = struct {
         return next;
     }
 
-    const ReceiptObservation = struct { storage: Slot, live: Slot, initialized: ?Slot = null };
+    const ReceiptObservation = struct { storage: Slot, live: Slot, initialized: ?Slot = null, handle: ?Slot = null };
 
     fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
-        const node = self.semantic.node(operand).content;
+        const node = self.semantic.node(readReferenceBase(self.semantic, operand) orelse operand).content;
         if (node == .binding_use) {
             const binding = node.binding_use;
+            for (self.custody_observations) |observation| {
+                if (observation.binding != binding) continue;
+                const storage = try self.coordinate(observation.target);
+                return .{
+                    .storage = storage,
+                    .live = observation.live,
+                    .initialized = storage,
+                    .handle = self.coordinate(binding) catch null,
+                };
+            }
             if (self.semantic.binding(binding).mutability != .constant) return error.UnrepresentedObservation;
             const backing = try self.findObservedBacking(binding, null);
             return .{ .storage = try self.coordinate(binding), .live = backing.live };
@@ -2747,6 +2757,8 @@ const Domain = struct {
         var ready: decision.Formula = .yes;
         for (proof.operands) |operand| {
             const observation = try self.receiptObservation(operand);
+            if (observation.handle) |handle|
+                ready = try self.context.select(try self.access(handle, false), ready, .no);
             const readable = try self.access(observation.storage, false);
             const live = try self.context.variable(observation.live);
             ready = try self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
