@@ -1125,11 +1125,17 @@ fn ownerOriginFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
     return types.fields(semantic, record);
 }
 
+// The registered acquisition primitives and the supported transport
+// operations carry authorization on native addresses of this type.
+fn carriesAddressAuthorization(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return types.isBuiltin(semantic, ty, .UIntNative);
+}
+
 fn ownerOriginWidth(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) usize {
     var count: usize = 1;
     const fields = ownerOriginFields(semantic, ty) orelse return count;
     for (semantic.fields.items[fields.start..][0..fields.len]) |field|
-        count += @intFromBool(untrackedUnsigned(semantic, field.ty));
+        count += @intFromBool(carriesAddressAuthorization(semantic, field.ty));
     return count;
 }
 
@@ -2235,7 +2241,7 @@ const Domain = struct {
         const origins = self.originClasses(binding);
         var index: usize = 1;
         for (self.semantic.fields.items[fields.start..][0..fields.len], 0..) |field, ordinal| {
-            if (!untrackedUnsigned(self.semantic, field.ty)) continue;
+            if (!carriesAddressAuthorization(self.semantic, field.ty)) continue;
             if (ordinal == field_index) return if (index < origins.len) origins[index] else null;
             index += 1;
         }
@@ -2735,9 +2741,12 @@ const Domain = struct {
         if (!self.track_owner_fields or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
             return null;
         const record = self.semantic.binding(binding);
-        const origin = self.fieldOrigin(binding, field) orelse return null;
+        if (types.isCUnion(self.semantic, record.ty)) return null;
         const fields = types.fields(self.semantic, record.ty) orelse return error.InvalidEvidenceCoordinate;
-        if (!types.equal(self.semantic, self.semantic.fields.items[fields.start + field].ty, self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode))
+        if (field >= fields.len) return error.InvalidEvidenceCoordinate;
+        const field_ty = self.semantic.fields.items[fields.start + field].ty;
+        if (!untrackedUnsigned(self.semantic, field_ty)) return null;
+        if (!types.equal(self.semantic, field_ty, self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode))
             return error.UnsupportedTransformerNode;
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
         const owner = try self.coordinate(binding);
@@ -2747,7 +2756,9 @@ const Domain = struct {
         else
             .yes;
         const safe = try self.context.select(readable, try self.context.select(write_ready, ordinary_value, .no), .no);
-        return try self.apply(state, safe, &.{.{ .slot = origin, .value = .no }});
+        if (self.fieldOrigin(binding, field)) |origin|
+            return try self.apply(state, safe, &.{.{ .slot = origin, .value = .no }});
+        return try self.apply(state, safe, &.{});
     }
 
     fn fieldCell(self: Domain, pointer: graph.GlobalNodeId, field: u32, write: bool) !Evidence.UnsignedCell {
