@@ -950,7 +950,7 @@ const GroupMember = struct {
                 try observed.append(arena, binding);
                 continue;
             }
-            if (!owns or !types.hasDestructor(semantic, ty)) return null;
+            if (!isWholeOwner(semantic, ty) and !(owns and types.hasDestructor(semantic, ty))) return null;
             try custody.append(arena, binding);
         }
         return .{

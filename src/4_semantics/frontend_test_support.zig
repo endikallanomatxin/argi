@@ -667,7 +667,7 @@ test "safety projects local trust while preserving compiled procedure obligation
     });
 }
 
-test "safety composes custody through a result-bearing call" {
+test "safety composes custody through calls with and without results" {
     const sg = @import("global/graph.zig");
     const inference = @import("safety/transformer_graph.zig");
     const decision = @import("safety/decision_transformer.zig");
@@ -679,6 +679,17 @@ test "safety composes custody through a result-bearing call" {
         .name = "owner_result",
         .files = &.{.{ .path = "main.rg", .code =
         \\Outcome := (..ok Allocation, ..failed)
+        \\Token := (.flag: Bool)
+        \\implement Deinit#(Token) (
+        \\    .deinit = (.self: $&Token) -> () {}
+        \\)
+        \\consume_token := (.token: Token) -> () {
+        \\    local ::= ~token
+        \\    deinit(.self = $&local)
+        \\}
+        \\forward_token := (.token: Token) -> () {
+        \\    consume_token(.token = ~token)
+        \\}
         \\pack := (.owner: Allocation) -> (.result: Outcome) {
         \\    result = ..ok ~owner
         \\}
@@ -703,6 +714,8 @@ test "safety composes custody through a result-bearing call" {
         \\main := (.system: System) -> () {
         \\    allocator ::= GeneralPurposeAllocator(.allocator = system.page_allocator)
         \\    owner ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1))
+        \\    token ::= Token(.flag = true)
+        \\    forward_token(.token = ~token)
         \\    output ::= repack(.owner = ~owner)
         \\}
         }},
@@ -716,15 +729,23 @@ test "safety composes custody through a result-bearing call" {
                 defer summaries.deinit();
                 var pack_id: ?sg.GlobalFunctionId = null;
                 var repack_id: ?sg.GlobalFunctionId = null;
+                var token_id: ?sg.GlobalFunctionId = null;
                 for (graph.functions.items, 0..) |function, index| {
                     const name = graph.text(graph.declarationSourceName(function.declaration));
                     if (std.mem.eql(u8, name, "pack")) pack_id = @enumFromInt(index);
                     if (std.mem.eql(u8, name, "repack")) repack_id = @enumFromInt(index);
+                    if (std.mem.eql(u8, name, "forward_token")) token_id = @enumFromInt(index);
                 }
                 const summary = (try summaries.infer(repack_id orelse return error.MissingProofTestFunction)) orelse
                     return error.MissingCallTransformer;
                 const pack = (try summaries.infer(pack_id orelse return error.MissingProofTestFunction)) orelse
                     return error.MissingCallTransformer;
+                const token = (try summaries.infer(token_id orelse return error.MissingProofTestFunction)).?;
+                try std.testing.expectEqualSlices(usize, &.{0}, token.owning_arguments);
+                const token_entry = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+                try std.testing.expectEqual(token_entry, try token.effect.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(token_entry, .no, .yes), token.effect.violates);
+                try std.testing.expect(try token.effect.establishes(token_entry, try context.select(token_entry, .no, .yes), &context));
                 const effect = summary.effect;
                 const packed_effect = pack.effect;
                 try std.testing.expect(try effect.covers(packed_effect, &context));
