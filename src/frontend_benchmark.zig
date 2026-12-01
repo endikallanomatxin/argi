@@ -169,6 +169,7 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
                 }
             }
         }
+        try reportCheckedReservationProducers(graph, function, &engine, allocator);
         counts.summaries += 1;
         counts.unknown_access += @intFromBool(summary.unknown_access);
         counts.global_access += summary.global_accesses.len;
@@ -219,6 +220,52 @@ fn signatureShape(semantic: *const @import("4_semantics/global/graph.zig").Globa
         else
             .other,
     };
+}
+
+fn reportCheckedReservationProducers(
+    semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph,
+    function: @import("4_semantics/global/graph.zig").Function,
+    engine: *const @import("4_semantics/safety/summaries.zig").Engine,
+    allocator: std.mem.Allocator,
+) !void {
+    const inference = @import("4_semantics/safety/transformer_graph.zig");
+    var nodes = try @import("4_semantics/global/reachability.zig").localBodyNodes(allocator, semantic, function.body orelse return);
+    defer nodes.deinit();
+    var iter = nodes.keyIterator();
+    while (iter.next()) |id| {
+        const operands = inference.checkedOperands(semantic, id.*) orelse continue;
+        if (operands == .allocations) break;
+    } else return;
+    iter = nodes.keyIterator();
+    while (iter.next()) |id| {
+        const node = semantic.node(id.*).content;
+        if (node != .switch_statement) continue;
+        const selection = semantic.switches.items[@intFromEnum(node.switch_statement)];
+        const scrutinee = semantic.node(selection.expression);
+        const owner = inference.owningChoiceVariant(semantic, scrutinee.ty orelse continue) orelse continue;
+        if (scrutinee.content != .binding_use) continue;
+        const binding = semantic.binding(scrutinee.content.binding_use);
+        const call = inference.resultCall(semantic, binding.initialization orelse continue) orelse continue;
+        if (call.callee_value != null) continue;
+        const summary = engine.summaries.get(call.callee) orelse continue;
+        if (summary.outputs.len != 1) continue;
+        const variants = @import("4_semantics/global/types.zig").variants(semantic, binding.ty) orelse continue;
+        for (summary.outputs[0].variants) |variant| {
+            const value = variant.value;
+            var transfers: usize = 0;
+            for (value.input_dependencies) |dependency| transfers += @intFromBool(dependency.transfers_ownership);
+            std.debug.print("reservation_match_producer caller={s} producer={s} owning_variant={} owns_backing={} owns_roots={d} input_ownership_transfers={d} unknown_access={} input_accesses={d}\n", .{
+                semantic.text(semantic.declaration(function.declaration).name),
+                semantic.text(semantic.declaration(semantic.function(call.callee).declaration).name),
+                variants.start + variant.index == @intFromEnum(owner),
+                value.owns_fresh_backing,
+                value.fresh_owned_roots.len,
+                transfers,
+                summary.unknown_access,
+                summary.input_accesses.len,
+            });
+        }
+    }
 }
 
 fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
