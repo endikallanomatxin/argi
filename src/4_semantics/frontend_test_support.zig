@@ -254,6 +254,13 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_write := (.value: $&Bool) -> () {
         \\    value&= true
         \\}
+        \\proof_test_stop := () -> () { abort }
+        \\proof_test_stopping_read := (.allocation: &Allocation) -> () {
+        \\    if allocation&._storage_size == 0 { abort }
+        \\    proof_test_stop()
+        \\    flag :: Bool = false
+        \\    proof_test_write(.value = $&flag)
+        \\}
         \\proof_test_capacity_forward := (.allocation: $&Allocation) -> () {
         \\    proof_test_capacity(.allocation = allocation)
         \\}
@@ -290,6 +297,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_capacity_forward(.allocation = $&first)
+        \\    if first.size == 0 { proof_test_stopping_read(.allocation = &first) }
         \\    flag :: Bool = false
         \\    proof_test_write(.value = $&flag)
         \\}
@@ -330,6 +338,10 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(safe, try loop.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(safe, .no, .yes), loop.factored_effect.?.violates);
                 try std.testing.expectError(error.UnresolvedReferenceTarget, summaries.infer(try find(graph, "proof_test_write")));
+                const stopping = (try summaries.infer(try find(graph, "proof_test_stopping_read"))).?.factored_effect.?;
+                const stopping_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                try std.testing.expectEqual(decision.Formula.no, try stopping.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(stopping_live, .no, .yes), stopping.violates);
                 const capacity_forward = (try summaries.infer(try find(graph, "proof_test_capacity_forward"))).?;
                 const capacity_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(capacity_live, try capacity_forward.factored_effect.?.returnDomain(&context));

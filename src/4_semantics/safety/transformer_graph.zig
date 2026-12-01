@@ -347,21 +347,22 @@ fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunction
         });
         try observations.append(scratch, .{ .argument = ordinal, .read_only = true });
     }
-    const inferred = (try inferProduct(semantic, body, formals, &.{}, .{
+    const inferred = try inferProduct(semantic, body, formals, &.{}, .{
         .procedure_summaries = session,
         .extra_slots = backings.items.len,
         .opaque_unsigned_inputs = opaque_inputs.items,
         .opaque_unsigned_reads = true,
         .observed_backings = backings.items,
-    }, context, arena, session.cancellation)) orelse return null;
+    }, context, arena, session.cancellation);
+    const effect = if (inferred) |result| result.effect else try Product.fromRelation(.{}, &.{}, context, arena);
     for (backings.items, observations.items) |backing, observation| {
-        if (try inferred.effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
-            !try inferred.effect.preservesCell(backing.live, context))
+        if (try effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
+            !try effect.preservesCell(backing.live, context))
             return null;
     }
     return .{
         .callee = id,
-        .factored_effect = inferred.effect,
+        .factored_effect = effect,
         .formal_count = formals.len,
         .observations = try arena.dupe(ResolvedCall.Observation, observations.items),
         .boolean_arguments = try arena.dupe(usize, booleans.items),
@@ -3563,6 +3564,9 @@ const Domain = struct {
     }
 
     pub fn transfer(self: Domain, action: flow_mod.Flow.Block.Action, edge: flow_mod.Flow.Edge, state: State) anyerror!?State {
+        // Prefix violations remain at this header, even if execution never
+        // reaches the next operation.
+        if (!state.hasNormalReturn()) return null;
         switch (action) {
             .none => return state,
             .leave_scope => |block| {

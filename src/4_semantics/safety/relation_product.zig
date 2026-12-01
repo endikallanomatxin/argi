@@ -371,7 +371,7 @@ pub const Product = struct {
         return self.violates == .no and !self.hasNormalReturn();
     }
 
-    fn hasNormalReturn(self: Product) bool {
+    pub fn hasNormalReturn(self: Product) bool {
         for (self.factors.items) |factor| {
             if (factor.return_domain == .no) return false;
         }
