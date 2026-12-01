@@ -2676,6 +2676,19 @@ const Domain = struct {
                         },
                         else => {},
                     }
+                    if (std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null) {
+                        if (try self.opaqueUnsignedAccess(field.value)) |readable| {
+                            const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                            if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                                return error.InvalidEvidenceCoordinate;
+                            if (by_value) return error.InvalidEvidenceCoordinate;
+                            for (resolved.observations) |observation| {
+                                if (observation.argument == argument_index) return error.InvalidEvidenceCoordinate;
+                            }
+                            authority = try self.context.select(authority, readable, .no);
+                            continue;
+                        }
+                    }
                     if (argument == .binding_use and
                         std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null)
                     {
