@@ -3821,96 +3821,41 @@ address arithmetic. Keep the existing runtime check and its
 evidence. The current guard cannot justify provider effects that occur
 before it runs.
 
-### Explicit safety guarantees
+### Local safety assumptions
 
-Start with two explicit producers of the same typed separation fact.
-`require_disjoint(source, destination)` checks the evaluated regions
-and establishes the fact on normal return. A failed check has no
-returning successor. `trust_disjoint(source, destination)` assumes that
-same fact at the call site and emits no runtime check. A false assumption
-can compromise memory safety. An undischarged obligation remains a
-diagnostic. The compiler never inserts a check or assumes a fact on the
-programmer's behalf.
+A trusted operation introduces a typed fact at its source location.
+Its assertion has no runtime cost. A false assertion can compromise
+memory safety. The checker continues to enforce ordinary access,
+lifetime, initialization and custody obligations. The compiler does not
+automatically insert a check or assume a missing fact.
 
-Represent both producers as the same refinement of the normal
-successor in the safety algebra. Keep enforcement mode and source
-location at the declaration and call site for lowering and audit.
-Summaries compose the fact in local coordinates, using the evaluated
-region identities and their lifetime evidence. Substitution does not
-retarget an earlier fact when a reference slot is overwritten. A join
-keeps it only where it holds on every incoming path or where a retained
-guard proves it. Release and changes to the observed extent end the
-fact. A move of the same reservation can carry its evidence. A fact
-established after a call cannot discharge an obligation for an earlier
-effect of that call.
+A function can run a check, abort on failure, establish a local fact,
+and perform the operation that consumes it. The summary describes the
+resulting state transition and obligations. Project auxiliary proof
+coordinates out before publishing the summary. Projecting an assumption
+does not erase its effect on earlier or later operations. In particular,
+a later assumption cannot discharge a violation already recorded.
 
-Use the existing checked range and allocation operations as the first
-producers. Keep the existing primitive registration boundary until the
-explicit source-level trust boundary is designed. Separate that
-classification from operations that change state. For example,
-`trusted_establish_allocation` creates an owning receipt under a trusted
-provider contract. A range check cannot authenticate external ownership
-or the right to release a mapping. The slot establishment primitive
-already checks range and alignment and introduces a reference. It
-provides no initialization guarantee. Opaque moves and drops change
-custody and initialization and must retain their existing obligations.
+Use evaluated region observations as operands. A later assignment
+cannot retarget a saved assumption. Release and extent changes end
+evidence for the affected reservation. A join keeps evidence only on
+the paths where it holds. Ordinary result provenance, ownership,
+authority and lifetime relations remain expressible in summaries.
 
-Keep the vocabulary tied to properties that safety operations consume.
+The allocation guard uses ordinary control flow. It checks both
+declared extents against the distance between ordered starts and
+retains empty-range behavior. The experimental analysis models both
+outcomes of the integer comparisons after checking the operand reads.
+The source test uses that guard before introducing a local assumption
+and verifies that a forwarding summary retains earlier read obligations
+while projecting the separation coordinate. The runtime allocator uses
+the guard for validation and currently has no local consumer for a
+trusted fact. The byte-range helper used by the earlier opaque
+relocation experiment still has its existing registration.
 
-- Separation applies to authenticated live regions and their relevant
-  access or release extents. A general acquisition contract can supply
-  it when the acquisition mechanism guarantees disjoint live reservations.
-  A pairwise assertion proves only the named pair.
-- Containment and alignment can use checked range selection or an
-  explicit assumption about the same live extent. Keep arithmetic
-  evidence local to the checked result and its operands. Physical byte
-  containment and logical slot bounds are distinct for zero-sized types.
-- Initialization needs evidence of typed construction or authenticated
-  initialization metadata. A checked query can consult that metadata
-  where it exists. Arbitrary bytes cannot prove that a value is valid or
-  that an owner exists. Keep trusted initialization behind the relevant
-  construction boundary, with independent custody checks.
-- Provenance comes from a live receipt and a checked or trusted relation
-  to its range. Importing foreign storage requires a trusted producer
-  with a contract for lifetime and release. A numeric address alone
-  grants neither.
-
-Test the shared transfer with the same callers for both modes. Cover
-a missing fact, fact loss after release, snapshot substitution, and
-obligations preceding the producer. Exercise overlapping ranges on the
-checked path and verify in native and VM lowering that the trusted
-producer emits no check. Then run the same real collection through
-inferred provider and consumer summaries to measure proof coverage,
-compile time and peak memory.
-
-The initial core-private pair shares one registry fact for authenticated
-allocation receipts and one graph transfer. The trusted declaration has
-an empty body and no memory access footprint. The checked declaration
-reads the receipt metadata to enforce the same proposition. The shared
-transfer retains the requirement that both receipts be live. This
-prototype keeps the existing provider call sites on the checked path.
-
-Use one assumption operation in the target design. A checked helper is
-an ordinary function that validates its operands, aborts on failure and
-ends its successful path with the assumption. Infer the postcondition
-through the same normal-return composition that applies to any other
-function body. The caller should receive the fact using the evaluated
-receipt observations, without seeing the validation arithmetic or
-repeating the check. The helper's read footprint and failure path remain
-ordinary effects of its body.
-
-The existing registered guard is a transition boundary. Remove its
-registration once an ordinary function summary can export the receipt
-pair and instantiate it on a caller's snapshots. A callee-local proof
-bit alone cannot identify that pair. Test the transition with an
-unregistered wrapper and a caller that consumes its inferred guarantee.
-
-The allocation guard now uses ordinary control flow and establishes the
-fact with `_trust_disjoint_allocations` after the range check. The
-compiled-source test infers its summary and composes it through two
-ordinary callers. The guard checks both declared extents against the
-distance between ordered starts and retains the empty-range behavior.
-The experimental analysis treats those comparisons as nondeterministic
-branches after checking operand reads. The byte-range helper used by
-the separate opaque relocation experiment still has its existing
-registration.
+The next end-to-end comparison is a checked relocation that validates
+and consumes separation within the same function. The caller should
+receive the ordinary relocation effects, including custody transfer and
+observation invalidation. Evaluate typed interfaces for reusable evidence
+if a real case requires validating once and using the result across
+multiple function boundaries.

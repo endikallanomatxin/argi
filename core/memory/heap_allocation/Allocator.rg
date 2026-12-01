@@ -55,7 +55,6 @@ _require_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> 
             ] { abort }
         }
     }
-    _trust_disjoint_allocations(.first = first, .second = second)
 }
 
 -- Assume the evaluated live reservations have disjoint storage and release

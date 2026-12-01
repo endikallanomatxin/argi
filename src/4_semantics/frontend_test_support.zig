@@ -210,7 +210,7 @@ test "frontend diagnostic matching checks all candidate locations and source ori
     }));
 }
 
-test "safety infers separation through ordinary procedures compiled from Argi" {
+test "safety projects local trust while preserving compiled procedure obligations" {
     const sg = @import("global/graph.zig");
     const inference = @import("safety/transformer_graph.zig");
     const decision = @import("safety/decision_transformer.zig");
@@ -228,6 +228,7 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
         \\    if span > second&._storage_address - first&._storage_address { abort }
         \\    if pass {
         \\        _require_disjoint_allocations(.first = first, .second = second)
+        \\        _trust_disjoint_allocations(.first = first, .second = second)
         \\    } else {
         \\        abort
         \\    }
@@ -268,8 +269,6 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
                 const guard = (try inference.inferReadOnlyProcedure(graph, guard_id, &.{}, &context, storage.allocator(), .{})).?;
                 const gate = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_gate"), &.{guard}, &context, storage.allocator(), .{})).?;
                 const forward = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_forward"), &.{gate}, &context, storage.allocator(), .{})).?;
-                const guarantee = forward.reservation_postconditions[0];
-                try std.testing.expectEqual([2]usize{ 1, 0 }, guarantee.arguments);
                 const relation = forward.factored_effect.?;
                 const pass = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 const first_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
@@ -281,8 +280,8 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
                 const returned = try relation.returnDomain(&context);
                 try std.testing.expect(returned != .no);
                 try std.testing.expectEqual(returned, try context.select(pass, returned, .no));
-                const separated = try context.variable(decision.Relation.coordinate(guarantee.separated, .input));
-                try std.testing.expect(try relation.establishes(returned, separated, &context));
+                const local_fact = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .input));
+                try std.testing.expect(!try relation.establishes(returned, local_fact, &context));
             }
         }.check,
     });
