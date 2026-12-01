@@ -3312,10 +3312,13 @@ const Domain = struct {
 
     fn lifecycleProjection(self: Domain, pointer: graph.GlobalNodeId) ?Evidence.ObservedBacking {
         const node = self.semantic.node(pointer).content;
-        const address = if (node == .binding_use)
-            self.semantic.binding(node.binding_use).initialization orelse return null
-        else
-            pointer;
+        const address = if (node == .binding_use) address: {
+            const binding = self.semantic.binding(node.binding_use);
+            // The initializer identifies the evaluated target only for an
+            // immutable reference binding.
+            if (binding.mutability != .constant or binding.deferred_initialization) return null;
+            break :address binding.initialization orelse return null;
+        } else pointer;
         const field = borrowedField(self.semantic, address) orelse return null;
         const ty = self.semantic.semanticType(self.semantic.node(address).ty orelse return null);
         if (ty != .pointer or ty.pointer.mutability != .read_write) return null;
@@ -6009,6 +6012,25 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(projected_ready, try projected_effect.returnDomain(&context));
     try std.testing.expectEqual(try context.select(projected_ready, .no, .yes), projected_effect.violates);
     try std.testing.expect(try projected_effect.establishes(projected_ready, separates, &context));
+
+    // Projected cleanup can follow an immutable handle, but a retargetable
+    // handle's initializer is not evidence of its current destination.
+    semantic.types.items[@intFromEnum(reference)].pointer.mutability = .read_write;
+    const projected_handle: graph.GlobalBindingId = @enumFromInt(semantic.bindings.items.len);
+    try semantic.bindings.append(a, .{
+        .name = name,
+        .source = location,
+        .ty = reference,
+        .mutability = .constant,
+        .initialization = projected,
+    });
+    const handle_use: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = reference, .content = .{ .binding_use = projected_handle } });
+    consumer.observed_backings = projected_evidence.observed_backings;
+    try std.testing.expect(consumer.lifecycleProjection(handle_use) != null);
+    semantic.bindings.items[@intFromEnum(projected_handle)].mutability = .variable;
+    try std.testing.expect(consumer.lifecycleProjection(handle_use) == null);
+    try std.testing.expect(consumer.lifecycleProjection(projected) != null);
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
