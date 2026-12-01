@@ -12,16 +12,6 @@ const Product = @import("relation_product.zig").Product;
 const Slot = @import("decision_transformer.zig").Slot;
 const Cancellation = @import("finite_dataflow.zig").Cancellation;
 
-pub fn infer(
-    semantic: *const graph.GlobalSemanticGraph,
-    body: graph.GlobalBlockId,
-    bindings: []const graph.GlobalBindingId,
-    context: *decision.Context,
-    cancellation: Cancellation,
-) !?decision.Relation {
-    return inferWithCalls(semantic, body, bindings, &.{}, context, cancellation);
-}
-
 /// A null arity selects an already instantiated caller-frame effect.
 /// Otherwise the effect uses densely indexed formal Boolean cells.
 pub const ResolvedCall = struct {
@@ -58,17 +48,6 @@ pub const ResolvedCall = struct {
     pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
 };
 
-pub fn inferWithCalls(
-    semantic: *const graph.GlobalSemanticGraph,
-    body: graph.GlobalBlockId,
-    bindings: []const graph.GlobalBindingId,
-    calls: []const ResolvedCall,
-    context: *decision.Context,
-    cancellation: Cancellation,
-) !?decision.Relation {
-    return inferWithStorage(semantic, body, bindings, calls, &.{}, context, cancellation);
-}
-
 /// Exact targets supplied for an initialized reference input. Its coordinate
 /// is a selector bit, independent of its target cells and their contents.
 pub const ReferenceInput = struct {
@@ -76,18 +55,6 @@ pub const ReferenceInput = struct {
     targets: [2]graph.GlobalBindingId,
     live: ?Slot = null,
 };
-
-pub fn inferWithStorage(
-    semantic: *const graph.GlobalSemanticGraph,
-    body: graph.GlobalBlockId,
-    bindings: []const graph.GlobalBindingId,
-    calls: []const ResolvedCall,
-    references: []const ReferenceInput,
-    context: *decision.Context,
-    cancellation: Cancellation,
-) !?decision.Relation {
-    return inferWithEvidence(semantic, body, bindings, calls, .{ .references = references }, context, cancellation);
-}
 
 pub const Evidence = struct {
     procedure_summaries: ?*ProcedureSummaries = null,
@@ -251,23 +218,6 @@ pub const Evidence = struct {
         write: ?Slot = null,
     };
 };
-
-pub fn inferWithEvidence(
-    semantic: *const graph.GlobalSemanticGraph,
-    body: graph.GlobalBlockId,
-    bindings: []const graph.GlobalBindingId,
-    calls: []const ResolvedCall,
-    evidence: Evidence,
-    context: *decision.Context,
-    cancellation: Cancellation,
-) !?decision.Relation {
-    var arena = std.heap.ArenaAllocator.init(context.allocator);
-    defer arena.deinit();
-    const inferred = (try inferProduct(semantic, body, bindings, calls, evidence, context, arena.allocator(), cancellation)) orelse return null;
-    const footprint = try arena.allocator().alloc(Slot, inferred.width);
-    for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
-    return try inferred.effect.materialize(footprint, context, arena.allocator());
-}
 
 pub const ReservationCheck = struct {
     statement: graph.GlobalNodeId,
@@ -444,7 +394,7 @@ fn scalarParameter(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalT
 
 /// Infer in callee coordinates. The caller's arena owns the factors and
 /// their footprints, so the result can be used as a modular call effect.
-pub fn inferProduct(
+fn inferProduct(
     semantic: *const graph.GlobalSemanticGraph,
     body: graph.GlobalBlockId,
     bindings: []const graph.GlobalBindingId,
@@ -456,34 +406,7 @@ pub fn inferProduct(
 ) !?InferredProduct {
     const flow = try flow_mod.Flow.lower(context.allocator, semantic, body);
     defer flow.deinit(context.allocator);
-    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, cancellation, null);
-}
-
-pub const ExitProducts = struct {
-    fallthrough: ?Product = null,
-    returned: ?Product = null,
-};
-
-/// The exit products expose normal control transfers. Prefix violations
-/// remain in the aggregate result, including violations before divergence.
-pub fn inferStatementExits(
-    semantic: *const graph.GlobalSemanticGraph,
-    body: graph.GlobalBlockId,
-    statements: []const graph.GlobalNodeId,
-    bindings: []const graph.GlobalBindingId,
-    calls: []const ResolvedCall,
-    evidence: Evidence,
-    context: *decision.Context,
-    arena: std.mem.Allocator,
-    exits: ?*ExitProducts,
-) !?InferredProduct {
-    const block = semantic.blocks.items[@intFromEnum(body)];
-    const nodes = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    if (statements.len == 0 or std.mem.indexOf(graph.GlobalNodeId, nodes, statements) == null)
-        return error.UnsupportedTransformerNode;
-    const flow = try flow_mod.Flow.lowerStatements(context.allocator, semantic, statements);
-    defer flow.deinit(context.allocator);
-    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{}, exits);
+    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, cancellation);
 }
 
 /// Interpret an actual call statement at a cut point. Entry evidence
@@ -514,31 +437,13 @@ pub fn inferStatementSequence(
     context: *decision.Context,
     arena: std.mem.Allocator,
 ) !?InferredProduct {
-    return inferStatementExits(semantic, body, statements, bindings, calls, evidence, context, arena, null);
-}
-
-/// Interpret the taken edge of an ordinary loop condition at its header.
-pub fn inferWhileGuard(
-    semantic: *const graph.GlobalSemanticGraph,
-    statement: graph.GlobalNodeId,
-    bindings: []const graph.GlobalBindingId,
-    evidence: Evidence,
-    context: *decision.Context,
-    arena: std.mem.Allocator,
-) !?InferredProduct {
-    const loop = semantic.node(statement).content;
-    if (loop != .while_statement) return error.UnsupportedTransformerNode;
-    const flow: flow_mod.Flow = .{
-        .blocks = &.{
-            .{ .action = .none, .successors = .{ null, null } },
-            .{
-                .action = .{ .condition = .{ .expression = loop.while_statement.condition, .statement = statement } },
-                .successors = .{ 0, null },
-            },
-        },
-        .entry = 1,
-    };
-    return inferProductFlow(semantic, loop.while_statement.body, flow, bindings, &.{}, evidence, context, arena, .{}, null);
+    const block = semantic.blocks.items[@intFromEnum(body)];
+    const nodes = semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    if (statements.len == 0 or std.mem.indexOf(graph.GlobalNodeId, nodes, statements) == null)
+        return error.UnsupportedTransformerNode;
+    const flow = try flow_mod.Flow.lowerStatements(context.allocator, semantic, statements);
+    defer flow.deinit(context.allocator);
+    return inferProductFlow(semantic, body, flow, bindings, calls, evidence, context, arena, .{});
 }
 
 fn inferProductFlow(
@@ -551,7 +456,6 @@ fn inferProductFlow(
     context: *decision.Context,
     arena: std.mem.Allocator,
     cancellation: Cancellation,
-    exits: ?*ExitProducts,
 ) !?InferredProduct {
     if (evidence.procedure_summaries) |session| {
         if (session.semantic != semantic or session.context != context)
@@ -967,12 +871,6 @@ fn inferProductFlow(
             published[@intFromEnum(physical)] = @enumFromInt(logical);
         break :blk published;
     } else null;
-    if (exits) |out| {
-        out.* = .{
-            .fallthrough = if (normal) |effect| try publishFlowExit(effect, mapping, result_width, context, arena) else null,
-            .returned = if (explicit) |effect| try publishFlowExit(effect, mapping, result_width, context, arena) else null,
-        };
-    }
     return .{
         .effect = try publishFlowExit(result, mapping, result_width, context, arena),
         .width = result_width,
@@ -1236,32 +1134,6 @@ fn statementCall(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Fl
     return if (call.callee_value == null) call else null;
 }
 
-/// Analyze mutually recursive bodies with either shared coordinates
-/// or exact, explicitly bound formal cells.
-pub fn inferGroup(
-    semantic: *const graph.GlobalSemanticGraph,
-    bindings: []const graph.GlobalBindingId,
-    members: []const GroupMember,
-    results: []decision.Relation,
-    context: *decision.Context,
-    cancellation: Cancellation,
-) !void {
-    if (members.len != results.len) return error.InvalidRecursiveGroup;
-    const allocator = context.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const storage = arena.allocator();
-    const products = try storage.alloc(Product, results.len);
-    try inferProductGroup(semantic, bindings, members, products, context, storage, cancellation);
-    for (members, products, results) |member, product, *result| {
-        const width = member.publishedWidth(semantic, bindings);
-        const footprint = try allocator.alloc(Slot, width);
-        defer allocator.free(footprint);
-        for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
-        result.* = try product.materialize(footprint, context, storage);
-    }
-}
-
 /// Solve recursive equations over products in each member's own frame.
 /// As with inferProduct, the supplied arena owns the returned factors.
 pub fn inferProductGroup(
@@ -1522,7 +1394,6 @@ fn inferProductGroupWithSession(
                 self.decision_context,
                 self.candidates.allocator(),
                 self.token,
-                null,
             )) orelse return self.initial;
             return inferred.effect;
         }
@@ -4662,6 +4533,71 @@ const Domain = struct {
     pub fn release(_: Domain, _: State) void {}
 };
 
+// Dense materialization lets the graph tests compare complete relations.
+fn infer(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !?decision.Relation {
+    return inferWithCalls(semantic, body, bindings, &.{}, context, cancellation);
+}
+
+fn inferWithCalls(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !?decision.Relation {
+    return inferWithEvidence(semantic, body, bindings, calls, .{}, context, cancellation);
+}
+
+fn inferWithEvidence(
+    semantic: *const graph.GlobalSemanticGraph,
+    body: graph.GlobalBlockId,
+    bindings: []const graph.GlobalBindingId,
+    calls: []const ResolvedCall,
+    evidence: Evidence,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !?decision.Relation {
+    var arena = std.heap.ArenaAllocator.init(context.allocator);
+    defer arena.deinit();
+    const inferred = (try inferProduct(semantic, body, bindings, calls, evidence, context, arena.allocator(), cancellation)) orelse return null;
+    const footprint = try arena.allocator().alloc(Slot, inferred.width);
+    for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+    return try inferred.effect.materialize(footprint, context, arena.allocator());
+}
+
+/// Analyze mutually recursive bodies with either shared coordinates
+/// or exact, explicitly bound formal cells.
+fn inferGroup(
+    semantic: *const graph.GlobalSemanticGraph,
+    bindings: []const graph.GlobalBindingId,
+    members: []const GroupMember,
+    results: []decision.Relation,
+    context: *decision.Context,
+    cancellation: Cancellation,
+) !void {
+    if (members.len != results.len) return error.InvalidRecursiveGroup;
+    const allocator = context.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const storage = arena.allocator();
+    const products = try storage.alloc(Product, results.len);
+    try inferProductGroup(semantic, bindings, members, products, context, storage, cancellation);
+    for (members, products, results) |member, product, *result| {
+        const width = member.publishedWidth(semantic, bindings);
+        const footprint = try allocator.alloc(Slot, width);
+        defer allocator.free(footprint);
+        for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
+        result.* = try product.materialize(footprint, context, storage);
+    }
+}
+
 test "safety transformer computes a fixed point directly over the semantic graph" {
     const a = std.testing.allocator;
     var semantic: graph.GlobalSemanticGraph = .{};
@@ -4780,10 +4716,10 @@ test "safety transformer semantic graph indirect writes select the exact target 
     defer context.deinit();
     const bindings = [_]graph.GlobalBindingId{ first, second, ptr };
     try std.testing.expectError(error.UnresolvedReferenceTarget, infer(&semantic, @enumFromInt(0), &bindings, &context, .{}));
-    const actual = (try inferWithStorage(&semantic, @enumFromInt(0), &bindings, &.{}, &.{.{
+    const actual = (try inferWithEvidence(&semantic, @enumFromInt(0), &bindings, &.{}, .{ .references = &.{.{
         .binding = ptr,
         .targets = .{ first, second },
-    }}, &context, .{})).?;
+    }} }, &context, .{})).?;
     const Valuation = struct {
         entry: u3,
         exit: u3,
@@ -4811,10 +4747,12 @@ test "safety transformer semantic graph indirect writes select the exact target 
     });
     try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(5), @enumFromInt(6), @enumFromInt(8) });
     semantic.blocks.items[0].nodes = .{ .start = 1, .len = 3 };
-    const updated = (try inferWithStorage(&semantic, @enumFromInt(0), &.{ first, second, ptr, saved }, &.{}, &.{
-        .{ .binding = ptr, .targets = .{ first, second } },
-        // Deliberately reverse the encoding for the snapshot slot.
-        .{ .binding = saved, .targets = .{ second, first } },
+    const updated = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ first, second, ptr, saved }, &.{}, .{
+        .references = &.{
+            .{ .binding = ptr, .targets = .{ first, second } },
+            // Deliberately reverse the encoding for the snapshot slot.
+            .{ .binding = saved, .targets = .{ second, first } },
+        },
     }, &context, .{})).?;
     const Snapshot = struct {
         entry: u4,
