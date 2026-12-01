@@ -172,10 +172,9 @@ pub const Evidence = struct {
             /// Use the checked indices of two equal-layout slots of the
             /// same immutable backing snapshot.
             evaluated_indices,
-            runtime_check,
-            /// Use a checked separation of the two backing reservations.
-            checked_reservations,
-        },
+            /// Use a matching checked range or backing reservation.
+            checked,
+        } = .checked,
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
         /// keeps its may-dependencies until certified empty.
@@ -574,7 +573,7 @@ fn inferProductFlow(
     }
     const runtime_proof_start = width;
     for (evidence.relocations) |relocation| {
-        if (relocation.separation == .runtime_check) width = try std.math.add(usize, width, 1);
+        if (relocation.separation == .checked) width = try std.math.add(usize, width, 1);
     }
     const footprint = try scratch.alloc(Slot, width);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
@@ -2709,7 +2708,7 @@ const Domain = struct {
         var matched = false;
         var next = state;
         for (self.relocations) |relocation| {
-            if (relocation.separation != .runtime_check) continue;
+            if (relocation.separation != .checked) continue;
             if (self.precedingStatement(relocation.statement) != id) continue;
             next = try self.apply(next, .yes, &.{.{ .slot = self.runtimeProof(relocation.statement).?, .value = .yes }});
             matched = true;
@@ -2792,7 +2791,7 @@ const Domain = struct {
     fn runtimeProof(self: Domain, consumer: graph.GlobalNodeId) ?Slot {
         var index = self.runtime_proof_start;
         for (self.relocations) |relocation| {
-            if (relocation.separation != .runtime_check) continue;
+            if (relocation.separation != .checked) continue;
             if (relocation.statement == consumer) return @enumFromInt(index);
             index += 1;
         }
@@ -2836,15 +2835,18 @@ const Domain = struct {
                 try self.validateIndependentEvidenceSlot(cell, &coordinates);
                 break :blk try self.evidenceBit(cell);
             },
-            .runtime_check => blk: {
-                const check = self.precedingStatement(statement) orelse return error.UnprovedSeparation;
-                const reference = self.semantic.semanticType(self.semantic.node(actuals[0].value).ty orelse return error.UnsupportedTransformerNode);
-                if (reference != .pointer or
-                    !checkedSlotRanges(self.semantic, self.body, check, acquisitions, reference.pointer.child))
-                    return error.UnprovedSeparation;
-                break :blk try self.context.variable(self.runtimeProof(statement).?);
+            .checked => blk: {
+                if (self.precedingStatement(statement)) |check| {
+                    if (checkedByteRanges(self.semantic, check) != null) {
+                        const reference = self.semantic.semanticType(self.semantic.node(actuals[0].value).ty orelse return error.UnsupportedTransformerNode);
+                        if (reference != .pointer or
+                            !checkedSlotRanges(self.semantic, self.body, check, acquisitions, reference.pointer.child))
+                            return error.UnprovedSeparation;
+                        break :blk try self.context.variable(self.runtimeProof(statement).?);
+                    }
+                }
+                break :blk try self.checkedBackingSeparation(backing_bindings, actuals[0].value);
             },
-            .checked_reservations => try self.checkedBackingSeparation(backing_bindings, actuals[0].value),
             .evaluated_indices => try self.separateIndexedSlots(actuals, backing_bindings, acquisitions),
             .partition => |cells| blk: {
                 for (cells) |cell| {
