@@ -3034,7 +3034,16 @@ const Domain = struct {
             [2]decision.Write{ occupancy, live }
         else
             [2]decision.Write{ live, occupancy };
-        return self.apply(state, safe, &writes);
+        var updated = try self.apply(state, safe, &writes);
+        for (self.reservation_checks) |check| {
+            const observes_field = for (check.operands) |operand| {
+                const observation = self.receiptObservation(operand) catch continue;
+                if (observation.live == backing.live) break true;
+            } else false;
+            if (observes_field)
+                updated = try self.apply(updated, .yes, &.{.{ .slot = check.separated, .value = .no }});
+        }
+        return updated;
     }
 
     fn destructorArgument(self: Domain, input_id: graph.GlobalNodeId) !graph.GlobalNodeId {
