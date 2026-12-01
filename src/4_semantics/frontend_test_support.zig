@@ -469,6 +469,18 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\        if allocation&._storage_size == 0 { abort }
         \\    }
         \\}
+        \\proof_test_recursive_comparison := (.target: $&Bool, .descend: Bool) -> (.result: UIntNative) {
+        \\    if descend {
+        \\        if proof_test_recursive_comparison(.target = target, .descend = false).result == 0 {
+        \\            result = 1
+        \\        } else {
+        \\            result = 2
+        \\        }
+        \\    } else {
+        \\        target& = false
+        \\        result = 0
+        \\    }
+        \\}
         \\proof_test_loop := (.allocation: &Allocation, .enabled: Bool) -> () {
         \\    pending :: Bool = enabled
         \\    second :: Bool = false
@@ -525,6 +537,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_call_condition(.initial = first.size != 0, .count = first.size)
         \\    proof_test_forward_count(.count = first.size)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
+        \\    comparison_target :: Bool = true
+        \\    proof_test_recursive_comparison(.target = $&comparison_target, .descend = true)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
         \\    proof_test_capacity_forward(.allocation = $&first)
@@ -730,6 +744,10 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expect(!try round_wrapper.readsEntry(@enumFromInt(2), &context, std.testing.allocator));
                 try std.testing.expect(try round.covers(round_wrapper, &context));
                 try std.testing.expect(try round_wrapper.covers(round, &context));
+                const recursive_comparison = (try summaries.infer(try find(graph, "proof_test_recursive_comparison"))).?.effect;
+                try std.testing.expectEqual(decision.Formula.yes, try recursive_comparison.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, recursive_comparison.violates);
+                try std.testing.expect(try recursive_comparison.establishes(.yes, try context.select(allowed, .no, .yes), &context));
                 const shared_flag = (try summaries.infer(try find(graph, "proof_test_shared_flag"))).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.effect.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.effect.violates);
