@@ -307,7 +307,7 @@ pub const ProcedureSummaries = struct {
             if (@intFromEnum(id) >= session.semantic.functions.items.len or session.components.contains(id)) return null;
             if (self.active.get(id)) |index| return index;
             const allocator = session.context.allocator;
-            const member = (try GroupMember.fromFunction(session.semantic, id, session.arena, allocator)) orelse {
+            const member = (try GroupMember.fromFunction(session.semantic, id, session.arena)) orelse {
                 try session.components.put(allocator, id, &.{});
                 return null;
             };
@@ -318,12 +318,19 @@ pub const ProcedureSummaries = struct {
             var earliest = index;
             const flow = try flow_mod.Flow.lower(allocator, session.semantic, member.body);
             defer flow.deinit(allocator);
+            const semantic = session.semantic;
+            var observed_fields: std.ArrayList(BorrowedField) = .empty;
             for (flow.blocks) |block| {
-                const call = statementCall(session.semantic, block.action) orelse continue;
-                if (member.observed_referents.len != 0)
-                    try self.stack.items[index].calls.append(allocator, call);
-                if (try self.visit(call.callee)) |dependency| earliest = @min(earliest, dependency);
+                const call = statementCall(semantic, block.action);
+                if (member.observed_referents.len != 0) {
+                    try collectLocalStoredObservations(semantic, block.action, call, member.observed_referents, &observed_fields, session.arena);
+                    if (call) |dependency| try self.stack.items[index].calls.append(allocator, dependency);
+                }
+                if (call) |dependency| {
+                    if (try self.visit(dependency.callee)) |back_edge| earliest = @min(earliest, back_edge);
+                }
             }
+            self.stack.items[index].member.observed_fields = observed_fields.items;
             if (earliest != index) return earliest;
 
             const suffix = self.stack.items[index..];
@@ -901,7 +908,7 @@ const GroupMember = struct {
     /// Derive a frame for a supported direct-call signature. Mutable
     /// reference formals are exact, distinct referents at this boundary.
     /// Instantiation checks that the supplied caller coordinates are distinct.
-    pub fn fromFunction(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalFunctionId, arena: std.mem.Allocator, scratch: std.mem.Allocator) !?GroupMember {
+    fn fromFunction(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalFunctionId, arena: std.mem.Allocator) !?GroupMember {
         const function = semantic.function(id);
         const body = function.body orelse return null;
         if (function.flags.is_once or function.flags.is_c_abi or function.safety_primitive != .none) return null;
@@ -946,28 +953,6 @@ const GroupMember = struct {
             if (!owns or !types.hasDestructor(semantic, ty)) return null;
             try custody.append(arena, binding);
         }
-        var observed_fields: std.ArrayList(BorrowedField) = .empty;
-        if (observed.items.len != 0) {
-            const flow = try flow_mod.Flow.lower(scratch, semantic, body);
-            defer flow.deinit(scratch);
-            for (flow.blocks) |block| {
-                if (block.action != .statement) continue;
-                const statement = semantic.node(block.action.statement).content;
-                if (statement == .binding_declaration) {
-                    const local = semantic.binding(statement.binding_declaration);
-                    if (local.mutability == .constant) {
-                        if (local.initialization) |initializer|
-                            try collectStoredObservation(semantic, initializer, observed.items, &observed_fields, arena);
-                    }
-                }
-                const call = statementCall(semantic, block.action) orelse continue;
-                const input = semantic.node(call.input).content;
-                if (input != .struct_value_literal) continue;
-                const fields = input.struct_value_literal.fields;
-                for (semantic.value_fields.items[fields.start..][0..fields.len]) |field|
-                    try collectStoredObservation(semantic, field.value, observed.items, &observed_fields, arena);
-            }
-        }
         return .{
             .function = id,
             .body = body,
@@ -976,7 +961,6 @@ const GroupMember = struct {
             .exact_referents = referents.items,
             .custody = custody.items,
             .observed_referents = observed.items,
-            .observed_fields = observed_fields.items,
         };
     }
 
@@ -1422,6 +1406,30 @@ fn inferSummaryGroupWithSession(
 }
 
 pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
+
+fn collectLocalStoredObservations(
+    semantic: *const graph.GlobalSemanticGraph,
+    action: flow_mod.Flow.Block.Action,
+    call: ?@FieldType(graph.Node.Content, "function_call"),
+    observed: []const graph.GlobalBindingId,
+    fields: *std.ArrayList(BorrowedField),
+    arena: std.mem.Allocator,
+) !void {
+    if (action != .statement) return;
+    const statement = semantic.node(action.statement).content;
+    if (statement == .binding_declaration) {
+        const local = semantic.binding(statement.binding_declaration);
+        if (local.mutability == .constant) {
+            if (local.initialization) |initializer|
+                try collectStoredObservation(semantic, initializer, observed, fields, arena);
+        }
+    }
+    const input = semantic.node((call orelse return).input).content;
+    if (input != .struct_value_literal) return;
+    const values = input.struct_value_literal.fields;
+    for (semantic.value_fields.items[values.start..][0..values.len]) |field|
+        try collectStoredObservation(semantic, field.value, observed, fields, arena);
+}
 
 fn collectStoredObservation(semantic: *const graph.GlobalSemanticGraph, value: graph.GlobalNodeId, observed: []const graph.GlobalBindingId, fields: *std.ArrayList(BorrowedField), arena: std.mem.Allocator) !void {
     const projection = storedReferenceField(semantic, value) orelse return;
