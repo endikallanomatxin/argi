@@ -238,7 +238,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    }
         \\}
         \\proof_test_forward := (.first: &Allocation, .second: &Allocation, .pass: Bool) -> () {
-        \\    proof_test_gate(.first = second, .second = first, .pass = pass, .span = first&._storage_size + 1)
+        \\    proof_test_gate(.first = second, .second = first, .pass = pass, .span = first&._storage_size / second&._storage_size)
         \\}
         \\proof_test_same_flag := (.left: Bool, .right: Bool) -> () {
         \\    if left != right { abort }

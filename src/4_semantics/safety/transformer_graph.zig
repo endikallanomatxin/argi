@@ -2395,13 +2395,13 @@ const Domain = struct {
                 _ = self.findObservedBacking(binding, null) catch break :blk null;
                 break :blk try self.enclosingAccess(binding, false);
             },
-            .binary_operation => |op| switch (op.operator) {
-                .addition, .subtraction, .multiplication => blk: {
-                    const left = (try self.opaqueUnsignedAccess(op.left)) orelse break :blk null;
-                    const right = (try self.opaqueUnsignedAccess(op.right)) orelse break :blk null;
-                    break :blk try self.context.select(left, right, .no);
-                },
-                .division, .modulo => null,
+            .binary_operation => |op| blk: {
+                // Both operands are evaluated before any runtime arithmetic
+                // failure. Keeping a possible continuation for a zero divisor
+                // overapproximates execution without suppressing their reads.
+                const left = (try self.opaqueUnsignedAccess(op.left)) orelse break :blk null;
+                const right = (try self.opaqueUnsignedAccess(op.right)) orelse break :blk null;
+                break :blk try self.context.select(left, right, .no);
             },
             else => null,
         };
