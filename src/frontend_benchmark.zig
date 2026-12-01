@@ -290,29 +290,54 @@ fn reportCheckedReservationProducers(
                 summary.input_accesses.len,
             });
         }
-        if (!summary.unknown_access and owning and plain) {
-            var context: SafetyDecision.Context = .{ .allocator = allocator };
-            defer context.deinit();
-            var workspace = std.heap.ArenaAllocator.init(allocator);
-            defer workspace.deinit();
-            const arena = workspace.allocator();
-            const owner_first = @intFromEnum(owner) == variants.start;
-            const outputs = try abstractOwningReturn(@enumFromInt(0), @enumFromInt(1), @enumFromInt(2), owner_first, &context, arena);
-            const tag = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
-            const occupied = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(2), .input));
-            const selected_owner = if (owner_first) try context.select(tag, .no, .yes) else tag;
-            const selected_error = try context.select(selected_owner, .no, .yes);
-            const success = try outputs.selectOutcome(selected_owner, &context, arena);
-            const failure = try outputs.selectOutcome(selected_error, &context, arena);
-            if (try success.returnDomain(&context) != .yes or try failure.returnDomain(&context) != .yes or
-                !try success.establishes(.yes, occupied, &context) or
-                !try failure.establishes(.yes, try context.select(occupied, .no, .yes), &context))
-                return error.CompiledReservationMismatch;
-            std.debug.print("reservation_producer_output_projection producer={s} owning_and_error_outcomes_correlated=true\n", .{
-                semantic.text(semantic.declaration(producer.declaration).name),
-            });
+        if (!summary.unknown_access and summary.global_accesses.len == 0 and owning and plain) {
+            for (summary.input_accesses) |access| {
+                if (access.mode != .read or access.backing or access.virtual_method != null or
+                    access.target.storage_domain != null or access.execution_output_path != null) break;
+            } else {
+                try measureReadOnlyProducerProjection(semantic.text(semantic.declaration(producer.declaration).name), summary.input_accesses.len, @intFromEnum(owner) == variants.start, allocator);
+            }
         }
     }
+}
+
+fn measureReadOnlyProducerProjection(
+    name: []const u8,
+    read_count: usize,
+    owner_first: bool,
+    allocator: std.mem.Allocator,
+) !void {
+    var context: SafetyDecision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    var workspace = std.heap.ArenaAllocator.init(allocator);
+    defer workspace.deinit();
+    const arena = workspace.allocator();
+    const outputs = try abstractOwningReturn(@enumFromInt(0), @enumFromInt(1), @enumFromInt(2), owner_first, &context, arena);
+    var permission: SafetyDecision.Formula = .yes;
+    var admitted: SafetyDecision.Formula = .yes;
+    for (3..3 + read_count) |index| {
+        const slot = @as(@import("4_semantics/safety/guarded_transformer.zig").Slot, @enumFromInt(index));
+        permission = try context.select(try context.variable(slot), permission, .no);
+        admitted = try context.select(try context.variable(SafetyDecision.Relation.coordinate(slot, .input)), admitted, .no);
+    }
+    const accesses = try SafetyProduct.fromTransformer(.{
+        .returns = permission,
+        .violates = try context.select(permission, .no, .yes),
+    }, &context, arena);
+    const producer = try accesses.then(outputs, &context, arena);
+    const tag = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(0), .input));
+    const occupied = try context.variable(SafetyDecision.Relation.coordinate(@enumFromInt(2), .input));
+    const selected_owner = if (owner_first) try context.select(tag, .no, .yes) else tag;
+    const selected_error = try context.select(selected_owner, .no, .yes);
+    const success = try producer.selectOutcome(selected_owner, &context, arena);
+    const failure = try producer.selectOutcome(selected_error, &context, arena);
+    const rejected = try context.select(admitted, .no, .yes);
+    if (try success.returnDomain(&context) != admitted or try failure.returnDomain(&context) != admitted or
+        success.violates != rejected or failure.violates != rejected or
+        !try success.establishes(admitted, occupied, &context) or
+        !try failure.establishes(admitted, try context.select(occupied, .no, .yes), &context))
+        return error.CompiledReservationMismatch;
+    std.debug.print("reservation_producer_output_projection producer={s} owning_and_error_outcomes_correlated=true entry_read_obligations={d}\n", .{ name, read_count });
 }
 
 fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
