@@ -4133,3 +4133,13 @@ Peak live allocation covers requested blocks held by the transformer
 decision context, summary storage and temporary allocators. Process RSS
 includes both checks and the frontend. The timings still compare
 different coverage. The rejection in 29X comes from production safety.
+
+At `55c40000e`, the owning growth fixture infers 21 of 64 bodies.
+Six inferred bodies have conditional violations. The first unresolved
+observation in `push_assume_capacity` occurs when binding
+`&self&._allocation` to the input of `_trusted_uninit_slot`. The caller
+has an enclosing observation for `self`, but no observation for the
+allocation field. The failure precedes the call's result construction
+and the subsequent slot write. Field initialization, field generation
+and access through the enclosing reference must remain distinct in this
+binding.

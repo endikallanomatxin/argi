@@ -227,6 +227,7 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
     var unsupported: usize = 0;
     var returning: usize = 0;
     var always_violates: usize = 0;
+    var conditional_violations: usize = 0;
     var inference_ns: i96 = 0;
     for (graph.functions.items, 0..) |function, index| {
         const id: @import("4_semantics/global/graph.zig").GlobalFunctionId = @enumFromInt(index);
@@ -262,8 +263,9 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
         inferred += 1;
         returning += @intFromBool(normal);
         always_violates += @intFromBool(effect.violates == .yes);
+        conditional_violations += @intFromBool(effect.violates != .yes and effect.violates != .no);
         std.debug.print("transformer_inferred function={s} id={d} result={} normal_return={} violations={s}\n", .{
-            name, index, summary.?.result_type != null, normal,
+            name, index, summary.?.result_type != null or summary.?.opaque_outputs.len != 0, normal,
             switch (effect.violates) {
                 .no => "none",
                 .yes => "all",
@@ -271,11 +273,12 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
             },
         });
     }
-    std.debug.print("transformer_coverage inferred={d} unsupported={d} returning={d} always_violates={d} inference_us={d} wall_us={d} requested_bytes={d} peak_live_bytes={d} interned_nodes={d}\n", .{
+    std.debug.print("transformer_coverage inferred={d} unsupported={d} returning={d} always_violates={d} conditional_violations={d} inference_us={d} wall_us={d} requested_bytes={d} peak_live_bytes={d} interned_nodes={d}\n", .{
         inferred,
         unsupported,
         returning,
         always_violates,
+        conditional_violations,
         @divTrunc(inference_ns, 1000),
         @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000),
         requested_bytes,
