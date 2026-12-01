@@ -49,6 +49,7 @@ pub const ResolvedCall = struct {
         argument: usize,
         field: ?u32 = null,
         initialized: bool = false,
+        read_only: bool = false,
     };
 
     pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
@@ -317,7 +318,7 @@ pub fn inferReadOnlyProcedure(
             .binding = binding,
             .live = @enumFromInt(formals.len + observations.items.len),
         });
-        try observations.append(scratch, .{ .argument = ordinal });
+        try observations.append(scratch, .{ .argument = ordinal, .read_only = true });
     }
     const inferred = (try inferProduct(semantic, body, formals, calls, .{
         .extra_slots = backings.items.len,
@@ -2646,20 +2647,21 @@ const Domain = struct {
                         out.* = null;
                         continue;
                     }
-                    if (argument == .binding_use) {
-                        const actual = self.semantic.binding(argument.binding_use);
-                        const ty = self.semantic.semanticType(actual.ty);
-                        const observes_reference = for (resolved.observations) |observation| {
-                            if (observation.argument == argument_index and observation.field == null) break true;
-                        } else false;
-                        if (observes_reference and ty == .pointer and ty.pointer.mutability == .read_only) {
-                            const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                            if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
-                                return error.UnsupportedTransformerNode;
-                            const observation = try self.receiptObservation(field.value);
-                            authority = try self.context.select(authority, try self.access(observation.storage, false), .no);
-                            continue;
-                        }
+                    const read_only = for (resolved.observations) |observation| {
+                        if (observation.argument == argument_index and observation.read_only) break true;
+                    } else false;
+                    if (read_only) {
+                        const ty = self.semantic.semanticType(self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode);
+                        if (ty != .pointer or ty.pointer.mutability != .read_only) return error.UnsupportedTransformerNode;
+                        const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                        if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                            return error.UnsupportedTransformerNode;
+                        const observation = try self.receiptObservation(field.value);
+                        if (observation.handle) |handle|
+                            authority = try self.context.select(authority, try self.access(handle, false), .no);
+                        authority = try self.context.select(authority, try self.access(observation.storage, false), .no);
+                        authority = try self.context.select(authority, try self.evidenceBit(observation.initialized), .no);
+                        continue;
                     }
                     const temporal_only = for (resolved.observations) |observation| {
                         if (observation.argument == argument_index and observation.field != null) break true;
@@ -2727,6 +2729,14 @@ const Domain = struct {
                     const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
                     if (!try product.cannotRenewCell(@enumFromInt(observation_index), self.context))
                         return error.InvalidEvidenceCoordinate;
+                    if (observation.read_only) {
+                        if (observation.field != null or observation.initialized or
+                            !try product.preservesCell(@enumFromInt(observation_index), self.context))
+                            return error.InvalidEvidenceCoordinate;
+                        mapping[observation_index] = (try self.receiptObservation(actual)).live;
+                        observation_index += 1;
+                        continue;
+                    }
                     const backing = if (borrowedField(self.semantic, actual)) |projection| blk: {
                         if (observation.field != null) return error.UnsupportedTransformerNode;
                         break :blk try self.findObservedBacking(projection.binding, projection.field);
@@ -5828,6 +5838,23 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(lexical_ready, try lexical_effect.returnDomain(&context));
     try std.testing.expectEqual(try context.select(lexical_ready, .no, .yes), lexical_effect.violates);
     try std.testing.expect(try lexical_effect.establishes(lexical_ready, separates, &context));
+
+    // Substituting a fresh lexical borrow binds the callee observation to
+    // current custody. It must not require a separate historical live bit.
+    semantic.functions.items[0].safety_primitive = .none;
+    const modular_guard: ResolvedCall = .{
+        .callee = @enumFromInt(0),
+        .formal_count = 2,
+        .observations = &.{
+            .{ .argument = 0, .read_only = true },
+            .{ .argument = 1, .read_only = true },
+        },
+        .factored_effect = try inferred.effect.project(4, &context, arena.allocator()),
+    };
+    const applied = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{modular_guard}, lexical, &context, arena.allocator())).?.effect;
+    try std.testing.expectEqual(lexical_ready, try applied.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(lexical_ready, .no, .yes), applied.violates);
+    semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
 
     const caller_owner: Slot = @enumFromInt(0);
     const caller_proof: Slot = @enumFromInt(1);
