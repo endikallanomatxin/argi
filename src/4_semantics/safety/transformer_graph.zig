@@ -2418,6 +2418,7 @@ const Domain = struct {
                 const slot = try self.coordinate(binding);
                 return .{ .value = try self.context.variable(slot), .safe = try self.access(slot, false) };
             },
+            .dereference => |read| return self.readSingleBit(read.pointer),
             else => return error.UnsupportedTransformerNode,
         }
     }
@@ -3128,6 +3129,14 @@ const Domain = struct {
         return ordered;
     }
 
+    fn readSingleBit(self: Domain, pointer: graph.GlobalNodeId) !Expression {
+        const target = try self.pointerTarget(pointer, false);
+        return .{
+            .value = try self.context.select(target.selector, try self.context.variable(target.when_true), try self.context.variable(target.when_false)),
+            .safe = try self.authorized(target, false),
+        };
+    }
+
     fn expression(self: Domain, id: graph.GlobalNodeId) anyerror!Expression {
         return switch (self.semantic.node(id).content) {
             .bool_literal => |literal| .{ .value = if (literal) .yes else .no },
@@ -3135,13 +3144,7 @@ const Domain = struct {
                 const slot = try self.bindingSlot(binding);
                 break :blk .{ .value = try self.context.variable(slot), .safe = try self.access(slot, false) };
             },
-            .dereference => |read| blk: {
-                const target = try self.pointerTarget(read.pointer, false);
-                break :blk .{
-                    .value = try self.context.select(target.selector, try self.context.variable(target.when_true), try self.context.variable(target.when_false)),
-                    .safe = try self.authorized(target, false),
-                };
-            },
+            .dereference => |read| try self.readSingleBit(read.pointer),
             .comparison => |op| try self.comparison(op),
             .logical_operation => |op| blk: {
                 const left = try self.expression(op.left);

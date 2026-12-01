@@ -285,10 +285,13 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_write_tag := (.target: $&(..accepted, ..skipped)) -> () {
         \\    target& = ..skipped
         \\}
+        \\proof_test_read_tag := (.target: $&(..accepted, ..skipped)) -> (.result: (..accepted, ..skipped)) {
+        \\    result = target&
+        \\}
         \\proof_test_forward_tag := () -> (.result: (..accepted, ..skipped)) {
         \\    tag :: (..accepted, ..skipped) = ..accepted
         \\    proof_test_write_tag(.target = $&tag)
-        \\    result = tag
+        \\    result = proof_test_read_tag(.target = $&tag).result
         \\}
         \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    if allocation&._storage_size == 0 { abort }
