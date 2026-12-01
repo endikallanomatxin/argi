@@ -287,10 +287,8 @@ pub const ProcedureSummaries = struct {
     cancellation: Cancellation = .{},
     entries: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, Entry) = .empty,
 
-    evaluating: ?graph.GlobalFunctionId = null,
-
     const Entry = union(enum) {
-        active: struct { approximation: ?ResolvedCall = null, reentered: bool = false },
+        active,
         complete: ?ResolvedCall,
     };
 
@@ -302,27 +300,17 @@ pub const ProcedureSummaries = struct {
         try self.cancellation.check();
         const entry = try self.entries.getOrPut(self.context.allocator, id);
         if (entry.found_existing) return switch (entry.value_ptr.*) {
-            .active => |*active| blk: {
-                if (self.evaluating != id) return error.MissingCallTransformer;
-                active.reentered = true;
-                break :blk active.approximation orelse return error.MissingCallTransformer;
-            },
+            .active => error.MissingCallTransformer,
             .complete => |summary| summary,
         };
-        entry.value_ptr.* = .{ .active = .{} };
+        entry.value_ptr.* = .active;
         errdefer _ = self.entries.remove(id);
-        const outer = self.evaluating;
-        self.evaluating = id;
-        defer self.evaluating = outer;
-        const summary = if (self.semantic.function(id).output.len == 0)
-            try inferReadOnlyProcedure(self, id)
-        else
-            try self.inferResult(id);
+        const summary = try self.solve(id);
         self.entries.getPtr(id).?.* = .{ .complete = summary };
         return summary;
     }
 
-    fn inferResult(self: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
+    fn solve(self: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
         var frame = std.heap.ArenaAllocator.init(self.context.allocator);
         defer frame.deinit();
         const member = (try GroupMember.fromFunction(self.semantic, id, frame.allocator())) orelse return null;
@@ -339,84 +327,6 @@ fn scalarParameter(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalT
     if (types.isBuiltin(semantic, ty, .Bool)) return .boolean;
     if (untrackedUnsigned(semantic, ty)) return .opaque_unsigned;
     return null;
-}
-
-/// Infer a read-only procedure over scalar inputs and reference observations.
-/// The frame carries no authority to update referenced storage.
-fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
-    const semantic = session.semantic;
-    const context = session.context;
-    const arena = session.arena;
-    const function = semantic.function(id);
-    const body = function.body orelse return null;
-    if (function.safety_primitive != .none or function.flags.is_once or function.flags.is_c_abi or
-        function.output.len != 0 or function.input.len != function.input_bindings.len) return null;
-    const inputs = function.input_bindings;
-    const formals = semantic.binding_refs.items[inputs.start..][0..inputs.len];
-    const scratch = context.allocator;
-    var backings: std.ArrayList(Evidence.ObservedBacking) = .empty;
-    defer backings.deinit(scratch);
-    var observations: std.ArrayList(ResolvedCall.Observation) = .empty;
-    defer observations.deinit(scratch);
-    var booleans: std.ArrayList(usize) = .empty;
-    defer booleans.deinit(scratch);
-    var scalars: std.ArrayList(usize) = .empty;
-    defer scalars.deinit(scratch);
-    var opaque_inputs: std.ArrayList(graph.GlobalBindingId) = .empty;
-    defer opaque_inputs.deinit(scratch);
-    for (formals, 0..) |binding, ordinal| {
-        const parameter = semantic.binding(binding);
-        if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
-        if (scalarParameter(semantic, parameter.ty)) |scalar| {
-            switch (scalar) {
-                .boolean => try booleans.append(scratch, ordinal),
-                .opaque_unsigned => {
-                    try scalars.append(scratch, ordinal);
-                    try opaque_inputs.append(scratch, binding);
-                },
-            }
-            continue;
-        }
-        if (value_shape.describe(semantic, parameter.ty) != .reference) return null;
-        try backings.append(scratch, .{
-            .binding = binding,
-            .live = @enumFromInt(formals.len + observations.items.len),
-        });
-        try observations.append(scratch, .{ .argument = ordinal, .read_only = true });
-    }
-    var summary: ResolvedCall = .{
-        .callee = id,
-        .factored_effect = try Product.fromRelation(.{}, &.{}, context, arena),
-        .formal_count = formals.len,
-        .observations = try arena.dupe(ResolvedCall.Observation, observations.items),
-        .boolean_arguments = try arena.dupe(usize, booleans.items),
-        .untracked_scalar_arguments = try arena.dupe(usize, scalars.items),
-    };
-    while (true) {
-        session.entries.getPtr(id).?.active = .{ .approximation = summary };
-        var evaluation = std.heap.ArenaAllocator.init(scratch);
-        defer evaluation.deinit();
-        const inferred = try inferProduct(semantic, body, formals, &.{}, .{
-            .procedure_summaries = session,
-            .extra_slots = backings.items.len,
-            .opaque_unsigned_inputs = opaque_inputs.items,
-            .opaque_unsigned_reads = true,
-            .observed_backings = backings.items,
-        }, context, evaluation.allocator(), session.cancellation);
-        const effect = if (inferred) |result| result.effect else summary.factored_effect.?;
-        for (backings.items, observations.items) |backing, observation| {
-            if (try effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
-                !try effect.preservesCell(backing.live, context))
-                return null;
-        }
-        const previous = summary.factored_effect.?;
-        if (!session.entries.get(id).?.active.reentered) {
-            summary.factored_effect = try effect.project(formals.len + backings.items.len, context, arena);
-            return summary;
-        }
-        if (try previous.covers(effect, context)) return summary;
-        summary.factored_effect = try previous.join(effect, context, arena);
-    }
 }
 
 /// Infer in callee coordinates. The caller's arena owns the factors and
@@ -947,26 +857,30 @@ pub const GroupMember = struct {
         if (function.flags.is_once or function.flags.is_c_abi or function.safety_primitive != .none) return null;
         const inputs = function.input_bindings;
         const outputs = function.output_bindings;
-        if (inputs.len != function.input.len or outputs.len != 1 or function.output.len != 1) return null;
-        const result = semantic.binding_refs.items[outputs.start];
-        const result_ty = semantic.binding(result).ty;
-        const owns = value_shape.owningChoiceVariant(semantic, result_ty) != null;
-        const unsigned_result = untrackedUnsigned(semantic, result_ty);
-        if (!owns and !unsigned_result and value_shape.tagOnlyChoice(semantic, result_ty) == null) return null;
+        if (inputs.len != function.input.len or outputs.len != function.output.len or outputs.len > 1) return null;
+        const result = if (outputs.len == 1) semantic.binding_refs.items[outputs.start] else null;
+        const result_ty = if (result) |binding| semantic.binding(binding).ty else null;
+        const owns = if (result_ty) |ty| value_shape.owningChoiceVariant(semantic, ty) != null else false;
+        const unsigned_result = if (result_ty) |ty| untrackedUnsigned(semantic, ty) else false;
+        if (result_ty) |ty| {
+            if (!owns and !unsigned_result and value_shape.tagOnlyChoice(semantic, ty) == null) return null;
+        }
         const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
         var observed: std.ArrayList(graph.GlobalBindingId) = .empty;
         var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
         for (incoming) |binding| {
-            const ty = semantic.binding(binding).ty;
+            const parameter = semantic.binding(binding);
+            if (result == null and (parameter.mutability != .constant or parameter.deferred_initialization)) return null;
+            const ty = parameter.ty;
             if (scalarParameter(semantic, ty)) |scalar| {
-                if (scalar == .boolean or owns or unsigned_result) continue;
+                if (scalar == .boolean or owns or unsigned_result or result == null) continue;
             }
             const shape = value_shape.describe(semantic, ty);
             if (shape == .reference) {
                 if (semantic.binding(binding).mutability != .constant or semantic.binding(binding).deferred_initialization)
                     return null;
-                if (shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
+                if (result != null and shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
                     try referents.append(arena, binding);
                 } else {
                     // A mutable handle can satisfy an observation-only
@@ -981,7 +895,7 @@ pub const GroupMember = struct {
         return .{
             .function = id,
             .body = body,
-            .formals = try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{result} }),
+            .formals = if (result) |binding| try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{binding} }) else incoming,
             .result = result,
             .exact_referents = referents.items,
             .custody = custody.items,
@@ -1132,7 +1046,7 @@ fn inferProductGroupWithSession(
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
         const arity = formals.len - @intFromBool(member.result != null);
-        if (member.observed_referents.len != 0 and member.result == null) return error.InvalidRecursiveGroup;
+        if (member.observed_referents.len != 0 and member.formals == null) return error.InvalidRecursiveGroup;
         const observations = try recipe_storage.alloc(ResolvedCall.Observation, member.observed_referents.len);
         for (member.observed_referents, observations) |binding, *observation| {
             const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
@@ -1229,14 +1143,15 @@ fn inferProductGroupWithSession(
             }
             var evidence: Evidence = .{
                 .procedure_summaries = self.procedures,
-                .result_prefix_slots = backings.len,
+                .result_prefix_slots = if (member.result != null) backings.len else 0,
                 .extra_slots = backings.len,
                 .observed_backings = backings,
                 .exact_referents = member.exact_referents,
                 .custody = member.custody,
                 .consumed_formals = member.custody,
                 .opaque_unsigned_inputs = opaque_inputs,
-                .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0,
+                .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0 or
+                    (member.formals != null and member.result == null),
                 .fresh_unsigned_result = if (self.recipes[index].result_type) |ty|
                     if (untrackedUnsigned(self.graph_ref, ty)) member.result else null
                 else
@@ -1300,8 +1215,13 @@ fn inferProductGroupWithSession(
         .procedures = procedures,
         .initial = initial,
     });
-    for (members, current, results) |member, product, *result| {
+    for (members, recipes, current, results) |member, recipe, product, *result| {
         result.* = try product.project(member.publishedWidth(semantic, bindings), context, arena);
+        for (recipe.observations, recipe.formal_count orelse 0..) |observation, cell| {
+            if (try result.referencesCell(@enumFromInt(observation.argument), context, allocator) or
+                !try result.preservesCell(@enumFromInt(cell), context))
+                return error.UnresolvedReferenceTarget;
+        }
     }
     if (single_summary) |summary| {
         std.debug.assert(members.len == 1);

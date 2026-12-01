@@ -2060,7 +2060,7 @@ fn measureDecisionOutcomes(
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const inputs = function.input_bindings;
     const outputs = function.output_bindings;
-    if (inputs.len != function.input.len or outputs.len != function.output.len) return;
+    if (inputs.len != function.input.len or outputs.len != function.output.len or outputs.len == 0) return;
     const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
     const outgoing = semantic.binding_refs.items[outputs.start..][0..outputs.len];
     if (try inference.GroupMember.fromFunction(semantic, id, frame_allocator)) |member| {
