@@ -272,8 +272,10 @@ fn independentExpression(graph: *const graph_mod.GlobalSemanticGraph, id: graph_
             break :blk independentCleanupFields(graph, cleanup.fields, links, output, depth + 1);
         },
         .struct_value_literal => |literal| blk: {
-            for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
-                if (!independentExpression(graph, field.value, links, output, depth + 1)) break :blk false;
+            for ([_]@TypeOf(literal.fields){ literal.fields, literal.assumed_fields }) |fields| {
+                for (graph.value_fields.items[fields.start..][0..fields.len]) |field|
+                    if (!independentExpression(graph, field.value, links, output, depth + 1)) break :blk false;
+            }
             break :blk true;
         },
         inline .list_literal, .array_literal => |literal| blk: {
@@ -499,5 +501,8 @@ test "safety unsigned field forwarding distinguishes a copied input from a repla
     graph.node_refs.items[2] = @enumFromInt(7);
     try std.testing.expectEqual(@as(?graph_mod.GlobalNodeId, @enumFromInt(0)), initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
     graph.value_fields.items[values].value = @enumFromInt(8);
+    try std.testing.expectEqual(null, initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
+    graph.nodes.items[6].content.struct_value_literal.fields = .{ .start = values, .len = 0 };
+    graph.nodes.items[6].content.struct_value_literal.assumed_fields = .{ .start = values, .len = 1 };
     try std.testing.expectEqual(null, initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
 }
