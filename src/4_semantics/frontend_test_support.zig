@@ -277,7 +277,10 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    acquired ::= proof_test_native_authorization()
         \\    match acquired {
         \\        ..error _ { result = ..error(.reason = ..out_of_memory) }
-        \\        ..ok ~receipt { result = ..ok ~receipt }
+        \\        ..ok ~receipt {
+        \\            _require_storage_capability(.address = receipt._address)
+        \\            result = ..ok ~receipt
+        \\        }
         \\    }
         \\}
         \\proof_test_accept_deallocator := (.deallocator: Virtual#(Deallocator)) -> () {}
@@ -432,12 +435,19 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const error_tag = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
                 const origin = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .input));
+                const address_origin = try context.variable(decision.Relation.coordinate(@enumFromInt(6), .input));
+                const size_origin = try context.variable(decision.Relation.coordinate(@enumFromInt(7), .input));
+                const alignment_origin = try context.variable(decision.Relation.coordinate(@enumFromInt(8), .input));
                 const success = try native.selectOutcome(try context.select(error_tag, .no, .yes), &context, storage.allocator());
                 const failure = try native.selectOutcome(error_tag, &context, storage.allocator());
                 try std.testing.expectEqual(ffi_live, try success.returnDomain(&context));
                 try std.testing.expectEqual(ffi_live, try failure.returnDomain(&context));
                 try std.testing.expect(try success.establishes(ffi_live, try context.select(occupied, origin, .no), &context));
                 try std.testing.expect(try failure.establishes(ffi_live, try context.select(occupied, .no, try context.select(origin, .no, .yes)), &context));
+                try std.testing.expect(try success.establishes(ffi_live, address_origin, &context));
+                try std.testing.expect(try success.establishes(ffi_live, try context.select(size_origin, .no, .yes), &context));
+                try std.testing.expect(try success.establishes(ffi_live, try context.select(alignment_origin, .no, .yes), &context));
+                try std.testing.expect(try failure.establishes(ffi_live, try context.select(address_origin, .no, .yes), &context));
                 const projected = (try summaries.infer(try find(graph, "proof_test_projected_authorization"))).?.factored_effect.?;
                 const holder_live = ffi_live;
                 const stored_ffi_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));

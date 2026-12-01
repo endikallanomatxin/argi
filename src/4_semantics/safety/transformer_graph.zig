@@ -44,6 +44,7 @@ pub const ResolvedCall = struct {
     result_origin_count: usize = 0,
     /// Each owning argument contributes this many coordinates after the result.
     argument_origin_count: usize = 0,
+    argument_origin_offsets: []const usize = &.{},
     owning_arguments: []const usize = &.{},
     boolean_arguments: []const usize = &.{},
     untracked_scalar_arguments: []const usize = &.{},
@@ -110,6 +111,7 @@ pub const Evidence = struct {
     custody: []const graph.GlobalBindingId = &.{},
     /// Provenance classes share the same order in every represented place.
     custody_origins: []const CustodyOrigins = &.{},
+    track_owner_fields: bool = false,
     custody_observations: []const CustodyObservation = &.{},
     choice_payloads: []const ChoicePayload = &.{},
     /// Materialized plain values at a fragment entry. Their binding
@@ -721,16 +723,17 @@ fn inferProductFlow(
     try origins.appendSlice(scratch, evidence.custody_origins);
     if (evidence.custody_origins.len != 0) {
         const classes = evidence.custody_origins[0].classes.len;
-        for (evidence.custody_origins) |origin| {
+        if (!evidence.track_owner_fields) for (evidence.custody_origins) |origin| {
             if (origin.classes.len != classes) return error.InvalidEvidenceCoordinate;
-        }
+        };
         for ([_][]const graph.GlobalBindingId{ local_owners, local_choices.items }) |locals| {
             for (locals) |binding| {
                 for (evidence.custody_origins) |origin| {
                     if (origin.binding == binding) break;
                 } else {
-                    const end = try std.math.add(usize, width, classes);
-                    const cells = try scratch.alloc(Slot, classes);
+                    const count = if (evidence.track_owner_fields) ownerOriginWidth(semantic, semantic.binding(binding).ty) else classes;
+                    const end = try std.math.add(usize, width, count);
+                    const cells = try scratch.alloc(Slot, count);
                     for (cells, width..end) |*cell, index| cell.* = @enumFromInt(index);
                     try origins.append(scratch, .{ .binding = binding, .classes = cells });
                     width = end;
@@ -780,6 +783,7 @@ fn inferProductFlow(
         .exact_referents = evidence.exact_referents,
         .custody = custody.items,
         .custody_origins = origins.items,
+        .track_owner_fields = evidence.track_owner_fields,
         .explicit_custody_origins = evidence.custody_origins.len,
         .choice_payloads = choice_payloads.items,
         .explicit_choice_payloads = evidence.choice_payloads.len,
@@ -1020,11 +1024,20 @@ pub const GroupMember = struct {
     }
 
     pub fn resultEnd(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        return (self.formals orelse shared).len + self.observationCount() + @as(usize, if (self.owningResult(semantic) != null) 3 else @intFromBool(self.wholeOwnerResult(semantic)));
+        const choice_metadata: usize = if (self.owningResult(semantic) != null) 2 else 0;
+        return (self.formals orelse shared).len + self.observationCount() + choice_metadata + self.resultOriginWidth(semantic);
     }
 
     pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        return self.resultEnd(semantic, shared) + self.custody.len;
+        var width = self.resultEnd(semantic, shared);
+        for (self.custody) |binding| width += ownerOriginWidth(semantic, semantic.binding(binding).ty);
+        return width;
+    }
+
+    fn resultOriginWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) usize {
+        const binding = self.result orelse return 0;
+        if (self.owningResult(semantic) == null and !self.wholeOwnerResult(semantic)) return 0;
+        return ownerOriginWidth(semantic, semantic.binding(binding).ty);
     }
 
     fn wholeOwnerResult(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) bool {
@@ -1035,6 +1048,29 @@ pub const GroupMember = struct {
         return value_shape.owningChoiceVariant(semantic, semantic.binding(self.result orelse return null).ty);
     }
 };
+
+fn ownerOriginFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.FieldRange {
+    const record = if (value_shape.owningChoiceVariant(semantic, ty)) |variant|
+        semantic.variants.items[@intFromEnum(variant)].payload_type.?
+    else
+        ty;
+    if (types.isCUnion(semantic, record)) return null;
+    return types.fields(semantic, record);
+}
+
+fn ownerOriginWidth(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) usize {
+    var count: usize = 1;
+    const fields = ownerOriginFields(semantic, ty) orelse return count;
+    for (semantic.fields.items[fields.start..][0..fields.len]) |field|
+        count += @intFromBool(untrackedUnsigned(semantic, field.ty));
+    return count;
+}
+
+fn originCells(allocator: std.mem.Allocator, start: usize, count: usize) ![]Slot {
+    const cells = try allocator.alloc(Slot, count);
+    for (cells, start..) |*cell, index| cell.* = @enumFromInt(index);
+    return cells;
+}
 
 fn isWholeOwner(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return types.hasDestructor(semantic, ty) and types.variants(semantic, ty) == null and
@@ -1196,6 +1232,11 @@ fn inferProductGroupWithSession(
             ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
             if (std.mem.indexOfScalar(usize, owning[0..index], ordinal.*) != null) return error.InvalidRecursiveGroup;
         }
+        const offsets = try recipe_storage.alloc(usize, member.custody.len + 1);
+        offsets[0] = 0;
+        for (member.custody, 0..) |binding, index| {
+            offsets[index + 1] = offsets[index] + ownerOriginWidth(semantic, semantic.binding(binding).ty);
+        }
         var boolean_arguments: std.ArrayList(usize) = .empty;
         var untracked_scalar_arguments: std.ArrayList(usize) = .empty;
         for (formals[0..arity], 0..) |binding, index| {
@@ -1216,8 +1257,8 @@ fn inferProductGroupWithSession(
             .result_type = if (member.result) |result| semantic.binding(result).ty else null,
             .result_payload = member.owningResult(semantic),
             .result_owner = member.wholeOwnerResult(semantic),
-            .result_origin_count = @intFromBool(member.owningResult(semantic) != null or member.wholeOwnerResult(semantic)),
-            .argument_origin_count = @intFromBool(member.custody.len != 0),
+            .result_origin_count = member.resultOriginWidth(semantic),
+            .argument_origin_offsets = offsets,
         };
     }
     const call_frames = try work.alloc([]ResolvedCall, members.len);
@@ -1294,6 +1335,7 @@ fn inferProductGroupWithSession(
                 .observed_backings = backings,
                 .exact_referents = member.exact_referents,
                 .custody = member.custody,
+                .track_owner_fields = true,
                 .consumed_formals = member.custody,
                 .opaque_unsigned_inputs = opaque_inputs,
                 .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0 or member.custody.len != 0 or
@@ -1312,32 +1354,34 @@ fn inferProductGroupWithSession(
                     .initialized = @enumFromInt(width),
                     .occupied = @enumFromInt(width + 1),
                 };
-                evidence.extra_slots += 3;
+                evidence.extra_slots += 2 + recipe.result_origin_count;
                 evidence.choice_payloads = &.{result_payload};
                 evidence.fresh_result = member.result;
                 try origins.append(frame_allocator, .{
                     .binding = member.result.?,
-                    .classes = try frame_allocator.dupe(Slot, &.{@enumFromInt(width + 2)}),
+                    .classes = try originCells(frame_allocator, width + 2, recipe.result_origin_count),
                 });
             }
             if (recipe.result_owner) {
                 const binding = member.result.?;
                 evidence.custody = try std.mem.concat(frame_allocator, graph.GlobalBindingId, &.{ member.custody, &.{binding} });
                 evidence.fresh_owner_result = binding;
-                evidence.extra_slots += 1;
+                evidence.extra_slots += recipe.result_origin_count;
                 try origins.append(frame_allocator, .{
                     .binding = binding,
-                    .classes = try frame_allocator.dupe(Slot, &.{@enumFromInt(member.resultSlot() + 1)}),
+                    .classes = try originCells(frame_allocator, member.resultSlot() + 1, recipe.result_origin_count),
                 });
             }
             const first_origin = (member.formals orelse self.ordered_bindings).len + evidence.extra_slots;
-            for (member.custody, first_origin..) |binding, cell_index| {
+            for (member.custody, 0..) |binding, ordinal| {
+                const start = recipe.argument_origin_offsets[ordinal];
+                const end = recipe.argument_origin_offsets[ordinal + 1];
                 try origins.append(frame_allocator, .{
                     .binding = binding,
-                    .classes = try frame_allocator.dupe(Slot, &.{@enumFromInt(cell_index)}),
+                    .classes = try originCells(frame_allocator, first_origin + start, end - start),
                 });
             }
-            evidence.extra_slots += member.custody.len;
+            evidence.extra_slots += recipe.argument_origin_offsets[member.custody.len];
             evidence.custody_origins = origins.items;
             const inferred = (try inferProductFlow(
                 self.graph_ref,
@@ -1764,6 +1808,7 @@ const Domain = struct {
     scalar_locals: []const graph.GlobalBindingId,
     custody_observations: []const Evidence.CustodyObservation,
     custody_origins: []const Evidence.CustodyOrigins,
+    track_owner_fields: bool = false,
     explicit_custody_origins: usize,
     choice_payloads: []const Evidence.ChoicePayload,
     explicit_choice_payloads: usize,
@@ -2084,6 +2129,20 @@ const Domain = struct {
         return &.{};
     }
 
+    fn fieldOrigin(self: Domain, binding: graph.GlobalBindingId, field_index: u32) ?Slot {
+        if (!self.track_owner_fields) return null;
+        const fields = ownerOriginFields(self.semantic, self.semantic.binding(binding).ty) orelse return null;
+        if (field_index >= fields.len) return null;
+        const origins = self.originClasses(binding);
+        var index: usize = 1;
+        for (self.semantic.fields.items[fields.start..][0..fields.len], 0..) |field, ordinal| {
+            if (!untrackedUnsigned(self.semantic, field.ty)) continue;
+            if (ordinal == field_index) return if (index < origins.len) origins[index] else null;
+            index += 1;
+        }
+        return null;
+    }
+
     fn custodyTransfer(self: Domain, from: graph.GlobalBindingId, source: Slot, to: graph.GlobalBindingId, destination: Slot, authority: decision.Formula) !Product {
         const origins = self.originClasses(from);
         const received = self.originClasses(to);
@@ -2359,16 +2418,19 @@ const Domain = struct {
         const fields = types.fields(self.semantic, ty) orelse return error.UnsupportedTransformerNode;
         if (record.fields.len != fields.len) return error.UnsupportedTransformerNode;
         const origins = self.originClasses(payload.binding);
-        if (origins.len != 1) return error.UnrepresentedStorageCapability;
+        if (origins.len == 0) return error.UnrepresentedStorageCapability;
 
         var readable = permission;
         var available: ?Slot = null;
-        for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+        var field_origin: ?Slot = null;
+        for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len], 0..) |field, index| {
             const safe = (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
             readable = try self.context.select(readable, safe, .no);
             if (self.storageAuthorization(field.value)) |authorization| {
                 if (available != null) return error.UnrepresentedStorageCapability;
                 available = authorization;
+                field_origin = self.fieldOrigin(payload.binding, @intCast(index)) orelse
+                    return error.UnrepresentedStorageCapability;
             }
         }
         // The record publishes membership in the acquired origin class.
@@ -2379,6 +2441,7 @@ const Domain = struct {
         return self.apply(checked, try self.context.select(try self.choiceVacant(payload), readable, .no), &.{
             .{ .slot = payload.occupied, .value = .yes },
             .{ .slot = origins[0], .value = .yes },
+            .{ .slot = field_origin.?, .value = .yes },
         });
     }
 
@@ -2658,8 +2721,14 @@ const Domain = struct {
 
     fn storageAuthorization(self: Domain, value: graph.GlobalNodeId) ?Slot {
         var current = value;
-        for (0..self.scalar_locals.len) |_| {
+        for (0..self.scalar_locals.len + 1) |_| {
             const node = self.semantic.node(current).content;
+            if (node == .struct_field_access) {
+                const base = self.semantic.node(node.struct_field_access.value).content;
+                if (base != .binding_use) return null;
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, base.binding_use) == null) return null;
+                return self.fieldOrigin(base.binding_use, node.struct_field_access.field_index);
+            }
             if (node != .binding_use) return null;
             const binding = node.binding_use;
             for (self.storage_authorizations) |authorization| {
@@ -3060,7 +3129,9 @@ const Domain = struct {
                 else
                     0;
                 const result_end = try std.math.add(usize, argument_width, result_width);
-                const origins_width = try std.math.mul(usize, resolved.argument_origin_count, resolved.owning_arguments.len);
+                const offsets = resolved.argument_origin_offsets;
+                if (offsets.len != 0 and offsets.len != resolved.owning_arguments.len + 1) return error.InvalidEvidenceCoordinate;
+                const origins_width = if (offsets.len != 0) offsets[offsets.len - 1] else try std.math.mul(usize, resolved.argument_origin_count, resolved.owning_arguments.len);
                 const call_width = try std.math.add(usize, result_end, origins_width);
                 const mapping = try allocator.alloc(?Slot, call_width);
                 defer allocator.free(mapping);
@@ -3078,8 +3149,11 @@ const Domain = struct {
                         if (moved != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, moved.binding_use) == null)
                             return error.UnsupportedTransformerNode;
                         const origins = self.originClasses(moved.binding_use);
-                        if (origins.len != resolved.argument_origin_count) return error.UnrepresentedObservation;
-                        const start = result_end + owner_index * origins.len;
+                        const offset = if (offsets.len != 0) offsets[owner_index] else owner_index * resolved.argument_origin_count;
+                        const end = if (offsets.len != 0) offsets[owner_index + 1] else offset + resolved.argument_origin_count;
+                        if (end < offset or end > origins_width or origins.len != end - offset)
+                            return error.UnrepresentedObservation;
+                        const start = result_end + offset;
                         for (origins, mapping[start..][0..origins.len]) |origin, *actual| actual.* = origin;
                         out.* = try self.coordinate(moved.binding_use);
                         authority = try self.context.select(authority, try self.context.variable(out.*.?), .no);
@@ -6378,6 +6452,7 @@ test "safety checked indices prove separation only within the same backing snaps
     domain.result_prefix_slots = 0;
     domain.fresh_unsigned_result = null;
     domain.storage_authorizations = &.{};
+    domain.track_owner_fields = false;
     domain.semantic = &semantic;
     domain.context = &context;
     const actual: graph.ValueField = .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(2) };
@@ -6465,6 +6540,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     consumer.result_prefix_slots = 0;
     consumer.fresh_unsigned_result = null;
     consumer.storage_authorizations = &.{};
+    consumer.track_owner_fields = false;
     consumer.semantic = &semantic;
     consumer.context = &context;
     consumer.reservation_checks = inferred.reservation_checks;
@@ -6765,6 +6841,7 @@ test "safety choice payload reads and moves require source authority" {
     domain.result_prefix_slots = 0;
     domain.fresh_unsigned_result = null;
     domain.storage_authorizations = &.{};
+    domain.track_owner_fields = false;
     domain.semantic = &semantic;
     domain.context = &context;
     domain.arena = arena.allocator();
