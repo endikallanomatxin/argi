@@ -42,7 +42,7 @@ pub const ResolvedCall = struct {
     /// Prefix offsets for the provenance cells of owning arguments.
     argument_origin_offsets: []const usize = &.{},
     owning_arguments: []const usize = &.{},
-    boolean_arguments: []const usize = &.{},
+    copied_bit_arguments: []const usize = &.{},
     untracked_scalar_arguments: []const usize = &.{},
     pub const Observation = struct {
         argument: usize,
@@ -95,10 +95,10 @@ pub const ResolvedCall = struct {
     }
 
     fn projectCopiedArguments(self: ResolvedCall, effect: Product, semantic: *const graph.GlobalSemanticGraph, context: *decision.Context, arena: std.mem.Allocator) !Product {
-        if (self.boolean_arguments.len == 0 and self.unsigned_fields.len == 0) return effect;
+        if (self.copied_bit_arguments.len == 0 and self.unsigned_fields.len == 0) return effect;
         var copied: std.ArrayList(Slot) = .empty;
         defer copied.deinit(context.allocator);
-        for (self.boolean_arguments) |argument| try copied.append(context.allocator, @enumFromInt(argument));
+        for (self.copied_bit_arguments) |argument| try copied.append(context.allocator, @enumFromInt(argument));
         if (self.unsigned_fields.len != 0) {
             var cursor = (try self.layout(semantic, 0)).scalar_start;
             var bit: usize = 0;
@@ -953,7 +953,7 @@ const GroupMember = struct {
     formals: ?[]const graph.GlobalBindingId = null,
     // When present, this is the last cell of the local frame.
     result: ?graph.GlobalBindingId = null,
-    boolean_arguments: []const usize = &.{},
+    copied_bit_arguments: []const usize = &.{},
     exact_referents: []const graph.GlobalBindingId = &.{},
     custody: []const graph.GlobalBindingId = &.{},
     observed_referents: []const graph.GlobalBindingId = &.{},
@@ -984,13 +984,14 @@ const GroupMember = struct {
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
         var observed: std.ArrayList(graph.GlobalBindingId) = .empty;
         var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
-        var boolean_arguments: std.ArrayList(usize) = .empty;
+        var copied_bit_arguments: std.ArrayList(usize) = .empty;
         for (incoming, 0..) |binding, ordinal| {
             const parameter = semantic.binding(binding);
             if (result == null and (parameter.mutability != .constant or parameter.deferred_initialization)) return null;
             const ty = parameter.ty;
-            if (types.isBuiltin(semantic, ty, .Bool)) {
-                try boolean_arguments.append(arena, ordinal);
+            if (types.isBuiltin(semantic, ty, .Bool) or value_shape.tagOnlyChoice(semantic, ty) != null) {
+                if (parameter.deferred_initialization) return null;
+                try copied_bit_arguments.append(arena, ordinal);
                 continue;
             }
             if (untrackedUnsigned(semantic, ty)) {
@@ -1021,7 +1022,7 @@ const GroupMember = struct {
             .body = body,
             .formals = if (result) |binding| try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{binding} }) else incoming,
             .result = result,
-            .boolean_arguments = boolean_arguments.items,
+            .copied_bit_arguments = copied_bit_arguments.items,
             .exact_referents = referents.items,
             .custody = custody.items,
             .observed_referents = observed.items,
@@ -1272,7 +1273,7 @@ fn inferSummaryGroupWithSession(
         recipe.* = .{
             .callee = member.function,
             .effect = .{},
-            .boolean_arguments = member.boolean_arguments,
+            .copied_bit_arguments = member.copied_bit_arguments,
             .untracked_scalar_arguments = untracked_scalar_arguments.items,
             .owning_arguments = owning,
             .observations = observations,
@@ -3295,11 +3296,20 @@ const Domain = struct {
                         authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
                         continue;
                     }
-                    const boolean_by_value = std.mem.indexOfScalar(usize, resolved.boolean_arguments, argument_index) != null;
-                    if (boolean_by_value and argument == .binding_use) {
-                        const slot = try self.bindingSlot(argument.binding_use);
+                    const copied_bit = std.mem.indexOfScalar(usize, resolved.copied_bit_arguments, argument_index) != null;
+                    if (copied_bit and argument == .binding_use) {
+                        const ty = self.semantic.binding(argument.binding_use).ty;
+                        if (!types.isBuiltin(self.semantic, ty, .Bool) and value_shape.tagOnlyChoice(self.semantic, ty) == null)
+                            return error.UnsupportedTransformerNode;
+                        const slot = try self.coordinate(argument.binding_use);
                         try scalar_snapshots.append(allocator, .{ .formal = argument_index, .actual = slot });
                         authority = try self.context.select(authority, try self.access(slot, false), .no);
+                        continue;
+                    }
+                    if (copied_bit and argument == .choice_literal) {
+                        const value = try self.choiceValue(field.value, argument.choice_literal.choice_type);
+                        try constants.append(allocator, .{ .slot = @enumFromInt(argument_index), .value = value.value });
+                        authority = try self.context.select(authority, value.safe, .no);
                         continue;
                     }
                     const by_value = for (resolved.unsigned_fields) |projection| {
@@ -3317,7 +3327,7 @@ const Domain = struct {
                             for (resolved.unsigned_fields) |projection| {
                                 if (projection.argument == argument_index) return error.UnsupportedTransformerNode;
                             }
-                            if (argument == .bool_literal and boolean_by_value) {
+                            if (argument == .bool_literal and copied_bit) {
                                 try constants.append(allocator, .{
                                     .slot = @enumFromInt(argument_index),
                                     .value = if (argument.bool_literal) .yes else .no,
@@ -5123,7 +5133,7 @@ test "safety graph choice assignments correlate canonical results with state cha
         .{},
     ));
     var constant_call = call;
-    constant_call.boolean_arguments = &.{0};
+    constant_call.copied_bit_arguments = &.{0};
     var guarded_literal = product;
     guarded_literal.violates = try context.variable(decision.Relation.coordinate(formal_scope[0], .input));
     constant_call.effect = guarded_literal;

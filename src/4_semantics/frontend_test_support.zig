@@ -266,6 +266,19 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_count := (.count: UIntNative) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_count_outcome(.count = count)
         \\}
+        \\proof_test_flip := (.choice: (..accepted, ..skipped)) -> (.result: (..accepted, ..skipped)) {
+        \\    match choice {
+        \\        ..accepted { result = ..skipped }
+        \\        ..skipped { result = ..accepted }
+        \\    }
+        \\}
+        \\proof_test_flip_count := (.count: UIntNative) -> (.result: (..accepted, ..skipped)) {
+        \\    choice := proof_test_count_outcome(.count = count).result
+        \\    result = proof_test_flip(.choice = choice).result
+        \\}
+        \\proof_test_flip_literal := () -> (.result: (..accepted, ..skipped)) {
+        \\    result = proof_test_flip(.choice = ..accepted).result
+        \\}
         \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    if allocation&._storage_size == 0 { abort }
         \\    result = ..accepted
@@ -467,6 +480,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_snapshot_alias(.initial = first.size != 0)
+        \\    proof_test_flip_literal()
+        \\    proof_test_flip_count(.count = first.size)
         \\    proof_test_forward_count(.count = first.size)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
@@ -526,6 +541,15 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expect(!try count.effect.referencesCell(@enumFromInt(0), &context, context.allocator));
                 try std.testing.expect(!try count.effect.establishes(.yes, tag, &context));
                 try std.testing.expect(!try count.effect.establishes(.yes, try context.select(tag, .no, .yes), &context));
+                const flipped = (try summaries.infer(try find(graph, "proof_test_flip_count"))).?.effect;
+                try std.testing.expect(try flipped.covers(count.effect, &context));
+                try std.testing.expect(try count.effect.covers(flipped, &context));
+                const flip = (try summaries.infer(try find(graph, "proof_test_flip"))).?.effect;
+                try std.testing.expect(try flip.establishes(allowed, try context.select(tag, .no, .yes), &context));
+                try std.testing.expect(try flip.establishes(try context.select(allowed, .no, .yes), tag, &context));
+                const literal_flip = (try summaries.infer(try find(graph, "proof_test_flip_literal"))).?.effect;
+                try std.testing.expectEqual(decision.Formula.yes, try literal_flip.returnDomain(&context));
+                try std.testing.expect(try literal_flip.establishes(.yes, allowed, &context));
                 const observed_id = try find(graph, "proof_test_observed_outcome");
                 const observed = (try summaries.infer(observed_id)).?.effect;
                 const forwarded_observation_id = try find(graph, "proof_test_forward_observation");
