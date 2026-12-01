@@ -8,6 +8,7 @@ const types = @import("../global/types.zig");
 const facts = @import("facts.zig");
 const summary_engine = @import("summaries.zig");
 const summary_infer = @import("summary_infer.zig");
+const value_shape = @import("value_shape.zig");
 const value_state = @import("value_state.zig");
 const primitive_transfer = @import("../primitives/registry.zig");
 const initializer_contract = @import("../global/initializer_contract.zig");
@@ -440,7 +441,7 @@ pub const SafetyChecker = struct {
                 post.target.projections[1..]
             else
                 post.target.projections;
-            if (direct_reference and post.target.storage_domain == null and !self.plainExecutionStorage(self.graph.semanticType(field.ty).pointer.child, 0)) {
+            if (direct_reference and post.target.storage_domain == null and !value_shape.isPlainExecutionStorage(self.graph, self.graph.semanticType(field.ty).pointer.child)) {
                 // A projection inside the receiver stays in its backing.
                 // Dereferencing a stored reference crosses into another loan.
                 for (projections) |projection| {
@@ -465,30 +466,12 @@ pub const SafetyChecker = struct {
                         .dereference => if (isPointer(self.graph, target)) self.graph.semanticType(target).pointer.child else break :blk false,
                     };
                 }
-                break :blk self.plainExecutionStorage(target, 0) and post.initialization == .definite and post.initializedness == .initialized;
+                break :blk value_shape.isPlainExecutionStorage(self.graph, target) and post.initialization == .definite and post.initializedness == .initialized;
             };
             if (post.initializedness != .initialized or post.initialization == .possible or
                 post.ends_previous_roots or post.refreshes_storage_generation or
                 post.opaque_ownership != .none or (post.may_repopulate_opaque_storage and !plain_write))
                 return true;
-        }
-        return false;
-    }
-
-    fn plainExecutionStorage(self: *SafetyChecker, ty: graph_mod.GlobalTypeId, depth: usize) bool {
-        if (depth > 128 or types.hasDestructor(self.graph, ty)) return false;
-        if (@import("../global/c_abi.zig").isRawPointer(self.graph, ty) or @import("../global/c_abi.zig").isFunctionPointer(self.graph, ty)) return false;
-        const semantic = self.graph.resolvedSemanticType(ty) orelse return false;
-        if (semantic == .pointer or semantic == .virtual or semantic == .definition) return false;
-        if (semantic == .builtin) return semantic.builtin != .Any and semantic.builtin != .Type;
-        if (types.arrayElement(self.graph, ty)) |element| return self.plainExecutionStorage(element, depth + 1);
-        if (types.fields(self.graph, ty)) |fields| {
-            for (self.graph.fields.items[fields.start..][0..fields.len]) |field| if (!self.plainExecutionStorage(field.ty, depth + 1)) return false;
-            return true;
-        }
-        if (types.variants(self.graph, ty)) |variants| {
-            for (self.graph.variants.items[variants.start..][0..variants.len]) |variant| if (variant.payload_type) |child| if (!self.plainExecutionStorage(child, depth + 1)) return false;
-            return true;
         }
         return false;
     }
@@ -550,7 +533,7 @@ pub const SafetyChecker = struct {
     }
 
     fn bodyOutputReferenceSupported(self: *SafetyChecker, ty: graph_mod.GlobalTypeId) bool {
-        return isPointer(self.graph, ty) and self.plainExecutionStorage(self.graph.semanticType(ty).pointer.child, 0);
+        return isPointer(self.graph, ty) and value_shape.isPlainExecutionStorage(self.graph, self.graph.semanticType(ty).pointer.child);
     }
 
     fn hasSupportedBodyOutput(self: *SafetyChecker, function: graph_mod.Function) bool {
@@ -3251,7 +3234,7 @@ pub const SafetyChecker = struct {
             // Admission checked the full input, including whether the backing
             // is live whenever its enclosing owner exists.
             if (@import("transfer_evidence.zig").observesTransferredBacking(value, owner)) return;
-            if (semantic.pointer.mutability == .read_write and !self.plainExecutionStorage(semantic.pointer.child, 0)) {
+            if (semantic.pointer.mutability == .read_write and !value_shape.isPlainExecutionStorage(self.graph, semantic.pointer.child)) {
                 try self.report(source, "execution cannot borrow an ordinary mutable reference to nonplain storage", .{});
                 return;
             }
@@ -9148,7 +9131,7 @@ pub const SafetyChecker = struct {
         const identity = pointer.symbolic_pointees[0];
         const value_type = ty orelse self.symbolicCellType(state, identity);
         const plain_read = if (value_type) |value_ty|
-            self.plainExecutionStorage(value_ty, 0) or
+            value_shape.isPlainExecutionStorage(self.graph, value_ty) or
                 (!types.hasDestructor(self.graph, value_ty) and
                     (@import("../global/c_abi.zig").isRawPointer(self.graph, value_ty) or @import("../global/c_abi.zig").isFunctionPointer(self.graph, value_ty)))
         else

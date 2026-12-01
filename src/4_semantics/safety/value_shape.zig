@@ -1,6 +1,7 @@
 //! Type-derived classification shared by safety frames and transformers.
 const graph = @import("../global/graph.zig");
 const types = @import("../global/types.zig");
+const c_abi = @import("../global/c_abi.zig");
 
 /// A shallow view of the semantic type. Children are graph identities,
 /// so consumers expand only the fields or alternatives they need.
@@ -19,14 +20,13 @@ pub fn describe(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalType
         .virtual => |contract| return .{ .virtual = contract },
         else => {},
     }
-    if (isPlainScalar(semantic, ty)) return .scalar;
+    if (isPlainScalar(semantic.semanticType(ty))) return .scalar;
     if (types.fields(semantic, ty)) |fields| return .{ .record = fields };
     if (types.variants(semantic, ty)) |variants| return .{ .choice = variants };
     return .opaque_value;
 }
 
-pub fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const shape = semantic.semanticType(ty);
+fn isPlainScalar(shape: graph.GlobalType) bool {
     return shape == .builtin and switch (shape.builtin) {
         .Bool,
         .Int8,
@@ -47,41 +47,56 @@ pub fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
 }
 
 pub fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return isPlainShape(semantic, ty, describe(semantic, ty));
+    return plain(semantic, ty, .payload, 0);
 }
 
-pub fn isPlainShape(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, shape: Shape) bool {
-    return switch (shape) {
-        .scalar => true,
-        .record => |fields| plainRecordFields(semantic, ty, fields),
-        .choice => |variants| plainVariants(semantic, ty, variants),
-        else => false,
-    };
+/// Execution may transfer plain arrays and native layouts. Payload elision
+/// has its own representation limits and only handles regular records.
+pub fn isPlainExecutionStorage(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return plain(semantic, ty, .execution, 0);
 }
 
-pub fn isPlainChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const shape = describe(semantic, ty);
-    if (shape != .choice) return false;
-    return plainVariants(semantic, ty, shape.choice);
-}
+const PlainUse = enum { payload, execution };
 
-fn plainVariants(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, variants: graph.VariantRange) bool {
-    if (types.hasDestructor(semantic, ty)) return false;
-    for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
-        if (variant.payload_type) |payload| {
-            if (!types.isBuiltin(semantic, payload, .Void) and !isPlainValue(semantic, payload)) return false;
-        }
+fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, comptime use: PlainUse, depth: usize) bool {
+    const shape = if (use == .execution) blk: {
+        if (depth > 128 or types.hasDestructor(semantic, ty)) return false;
+        if (c_abi.isRawPointer(semantic, ty) or c_abi.isFunctionPointer(semantic, ty)) return false;
+        break :blk semantic.resolvedSemanticType(ty) orelse return false;
+    } else semantic.semanticType(ty);
+    switch (shape) {
+        .pointer, .virtual => return false,
+        .definition => if (use == .execution) return false,
+        .builtin => |builtin| {
+            if (use == .execution) return builtin != .Any and builtin != .Type;
+            if (isPlainScalar(shape)) return true;
+        },
+        else => {},
     }
-    return true;
+    if (use == .execution) {
+        if (types.arrayElement(semantic, ty)) |element| return plain(semantic, element, use, depth + 1);
+    }
+    const next_depth = if (use == .execution) depth + 1 else 0;
+    if (types.fields(semantic, ty)) |fields| {
+        if (use == .payload and (!isRegularRecord(semantic, ty) or types.hasDestructor(semantic, ty))) return false;
+        for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
+            if (!plain(semantic, field.ty, use, next_depth)) return false;
+        }
+        return true;
+    }
+    if (types.variants(semantic, ty)) |variants| {
+        if (use == .payload and types.hasDestructor(semantic, ty)) return false;
+        for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
+            const payload = variant.payload_type orelse continue;
+            if (use == .payload and types.isBuiltin(semantic, payload, .Void)) continue;
+            if (!plain(semantic, payload, use, next_depth)) return false;
+        }
+        return true;
+    }
+    return false;
 }
 
-pub fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const shape = describe(semantic, ty);
-    if (shape != .record) return false;
-    return plainRecordFields(semantic, ty, shape.record);
-}
-
-fn plainRecordFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, fields: graph.FieldRange) bool {
+fn isRegularRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const layout = switch (semantic.semanticType(ty)) {
         .structural => |record| record.layout,
         .nominal => |declaration| semantic.typeDefinition(declaration).struct_layout,
@@ -91,11 +106,7 @@ fn plainRecordFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
         } else return false,
         else => return false,
     };
-    if (layout != .regular or types.hasDestructor(semantic, ty)) return false;
-    for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
-        if (!isPlainValue(semantic, field.ty)) return false;
-    }
-    return true;
+    return layout == .regular;
 }
 
 pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {

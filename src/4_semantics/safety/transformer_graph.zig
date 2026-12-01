@@ -575,7 +575,7 @@ fn inferProductFlow(
     for (evidence.plain_payload_inputs) |binding| {
         if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, binding) == null or
             std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, binding) != null or
-            !plainPayloadType(semantic, semantic.binding(binding).ty))
+            !value_shape.isPlainValue(semantic, semantic.binding(binding).ty))
             return error.InvalidEvidenceCoordinate;
         try plain_payloads.append(allocator, binding);
     }
@@ -598,7 +598,7 @@ fn inferProductFlow(
         else
             continue;
         if (case.variant != variant) {
-            if (plainPayloadType(semantic, semantic.binding(target).ty) and
+            if (value_shape.isPlainValue(semantic, semantic.binding(target).ty) and
                 std.mem.indexOfScalar(graph.GlobalBindingId, plain_payloads.items, target) == null)
             {
                 try plain_payloads.append(allocator, target);
@@ -1795,10 +1795,6 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
     };
 }
 
-fn plainPayloadType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return value_shape.isPlainValue(semantic, ty);
-}
-
 const Domain = struct {
     pub const State = Product;
     arena: std.mem.Allocator,
@@ -1906,7 +1902,7 @@ const Domain = struct {
                 if (ordinal == @intFromEnum(payload.variant)) {
                     if (variant.payload_type == null) return error.InvalidEvidenceCoordinate;
                 } else if (variant.payload_type) |plain| {
-                    if (!plainPayloadType(self.semantic, plain)) return error.InvalidEvidenceCoordinate;
+                    if (!value_shape.isPlainValue(self.semantic, plain)) return error.InvalidEvidenceCoordinate;
                 }
             }
         }
@@ -2408,7 +2404,7 @@ const Domain = struct {
     /// needs ordinary graph lowering.
     fn evaluatePlainPayload(self: Domain, state: State, id: graph.GlobalNodeId) !State {
         const node = self.semantic.node(id);
-        if (!plainPayloadType(self.semantic, node.ty orelse return error.UnsupportedTransformerNode))
+        if (!value_shape.isPlainValue(self.semantic, node.ty orelse return error.UnsupportedTransformerNode))
             return error.UnsupportedTransformerNode;
         switch (node.content) {
             .int_literal, .float_literal, .bool_literal, .char_literal => return state,
