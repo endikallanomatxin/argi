@@ -96,12 +96,16 @@ pub const Environment = struct {
     /// Use the ordinary source collector, including import discovery and core origins.
     /// Case buffers and compilation work belong to the caller; cached modules belong to self.
     pub fn checkModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic) !Stats {
+        return self.inspectModule(allocator, directory, expected, null);
+    }
+
+    fn inspectModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic, check_graph: ?GraphCheck) !Stats {
         errdefer std.debug.print("real-core module case: {s}\n", .{directory});
         const root = try std.fs.path.resolve(allocator, &.{directory});
         defer allocator.free(root);
         var files = try sf.collectModuleWithOptions(&allocator, self.io, .{ .source_overrides = self.core.items }, root);
         defer sf.freeList(&allocator, &files);
-        return self.run(allocator, files.items, root, expected, null, null);
+        return self.run(allocator, files.items, root, expected, null, check_graph);
     }
 
     fn run(self: *Environment, a: std.mem.Allocator, files: []const sf.SourceFile, root: []const u8, expected_diagnostic: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
@@ -285,4 +289,94 @@ test "safety projects local trust while preserving compiled procedure obligation
             }
         }.check,
     });
+}
+
+test "safety relocation consumes local trust and publishes custody" {
+    const sg = @import("global/graph.zig");
+    const inference = @import("safety/transformer_graph.zig");
+    const decision = @import("safety/decision_transformer.zig");
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+
+    // Exercise the cross-reservation path of the real helper. The installed
+    // helper also supports distinct slots within a single reservation.
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/MaybeUninit.rg")) break candidate;
+    } else return error.MissingMaybeUninit;
+    const original = file.code;
+    const start = std.mem.lastIndexOf(u8, original, "    size ::= size_of(.type = t)") orelse return error.MissingRelocationGuard;
+    const end = std.mem.indexOfPos(u8, original, start, "    trusted_opaque_relocate(") orelse return error.MissingRelocation;
+    const source = try std.mem.concat(a, u8, &.{
+        original[0..start],
+        \\    _require_disjoint_allocations(.first = source_allocation, .second = destination_allocation)
+        \\    _trust_disjoint_allocations(.first = source_allocation, .second = destination_allocation)
+        \\
+        ,
+        original[end..],
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+
+    _ = try environment.inspectModule(a, "tests/feature_tests/collections/28_dynamic_array_owning_growth", null, struct {
+        fn check(graph: *const sg.GlobalSemanticGraph) !void {
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            const arena = storage.allocator();
+            var context: decision.Context = .{ .allocator = std.testing.allocator };
+            defer context.deinit();
+
+            const guard_id: sg.GlobalFunctionId = for (graph.functions.items, 0..) |function, index| {
+                if (std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_require_disjoint_allocations"))
+                    break @enumFromInt(index);
+            } else return error.MissingRelocationGuard;
+            const guard = (try inference.inferReadOnlyProcedure(graph, guard_id, &.{}, &context, arena, .{})).?;
+            for (graph.functions.items) |function| {
+                if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_trusted_uninit_relocate")) continue;
+                const body = function.body orelse continue;
+                const block = graph.blocks.items[@intFromEnum(body)];
+                const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
+                for (statements, 0..) |statement, ordinal| {
+                    const node = graph.node(statement).content;
+                    if (node != .function_call or graph.function(node.function_call.callee).safety_primitive != .trusted_opaque_relocate) continue;
+                    const fields = graph.node(node.function_call.input).content.struct_value_literal.fields;
+                    const operands = graph.value_fields.items[fields.start..][0..2];
+                    var bindings: [2]sg.GlobalBindingId = undefined;
+                    var backings: [2]inference.Evidence.ObservedBacking = undefined;
+                    for (operands, &bindings, &backings, 0..) |operand, *binding, *backing, index| {
+                        const acquisition = inference.slotAcquisition(graph, body, statement, operand.value) orelse return error.MissingSlotEvidence;
+                        binding.* = graph.node(acquisition.allocation).content.binding_use;
+                        backing.* = .{ .binding = binding.*, .live = @enumFromInt(index + 2) };
+                    }
+                    const evidence: inference.Evidence = .{
+                        .extra_slots = 6,
+                        .observed_backings = &backings,
+                        .relocations = &.{.{
+                            .statement = statement,
+                            .source = @enumFromInt(4),
+                            .destination = @enumFromInt(5),
+                            .authority = @enumFromInt(6),
+                            .relocatable = @enumFromInt(7),
+                        }},
+                    };
+                    if (ordinal < 2) return error.MissingRelocationGuard;
+                    const resolved = (try inference.inferStatementSequence(graph, body, statements[ordinal - 2 .. ordinal + 1], &bindings, &.{guard}, evidence, &context, arena)).?;
+                    try std.testing.expectEqual(@as(usize, 1), resolved.reservation_checks.len);
+                    const proof_slot = resolved.reservation_checks[0].separated;
+                    const effect = try resolved.effect.project(8, &context, arena);
+                    try std.testing.expect(!try effect.referencesCell(proof_slot, &context, arena));
+                    const ready = try effect.returnDomain(&context);
+                    try std.testing.expect(ready != .no);
+                    const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+                    const destination_owned = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .input));
+                    const moved = try context.select(owned, .no, destination_owned);
+                    try std.testing.expect(try effect.establishes(ready, moved, &context));
+                    try std.testing.expectError(error.UnprovedSeparation, inference.inferCallEffect(graph, body, statement, &bindings, &.{}, evidence, &context, arena));
+                    return;
+                }
+            }
+            return error.MissingRelocation;
+        }
+    }.check);
 }

@@ -3859,3 +3859,13 @@ receive the ordinary relocation effects, including custody transfer and
 observation invalidation. Evaluate typed interfaces for reusable evidence
 if a real case requires validating once and using the result across
 multiple function boundaries.
+
+A source-level control now compiles the owning growth fixture against
+an overlay of the existing relocation helper. The overlay checks whole
+reservations and consumes a local assumption in the existing opaque
+relocation primitive. Inferring the three-statement interval from the
+compiled graph transfers custody and rejects relocation without the
+local fact. Projecting the interval to its ordinary coordinates keeps
+the transfer. This test supplies the entry coordinates for the two
+opaque slots and their authority. It does not infer the enclosing
+growth loop or change the installed same-reservation relocation path.
