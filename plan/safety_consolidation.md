@@ -4031,3 +4031,29 @@ conservatively retire local scalar observations of published acquisitions.
 This can lose a check on an independent reservation. Exact preservation
 requires a shared identity across the scalar, the receipt and call frames.
 Retaining the result also requires modeling its lifetime dependencies.
+
+### Retire the separate finite-slot checker
+
+The finite-slot graph driver and its slot interpreter were removed after
+the compositional driver became the experimental entry point. References
+to `--finite-graph` above record historical experiments. Current
+measurements use `--transformers` for inference from the Semantic Graph
+and `--safety-footprint` to inspect the production summaries. The frontend
+benchmark no longer constructs fragment proofs or supplies their entry
+evidence.
+
+The shared structured flow and finite worklist remain in use by the
+transformer interpreter. Retained checks include concrete execution
+oracles for composition, inferred acquisition outcomes from the installed
+page provider, and the language fixtures for growth, failed growth,
+historical elements, and stale views. The removed slot tests exercised
+an obsolete representation. Their coverage of opaque storage and
+concurrent access does not establish equivalent transformer support.
+
+Before replacing production components, require matching coverage on the
+same normal and failing programs and preserve the resulting cleanup and
+codegen evidence. Virtual dispatch should eventually consume the same
+product representation as direct calls. Compare the inferred provider
+against the contract in callee coordinates and instantiate the admitted
+effect at the caller with the existing access, generation and ownership
+obligations.
