@@ -3932,8 +3932,14 @@ const Domain = struct {
         return null;
     }
 
-    fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
-        const node = self.semantic.node(readReferenceBase(self.semantic, operand) orelse operand).content;
+    fn receiptObservation(self: Domain, value: graph.GlobalNodeId) !ReceiptObservation {
+        var operand = value;
+        while (resultCall(self.semantic, operand)) |call| {
+            const actual = @import("../global/lexical_storage.zig").unaryForwardedArgument(self.semantic, call) orelse break;
+            operand = actual;
+        }
+        operand = readReferenceBase(self.semantic, operand) orelse operand;
+        const node = self.semantic.node(operand).content;
         if (node == .binding_use) {
             const binding = node.binding_use;
             for (self.custody_observations) |observation| {

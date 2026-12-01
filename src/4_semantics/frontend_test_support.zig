@@ -456,8 +456,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    flag :: Bool = false
         \\    proof_test_write(.value = $&flag)
         \\}
+        \\proof_test_identity := (.allocation: $&Allocation) -> (.result: $&Allocation) {
+        \\    result = allocation
+        \\}
         \\proof_test_capacity_forward := (.allocation: $&Allocation) -> () {
-        \\    proof_test_capacity(.allocation = allocation)
+        \\    proof_test_capacity(.allocation = proof_test_identity(.allocation = allocation).result)
         \\}
         \\proof_test_recursive_partner := (.allocation: &Allocation) -> () {
         \\    proof_test_recursive(.allocation = allocation, .descend = false)

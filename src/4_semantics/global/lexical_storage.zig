@@ -66,6 +66,19 @@ fn immutableInitializer(graph: *const g.GlobalSemanticGraph, id: g.GlobalBinding
 // References own no cleanup, so finalization cannot add input destructors that
 // change this body. This is not evaluation or overload resolution, and defaults
 // never stand in for actual arguments. Generic specializations use the same IDs.
+/// Recover the evaluated argument of a unary reference-only forwarder.
+/// A caller still needs to check access and validity of the observation.
+pub fn unaryForwardedArgument(graph: *const g.GlobalSemanticGraph, call: @FieldType(g.Node.Content, "function_call")) ?g.GlobalNodeId {
+    if (call.callee_value != null or @intFromEnum(call.callee) >= graph.functions.items.len) return null;
+    const function = graph.function(call.callee);
+    if (function.flags.is_once or function.input.len != 1) return null;
+    const input = graph.node(call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or input.struct_value_literal.assumed_fields.len != 0)
+        return null;
+    var remaining = graph.nodes.items.len;
+    return forwardedArgument(graph, call, &remaining);
+}
+
 fn forwardedArgument(graph: *const g.GlobalSemanticGraph, call: anytype, remaining: *usize) ?g.GlobalNodeId {
     if (call.callee_value != null) return null;
     const function = graph.function(call.callee);
