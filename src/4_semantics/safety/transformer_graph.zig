@@ -2641,9 +2641,8 @@ const Domain = struct {
                 if (!try effect.preservesCell(check.separated, self.context))
                     return error.InvalidEvidenceCoordinate;
                 for (check.operands) |operand| {
-                    const actual = self.semantic.node(operand).content;
-                    if (actual != .binding_use) continue;
-                    const observation = self.findObservedBacking(actual.binding_use, null) catch continue;
+                    const observation = self.receiptObservation(operand) catch continue;
+                    if (observation.live == observation.storage) continue;
                     if (!try effect.cannotRenewCell(observation.live, self.context))
                         return error.InvalidEvidenceCoordinate;
                 }
@@ -2658,7 +2657,10 @@ const Domain = struct {
         var next = state;
         for (self.reservation_checks) |check| {
             const exposed = for (check.operands) |operand| {
-                const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
+                const binding = if (borrowedField(self.semantic, operand)) |field|
+                    field.binding
+                else
+                    freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
                 const cell = try self.coordinate(binding);
                 if (mapping) |bound| {
                     if (std.mem.indexOfScalar(@TypeOf(bound[0]), bound, cell) == null) continue;
@@ -2703,7 +2705,7 @@ const Domain = struct {
         return next;
     }
 
-    const ReceiptObservation = struct { storage: Slot, live: Slot };
+    const ReceiptObservation = struct { storage: Slot, live: Slot, initialized: ?Slot = null };
 
     fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
         const node = self.semantic.node(operand).content;
@@ -2712,6 +2714,14 @@ const Domain = struct {
             if (self.semantic.binding(binding).mutability != .constant) return error.UnrepresentedObservation;
             const backing = try self.findObservedBacking(binding, null);
             return .{ .storage = try self.coordinate(binding), .live = backing.live };
+        }
+        if (borrowedField(self.semantic, operand)) |field| {
+            const backing = try self.findObservedBacking(field.binding, field.field);
+            return .{
+                .storage = try self.coordinate(field.binding),
+                .live = backing.live,
+                .initialized = backing.initialized orelse return error.UnrepresentedObservation,
+            };
         }
         // A fresh address observes the owner currently in the lexical slot.
         const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse return error.UnrepresentedObservation;
@@ -2728,6 +2738,7 @@ const Domain = struct {
             const observation = try self.receiptObservation(operand);
             const readable = try self.access(observation.storage, false);
             const live = try self.context.variable(observation.live);
+            ready = try self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
             ready = try self.context.select(live, try self.context.select(readable, ready, .no), .no);
         }
         // Physical overlap aborts at runtime. Only the abstract normal
@@ -2745,6 +2756,7 @@ const Domain = struct {
                     valid = .no;
                     break;
                 };
+                valid = try self.context.select(try self.evidenceBit(observation.initialized), valid, .no);
                 valid = try self.context.select(try self.context.variable(observation.live), valid, .no);
             }
             next = try self.apply(next, .yes, &.{.{ .slot = check.separated, .value = valid }});
