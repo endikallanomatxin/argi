@@ -595,39 +595,49 @@ fn inferProductFlow(
     for (unsigned_locals.items) |binding|
         width = try std.math.add(usize, width, try unsignedWidth(semantic, semantic.binding(binding).ty));
     if (custody.items.len != 0) {
-        // Flow block order is independent of declaration order. Resolve
-        // immutable copies after their source is known. Each successful
-        // pass adds a binding from this graph, so cycles cannot allocate
-        // identities or keep the scan running.
-        var unresolved = true;
-        while (unresolved) {
-            unresolved = false;
-            const previous_count = observations.items.len;
-            for (flow.blocks) |block| {
-                if (block.action != .statement) continue;
-                const node = semantic.node(block.action.statement).content;
-                if (node != .binding_declaration) continue;
-                const binding = node.binding_declaration;
-                const local = semantic.binding(binding);
-                if (local.mutability != .constant or local.deferred_initialization or semantic.semanticType(local.ty) != .pointer) continue;
-                const initializer = local.initialization orelse continue;
-                for (observations.items) |existing| {
-                    if (existing.binding == binding) break;
-                } else {
-                    const target = freshCustodyTarget(semantic, custody.items, initializer) orelse copied: {
-                        const value = semantic.node(readReferenceBase(semantic, initializer) orelse initializer).content;
-                        if (value != .binding_use) continue;
-                        for (observations.items) |source| {
-                            if (source.binding == value.binding_use) break :copied source.target;
-                        }
-                        unresolved = true;
-                        continue;
-                    };
-                    try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
-                    width = try std.math.add(usize, width, 1);
-                }
+        // Resolve immutable copies from their observed source. Index the
+        // uses once because flow lowering need not preserve source order.
+        const Copy = struct { binding: graph.GlobalBindingId, next: ?usize };
+        var uses: std.AutoHashMapUnmanaged(graph.GlobalBindingId, usize) = .empty;
+        defer uses.deinit(allocator);
+        var copies: std.ArrayList(Copy) = .empty;
+        defer copies.deinit(allocator);
+        var seen: std.AutoHashMapUnmanaged(graph.GlobalBindingId, void) = .empty;
+        defer seen.deinit(allocator);
+        for (observations.items) |observation| try seen.put(allocator, observation.binding, {});
+
+        for (flow.blocks) |block| {
+            if (block.action != .statement) continue;
+            const node = semantic.node(block.action.statement).content;
+            if (node != .binding_declaration) continue;
+            const binding = node.binding_declaration;
+            const local = semantic.binding(binding);
+            if (local.mutability != .constant or local.deferred_initialization or semantic.semanticType(local.ty) != .pointer) continue;
+            const initializer = local.initialization orelse continue;
+            if ((try seen.getOrPut(allocator, binding)).found_existing) continue;
+            if (freshCustodyTarget(semantic, custody.items, initializer)) |target| {
+                try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
+                width = try std.math.add(usize, width, 1);
+            } else {
+                const value = semantic.node(readReferenceBase(semantic, initializer) orelse initializer).content;
+                if (value != .binding_use) continue;
+                const head = try uses.getOrPut(allocator, value.binding_use);
+                const next = if (head.found_existing) head.value_ptr.* else null;
+                head.value_ptr.* = copies.items.len;
+                try copies.append(allocator, .{ .binding = binding, .next = next });
             }
-            if (previous_count == observations.items.len) break;
+        }
+        var cursor: usize = 0;
+        while (cursor < observations.items.len) : (cursor += 1) {
+            const source = observations.items[cursor];
+            const head = uses.fetchRemove(source.binding) orelse continue;
+            var next: ?usize = head.value;
+            while (next) |index| {
+                const copy = copies.items[index];
+                try observations.append(allocator, .{ .binding = copy.binding, .target = source.target, .live = @enumFromInt(width) });
+                width = try std.math.add(usize, width, 1);
+                next = copy.next;
+            }
         }
     }
     for (local_choices.items) |binding| {
