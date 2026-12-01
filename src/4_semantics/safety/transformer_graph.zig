@@ -2746,9 +2746,12 @@ const Domain = struct {
 
     fn storageAuthorization(self: Domain, value: graph.GlobalNodeId, use: enum { check, transfer }) ?Slot {
         var current = value;
-        for (0..self.scalar_locals.len + 1) |_| {
+        for (0..self.scalar_locals.len + 1) |depth| {
             const node = self.semantic.node(current).content;
             if (node == .struct_field_access) {
+                // A lexical copy of a field captured its old value. The
+                // current field coordinate cannot justify that snapshot.
+                if (depth != 0) return null;
                 const base = self.semantic.node(node.struct_field_access.value).content;
                 if (base != .binding_use) return null;
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, base.binding_use) == null) return null;

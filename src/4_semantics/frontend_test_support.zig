@@ -297,6 +297,17 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\        }
         \\    }
         \\}
+        \\proof_test_projected_snapshot := (.ffi: $&ForeignFunctionInterface) -> (.result: ProofTestAuthorization) {
+        \\    acquired ::= proof_test_native_authorization(.ffi = ffi)
+        \\    match acquired {
+        \\        ..error _ { result = ..error(.reason = ..out_of_memory) }
+        \\        ..ok ~receipt {
+        \\            copy := receipt._address
+        \\            _require_storage_capability(.address = copy)
+        \\            result = ..ok ~receipt
+        \\        }
+        \\    }
+        \\}
         \\proof_test_accept_deallocator := (.deallocator: Virtual#(Deallocator)) -> () {}
         \\proof_test_forward_deallocator := (.deallocator: Virtual#(Deallocator)) -> () {
         \\    proof_test_accept_deallocator(.deallocator = deallocator)
@@ -377,6 +388,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_reuse_packed_address(.ffi = system.ffi)
         \\    proof_test_native_authorization(.ffi = system.ffi)
         \\    holder :: ProofTestHolder = (.ffi = system.ffi)
+        \\    proof_test_projected_snapshot(.ffi = system.ffi)
         \\    proof_test_projected_authorization(.holder = $&holder)
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
@@ -470,6 +482,7 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const repeated_publication = (try summaries.infer(try find(graph, "proof_test_publish_address_twice"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.no, try repeated_publication.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.yes, repeated_publication.violates);
+                try std.testing.expectError(error.UnrepresentedStorageCapability, summaries.infer(try find(graph, "proof_test_projected_snapshot")));
                 const projected = (try summaries.infer(try find(graph, "proof_test_projected_authorization"))).?.factored_effect.?;
                 const holder_live = ffi_live;
                 const stored_ffi_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
