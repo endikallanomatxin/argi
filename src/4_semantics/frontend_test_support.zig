@@ -320,6 +320,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_direct_projection := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
         \\    result = proof_test_native_authorization(.ffi = holder&.ffi).result
         \\}
+        \\proof_test_forward_projection := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
+        \\    result = proof_test_direct_projection(.holder = holder).result
+        \\}
         \\proof_test_projected_snapshot := (.ffi: $&ForeignFunctionInterface) -> (.result: ProofTestAuthorization) {
         \\    acquired ::= proof_test_native_authorization(.ffi = ffi)
         \\    match acquired {
@@ -414,7 +417,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_native_authorization(.ffi = system.ffi)
         \\    holder :: ProofTestHolder = (.ffi = system.ffi)
         \\    proof_test_projected_snapshot(.ffi = system.ffi)
-        \\    proof_test_direct_projection(.holder = $&holder)
+        \\    proof_test_forward_projection(.holder = $&holder)
         \\    proof_test_projected_authorization(.holder = $&holder)
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
@@ -530,6 +533,9 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const direct = (try summaries.infer(try find(graph, "proof_test_direct_projection"))).?.factored_effect.?;
                 try std.testing.expectEqual(both_observations, try direct.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(both_observations, .no, .yes), direct.violates);
+                const forwarded_projection = (try summaries.infer(try find(graph, "proof_test_forward_projection"))).?.factored_effect.?;
+                try std.testing.expect(try direct.covers(forwarded_projection, &context));
+                try std.testing.expect(try forwarded_projection.covers(direct, &context));
                 const forward_deallocator = (try summaries.infer(try find(graph, "proof_test_forward_deallocator"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try forward_deallocator.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), forward_deallocator.violates);

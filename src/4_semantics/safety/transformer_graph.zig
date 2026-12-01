@@ -374,12 +374,65 @@ pub const ProcedureSummaries = struct {
             const suffix = self.stack.items[index..];
             try session.components.ensureUnusedCapacity(allocator, @intCast(suffix.len));
             const component = try session.arena.dupe(GroupMember, suffix);
+            try self.propagateStoredObservations(component);
             for (component) |item| {
                 session.components.putAssumeCapacityNoClobber(item.function, component);
                 _ = self.active.remove(item.function);
             }
             self.stack.shrinkRetainingCapacity(index);
             return null;
+        }
+        fn propagateStoredObservations(self: *ComponentDiscovery, component: []GroupMember) !void {
+            const session = self.session;
+            const semantic = session.semantic;
+            const scratch = session.context.allocator;
+            for (component) |member| {
+                if (member.observed_referents.len != 0) break;
+            } else return;
+            const flows = try scratch.alloc(flow_mod.Flow, component.len);
+            defer scratch.free(flows);
+            var lowered: usize = 0;
+            defer for (flows[0..lowered]) |flow| flow.deinit(scratch);
+            for (component, flows) |member, *flow| {
+                flow.* = try flow_mod.Flow.lower(scratch, semantic, member.body);
+                lowered += 1;
+            }
+
+            var changed = true;
+            while (changed) {
+                try session.cancellation.check();
+                changed = false;
+                for (component, flows) |*member, flow| {
+                    if (member.observed_referents.len == 0) continue;
+                    var fields: std.ArrayList(BorrowedField) = .empty;
+                    defer fields.deinit(scratch);
+                    try fields.appendSlice(scratch, member.observed_fields);
+                    for (flow.blocks) |block| {
+                        const call = statementCall(semantic, block.action) orelse continue;
+                        const callee_group = session.components.get(call.callee) orelse component;
+                        const callee = for (callee_group) |candidate| {
+                            if (candidate.function == call.callee) break candidate;
+                        } else continue;
+                        const input = semantic.node(call.input).content;
+                        if (input != .struct_value_literal) continue;
+                        const actuals = input.struct_value_literal.fields;
+                        const formals = callee.formals orelse continue;
+                        for (callee.observed_fields) |projection| {
+                            const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals, projection.binding) orelse continue;
+                            if (ordinal >= actuals.len) continue;
+                            const value = semantic.node(semantic.value_fields.items[actuals.start + ordinal].value);
+                            if (value.content != .binding_use) continue;
+                            const binding = value.content.binding_use;
+                            if (std.mem.indexOfScalar(graph.GlobalBindingId, member.observed_referents, binding) == null) continue;
+                            if (!types.equal(semantic, semantic.binding(binding).ty, semantic.binding(projection.binding).ty)) continue;
+                            try appendStoredObservation(&fields, .{ .binding = binding, .field = projection.field }, scratch);
+                        }
+                    }
+                    if (fields.items.len == member.observed_fields.len) continue;
+                    member.observed_fields = try session.arena.dupe(BorrowedField, fields.items);
+                    changed = true;
+                }
+            }
         }
     };
 };
@@ -1450,10 +1503,14 @@ pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
 fn collectStoredObservation(semantic: *const graph.GlobalSemanticGraph, value: graph.GlobalNodeId, observed: []const graph.GlobalBindingId, fields: *std.ArrayList(BorrowedField), arena: std.mem.Allocator) !void {
     const projection = storedReferenceField(semantic, value) orelse return;
     if (std.mem.indexOfScalar(graph.GlobalBindingId, observed, projection.binding) == null) return;
+    try appendStoredObservation(fields, projection, arena);
+}
+
+fn appendStoredObservation(fields: *std.ArrayList(BorrowedField), projection: BorrowedField, allocator: std.mem.Allocator) !void {
     for (fields.items) |existing| {
         if (existing.binding == projection.binding and existing.field == projection.field) return;
     }
-    try fields.append(arena, projection);
+    try fields.append(allocator, projection);
 }
 
 fn storedReferenceField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
