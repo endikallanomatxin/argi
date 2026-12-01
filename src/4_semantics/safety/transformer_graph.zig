@@ -3706,7 +3706,9 @@ const Domain = struct {
     }
 
     fn liveReceiptAccess(self: Domain, value: graph.GlobalNodeId) !decision.Formula {
-        const observation = try self.receiptObservation(value);
+        var operand = value;
+        while (self.reinterpretedObservationBase(operand)) |base| operand = base;
+        const observation = try self.receiptObservation(operand);
         return self.context.select(try self.context.variable(observation.live), try self.receiptAccess(observation), .no);
     }
 
@@ -3747,6 +3749,24 @@ const Domain = struct {
             .live = backing.live,
             .enclosing = projection.binding,
         };
+    }
+
+    // A trusted read-only view keeps its input's lifetime. This is
+    // deliberately limited to observation, since its pointee type changes.
+    fn reinterpretedObservationBase(self: Domain, value: graph.GlobalNodeId) ?graph.GlobalNodeId {
+        const call = resultCall(self.semantic, value) orelse return null;
+        if (call.callee_value != null or @intFromEnum(call.callee) >= self.semantic.functions.items.len) return null;
+        const function = self.semantic.function(call.callee);
+        if (function.safety_primitive != .reinterpret_reference or function.input.len != 1 or function.output.len != 1)
+            return null;
+        const input = self.semantic.node(call.input).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1) return null;
+        const operand = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+        const from = value_shape.describe(self.semantic, self.semantic.node(operand).ty orelse return null);
+        const to = value_shape.describe(self.semantic, self.semantic.node(value).ty orelse return null);
+        if (from != .reference or to != .reference or from.reference.mutability != .read_only or to.reference.mutability != .read_only)
+            return null;
+        return operand;
     }
 
     fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {

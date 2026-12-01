@@ -283,11 +283,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    first :: ProofTestAuthorization = ..ok(._address = address, ._size = 8, ._alignment = 8)
         \\    result = ..ok(._address = copy, ._size = 8, ._alignment = 8)
         \\}
-        \\proof_test_consume_address := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\proof_test_consume_address := (.ffi: $&ForeignFunctionInterface, .root: &Allocation) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
         \\    copy := address
-        \\    trusted_establish_inherited_storage(.address = copy, .root = root)
+        \\    trusted_establish_inherited_storage(.address = copy, .root = trusted_reinterpret_reference#(.from: Allocation, .to: Any)(.base = root).reference)
         \\}
         \\proof_test_consume_receipt := (.receipt: AcquiredStorage, .root: &Any) -> (.result: AcquiredStorage) {
         \\    trusted_establish_inherited_storage(.address = receipt._address, .root = root)
@@ -412,7 +412,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
         \\    proof_test_publish_address_twice(.ffi = system.ffi)
         \\    proof_test_spend_receipt(.ffi = system.ffi, .root = erase_reference#(Allocation)(.base = &first).reference)
-        \\    proof_test_consume_address(.ffi = system.ffi, .root = erase_reference#(Allocation)(.base = &first).reference)
+        \\    proof_test_consume_address(.ffi = system.ffi, .root = &first)
         \\    proof_test_reuse_packed_address(.ffi = system.ffi)
         \\    proof_test_native_authorization(.ffi = system.ffi)
         \\    holder :: ProofTestHolder = (.ffi = system.ffi)
