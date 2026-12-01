@@ -240,6 +240,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward := (.first: &Allocation, .second: &Allocation, .pass: Bool) -> () {
         \\    proof_test_gate(.first = second, .second = first, .pass = pass, .span = 1)
         \\}
+        \\proof_test_shared := (.allocation: &Allocation) -> () {
+        \\    _require_disjoint_allocations(.first = allocation, .second = allocation)
+        \\}
     });
     defer a.free(source);
     file.code = source;
@@ -252,6 +255,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    first ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1, .alignment = 1))
         \\    second ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1, .alignment = 1))
         \\    proof_test_forward(.first = &first, .second = &second, .pass = true)
+        \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\}
         }},
         .check_graph = struct {
@@ -273,6 +277,13 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const guard = (try inference.inferReadOnlyProcedure(graph, guard_id, &.{}, &context, storage.allocator(), .{})).?;
                 const gate = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_gate"), &.{guard}, &context, storage.allocator(), .{})).?;
                 const forward = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_forward"), &.{gate}, &context, storage.allocator(), .{})).?;
+                const shared = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_shared"), &.{guard}, &context, storage.allocator(), .{})).?;
+                const shared_relation = shared.factored_effect.?;
+                const shared_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                try std.testing.expectEqual(try context.select(shared_live, .no, .yes), shared_relation.violates);
+                // The runtime arithmetic is opaque here. The abstract
+                // normal edge retains only the shared liveness requirement.
+                try std.testing.expectEqual(shared_live, try shared_relation.returnDomain(&context));
                 const relation = forward.factored_effect.?;
                 const pass = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 const first_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
