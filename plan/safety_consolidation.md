@@ -4097,3 +4097,23 @@ of evaluating its operands, followed by either runtime outcome. The
 remaining representation problem is therefore to sequence calls in
 expressions and bind the safety state of individual result fields. A
 bit-vector coordinate for `_length` would leave that problem open.
+
+With opaque call results and projected scalar stores in place, the
+owning growth fixture infers 14 of 64 eligible bodies, including
+`integer_limits`. A serial trace identifies the next two declaration
+transfers:
+
+- In the fast path, `push_assume_capacity` binds the generic result of
+  `_trusted_uninit_slot`. The current result layout has no representation
+  for an initialized aggregate containing a storage observation.
+- In the growth path, `_grow_dynamic_array` wraps a reference to the old
+  allocation in the optional argument passed to `allocate`. The tag-only
+  representation cannot carry this borrow.
+
+Both transfers need a typed projection from a value to its safety-bearing
+leaves. A copied aggregate gets its own slots, while a copied reference
+leaf retains the observed generation and referent identity. Choice
+payload leaves must remain conditional on the tag. A summary should
+substitute these leaves across calls without manufacturing fresh
+provenance or deriving separation from distinct fields. Plain data
+fields can continue to use aggregate initialization evidence.
