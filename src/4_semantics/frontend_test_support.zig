@@ -273,9 +273,10 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    other = pair.other
         \\    result = pair.result
         \\}
-        \\proof_test_call_condition := (.initial: Bool) -> (.result: (..accepted, ..skipped)) {
+        \\proof_test_call_condition := (.initial: Bool, .count: UIntNative) -> (.result: (..accepted, ..skipped)) {
         \\    flag :: Bool = initial
-        \\    if proof_test_number_forward(.target = $&flag).result == 0 {
+        \\    selected ::= proof_test_number_forward(.target = $&flag).result
+        \\    if selected == count {
         \\        if flag { abort }
         \\        result = ..accepted
         \\    } else {
@@ -521,7 +522,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward_tag()
         \\    proof_test_plain_error(.flag = first.size != 0)
         \\    proof_test_flip_count(.count = first.size)
-        \\    proof_test_call_condition(.initial = first.size != 0)
+        \\    proof_test_call_condition(.initial = first.size != 0, .count = first.size)
         \\    proof_test_forward_count(.count = first.size)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)

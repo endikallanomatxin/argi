@@ -1200,8 +1200,8 @@ fn statementCall(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Fl
     if (action != .statement) return null;
     const call = switch (semantic.node(action.statement).content) {
         .function_call => |call| call,
-        .assignment => |assignment| resultCall(semantic, assignment.value) orelse return null,
-        .binding_declaration => |binding| resultCall(semantic, semantic.binding(binding).initialization orelse return null) orelse return null,
+        .assignment => |assignment| projectedCall(semantic, assignment.value) orelse return null,
+        .binding_declaration => |binding| projectedCall(semantic, semantic.binding(binding).initialization orelse return null) orelse return null,
         else => return null,
     };
     return if (call.callee_value == null) call else null;
@@ -3012,10 +3012,14 @@ const Domain = struct {
             if (authorization.binding == binding) return error.UnrepresentedStorageCapability;
         }
         const slot = try self.coordinate(binding);
-        if (resultCall(self.semantic, rhs)) |call| {
+        if (projectedCall(self.semantic, rhs)) |call| {
             const ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
-            return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
+            if (resultCall(self.semantic, rhs) != null and
+                (@intFromEnum(call.callee) >= self.semantic.functions.items.len or self.semantic.function(call.callee).output.len == 1))
+                return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
+            const evaluated = try self.directCall(state, call, null, true);
+            return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
         }
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
         if (self.storageAuthorization(rhs) != null and
