@@ -39,8 +39,7 @@ pub const ResolvedCall = struct {
     result_storage: ResultStorage = .plain,
     /// Provenance coordinates follow the ordinary result payload cells.
     result_origin_count: usize = 0,
-    /// Each owning argument contributes this many coordinates after the result.
-    argument_origin_count: usize = 0,
+    /// Prefix offsets for the provenance cells of owning arguments.
     argument_origin_offsets: []const usize = &.{},
     owning_arguments: []const usize = &.{},
     boolean_arguments: []const usize = &.{},
@@ -54,6 +53,46 @@ pub const ResolvedCall = struct {
     };
 
     pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
+
+    const Layout = struct {
+        scalar_start: usize,
+        result_start: usize,
+        origins_start: usize,
+        width: usize,
+    };
+
+    fn layout(self: ResolvedCall, semantic: *const graph.GlobalSemanticGraph, shared_width: usize) !Layout {
+        const count = self.formal_count orelse return .{
+            .scalar_start = shared_width,
+            .result_start = shared_width,
+            .origins_start = shared_width,
+            .width = shared_width,
+        };
+        var scalar_start = count;
+        for (self.observations) |observation| {
+            if (observation.argument >= count) return error.InvalidEvidenceCoordinate;
+            scalar_start = try std.math.add(usize, scalar_start, 1 + @as(usize, @intFromBool(observation.initialized)));
+        }
+        var result_start = scalar_start;
+        for (self.unsigned_fields) |field| {
+            if (field.argument >= count) return error.InvalidEvidenceCoordinate;
+            result_start = try std.math.add(usize, result_start, try unsignedWidth(semantic, field.ty));
+        }
+        const result_width = if (self.result_type != null)
+            try std.math.add(usize, 1 + self.result_storage.metadataWidth(), self.result_origin_count)
+        else
+            0;
+        const origins_start = try std.math.add(usize, result_start, result_width);
+        const offsets = self.argument_origin_offsets;
+        if (offsets.len != 0 and offsets.len != self.owning_arguments.len + 1) return error.InvalidEvidenceCoordinate;
+        const origins_width = if (offsets.len == 0) 0 else offsets[offsets.len - 1];
+        return .{
+            .scalar_start = scalar_start,
+            .result_start = result_start,
+            .origins_start = origins_start,
+            .width = try std.math.add(usize, origins_start, origins_width),
+        };
+    }
 };
 
 /// Exact targets supplied for an initialized reference input. Its coordinate
@@ -964,21 +1003,6 @@ const GroupMember = struct {
         };
     }
 
-    pub fn resultSlot(self: GroupMember) usize {
-        return self.formals.?.len - 1 + self.observationCount();
-    }
-
-    pub fn resultEnd(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        const choice_metadata = self.resultStorage(semantic).metadataWidth();
-        return (self.formals orelse shared).len + self.observationCount() + choice_metadata + self.resultOriginWidth(semantic);
-    }
-
-    pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        var width = self.resultEnd(semantic, shared);
-        for (self.custody) |binding| width += ownerOriginWidth(semantic, semantic.binding(binding).ty);
-        return width;
-    }
-
     fn resultOriginWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) usize {
         const binding = self.result orelse return 0;
         if (self.resultStorage(semantic) == .plain) return 0;
@@ -1276,7 +1300,7 @@ fn inferSummaryGroupWithSession(
         pub fn retain(self: @This(), index: usize, next: Product) !Product {
             const storage = &self.summaries[index];
             _ = storage.reset(.free_all);
-            const width = self.group[index].publishedWidth(self.graph_ref, self.ordered_bindings);
+            const width = (try self.recipes[index].layout(self.graph_ref, self.ordered_bindings.len)).width;
             return next.project(width, self.decision_context, storage.allocator());
         }
 
@@ -1295,6 +1319,7 @@ fn inferSummaryGroupWithSession(
             const opaque_inputs = try frame_allocator.alloc(graph.GlobalBindingId, scalar_arguments.len);
             for (scalar_arguments, opaque_inputs) |ordinal, *input| input.* = formals[ordinal];
             const recipe = self.recipes[index];
+            const layout = try recipe.layout(self.graph_ref, self.ordered_bindings.len);
             const backings = try frame_allocator.alloc(Evidence.ObservedBacking, recipe.observations.len);
             const arity = recipe.formal_count orelse 0;
             for (recipe.observations, backings, arity..) |observation, *backing, cell| {
@@ -1325,7 +1350,7 @@ fn inferSummaryGroupWithSession(
             evidence.opaque_unsigned_reads = evidence.opaque_unsigned_reads or evidence.fresh_unsigned_result != null;
             if (recipe.result_storage == .owning_choice) {
                 const variant = recipe.result_storage.owning_choice;
-                const width = member.resultSlot() + 1;
+                const width = layout.result_start + 1;
                 result_payload = .{
                     .binding = member.result.?,
                     .variant = variant,
@@ -1347,10 +1372,10 @@ fn inferSummaryGroupWithSession(
                 evidence.extra_slots += recipe.result_origin_count;
                 try origins.append(frame_allocator, .{
                     .binding = binding,
-                    .classes = try originCells(frame_allocator, member.resultSlot() + 1, recipe.result_origin_count),
+                    .classes = try originCells(frame_allocator, layout.result_start + 1, recipe.result_origin_count),
                 });
             }
-            const first_origin = (member.formals orelse self.ordered_bindings).len + evidence.extra_slots;
+            const first_origin = layout.origins_start;
             for (member.custody, 0..) |binding, ordinal| {
                 const start = recipe.argument_origin_offsets[ordinal];
                 const end = recipe.argument_origin_offsets[ordinal + 1];
@@ -1392,8 +1417,9 @@ fn inferSummaryGroupWithSession(
         .procedures = procedures,
         .initial = initial,
     });
-    for (members, current, results) |member, product, *summary| {
-        const effect = try product.project(member.publishedWidth(semantic, bindings), context, arena);
+    for (current, results) |product, *summary| {
+        const layout = try summary.layout(semantic, bindings.len);
+        const effect = try product.project(layout.width, context, arena);
         for (summary.observations, summary.formal_count orelse 0..) |observation, cell| {
             if (try effect.referencesCell(@enumFromInt(observation.argument), context, allocator) or
                 !try effect.preservesCell(@enumFromInt(cell), context))
@@ -3210,31 +3236,15 @@ const Domain = struct {
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
-                var scalar_start = count;
-                for (resolved.observations) |observation| {
-                    if (observation.argument >= count) return error.InvalidEvidenceCoordinate;
-                    scalar_start = try std.math.add(usize, scalar_start, 1 + @as(usize, @intFromBool(observation.initialized)));
-                }
-                var argument_width = scalar_start;
-                for (resolved.unsigned_fields) |field| {
-                    if (field.argument >= count) return error.InvalidEvidenceCoordinate;
-                    argument_width = try std.math.add(usize, argument_width, try unsignedWidth(self.semantic, field.ty));
-                }
+                const layout = try resolved.layout(self.semantic, 0);
+                const origins_width = layout.width - layout.origins_start;
+                const offsets = resolved.argument_origin_offsets;
                 const result_origins = if (result) |target|
                     if (target.payload) |payload| self.originClasses(payload.binding) else if (target.owner) |owner| self.originClasses(owner) else &.{}
                 else
                     &.{};
                 if (resolved.result_origin_count != result_origins.len) return error.UnrepresentedObservation;
-                const result_width: usize = if (result != null)
-                    try std.math.add(usize, 1 + resolved.result_storage.metadataWidth(), result_origins.len)
-                else
-                    0;
-                const result_end = try std.math.add(usize, argument_width, result_width);
-                const offsets = resolved.argument_origin_offsets;
-                if (offsets.len != 0 and offsets.len != resolved.owning_arguments.len + 1) return error.InvalidEvidenceCoordinate;
-                const origins_width = if (offsets.len != 0) offsets[offsets.len - 1] else try std.math.mul(usize, resolved.argument_origin_count, resolved.owning_arguments.len);
-                const call_width = try std.math.add(usize, result_end, origins_width);
-                const mapping = try allocator.alloc(?Slot, call_width);
+                const mapping = try allocator.alloc(?Slot, layout.width);
                 defer allocator.free(mapping);
                 @memset(mapping, null);
                 var authority: decision.Formula = .yes;
@@ -3250,11 +3260,11 @@ const Domain = struct {
                         if (moved != .binding_use or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, moved.binding_use) == null)
                             return error.UnsupportedTransformerNode;
                         const origins = self.originClasses(moved.binding_use);
-                        const offset = if (offsets.len != 0) offsets[owner_index] else owner_index * resolved.argument_origin_count;
-                        const end = if (offsets.len != 0) offsets[owner_index + 1] else offset + resolved.argument_origin_count;
+                        const offset = if (offsets.len != 0) offsets[owner_index] else 0;
+                        const end = if (offsets.len != 0) offsets[owner_index + 1] else 0;
                         if (end < offset or end > origins_width or origins.len != end - offset)
                             return error.UnrepresentedObservation;
-                        const start = result_end + offset;
+                        const start = layout.origins_start + offset;
                         for (origins, mapping[start..][0..origins.len]) |origin, *actual| actual.* = origin;
                         out.* = try self.coordinate(moved.binding_use);
                         authority = try self.context.select(authority, try self.context.variable(out.*.?), .no);
@@ -3432,7 +3442,7 @@ const Domain = struct {
                         max_width = @max(max_width, width.*);
                         actual.* = try self.unsignedCells(cell, width.*);
                     }
-                    var cursor = scalar_start;
+                    var cursor = layout.scalar_start;
                     for (0..max_width) |bit| {
                         for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, width| {
                             if (bit >= width) continue;
@@ -3454,21 +3464,21 @@ const Domain = struct {
                     };
                     if (!types.equal(self.semantic, resolved.result_type.?, target.ty) or !storage_matches)
                         return error.UnsupportedTransformerNode;
-                    mapping[argument_width] = target.slot;
+                    mapping[layout.result_start] = target.slot;
                     if (target.payload) |payload| {
                         // A direct result store cannot implicitly destroy an
                         // existing owner. The projected destination must be
                         // vacant before the call can bind its result cells.
                         authority = try self.context.select(try self.choiceVacant(payload), authority, .no);
-                        mapping[argument_width + 1] = payload.initialized;
-                        mapping[argument_width + 2] = payload.occupied;
+                        mapping[layout.result_start + 1] = payload.initialized;
+                        mapping[layout.result_start + 2] = payload.occupied;
                     }
                     if (target.owner) |owner| {
                         const occupied = try self.context.variable(target.slot);
                         authority = try self.context.select(try self.custodyVacant(owner, occupied), authority, .no);
                     }
-                    for (result_origins, mapping[result_end - result_origins.len .. result_end]) |origin, *mapped| mapped.* = origin;
-                    for (argument_width..result_end) |index| {
+                    for (result_origins, mapping[layout.origins_start - result_origins.len .. layout.origins_start]) |origin, *mapped| mapped.* = origin;
+                    for (layout.result_start..layout.origins_start) |index| {
                         const slot: Slot = @enumFromInt(index);
                         if (try effect.readsEntry(slot, self.context, allocator))
                             return error.UnsupportedTransformerNode;
@@ -3508,7 +3518,7 @@ const Domain = struct {
                 }
                 return completed;
             }
-            if (self.custody_origins.len != 0 or resolved.result_origin_count != 0 or resolved.argument_origin_count != 0)
+            if (self.custody_origins.len != 0 or resolved.result_origin_count != 0)
                 return error.UnrepresentedObservation;
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
             // Shared-coordinate calls have no substitution for checked
@@ -4566,8 +4576,8 @@ fn inferGroup(
     const storage = arena.allocator();
     const summaries = try storage.alloc(ResolvedCall, results.len);
     try inferSummaryGroup(semantic, bindings, members, summaries, context, storage, cancellation);
-    for (members, summaries, results) |member, summary, *result| {
-        const width = member.publishedWidth(semantic, bindings);
+    for (summaries, results) |summary, *result| {
+        const width = (try summary.layout(semantic, bindings.len)).width;
         const footprint = try allocator.alloc(Slot, width);
         defer allocator.free(footprint);
         for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
