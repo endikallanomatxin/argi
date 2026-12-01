@@ -395,13 +395,16 @@ pub const ProcedureSummaries = struct {
             const semantic = session.semantic;
             var observed_fields: std.ArrayList(BorrowedField) = .empty;
             for (flow.blocks) |block| {
-                const call = statementCall(semantic, block.action);
-                if (member.observed_referents.len != 0) {
-                    try collectLocalStoredObservations(semantic, block.action, call, member.observed_referents, &observed_fields, session.arena);
-                    if (call) |dependency| try self.stack.items[index].calls.append(allocator, dependency);
-                }
-                if (call) |dependency| {
-                    if (try self.visit(dependency.callee)) |back_edge| earliest = @min(earliest, back_edge);
+                const calls = actionCalls(semantic, block.action);
+                if (member.observed_referents.len != 0)
+                    try collectLocalStoredObservations(semantic, block.action, calls, member.observed_referents, &observed_fields, session.arena);
+                for (calls) |maybe_call| {
+                    const dependency = maybe_call orelse continue;
+                    if (member.observed_referents.len != 0 and dependency.callee_value == null)
+                        try self.stack.items[index].calls.append(allocator, dependency);
+                    if (dependency.callee_value == null) {
+                        if (try self.visit(dependency.callee)) |back_edge| earliest = @min(earliest, back_edge);
+                    }
                 }
             }
             self.stack.items[index].member.observed_fields = observed_fields.items;
@@ -1207,6 +1210,24 @@ fn statementCall(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Fl
     return if (call.callee_value == null) call else null;
 }
 
+const DirectCall = @FieldType(graph.Node.Content, "function_call");
+
+fn comparisonCalls(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) [2]?DirectCall {
+    const node = semantic.node(expression).content;
+    if (node != .comparison) return .{ null, null };
+    return .{ projectedCall(semantic, node.comparison.left), projectedCall(semantic, node.comparison.right) };
+}
+
+fn actionCalls(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Flow.Block.Action) [2]?DirectCall {
+    return switch (action) {
+        .condition => |condition| if (condition.choice_test == null)
+            comparisonCalls(semantic, condition.expression)
+        else
+            .{ null, null },
+        else => .{ statementCall(semantic, action), null },
+    };
+}
+
 /// Solve recursive equations over products in each member's own frame.
 /// As with inferProduct, the supplied arena owns the returned factors.
 fn inferSummaryGroup(
@@ -1273,12 +1294,15 @@ fn inferSummaryGroupWithSession(
         flow.* = try flow_mod.Flow.lower(allocator, semantic, member.body);
         lowered += 1;
         for (flow.blocks) |block| {
-            const id = statementCallee(semantic, block.action) orelse continue;
-            const callee = indices.get(id) orelse continue;
-            const uses = &callers[callee];
-            if (uses.items.len != 0 and uses.items[uses.items.len - 1] == caller) continue;
-            try uses.append(allocator, caller);
-            try dependencies[caller].append(allocator, callee);
+            for (actionCalls(semantic, block.action)) |maybe_call| {
+                const call = maybe_call orelse continue;
+                if (call.callee_value != null) continue;
+                const callee = indices.get(call.callee) orelse continue;
+                const uses = &callers[callee];
+                if (uses.items.len != 0 and uses.items[uses.items.len - 1] == caller) continue;
+                try uses.append(allocator, caller);
+                try dependencies[caller].append(allocator, callee);
+            }
         }
     }
     var workspace = std.heap.ArenaAllocator.init(allocator);
@@ -1502,25 +1526,30 @@ pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
 fn collectLocalStoredObservations(
     semantic: *const graph.GlobalSemanticGraph,
     action: flow_mod.Flow.Block.Action,
-    call: ?@FieldType(graph.Node.Content, "function_call"),
+    calls: [2]?DirectCall,
     observed: []const graph.GlobalBindingId,
     fields: *std.ArrayList(BorrowedField),
     arena: std.mem.Allocator,
 ) !void {
-    if (action != .statement) return;
-    const statement = semantic.node(action.statement).content;
-    if (statement == .binding_declaration) {
-        const local = semantic.binding(statement.binding_declaration);
-        if (local.mutability == .constant) {
-            if (local.initialization) |initializer|
-                try collectStoredObservation(semantic, initializer, observed, fields, arena);
+    if (action == .statement) {
+        const statement = semantic.node(action.statement).content;
+        if (statement == .binding_declaration) {
+            const local = semantic.binding(statement.binding_declaration);
+            if (local.mutability == .constant) {
+                if (local.initialization) |initializer|
+                    try collectStoredObservation(semantic, initializer, observed, fields, arena);
+            }
         }
     }
-    const input = semantic.node((call orelse return).input).content;
-    if (input != .struct_value_literal) return;
-    const values = input.struct_value_literal.fields;
-    for (semantic.value_fields.items[values.start..][0..values.len]) |field|
-        try collectStoredObservation(semantic, field.value, observed, fields, arena);
+    for (calls) |maybe_call| {
+        const call = maybe_call orelse continue;
+        if (call.callee_value != null) continue;
+        const input = semantic.node(call.input).content;
+        if (input != .struct_value_literal) continue;
+        const values = input.struct_value_literal.fields;
+        for (semantic.value_fields.items[values.start..][0..values.len]) |field|
+            try collectStoredObservation(semantic, field.value, observed, fields, arena);
+    }
 }
 
 fn collectStoredObservation(semantic: *const graph.GlobalSemanticGraph, value: graph.GlobalNodeId, observed: []const graph.GlobalBindingId, fields: *std.ArrayList(BorrowedField), arena: std.mem.Allocator) !void {
@@ -3120,11 +3149,10 @@ const Domain = struct {
         const node = self.semantic.node(id).content;
         if (node != .comparison) return null;
         const op = node.comparison;
-        const left_call = projectedCall(self.semantic, op.left);
-        const right_call = projectedCall(self.semantic, op.right);
-        if (left_call == null and right_call == null) return null;
+        const calls = comparisonCalls(self.semantic, id);
+        if (calls[0] == null and calls[1] == null) return null;
         var next = state;
-        for ([_]graph.GlobalNodeId{ op.left, op.right }, [_]?@FieldType(graph.Node.Content, "function_call"){ left_call, right_call }) |operand, call| {
+        for ([_]graph.GlobalNodeId{ op.left, op.right }, calls) |operand, call| {
             const ty = self.semantic.node(operand).ty orelse return error.UnsupportedTransformerNode;
             if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
             next = if (call) |callee|
