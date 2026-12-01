@@ -32,6 +32,7 @@ pub const FrontendPipeline = struct {
         target: @import("../1_base/target.zig").Config = .{},
         semantizing: SemantizingOptions = .{},
         collect_stats: bool = false,
+        safety_allocator: ?std.mem.Allocator = null,
         cancellation: @import("../1_base/cancellation.zig").Token = .{},
         module_jobs: usize = 1,
         entry_module_dir: ?[]const u8 = null,
@@ -455,11 +456,12 @@ pub const FrontendPipeline = struct {
         // Immutable safety facts live for the checked unit. Branch tables use
         // the reclaimable pipeline allocator instead of accumulating in it.
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
-        arena.* = .init(self.allocator);
+        const safety_allocator = self.options.safety_allocator orelse self.allocator;
+        arena.* = .init(safety_allocator);
         self.safety_arena = arena;
         self.safety_ctx = global_safety_checker.SafetyChecker.init(arena.allocator(), self.diagnostics, graph);
         self.safety_ctx.?.cancellation = self.options.cancellation;
-        self.safety_ctx.?.state_allocator = self.allocator;
+        self.safety_ctx.?.state_allocator = safety_allocator;
         self.safety_ctx.?.graph_allocator = self.allocator;
         self.safety_ctx.?.unit = if (self.global_unit) |*unit| unit else null;
         if (self.options.collect_stats) self.safety_ctx.?.enableStats(self.io);

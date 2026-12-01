@@ -79,7 +79,18 @@ const SafetyExperiment = enum { footprint, transformers };
 fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize, experiment: SafetyExperiment) !void {
     var diagnostics = try diag.Diagnostics.init(&allocator, files);
     defer diagnostics.deinit();
-    var pipeline = frontend.FrontendPipeline.init(allocator, io, &diagnostics, .{ .module_jobs = jobs });
+    const AllocationCounter = @import("1_base/profile.zig").AllocationCounter;
+    var requested_bytes: u64 = 0;
+    var live_bytes: AllocationCounter.LiveBytes = .{};
+    var counter: AllocationCounter = .{
+        .child = allocator,
+        .requested_bytes = &requested_bytes,
+        .live = &live_bytes,
+    };
+    var pipeline = frontend.FrontendPipeline.init(allocator, io, &diagnostics, .{
+        .module_jobs = jobs,
+        .safety_allocator = counter.allocator(),
+    });
     defer pipeline.deinit();
     const start = std.Io.Timestamp.now(io, .boot).nanoseconds;
     const checked = if (pipeline.semantizeGlobalFiles(files)) |_| true else |err| blk: {
@@ -88,10 +99,12 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
         break :blk false;
     };
     const graph = &pipeline.global_graph.?;
-    std.debug.print("baseline_checked={any}\nbaseline_frontend_us={d}\nbaseline_safety_us={d}\n", .{
+    std.debug.print("baseline_checked={any}\nbaseline_frontend_us={d}\nbaseline_safety_us={d}\nbaseline_safety_requested_bytes={d}\nbaseline_safety_peak_live_bytes={d}\n", .{
         checked,
         @divTrunc(std.Io.Timestamp.now(io, .boot).nanoseconds - start, 1000),
         pipeline.safety_ns / 1000,
+        requested_bytes,
+        live_bytes.peak,
     });
     switch (experiment) {
         .transformers => return measureTransformers(io, allocator, &pipeline),

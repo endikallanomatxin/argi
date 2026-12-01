@@ -4143,3 +4143,19 @@ allocation field. The failure precedes the call's result construction
 and the subsequent slot write. Field initialization, field generation
 and access through the enclosing reference must remain distinct in this
 binding.
+
+The benchmark now counts production safety arena blocks and temporary
+state allocations using the same peak-live counter as transformer
+inference. Graph allocations remain attributed to the frontend because
+the graph can outlive the safety pass. A serial Debug sample on the
+current three collection fixtures measured:
+
+| Fixture | Inferred / eligible | Transformer peak live bytes | Production safety peak live bytes |
+|---|---:|---:|---:|
+| 28 | 21 / 64 | 122,432 | 4,567,830 |
+| 29X | 18 / 65 | 78,335 | 3,562,250 |
+| 30 | 21 / 77 | 122,216 | 3,822,380 |
+
+The two columns measure allocations for different amounts of analysis.
+They are useful as separate baselines until the transformer covers the
+same proof obligations.
