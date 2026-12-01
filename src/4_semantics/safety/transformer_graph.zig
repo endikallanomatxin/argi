@@ -2241,7 +2241,7 @@ const Domain = struct {
                 return error.UnsupportedTransformerNode;
             const slot = try self.coordinate(target.binding);
             const permission = try self.context.select(target.ready, try self.access(slot, true), .no);
-            return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission, .owner = target.binding });
+            return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission, .owner = target.binding }, false);
         }
         const move = self.semantic.node(rhs).content;
         if (move != .move_value) return error.UnsupportedTransformerNode;
@@ -2395,7 +2395,7 @@ const Domain = struct {
             const rhs_ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
             _ = try self.binaryChoice(ty);
-            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission });
+            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission }, false);
         }
         const node = self.semantic.node(rhs).content;
         if (node == .choice_literal) {
@@ -2541,7 +2541,7 @@ const Domain = struct {
         if (resultCall(self.semantic, rhs)) |call| {
             const rhs_ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
-            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission, .payload = payload });
+            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission, .payload = payload }, false);
         }
         const literal = self.semantic.node(rhs).content;
         if (literal == .move_value) {
@@ -2961,7 +2961,7 @@ const Domain = struct {
         if (resultCall(self.semantic, rhs)) |call| {
             const ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
-            return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission });
+            return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
         }
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
         if (self.storageAuthorization(rhs) != null and
@@ -3048,6 +3048,28 @@ const Domain = struct {
         const left = (try self.opaqueUnsignedAccess(node.comparison.left)) orelse return null;
         const right = (try self.opaqueUnsignedAccess(node.comparison.right)) orelse return null;
         return try self.context.select(left, right, .no);
+    }
+
+    /// Sequence effects for comparisons whose numeric outcomes are opaque.
+    /// The caller can send the resulting state down either runtime edge.
+    fn opaqueCallComparison(self: Domain, state: State, id: graph.GlobalNodeId) anyerror!?State {
+        const node = self.semantic.node(id).content;
+        if (node != .comparison) return null;
+        const op = node.comparison;
+        const left_call = resultCall(self.semantic, op.left);
+        const right_call = resultCall(self.semantic, op.right);
+        if (left_call == null and right_call == null) return null;
+        var next = state;
+        for ([_]graph.GlobalNodeId{ op.left, op.right }, [_]?@FieldType(graph.Node.Content, "function_call"){ left_call, right_call }) |operand, call| {
+            const ty = self.semantic.node(operand).ty orelse return error.UnsupportedTransformerNode;
+            if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
+            next = if (call) |callee|
+                try self.directCall(next, callee, null, true)
+            else
+                try self.apply(next, (try self.opaqueUnsignedAccess(operand)) orelse return error.UnsupportedTransformerNode, &.{});
+            if (next.isBottom()) break;
+        }
+        return next;
     }
 
     const ConditionPaths = struct {
@@ -3253,7 +3275,7 @@ const Domain = struct {
         return null;
     }
 
-    fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
+    fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget, discard_opaque_result: bool) !State {
         if (call.callee_value != null) return error.UnsupportedTransformerNode;
         if (@intFromEnum(call.callee) < self.semantic.functions.items.len) {
             const primitive = self.semantic.function(call.callee).safety_primitive;
@@ -3275,9 +3297,13 @@ const Domain = struct {
             (try session.infer(call.callee)) orelse return error.MissingCallTransformer
         else
             return error.MissingCallTransformer;
-        const effect = resolved.effect;
+        var effect = resolved.effect;
         {
-            if ((result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
+            if (discard_opaque_result) {
+                if (result != null or resolved.formal_count == null or resolved.result_storage != .plain or
+                    !untrackedUnsigned(self.semantic, resolved.result_type orelse return error.UnsupportedTransformerNode))
+                    return error.UnsupportedTransformerNode;
+            } else if ((result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
@@ -3542,6 +3568,16 @@ const Domain = struct {
                             return error.UnsupportedTransformerNode;
                     }
                 } else if (resolved.result_storage != .plain) return error.UnsupportedTransformerNode;
+                if (discard_opaque_result) {
+                    const result_slot: Slot = @enumFromInt(layout.result_start);
+                    if (try effect.readsEntry(result_slot, self.context, allocator))
+                        return error.UnsupportedTransformerNode;
+                    const projected = try allocator.alloc(?Slot, layout.width);
+                    defer allocator.free(projected);
+                    for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
+                    projected[layout.result_start] = null;
+                    effect = try effect.projectCoordinates(projected, self.context, self.arena);
+                }
                 if (scalar_snapshots.items.len != 0) {
                     // Prefer live storage as the coordinate for the entry
                     // value. Copies observe it before the callee writes.
@@ -4436,6 +4472,10 @@ const Domain = struct {
                 return next;
             },
             .condition => |condition| {
+                if (condition.choice_test == null) {
+                    if (try self.opaqueCallComparison(state, condition.expression)) |evaluated|
+                        return evaluated;
+                }
                 const paths = if (condition.choice_test != null)
                     try self.exactCondition(try self.choicePredicate(condition))
                 else
@@ -4571,7 +4611,7 @@ const Domain = struct {
                             return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
                         }
                     }
-                    return try self.directCall(state, call, null);
+                    return try self.directCall(state, call, null, false);
                 },
                 .virtual_call => |call| return try self.dispatch(call, state),
                 .return_statement => |ret| {
