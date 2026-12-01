@@ -3782,3 +3782,20 @@ subsequent separation guard cannot discharge it. An exact receiver can use
 a verified implementation footprint when that evidence survives forwarding.
 An erased receiver requires a checked footprint that covers each permitted
 provider, including any regions reached through its internal state.
+
+The direct and erased PageAllocator controls still differ after
+`allocate` began matching `allocate_bytes` directly. In the direct
+control, `allocate_bytes` has a known memory footprint and its success
+payload publishes one acquisition origin, one fresh owner root and an
+exact backing observation. The typed wrapper retains the origin but
+loses the exact relation between the observed backing and the owner.
+Its access remains unknown. With the same provider erased, the origin
+and exact relation are already absent from the byte wrapper. Both controls
+were rerun against the installed core with one frontend worker.
+
+These results delimit independent precision losses. Passing a known
+provider through typed preparation still needs the exact owner and backing
+relation through result reconstruction and projected updates. Once
+that is preserved, proving that metadata writes are private also needs
+a physical reservation guarantee. Neither can be inferred from the
+presence of an origin label alone.
