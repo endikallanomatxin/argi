@@ -1500,7 +1500,10 @@ const Domain = struct {
 
     fn validateEvidence(self: Domain) !void {
         for (self.value_observations, 0..) |observation, index| {
-            try self.validateDependencySlot(observation.storage);
+            const owner = for (self.custody) |binding| {
+                if (try self.coordinate(binding) == observation.storage) break true;
+            } else false;
+            if (!owner) try self.validateDependencySlot(observation.storage);
             try self.validateIndependentEvidenceSlot(observation.live, &.{observation.storage});
             for (self.value_observations[0..index]) |previous| {
                 if (previous.live == observation.live or previous.storage == observation.live or
@@ -1827,14 +1830,28 @@ const Domain = struct {
                 try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
             }
         }
+        if (self.value_observations.len != 0)
+            try self.collectRetiredValueObservations(&retired, .{ try self.coordinate(source), try self.coordinate(destination) }, when);
         try self.collectRetiredReservations(&retired, .{ .move = .{ source, destination } }, when);
-        if (retired.items.len == 0) return state;
-        std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
+        return self.applyRetirements(state, retired.items);
+    }
+
+    fn collectRetiredValueObservations(self: Domain, retired: *std.ArrayList(decision.Write), storage: [2]Slot, when: decision.Formula) !void {
+        for (self.value_observations) |observation| {
+            if (observation.storage != storage[0] and observation.storage != storage[1]) continue;
+            const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(observation.live));
+            try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
+        }
+    }
+
+    fn applyRetirements(self: Domain, state: State, retired: []decision.Write) !State {
+        if (retired.len == 0) return state;
+        std.mem.sortUnstable(decision.Write, retired, {}, struct {
             fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
                 return @intFromEnum(left.slot) < @intFromEnum(right.slot);
             }
         }.lessThan);
-        return self.apply(state, .yes, retired.items);
+        return self.apply(state, .yes, retired);
     }
 
     fn bindCustodyObservation(
@@ -3027,19 +3044,19 @@ const Domain = struct {
         ready = try self.context.select(separation, ready, .no);
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
-        var moved = try self.applyEffect(state, move);
         for (self.value_observations) |observation| {
             try self.validateIndependentEvidenceSlot(observation.live, &coordinates);
             for (evidence.dependencies) |dependency| {
                 if (observation.live == dependency.value or observation.live == dependency.domain)
                     return error.InvalidEvidenceCoordinate;
             }
-            if (observation.storage == evidence.source or observation.storage == evidence.destination)
-                moved = try self.apply(moved, .yes, &.{.{ .slot = observation.live, .value = .no }});
         }
-        if (self.runtimeProof(statement)) |proof| {
-            moved = try self.apply(moved, .yes, &.{.{ .slot = proof, .value = .no }});
-        }
+        var retired: std.ArrayList(decision.Write) = .empty;
+        defer retired.deinit(self.context.allocator);
+        try self.collectRetiredValueObservations(&retired, .{ evidence.source, evidence.destination }, .yes);
+        if (self.runtimeProof(statement)) |proof|
+            try retired.append(self.context.allocator, .{ .slot = proof, .value = .no });
+        const moved = try self.applyRetirements(try self.applyEffect(state, move), retired.items);
         try self.validateRetention(evidence.dependencies, &coordinates);
         return moved.then(try Product.retention(evidence.dependencies, self.context, self.arena), self.context, self.arena);
     }
@@ -4241,6 +4258,19 @@ test "safety graph moves consume custody through the decision relation" {
     const expected = try decision.Relation.moveCustody(footprint[0], footprint[1], try context.variable(permission), footprint, &context);
     const actual = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, evidence, &context, .{})).?;
     try std.testing.expectEqualDeep(expected, actual);
+    {
+        var observed = evidence;
+        observed.extra_slots = 2;
+        const saved: Slot = @enumFromInt(3);
+        observed.value_observations = &.{.{ .storage = footprint[0], .live = saved }};
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const observed_move = (try inferProduct(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, observed, &context, arena.allocator(), .{})).?.effect;
+        const live = try context.variable(decision.Relation.coordinate(saved, .input));
+        const ready = try expected.returnDomain(&context);
+        try std.testing.expectEqual(ready, try observed_move.returnDomain(&context));
+        try std.testing.expect(try observed_move.establishes(try context.select(live, ready, .no), try context.select(live, .no, .yes), &context));
+    }
     var consumes_source = evidence;
     consumes_source.consumed_formals = &.{source};
     semantic.blocks.items[0].nodes.len = 0;
