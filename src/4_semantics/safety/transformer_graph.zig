@@ -3243,14 +3243,15 @@ const Domain = struct {
     }
 
     fn checkedBackingSeparation(self: Domain, bindings: [2]graph.GlobalBindingId, pointer: graph.GlobalNodeId) !decision.Formula {
+        if (bindings[0] == bindings[1]) return error.UnprovedSeparation;
         const ty = self.semantic.semanticType(self.semantic.node(pointer).ty orelse return error.UnsupportedTransformerNode);
         if (ty != .pointer or (types.sizeOf(self.semantic, ty.pointer.child) catch return error.UnprovedSeparation) == 0)
             return error.UnprovedSeparation;
         var separated: decision.Formula = .no;
         var represented = false;
         for (self.reservation_checks) |check| {
-            const left = self.semantic.node(check.operands[0]).content;
-            const right = self.semantic.node(check.operands[1]).content;
+            const left = self.semantic.node(readReferenceBase(self.semantic, check.operands[0]) orelse check.operands[0]).content;
+            const right = self.semantic.node(readReferenceBase(self.semantic, check.operands[1]) orelse check.operands[1]).content;
             if (left != .binding_use or right != .binding_use) continue;
             if (!((left.binding_use == bindings[0] and right.binding_use == bindings[1]) or
                 (left.binding_use == bindings[1] and right.binding_use == bindings[0]))) continue;
@@ -5967,6 +5968,39 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(proof, try consumer.checkedBackingSeparation(.{ bindings[0], bindings[1] }, first));
     try std.testing.expectEqual(proof, try consumer.checkedBackingSeparation(.{ bindings[1], bindings[0] }, first));
     try std.testing.expectError(error.UnprovedSeparation, consumer.checkedBackingSeparation(.{ bindings[0], bindings[0] }, first));
+
+    {
+        const original_nodes = semantic.nodes.items.len;
+        const original_values = semantic.value_fields.items.len;
+        const original_functions = semantic.functions.items.len;
+        const writable: graph.GlobalTypeId = @enumFromInt(semantic.types.items.len);
+        defer {
+            semantic.nodes.items.len = original_nodes;
+            semantic.value_fields.items.len = original_values;
+            semantic.functions.items.len = original_functions;
+            semantic.nodes.items[@intFromEnum(first)].ty = reference;
+            _ = semantic.types.pop();
+        }
+        try semantic.types.append(a, .{ .pointer = .{ .child = receipt, .mutability = .read_write } });
+        semantic.nodes.items[@intFromEnum(first)].ty = writable;
+        const converter: graph.GlobalFunctionId = @enumFromInt(original_functions);
+        try semantic.functions.append(a, .{
+            .declaration = @enumFromInt(0),
+            .input = .{ .start = 0, .len = 1 },
+            .output = .{ .start = 0, .len = 1 },
+            .safety_primitive = .read_reference,
+        });
+        try semantic.value_fields.append(a, .{ .name = name, .value = first });
+        const input: graph.GlobalNodeId = @enumFromInt(original_nodes);
+        const converted: graph.GlobalNodeId = @enumFromInt(original_nodes + 1);
+        try semantic.nodes.appendSlice(a, &.{
+            .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = @intCast(original_values), .len = 1 } } } },
+            .{ .source = location, .ty = reference, .content = .{ .function_call = .{ .callee = converter, .input = input } } },
+        });
+        consumer.reservation_checks = &.{.{ .statement = call, .operands = .{ converted, second }, .separated = separated }};
+        try std.testing.expectEqual(proof, try consumer.checkedBackingSeparation(.{ bindings[0], bindings[1] }, first));
+        consumer.reservation_checks = inferred.reservation_checks;
+    }
 
     const effect = inferred.effect;
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
