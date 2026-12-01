@@ -2228,7 +2228,7 @@ const Domain = struct {
             .int_literal, .float_literal, .bool_literal, .char_literal => return state,
             .choice_literal => |choice| return if (choice.payload) |payload| self.evaluatePlainPayload(state, payload) else state,
             .struct_value_literal => |record| {
-                if (record.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
+                // Only resolved fields are evaluated by record construction.
                 var next = state;
                 for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
                     next = try self.evaluatePlainPayload(next, field.value);

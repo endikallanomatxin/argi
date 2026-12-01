@@ -262,10 +262,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if size != 0 and second&._storage_size == 0 { abort }
         \\    if size == 0 or first&._storage_size == 0 { abort }
         \\}
-        \\ProofTestAuthorization := (..ok AcquiredStorage, ..failed)
+        \\ProofTestAuthorization := Errable#(AcquiredStorage, (..out_of_memory))
         \\proof_test_native_authorization := (.ffi: $&ForeignFunctionInterface) -> (.result: ProofTestAuthorization) {
+        \\    assume ffi
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
-        \\    if address == 0 { result = ..failed; return }
+        \\    if address == 0 { result = ..error(.reason = ..out_of_memory); return }
         \\    copy := address
         \\    _require_storage_capability(.address = copy)
         \\    result = ..ok(._address = copy, ._size = 8, ._alignment = 8)
