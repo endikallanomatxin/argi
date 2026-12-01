@@ -2703,27 +2703,32 @@ const Domain = struct {
         return next;
     }
 
+    const ReceiptObservation = struct { storage: Slot, live: Slot };
+
+    fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
+        const node = self.semantic.node(operand).content;
+        if (node == .binding_use) {
+            const binding = node.binding_use;
+            if (self.semantic.binding(binding).mutability != .constant) return error.UnrepresentedObservation;
+            const backing = try self.findObservedBacking(binding, null);
+            return .{ .storage = try self.coordinate(binding), .live = backing.live };
+        }
+        // A fresh address observes the owner currently in the lexical slot.
+        const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse return error.UnrepresentedObservation;
+        const storage = try self.coordinate(binding);
+        return .{ .storage = storage, .live = storage };
+    }
+
     fn checkedReservationReturn(self: Domain, state: State, statement: graph.GlobalNodeId) !State {
         const proof = for (self.reservation_checks) |candidate| {
             if (candidate.statement == statement) break candidate;
         } else return error.UnrepresentedObservation;
         var ready: decision.Formula = .yes;
         for (proof.operands) |operand| {
-            const actual = self.semantic.node(operand).content;
-            const observation = if (actual == .binding_use) blk: {
-                const binding = actual.binding_use;
-                if (self.semantic.binding(binding).mutability != .constant)
-                    return error.UnrepresentedObservation;
-                const backing = try self.findObservedBacking(binding, null);
-                break :blk .{ binding, try self.evidenceBit(backing.live) };
-            } else blk: {
-                const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse return error.UnrepresentedObservation;
-                // Taking a fresh address observes the current value. An
-                // empty owner has no receipt that the runtime can read.
-                break :blk .{ binding, try self.context.variable(try self.coordinate(binding)) };
-            };
-            const readable = try self.access(try self.coordinate(observation[0]), false);
-            ready = try self.context.select(observation[1], try self.context.select(readable, ready, .no), .no);
+            const observation = try self.receiptObservation(operand);
+            const readable = try self.access(observation.storage, false);
+            const live = try self.context.variable(observation.live);
+            ready = try self.context.select(live, try self.context.select(readable, ready, .no), .no);
         }
         // Physical overlap aborts at runtime. Only the abstract normal
         // outcome publishes this predicate on the evaluated observations.
@@ -2735,15 +2740,12 @@ const Domain = struct {
         for (self.reservation_checks) |check| {
             var valid = try self.context.variable(check.separated);
             for (check.operands) |operand| {
-                const actual = self.semantic.node(operand).content;
-                if (actual != .binding_use) continue;
-                // Unrepresented observations cannot publish a proof.
-                // This also handles guards on unreachable paths.
-                const backing = self.findObservedBacking(actual.binding_use, null) catch {
+                // A guard on an unreachable path may have unrepresented operands.
+                const observation = self.receiptObservation(operand) catch {
                     valid = .no;
                     break;
                 };
-                valid = try self.context.select(try self.evidenceBit(backing.live), valid, .no);
+                valid = try self.context.select(try self.context.variable(observation.live), valid, .no);
             }
             next = try self.apply(next, .yes, &.{.{ .slot = check.separated, .value = valid }});
         }
