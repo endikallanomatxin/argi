@@ -3874,3 +3874,33 @@ The common graph publication step now drops local separation
 coordinates by default for both procedures and statement intervals.
 Diagnostic analyses can still retain the local frame. The relocation
 control consumes the ordinary projected product directly.
+
+#### Serial owning growth comparison
+
+Measured at `29a7017e3` with ReleaseSafe and one frontend worker. The
+working tree included a local checker change that moves the pending
+execution-loan check to the reachable backedge. The programs in this
+comparison do not launch execution loans.
+
+| Program | Baseline safety | Experimental pass | Baseline peak RSS | Combined peak RSS | Experimental bodies accepted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Owning growth | 36.9 ms | 102.1 ms | 126.6 MiB | 167.6 MiB | 19 / 64 |
+| Saved alias after growth | 29.7 ms | 127.9 ms | 118.1 MiB | 175.6 MiB | 16 / 65 |
+| Atomic growth failure | 37.3 ms | 126.8 ms | 127.5 MiB | 182.6 MiB | 19 / 77 |
+
+These are single process measurements of `frontend-benchmark`, using
+`--safety-footprint 1` for the baseline and `--finite-graph 1` for the
+combined run. The latter runs the production checker first and includes
+the fragment experiments. Peak RSS covers each entire benchmark
+process. The finite pass neither fully verified growth nor independently
+rejected the saved alias. For the positive growth case it omitted 26
+signatures, two frames, 13 actions and four unproved callees. The
+relocation induction fragment took 48.2 ms and retained 6,021 reachable
+iteration nodes. Allocation and growth still reported unknown access
+footprints.
+
+Separate uncached native builds of the positive and atomic-failure
+fixtures ran successfully. The negative fixture was rejected at the
+saved dereference because its root had ended. The original loop bridge
+and the pre-reserved control both failed to converge in the production
+checker. The two-push straight-line control compiled and ran.
