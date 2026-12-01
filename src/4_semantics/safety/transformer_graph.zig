@@ -92,6 +92,8 @@ pub const Evidence = struct {
     extra_slots: usize = 0,
     /// Initialized scalar cells use exact bits appended after extra_slots.
     /// Coordinates are interleaved by significance across inputs.
+    /// Observation cells immediately before the final (result) binding.
+    result_prefix_slots: usize = 0,
     unsigned_cells: []const UnsignedCell = &.{},
     /// Enable exact private unsigned cells for snapshot experiments.
     model_unsigned_locals: bool = false,
@@ -538,6 +540,8 @@ fn inferProductFlow(
     var observations: std.ArrayList(Evidence.CustodyObservation) = .empty;
     defer observations.deinit(allocator);
     try observations.appendSlice(allocator, evidence.custody_observations);
+    if (evidence.result_prefix_slots > evidence.extra_slots or
+        (evidence.result_prefix_slots != 0 and bindings.len == 0)) return error.InvalidEvidenceCoordinate;
     const unsigned_start = try std.math.add(usize, bindings.len, evidence.extra_slots);
     var frame_prefix_width = unsigned_start;
     var scalar_record: ?graph.GlobalBindingId = null;
@@ -775,6 +779,7 @@ fn inferProductFlow(
         .body = body,
         .context = context,
         .bindings = bindings,
+        .result_prefix_slots = evidence.result_prefix_slots,
         .footprint = footprint,
         .unsigned_cells = evidence.unsigned_cells,
         .opaque_unsigned_inputs = evidence.opaque_unsigned_inputs,
@@ -922,6 +927,7 @@ pub const GroupMember = struct {
     result: ?graph.GlobalBindingId = null,
     exact_referents: []const graph.GlobalBindingId = &.{},
     custody: []const graph.GlobalBindingId = &.{},
+    observed_referents: []const graph.GlobalBindingId = &.{},
 
     /// Derive a frame for a supported direct-call signature. Mutable
     /// reference formals are exact, distinct referents at this boundary.
@@ -939,6 +945,7 @@ pub const GroupMember = struct {
         if (!owns and value_shape.tagOnlyChoice(semantic, result_ty) == null) return null;
         const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
+        var observed: std.ArrayList(graph.GlobalBindingId) = .empty;
         var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
         for (incoming) |binding| {
             const ty = semantic.binding(binding).ty;
@@ -946,6 +953,12 @@ pub const GroupMember = struct {
                 if (scalar == .boolean or owns) continue;
             }
             const shape = value_shape.describe(semantic, ty);
+            if (shape == .reference and shape.reference.mutability == .read_only and
+                semantic.binding(binding).mutability == .constant)
+            {
+                try observed.append(arena, binding);
+                continue;
+            }
             if (shape == .reference and shape.reference.mutability == .read_write and
                 types.isBuiltin(semantic, shape.reference.child, .Bool))
             {
@@ -962,11 +975,16 @@ pub const GroupMember = struct {
             .result = result,
             .exact_referents = referents.items,
             .custody = custody.items,
+            .observed_referents = observed.items,
         };
     }
 
+    pub fn resultSlot(self: GroupMember) usize {
+        return self.formals.?.len - 1 + self.observed_referents.len;
+    }
+
     pub fn resultEnd(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        return (self.formals orelse shared).len + @as(usize, if (self.owningResult(semantic) != null) 3 else 0);
+        return (self.formals orelse shared).len + self.observed_referents.len + @as(usize, if (self.owningResult(semantic) != null) 3 else 0);
     }
 
     pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
@@ -1104,6 +1122,12 @@ fn inferProductGroupWithSession(
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
         const arity = formals.len - @intFromBool(member.result != null);
+        if (member.observed_referents.len != 0 and member.result == null) return error.InvalidRecursiveGroup;
+        const observations = try recipe_storage.alloc(ResolvedCall.Observation, member.observed_referents.len);
+        for (member.observed_referents, observations) |binding, *observation| {
+            const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
+            observation.* = .{ .argument = ordinal, .read_only = true };
+        }
         const owning = try recipe_storage.alloc(usize, member.custody.len);
         for (member.custody, owning, 0..) |binding, *ordinal, index| {
             ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
@@ -1124,6 +1148,7 @@ fn inferProductGroupWithSession(
             .boolean_arguments = boolean_arguments.items,
             .untracked_scalar_arguments = untracked_scalar_arguments.items,
             .owning_arguments = owning,
+            .observations = observations,
             .formal_count = if (member.formals != null) arity else null,
             .result_type = if (member.result) |result| semantic.binding(result).ty else null,
             .result_payload = member.owningResult(semantic),
@@ -1187,23 +1212,31 @@ fn inferProductGroupWithSession(
             const scalar_arguments = self.recipes[index].untracked_scalar_arguments;
             const opaque_inputs = try frame_allocator.alloc(graph.GlobalBindingId, scalar_arguments.len);
             for (scalar_arguments, opaque_inputs) |ordinal, *input| input.* = formals[ordinal];
+            const backings = try frame_allocator.alloc(Evidence.ObservedBacking, member.observed_referents.len);
+            const arity = self.recipes[index].formal_count orelse 0;
+            for (member.observed_referents, backings, arity..) |binding, *backing, cell| {
+                backing.* = .{ .binding = binding, .live = @enumFromInt(cell) };
+            }
             var evidence: Evidence = .{
                 .procedure_summaries = self.procedures,
+                .result_prefix_slots = backings.len,
+                .extra_slots = backings.len,
+                .observed_backings = backings,
                 .exact_referents = member.exact_referents,
                 .custody = member.custody,
                 .consumed_formals = member.custody,
                 .opaque_unsigned_inputs = opaque_inputs,
-                .opaque_unsigned_reads = opaque_inputs.len != 0,
+                .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0,
             };
             if (self.recipes[index].result_payload) |variant| {
-                const width = member.formals.?.len;
+                const width = member.resultSlot() + 1;
                 result_payload = .{
                     .binding = member.result.?,
                     .variant = variant,
                     .initialized = @enumFromInt(width),
                     .occupied = @enumFromInt(width + 1),
                 };
-                evidence.extra_slots = 3;
+                evidence.extra_slots += 3;
                 evidence.choice_payloads = &.{result_payload};
                 evidence.fresh_result = member.result;
                 try origins.append(frame_allocator, .{
@@ -1606,6 +1639,7 @@ const Domain = struct {
     body: graph.GlobalBlockId,
     context: *decision.Context,
     bindings: []const graph.GlobalBindingId,
+    result_prefix_slots: usize = 0,
     footprint: []const Slot,
     unsigned_cells: []const Evidence.UnsignedCell,
     opaque_unsigned_inputs: []const graph.GlobalBindingId,
@@ -1808,7 +1842,7 @@ const Domain = struct {
     fn validateEvidenceSlot(self: Domain, slot: Slot) !void {
         const index = @intFromEnum(slot);
         if (index >= self.unsigned_start and index < self.local_start) return error.InvalidEvidenceCoordinate;
-        if (index < self.bindings.len or index >= self.runtime_proof_start) return error.InvalidEvidenceCoordinate;
+        if (self.bindingAt(index) != null or index >= self.runtime_proof_start) return error.InvalidEvidenceCoordinate;
     }
 
     fn findObservedBacking(self: Domain, binding: graph.GlobalBindingId, field: ?u32) !Evidence.ObservedBacking {
@@ -1825,8 +1859,7 @@ const Domain = struct {
     }
 
     fn access(self: Domain, slot: Slot, write: bool) !decision.Formula {
-        if (@intFromEnum(slot) >= self.bindings.len) return .yes;
-        const binding = self.bindings[@intFromEnum(slot)];
+        const binding = self.bindingAt(@intFromEnum(slot)) orelse return .yes;
         for (self.authority) |permission| {
             if (permission.binding == binding)
                 return self.evidenceBit(if (write) permission.write else permission.read);
@@ -1845,9 +1878,17 @@ const Domain = struct {
         return self.coordinate(binding);
     }
 
+    fn bindingAt(self: Domain, index: usize) ?graph.GlobalBindingId {
+        if (index >= self.bindings.len + self.result_prefix_slots) return null;
+        if (self.result_prefix_slots == 0 or index < self.bindings.len - 1) return self.bindings[index];
+        return if (index == self.bindings.len + self.result_prefix_slots - 1) self.bindings[self.bindings.len - 1] else null;
+    }
+
     fn coordinate(self: Domain, binding: graph.GlobalBindingId) !Slot {
-        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding)) |index|
-            return self.footprint[index];
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding)) |index| {
+            const gap = if (index + 1 == self.bindings.len) self.result_prefix_slots else 0;
+            return self.footprint[index + gap];
+        }
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding)) |index|
             return self.footprint[self.local_start + index];
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding)) |index|
@@ -3455,7 +3496,7 @@ const Domain = struct {
     }
 
     fn validateDependencySlot(self: Domain, slot: Slot) !void {
-        if (@intFromEnum(slot) < self.bindings.len or @intFromEnum(slot) >= self.unsigned_start)
+        if (self.bindingAt(@intFromEnum(slot)) != null or @intFromEnum(slot) >= self.unsigned_start)
             return error.InvalidEvidenceCoordinate;
         for (self.authority) |permission| {
             if (permission.read == slot or permission.write == slot) return error.InvalidEvidenceCoordinate;
@@ -5952,6 +5993,7 @@ test "safety checked indices prove separation only within the same backing snaps
     defer context.deinit();
     // Literal comparisons need only the graph and decision context.
     var domain: Domain = undefined;
+    domain.result_prefix_slots = 0;
     domain.semantic = &semantic;
     domain.context = &context;
     const actual: graph.ValueField = .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(2) };
@@ -6036,6 +6078,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     // visits the destination before the source.
     semantic.nodes.items[@intFromEnum(first)].ty = reference;
     var consumer: Domain = undefined;
+    consumer.result_prefix_slots = 0;
     consumer.semantic = &semantic;
     consumer.context = &context;
     consumer.reservation_checks = inferred.reservation_checks;
@@ -6333,6 +6376,7 @@ test "safety choice payload reads and moves require source authority" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var domain: Domain = undefined;
+    domain.result_prefix_slots = 0;
     domain.semantic = &semantic;
     domain.context = &context;
     domain.arena = arena.allocator();

@@ -662,7 +662,7 @@ fn measureDecisionOutcomeGroup(
         for (slots, 0..) |*slot, i| slot.* = @enumFromInt(i);
         const relation = try product.materialize(slots, &context, arena);
         var reads_old_output = false;
-        for (member.formals.?.len - 1..member.resultEnd(semantic, &.{})) |slot| {
+        for (member.resultSlot()..member.resultEnd(semantic, &.{})) |slot| {
             reads_old_output = reads_old_output or try relation.readsEntry(@enumFromInt(slot), &context, allocator);
         }
         std.debug.print("decision_outcome_group function={s} possible_violation={} reads_old_output={} retained_decision_nodes={d}\n", .{

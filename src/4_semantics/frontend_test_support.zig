@@ -250,6 +250,13 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_outcome := (.flag: Bool) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_flag_outcome(.flag = flag)
         \\}
+        \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
+        \\    if allocation&._storage_size == 0 { abort }
+        \\    result = ..accepted
+        \\}
+        \\proof_test_forward_observation := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
+        \\    result = proof_test_observed_outcome(.allocation = allocation)
+        \\}
         \\proof_test_shared_flag := (.flag: Bool) -> () {
         \\    proof_test_same_flag(.left = flag, .right = flag)
         \\}
@@ -309,6 +316,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward(.first = &first, .second = &second, .pass = true)
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
+        \\    proof_test_forward_observation(.allocation = &first)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
@@ -356,6 +364,15 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(allowed, try forwarded.returnDomain(&context));
                 try std.testing.expect(try products[0].covers(forwarded, &context));
                 try std.testing.expect(try forwarded.covers(products[0], &context));
+                const observed_id = try find(graph, "proof_test_observed_outcome");
+                const observed = (try summaries.infer(observed_id)).?.factored_effect.?;
+                const forwarded_observation_id = try find(graph, "proof_test_forward_observation");
+                const forwarded_observation = (try summaries.infer(forwarded_observation_id)).?.factored_effect.?;
+                const live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                try std.testing.expectEqual(live, try forwarded_observation.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(live, .no, .yes), forwarded_observation.violates);
+                try std.testing.expect(try observed.covers(forwarded_observation, &context));
+                try std.testing.expect(try forwarded_observation.covers(observed, &context));
                 const shared_flag = (try summaries.infer(try find(graph, "proof_test_shared_flag"))).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);
