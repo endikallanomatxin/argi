@@ -165,6 +165,9 @@ pub const Evidence = struct {
         destination: Slot,
         authority: Slot,
         relocatable: Slot,
+        /// Saved value generations at the evaluated slots. These observations
+        /// end on a successful move even when both reservations stay live.
+        value_observations: []const Slot = &.{},
         /// Disjointness of the evaluated storage ranges, independent of
         /// whether their symbolic coordinates or observed generations differ.
         separation: union(enum) {
@@ -3013,6 +3016,16 @@ const Domain = struct {
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
         var moved = try self.applyEffect(state, move);
+        for (evidence.value_observations, 0..) |observation, index| {
+            try self.validateIndependentEvidenceSlot(observation, &coordinates);
+            if (std.mem.indexOfScalar(Slot, evidence.value_observations[0..index], observation) != null)
+                return error.InvalidEvidenceCoordinate;
+            for (evidence.dependencies) |dependency| {
+                if (observation == dependency.value or observation == dependency.domain)
+                    return error.InvalidEvidenceCoordinate;
+            }
+            moved = try self.apply(moved, .yes, &.{.{ .slot = observation, .value = .no }});
+        }
         if (self.runtimeProof(statement)) |proof| {
             moved = try self.apply(moved, .yes, &.{.{ .slot = proof, .value = .no }});
         }
