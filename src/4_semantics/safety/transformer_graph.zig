@@ -2791,8 +2791,9 @@ const Domain = struct {
     fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
         if (call.callee_value != null) return error.UnsupportedTransformerNode;
         const arguments = self.semantic.node(call.input).content;
-        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
-            return error.UnsupportedTransformerNode;
+        if (arguments != .struct_value_literal) return error.UnsupportedTransformerNode;
+        // Resolution materializes selected assumptions as ordinary inputs.
+        // The remaining lexical pool is not evaluated by the call.
         const fields = arguments.struct_value_literal.fields;
         const explicit = for (self.calls) |candidate| {
             if (candidate.callee == call.callee) break candidate;

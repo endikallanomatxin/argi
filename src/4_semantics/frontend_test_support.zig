@@ -255,7 +255,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    result = ..accepted
         \\}
         \\proof_test_forward_observation := (.allocation: $&Allocation) -> (.result: (..accepted, ..skipped)) {
-        \\    result = proof_test_observed_outcome(.allocation = allocation)
+        \\    assume allocation
+        \\    result = proof_test_observed_outcome()
         \\}
         \\proof_test_short_circuit := (.first: &Allocation, .second: &Allocation, .size: UIntNative) -> () {
         \\    if size != 0 and second&._storage_size == 0 { abort }
