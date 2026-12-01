@@ -254,7 +254,7 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
             std.debug.print("transformer_unsupported function={s} id={d} reason=no_summary\n", .{ name, index });
             continue;
         }
-        const effect = summary.?.factored_effect.?;
+        const effect = summary.?.effect;
         const normal = effect.hasNormalReturn();
         inferred += 1;
         returning += @intFromBool(normal);

@@ -26,8 +26,7 @@ pub fn infer(
 /// Otherwise the effect uses densely indexed formal Boolean cells.
 pub const ResolvedCall = struct {
     callee: graph.GlobalFunctionId,
-    effect: decision.Relation = .{},
-    factored_effect: ?Product = null,
+    effect: Product,
     formal_count: ?usize = null,
     /// Exact unsigned field coordinates exported after ordinary formals.
     unsigned_fields: []const UnsignedField = &.{},
@@ -1378,6 +1377,7 @@ fn inferProductGroupWithSession(
         }
         recipe.* = .{
             .callee = member.function,
+            .effect = .{},
             .boolean_arguments = boolean_arguments.items,
             .untracked_scalar_arguments = untracked_scalar_arguments.items,
             .owning_arguments = owning,
@@ -1435,7 +1435,7 @@ fn inferProductGroupWithSession(
         pub fn evaluate(self: @This(), index: usize, current: []const Product) !Product {
             _ = self.candidates.reset(.retain_capacity);
             const calls = self.call_frames[index];
-            for (self.deps[index].items, calls) |callee, *call| call.factored_effect = current[callee];
+            for (self.deps[index].items, calls) |callee, *call| call.effect = current[callee];
             const member = self.group[index];
             var result_payload: Evidence.ChoicePayload = undefined;
             var frame = std.heap.ArenaAllocator.init(self.decision_context.allocator);
@@ -1555,7 +1555,7 @@ fn inferProductGroupWithSession(
     if (published_calls) |published| {
         for (published, recipes, results) |*summary, recipe, effect| {
             summary.* = recipe;
-            summary.factored_effect = effect;
+            summary.effect = effect;
         }
     }
 }
@@ -2456,11 +2456,6 @@ const Domain = struct {
         return state.then(next, self.context, self.arena);
     }
 
-    fn composeRelation(self: Domain, state: State, relation: decision.Relation, scope: []const Slot) !State {
-        const effect = try Product.fromRelation(relation, scope, self.context, self.arena);
-        return state.then(effect, self.context, self.arena);
-    }
-
     fn encodeTarget(first: Slot, second: Slot, selected: Slot) !decision.Formula {
         if (selected == first) return .no;
         if (selected == second) return .yes;
@@ -3346,6 +3341,7 @@ const Domain = struct {
             (try session.infer(call.callee)) orelse return error.MissingCallTransformer
         else
             return error.MissingCallTransformer;
+        const effect = resolved.effect;
         {
             if ((result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
             if (resolved.formal_count) |count| {
@@ -3405,7 +3401,6 @@ const Domain = struct {
                     }
                     const boolean_by_value = std.mem.indexOfScalar(usize, resolved.boolean_arguments, argument_index) != null;
                     if (boolean_by_value and argument == .binding_use) {
-                        const effect = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
                         if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
                             return error.UnsupportedTransformerNode;
                         const slot = try self.bindingSlot(argument.binding_use);
@@ -3421,7 +3416,7 @@ const Domain = struct {
                             // A literal has no argument-evaluation effect. Its
                             // coordinate may be absent only if the relation
                             // and its obligations are independent of it.
-                            if (by_value or resolved.factored_effect == null) return error.UnsupportedTransformerNode;
+                            if (by_value) return error.UnsupportedTransformerNode;
                             for (resolved.observations) |observation| {
                                 if (observation.argument == argument_index) return error.UnsupportedTransformerNode;
                             }
@@ -3441,8 +3436,7 @@ const Domain = struct {
                     }
                     if (std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null) {
                         if (try self.opaqueUnsignedAccess(field.value)) |readable| {
-                            const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                            if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                            if (try effect.referencesCell(@enumFromInt(argument_index), self.context, allocator))
                                 return error.InvalidEvidenceCoordinate;
                             if (by_value) return error.InvalidEvidenceCoordinate;
                             for (resolved.observations) |observation| {
@@ -3462,7 +3456,7 @@ const Domain = struct {
                         if (actual.mutability != .constant or actual.deferred_initialization or
                             std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding) == null or
                             unsignedCellIndex(self.unsigned_cells, .{ .binding = binding }) != null or
-                            !untrackedUnsigned(self.semantic, actual.ty) or resolved.factored_effect == null or
+                            !untrackedUnsigned(self.semantic, actual.ty) or
                             resolved.observations.len != 0 or resolved.unsigned_fields.len != 0)
                             return error.UnsupportedTransformerNode;
                         const slot = try self.coordinate(binding);
@@ -3478,8 +3472,7 @@ const Domain = struct {
                         if (observation.argument == argument_index and observation.field != null) break true;
                     } else false;
                     if (temporal_only) {
-                        const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                        if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                        if (try effect.referencesCell(@enumFromInt(argument_index), self.context, allocator))
                             return error.UnsupportedTransformerNode;
                     }
                     out.* = switch (argument) {
@@ -3497,8 +3490,7 @@ const Domain = struct {
                             const ty = self.semantic.semanticType(record.ty);
                             if (by_value) {
                                 if (record.mutability != .constant or ty == .pointer) return error.UnsupportedTransformerNode;
-                                const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                                if (!try product.preservesCell(@enumFromInt(argument_index), self.context))
+                                if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
                                     return error.InvalidEvidenceCoordinate;
                             } else if (ty != .pointer or ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
                             break :blk try self.coordinate(binding);
@@ -3513,8 +3505,7 @@ const Domain = struct {
                                 for (resolved.unsigned_fields) |scalar| {
                                     if (scalar.argument == argument_index) return error.UnsupportedTransformerNode;
                                 }
-                                const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                                if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                                if (try effect.referencesCell(@enumFromInt(argument_index), self.context, allocator))
                                     return error.UnsupportedTransformerNode;
                                 const ty = self.semantic.semanticType(self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode);
                                 if (ty != .pointer or ty.pointer.mutability != .read_write)
@@ -3537,12 +3528,11 @@ const Domain = struct {
                 for (resolved.observations) |observation| {
                     const actual = self.semantic.value_fields.items[fields.start + observation.argument].value;
                     const argument = self.semantic.node(actual).content;
-                    const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
                     const formal: Slot = @enumFromInt(observation_index);
                     if (observation.read_only) {
                         if ((observation.field != null) != observation.stored_reference or observation.initialized or
-                            try product.referencesCell(@enumFromInt(observation.argument), self.context, allocator) or
-                            !try product.preservesCell(formal, self.context))
+                            try effect.referencesCell(@enumFromInt(observation.argument), self.context, allocator) or
+                            !try effect.preservesCell(formal, self.context))
                             return error.InvalidEvidenceCoordinate;
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
                         const receipt = if (observation.stored_reference) blk: {
@@ -3563,7 +3553,7 @@ const Domain = struct {
                         observation_index += 1;
                         continue;
                     }
-                    if (!try product.cannotRenewCell(formal, self.context))
+                    if (!try effect.cannotRenewCell(formal, self.context))
                         return error.InvalidEvidenceCoordinate;
                     const backing = if (borrowedField(self.semantic, actual)) |projection| blk: {
                         if (observation.field != null) return error.UnsupportedTransformerNode;
@@ -3603,8 +3593,7 @@ const Domain = struct {
                         for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, width| {
                             if (bit >= width) continue;
                             if (formal.by_value) {
-                                const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                                if (!try product.preservesCell(@enumFromInt(cursor), self.context))
+                                if (!try effect.preservesCell(@enumFromInt(cursor), self.context))
                                     return error.InvalidEvidenceCoordinate;
                             }
                             mapping[cursor] = actual[bit];
@@ -3633,33 +3622,22 @@ const Domain = struct {
                     for (result_origins, mapping[result_end - result_origins.len .. result_end]) |origin, *mapped| mapped.* = origin;
                     for (argument_width..result_end) |index| {
                         const slot: Slot = @enumFromInt(index);
-                        const reads_old_result = if (resolved.factored_effect) |product|
-                            try product.readsEntry(slot, self.context, allocator)
-                        else
-                            try resolved.effect.readsEntry(slot, self.context, allocator);
-                        if (reads_old_result) return error.UnsupportedTransformerNode;
+                        if (try effect.readsEntry(slot, self.context, allocator))
+                            return error.UnsupportedTransformerNode;
                     }
                 } else if (resolved.result_payload != null) return error.UnsupportedTransformerNode;
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
-                const returned = if (resolved.factored_effect) |product| blk: {
-                    const specialized = if (constants.items.len == 0) product else specialization: {
-                        const initialize = try Product.fromTransformer(.{ .writes = constants.items }, self.context, self.arena);
-                        const initialized = try initialize.then(product, self.context, self.arena);
-                        const projected = try allocator.alloc(?Slot, mapping.len);
-                        defer allocator.free(projected);
-                        for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
-                        for (constants.items) |constant| projected[@intFromEnum(constant.slot)] = null;
-                        break :specialization try initialized.projectCoordinates(projected, self.context, self.arena);
-                    };
-                    break :blk try self.composeBoundCall(authorized_entry, specialized, mapping);
-                } else blk: {
-                    const dense = try allocator.alloc(Slot, mapping.len);
-                    defer allocator.free(dense);
-                    for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
-                    const composed = try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
-                    break :blk try self.retireReservationChecks(composed, .{ .sparse_call = mapping });
+                const specialized = if (constants.items.len == 0) effect else blk: {
+                    const initialize = try Product.fromTransformer(.{ .writes = constants.items }, self.context, self.arena);
+                    const initialized = try initialize.then(effect, self.context, self.arena);
+                    const projected = try allocator.alloc(?Slot, mapping.len);
+                    defer allocator.free(projected);
+                    for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
+                    for (constants.items) |constant| projected[@intFromEnum(constant.slot)] = null;
+                    break :blk try initialized.projectCoordinates(projected, self.context, self.arena);
                 };
+                const returned = try self.composeBoundCall(authorized_entry, specialized, mapping);
                 var completed = returned;
                 if (resolved.owning_arguments.len != 0)
                     completed = try self.retirePublishedAddressObservers(completed);
@@ -3685,10 +3663,6 @@ const Domain = struct {
             if (self.custody_origins.len != 0 or resolved.result_origin_count != 0 or resolved.argument_origin_count != 0)
                 return error.UnrepresentedObservation;
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
-            const effect = if (resolved.factored_effect) |product|
-                product
-            else
-                try Product.fromRelation(resolved.effect, self.footprint, self.context, self.arena);
             // Shared-coordinate calls have no substitution for checked
             // snapshots. They may retire observations, but cannot overwrite
             // the caller's proofs or revive the observations they describe.
@@ -4743,11 +4717,11 @@ test "safety transformer computes a fixed point directly over the semantic graph
     semantic.nodes.items[3].content = .{ .function_call = .{ .callee = callee, .input = @enumFromInt(5) } };
     try std.testing.expectError(error.MissingCallTransformer, infer(&semantic, @enumFromInt(0), &.{ flag, output }, &context, .{}));
     const flag_slot: Slot = @enumFromInt(0);
-    const call_effect = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = flag_slot, .value = .no }} }, &.{ flag_slot, @enumFromInt(1) }, &context);
-    const called = try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = call_effect }}, &context, .{});
-    try std.testing.expectEqualDeep(result, called.?);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
+    const call_effect = try Product.fromTransformer(.{ .writes = &.{.{ .slot = flag_slot, .value = .no }} }, &context, arena.allocator());
+    const called = try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = call_effect }}, &context, .{});
+    try std.testing.expectEqualDeep(result, called.?);
     const inferred = (try inferProduct(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = call_effect }}, .{}, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(@as(usize, 2), inferred.width);
     try std.testing.expectEqualDeep(result, try inferred.effect.materialize(&.{ flag_slot, @enumFromInt(1) }, &context, arena.allocator()));
@@ -4755,7 +4729,7 @@ test "safety transformer computes a fixed point directly over the semantic graph
     semantic.nodes.items[4].content.while_statement.condition = @enumFromInt(6);
     try semantic.nodes.append(a, .{ .source = source, .ty = bool_type, .content = .{ .bool_literal = true } });
     const fault = decision.Relation{ .violates = .yes };
-    const failing = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = fault }}, &context, .{})).?;
+    const failing = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{ .callee = callee, .effect = try Product.fromRelation(fault, &.{}, &context, arena.allocator()) }}, &context, .{})).?;
     try std.testing.expectEqualDeep(fault, failing);
 
     // A formal cell is now bound to the exact lexical argument from the
@@ -4764,7 +4738,7 @@ test "safety transformer computes a fixed point directly over the semantic graph
     try semantic.value_fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(7) });
     semantic.nodes.items[5].content.struct_value_literal.fields.len = 1;
     semantic.nodes.items[4].content.while_statement.condition = @enumFromInt(0);
-    const formal = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = flag_slot, .value = .no }} }, &.{flag_slot}, &context);
+    const formal = call_effect;
     const instantiated = try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, output }, &.{.{
         .callee = callee,
         .effect = formal,
@@ -5165,21 +5139,14 @@ test "safety graph choice assignments correlate canonical results with state cha
     semantic.node_refs.items[0] = @enumFromInt(16);
     const formal_scope: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1) };
     const flag_value = try context.variable(formal_scope[0]);
-    const effect = try decision.Relation.fromTransformer(.{ .writes = &.{
-        .{ .slot = formal_scope[1], .value = flag_value },
-    } }, formal_scope, &context);
-    var call: ResolvedCall = .{ .callee = callee, .effect = effect, .formal_count = 1, .result_type = choice };
-    const called = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{call}, &context, .{})).?;
-    try std.testing.expectEqualDeep(body, called);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var product: Product = .{};
-    try product.append(.{ .footprint = formal_scope, .relation = effect }, &context, arena.allocator());
-    var factored_call = call;
-    factored_call.effect = .{};
-    factored_call.factored_effect = product;
-    const factored = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
-    try std.testing.expectEqualDeep(called, factored);
+    const product = try Product.fromTransformer(.{ .writes = &.{
+        .{ .slot = formal_scope[1], .value = flag_value },
+    } }, &context, arena.allocator());
+    var call: ResolvedCall = .{ .callee = callee, .effect = product, .formal_count = 1, .result_type = choice };
+    const called = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{call}, &context, .{})).?;
+    try std.testing.expectEqualDeep(body, called);
 
     const address_argument = semantic.nodes.items[13];
     semantic.nodes.items[13].content = .{ .bool_literal = true };
@@ -5188,15 +5155,15 @@ test "safety graph choice assignments correlate canonical results with state cha
         &semantic,
         @enumFromInt(0),
         &.{ flag, result, resident, saved },
-        &.{factored_call},
+        &.{call},
         &context,
         .{},
     ));
-    var constant_call = factored_call;
+    var constant_call = call;
     constant_call.boolean_arguments = &.{0};
     var guarded_literal = product;
     guarded_literal.violates = try context.variable(decision.Relation.coordinate(formal_scope[0], .input));
-    constant_call.factored_effect = guarded_literal;
+    constant_call.effect = guarded_literal;
     const true_actual = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{constant_call}, &context, .{})).?;
     try std.testing.expectEqual(.yes, true_actual.violates);
     semantic.nodes.items[13].content = .{ .bool_literal = false };
@@ -5207,21 +5174,21 @@ test "safety graph choice assignments correlate canonical results with state cha
     // The caller snapshots the returned tag before replacing its slot.
     // Filtering on that snapshot must retain the frame of the skipped write.
     const caller_scope: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
-    const caller_effect = try Product.fromRelation(factored, caller_scope, &context, arena.allocator());
+    const caller_effect = try Product.fromRelation(called, caller_scope, &context, arena.allocator());
     const saved_tag = try context.variable(decision.Relation.coordinate(caller_scope[3], .input));
     const skipped_write = try caller_effect.selectOutcome(try context.select(saved_tag, .no, .yes), &context, arena.allocator());
     try std.testing.expect(try skipped_write.preservesCell(caller_scope[2], &context));
     const taken_write = try caller_effect.selectOutcome(saved_tag, &context, arena.allocator());
     try std.testing.expect(!try taken_write.preservesCell(caller_scope[2], &context));
     const selected_exits = try skipped_write.join(taken_write, &context, arena.allocator());
-    try std.testing.expectEqualDeep(factored, try selected_exits.materialize(caller_scope, &context, arena.allocator()));
+    try std.testing.expectEqualDeep(called, try selected_exits.materialize(caller_scope, &context, arena.allocator()));
 
     // Discharge a callee-local contract, then transport its admission
     // and correlated return through an ordinary call in the caller.
     const admission = try context.variable(decision.Relation.coordinate(formal_scope[0], .input));
     try std.testing.expectEqual(null, try product.checkContract(admission, product, &context));
-    factored_call.factored_effect = try product.publishContract(admission, product, &context, arena.allocator());
-    const contracted = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{factored_call}, &context, .{})).?;
+    call.effect = try product.publishContract(admission, product, &context, arena.allocator());
+    const contracted = (try inferWithCalls(&semantic, @enumFromInt(0), &.{ flag, result, resident, saved }, &.{call}, &context, .{})).?;
     try std.testing.expectEqual(admission, try contracted.returnDomain(&context));
     try std.testing.expectEqual(try context.select(admission, .no, .yes), contracted.violates);
     try std.testing.expectEqual(try context.select(admission, called.returns, .no), contracted.returns);
@@ -5243,9 +5210,9 @@ test "safety graph choice assignments correlate canonical results with state cha
     semantic.nodes.items[13].ty = pointer_type;
     const caller_backing: Slot = @enumFromInt(5);
     const formal_live = try context.variable(formal_backing);
-    var observing_call = factored_call;
+    var observing_call = call;
     observing_call.observations = &.{.{ .argument = 0 }};
-    observing_call.factored_effect = try Product.fromTransformer(.{
+    observing_call.effect = try Product.fromTransformer(.{
         .returns = formal_live,
         .violates = try context.select(formal_live, .no, .yes),
         .writes = &.{.{ .slot = formal_result, .value = flag_value }},
@@ -5273,6 +5240,7 @@ test "safety graph choice assignments correlate canonical results with state cha
     try std.testing.expectEqual(.no, try context.select(wrong_tag, observed.returns, .no));
 
     const write_permission: Slot = @enumFromInt(4);
+    call.effect = product;
     const guarded_call = (try inferWithEvidence(
         &semantic,
         @enumFromInt(0),
@@ -5285,7 +5253,9 @@ test "safety graph choice assignments correlate canonical results with state cha
     const write_entry = try context.variable(decision.Relation.coordinate(write_permission, .input));
     try std.testing.expectEqual(try context.select(write_entry, .no, .yes), guarded_call.violates);
     try std.testing.expectEqual(write_entry, try guarded_call.returnDomain(&context));
-    call.effect = try decision.Relation.fromTransformer(.{}, formal_scope, &context);
+    call.effect = try Product.fromTransformer(.{
+        .returns = try context.variable(formal_scope[1]),
+    }, &context, arena.allocator());
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithCalls(
         &semantic,
         @enumFromInt(0),
@@ -5315,7 +5285,7 @@ test "safety graph choice assignments correlate canonical results with state cha
         .{ .function = @enumFromInt(1), .body = @enumFromInt(0), .formals = &.{ flag, result, resident, saved } },
         .{ .function = callee, .body = callee_body, .formals = &.{ flag, result }, .result = result },
     }, &inferred, &context, .{});
-    try std.testing.expectEqualDeep(effect, inferred[1]);
+    try std.testing.expectEqualDeep(try product.materialize(formal_scope, &context, arena.allocator()), inferred[1]);
     try std.testing.expectEqualDeep(body, inferred[0]);
 }
 
@@ -5985,7 +5955,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     try semantic.blocks.append(allocator, .{ .nodes = .{ .start = caller_start, .len = 1 } });
     const resolved: ResolvedCall = .{
         .callee = callee_fn,
-        .factored_effect = callee.effect,
+        .effect = callee.effect,
         .formal_count = 1,
         .unsigned_fields = &.{.{ .argument = 0, .field = 0, .ty = integer }},
     };
@@ -6226,7 +6196,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     semantic.nodes.items[@intFromEnum(input)].content.struct_value_literal.fields.len = 2;
     const copy_resolved: ResolvedCall = .{
         .callee = callee_fn,
-        .factored_effect = copy_callee.effect,
+        .effect = copy_callee.effect,
         .formal_count = 2,
         .unsigned_fields = &.{
             .{ .argument = 0, .field = 0, .ty = integer },
@@ -6244,7 +6214,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     )).?;
     try std.testing.expectEqualDeep(record_snapshot, copy_caller);
     var invalid_copy = copy_resolved;
-    invalid_copy.factored_effect = try Product.fromTransformer(.{ .writes = &.{.{
+    invalid_copy.effect = try Product.fromTransformer(.{ .writes = &.{.{
         .slot = @enumFromInt(3),
         .value = .no,
     }} }, &wide_context, arena.allocator());
@@ -6280,7 +6250,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     }, &wide_context, arena.allocator());
     var checked_call = copy_resolved;
     checked_call.observations = &.{.{ .argument = 0 }};
-    checked_call.factored_effect = try admission_effect.then(backing_callee.effect, &wide_context, arena.allocator());
+    checked_call.effect = try admission_effect.then(backing_callee.effect, &wide_context, arena.allocator());
     const backing_caller = (try inferProduct(
         &semantic,
         caller_body,
@@ -6314,7 +6284,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     semantic.value_fields.items[0].value = field_address;
     field_evidence.observed_backings = &.{.{ .binding = index, .live = backing_slot, .field = 0 }};
     checked_call.unsigned_fields = copy_resolved.unsigned_fields[1..];
-    checked_call.factored_effect = admission_effect;
+    checked_call.effect = admission_effect;
     const projected_backing = (try inferProduct(
         &semantic,
         caller_body,
@@ -6350,7 +6320,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     semantic.blocks.items[@intFromEnum(caller_body)].nodes = .{ .start = sequence, .len = 2 };
     var retire_backing = checked_call;
     retire_backing.callee = retired_fn;
-    retire_backing.factored_effect = try Product.fromTransformer(.{ .writes = &.{.{
+    retire_backing.effect = try Product.fromTransformer(.{ .writes = &.{.{
         .slot = backing_slot,
         .value = .no,
     }} }, &wide_context, arena.allocator());
@@ -6368,7 +6338,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     try std.testing.expectEqual(.yes, rejection.violates);
     try std.testing.expectEqual(.no, rejection.returns);
 
-    retire_backing.factored_effect = try Product.fromTransformer(.{ .writes = &.{.{
+    retire_backing.effect = try Product.fromTransformer(.{ .writes = &.{.{
         .slot = backing_slot,
         .value = .yes,
     }} }, &wide_context, arena.allocator());
@@ -6392,7 +6362,7 @@ test "safety graph unsigned range guards constrain all normal returns" {
     field_evidence.observed_backings = &.{.{ .binding = index, .field = 0, .live = backing_slot, .initialized = initialized }};
     const was_initialized = try wide_context.variable(initialized);
     checked_call.observations = &.{.{ .argument = 0, .field = 0, .initialized = true }};
-    checked_call.factored_effect = try Product.fromTransformer(.{
+    checked_call.effect = try Product.fromTransformer(.{
         .returns = was_initialized,
         .violates = try wide_context.select(was_initialized, .no, .yes),
         .writes = &.{ .{ .slot = backing_slot, .value = .no }, .{ .slot = initialized, .value = .yes } },
@@ -6620,7 +6590,7 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const call: ResolvedCall = .{
         .callee = callee,
         .formal_count = 0,
-        .factored_effect = try returns_owner.join(returns_empty, &context, arena.allocator()),
+        .effect = try returns_owner.join(returns_empty, &context, arena.allocator()),
         .result_type = choice_type,
         .result_payload = @enumFromInt(1),
     };
@@ -6637,7 +6607,7 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     }} }, &context, arena.allocator());
     const origin_owner = try returns_owner.then(produce_origin, &context, arena.allocator());
     const origin_empty = try returns_empty.then(clear_origin, &context, arena.allocator());
-    origin_call.factored_effect = try origin_owner.join(origin_empty, &context, arena.allocator());
+    origin_call.effect = try origin_owner.join(origin_empty, &context, arena.allocator());
     const origin_result = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{origin_call}, tracked_evidence, &context, arena.allocator(), .{})).?;
     const tagged_result = try origin_result.effect.selectOutcome(entry_tag, &context, arena.allocator());
     const output_origin = try context.variable(decision.Relation.coordinate(packed_origin, .input));
@@ -6669,13 +6639,13 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     try std.testing.expectEqual(empty_entry, try selected_result.returnDomain(&context));
     try std.testing.expect(try selected_result.establishes(empty_entry, try context.variable(decision.Relation.coordinate(scope[3], .input)), &context));
     var stray_origin_call = origin_call;
-    stray_origin_call.factored_effect = try returns_empty.then(produce_origin, &context, arena.allocator());
+    stray_origin_call.effect = try returns_empty.then(produce_origin, &context, arena.allocator());
     const stray_origin = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{stray_origin_call}, tracked_evidence, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(.no, try stray_origin.effect.returnDomain(&context));
     try std.testing.expectEqual(.yes, stray_origin.effect.violates);
 
     var inconsistent_call = call;
-    inconsistent_call.factored_effect = try Product.fromTransformer(.{ .writes = &.{
+    inconsistent_call.effect = try Product.fromTransformer(.{ .writes = &.{
         .{ .slot = @enumFromInt(0), .value = .yes },
         .{ .slot = @enumFromInt(1), .value = .no },
         .{ .slot = @enumFromInt(2), .value = .yes },
@@ -6977,7 +6947,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
             .{ .argument = 0, .read_only = true },
             .{ .argument = 1, .read_only = true },
         },
-        .factored_effect = try inferred.effect.project(4, &context, arena.allocator()),
+        .effect = try inferred.effect.project(4, &context, arena.allocator()),
     };
     const applied = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{modular_guard}, lexical, &context, arena.allocator())).?.effect;
     try std.testing.expectEqual(lexical_ready, try applied.returnDomain(&context));
@@ -7070,8 +7040,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const retirement = try Product.fromTransformer(.{ .writes = &.{.{ .slot = left_live, .value = .no }} }, &context, arena.allocator());
     const expired = (try inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
         .callee = retire,
-        .effect = .{},
-        .factored_effect = retirement,
+        .effect = retirement,
     }}, lexical, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(lexical_ready, try expired.effect.returnDomain(&context));
     try std.testing.expect(try expired.effect.establishes(lexical_ready, unproved, &context));
@@ -7079,7 +7048,6 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const opaque_call = (try inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
         .callee = retire,
         .effect = .{},
-        .factored_effect = .{},
     }}, lexical, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(lexical_ready, try opaque_call.effect.returnDomain(&context));
     try std.testing.expect(try opaque_call.effect.establishes(lexical_ready, unproved, &context));
@@ -7087,8 +7055,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const renewal = try Product.fromTransformer(.{ .writes = &.{.{ .slot = left_live, .value = .yes }} }, &context, arena.allocator());
     try std.testing.expectError(error.InvalidEvidenceCoordinate, inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
         .callee = retire,
-        .effect = .{},
-        .factored_effect = renewal,
+        .effect = renewal,
     }}, lexical, &context, arena.allocator(), .{}));
 
     const record: graph.GlobalTypeId = @enumFromInt(3);
