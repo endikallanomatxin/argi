@@ -284,7 +284,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    match acquired {
         \\        ..error _ { result = ..error(.reason = ..out_of_memory) }
         \\        ..ok ~receipt {
+        \\            receipt._size = 4
         \\            _require_storage_capability(.address = receipt._address)
+        \\            receipt._address = 0
         \\            result = ..ok ~receipt
         \\        }
         \\    }
@@ -467,6 +469,11 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const forward_deallocator = (try summaries.infer(try find(graph, "proof_test_forward_deallocator"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try forward_deallocator.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), forward_deallocator.violates);
+                const projected_error = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                const projected_success = try projected.selectOutcome(try context.select(projected_error, .no, .yes), &context, storage.allocator());
+                const overwritten_origin = try context.variable(decision.Relation.coordinate(@enumFromInt(7), .input));
+                try std.testing.expectEqual(both_observations, try projected_success.returnDomain(&context));
+                try std.testing.expect(try projected_success.establishes(both_observations, try context.select(overwritten_origin, .no, .yes), &context));
                 const capture = (try summaries.infer(try find(graph, "proof_test_capture"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try capture.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), capture.violates);

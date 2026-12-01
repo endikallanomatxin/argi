@@ -2626,6 +2626,25 @@ const Domain = struct {
         return cells;
     }
 
+    fn writeOwnerScalar(self: Domain, state: State, binding: graph.GlobalBindingId, field: u32, rhs: graph.GlobalNodeId) !?State {
+        if (!self.track_owner_fields or std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
+            return null;
+        const record = self.semantic.binding(binding);
+        const origin = self.fieldOrigin(binding, field) orelse return null;
+        const fields = types.fields(self.semantic, record.ty) orelse return error.InvalidEvidenceCoordinate;
+        if (!types.equal(self.semantic, self.semantic.fields.items[fields.start + field].ty, self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode))
+            return error.UnsupportedTransformerNode;
+        const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
+        const owner = try self.coordinate(binding);
+        const write_ready = try self.context.select(try self.context.variable(owner), try self.access(owner, true), .no);
+        const ordinary_value = if (self.storageAuthorization(rhs)) |authorization|
+            try self.context.select(try self.context.variable(authorization), .no, .yes)
+        else
+            .yes;
+        const safe = try self.context.select(readable, try self.context.select(write_ready, ordinary_value, .no), .no);
+        return try self.apply(state, safe, &.{.{ .slot = origin, .value = .no }});
+    }
+
     fn fieldCell(self: Domain, pointer: graph.GlobalNodeId, field: u32, write: bool) !Evidence.UnsignedCell {
         const node = self.semantic.node(pointer);
         if (node.content != .binding_use) return error.UnsupportedTransformerNode;
@@ -4271,6 +4290,19 @@ const Domain = struct {
                 },
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
                 .pointer_assignment => |assign| {
+                    const pointer = self.semantic.node(assign.pointer);
+                    if (pointer.content == .address_of) {
+                        const place = self.semantic.node(pointer.content.address_of).content;
+                        if (place == .struct_field_access) {
+                            const base = self.semantic.node(place.struct_field_access.value).content;
+                            if (base == .binding_use) {
+                                const ty = self.semantic.semanticType(pointer.ty orelse return error.UnsupportedTransformerNode);
+                                if (ty != .pointer or ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
+                                if (try self.writeOwnerScalar(state, base.binding_use, place.struct_field_access.field_index, assign.value)) |written|
+                                    return written;
+                            }
+                        }
+                    }
                     if (borrowedField(self.semantic, assign.pointer)) |field| {
                         const reference = self.semantic.semanticType(self.semantic.node(assign.pointer).ty orelse return error.UnsupportedTransformerNode);
                         if (reference != .pointer or reference.pointer.mutability != .read_write)
@@ -4296,6 +4328,12 @@ const Domain = struct {
                     return try self.apply(state, safe, effect.writes);
                 },
                 .struct_field_store => |assign| {
+                    if (freshCustodyTarget(self.semantic, self.custody, assign.struct_ptr)) |owner| {
+                        const ty = self.semantic.semanticType(self.semantic.node(assign.struct_ptr).ty.?);
+                        if (ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
+                        if (try self.writeOwnerScalar(state, owner, assign.field_index, assign.value)) |written|
+                            return written;
+                    }
                     const cell = try self.fieldCell(assign.struct_ptr, assign.field_index, true);
                     const slot = try self.coordinate(cell.binding);
                     const permission = try self.context.select(try self.access(slot, false), try self.access(slot, true), .no);
