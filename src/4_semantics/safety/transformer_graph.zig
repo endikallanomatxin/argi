@@ -173,6 +173,8 @@ pub const Evidence = struct {
             /// same immutable backing snapshot.
             evaluated_indices,
             runtime_check,
+            /// Use a checked separation of the two backing reservations.
+            checked_reservations,
         },
         /// Conservative dependencies of the moved value and their
         /// coordinates in the destination domain. The source domain
@@ -2661,7 +2663,7 @@ const Domain = struct {
                 }
                 // A saved reference is invalidated through its live bit.
                 // A fresh address must also track replacement of its slot.
-                if (observation.live != observation.storage and observation.initialized == null) continue;
+                if (change == .move and observation.live != observation.storage and observation.initialized == null) continue;
                 const changed = switch (change) {
                     .generation => unreachable,
                     .shared_call => true,
@@ -2842,6 +2844,7 @@ const Domain = struct {
                     return error.UnprovedSeparation;
                 break :blk try self.context.variable(self.runtimeProof(statement).?);
             },
+            .checked_reservations => try self.checkedBackingSeparation(backing_bindings, actuals[0].value),
             .evaluated_indices => try self.separateIndexedSlots(actuals, backing_bindings, acquisitions),
             .partition => |cells| blk: {
                 for (cells) |cell| {
@@ -2860,6 +2863,25 @@ const Domain = struct {
         }
         try self.validateRetention(evidence.dependencies, &coordinates);
         return moved.then(try Product.retention(evidence.dependencies, self.context, self.arena), self.context, self.arena);
+    }
+
+    fn checkedBackingSeparation(self: Domain, bindings: [2]graph.GlobalBindingId, pointer: graph.GlobalNodeId) !decision.Formula {
+        const ty = self.semantic.semanticType(self.semantic.node(pointer).ty orelse return error.UnsupportedTransformerNode);
+        if (ty != .pointer or (types.sizeOf(self.semantic, ty.pointer.child) catch return error.UnprovedSeparation) == 0)
+            return error.UnprovedSeparation;
+        var separated: decision.Formula = .no;
+        var represented = false;
+        for (self.reservation_checks) |check| {
+            const left = self.semantic.node(check.operands[0]).content;
+            const right = self.semantic.node(check.operands[1]).content;
+            if (left != .binding_use or right != .binding_use) continue;
+            if (!((left.binding_use == bindings[0] and right.binding_use == bindings[1]) or
+                (left.binding_use == bindings[1] and right.binding_use == bindings[0]))) continue;
+            represented = true;
+            separated = try self.context.select(try self.context.variable(check.separated), .yes, separated);
+        }
+        if (!represented) return error.UnprovedSeparation;
+        return separated;
     }
 
     fn separateIndexedSlots(
