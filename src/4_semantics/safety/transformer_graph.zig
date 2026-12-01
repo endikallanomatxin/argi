@@ -623,7 +623,8 @@ fn inferProductFlow(
         const id = block.action.switch_case.case;
         const case = semantic.switch_cases.items[@intFromEnum(id)];
         const target = case.payload_binding orelse continue;
-        if (case.payload_mode != .move or std.mem.indexOfScalar(graph.GlobalBindingId, bindings, target) != null) continue;
+        if ((case.payload_mode != .move and case.payload_mode != .value) or
+            std.mem.indexOfScalar(graph.GlobalBindingId, bindings, target) != null) continue;
         const selection = semantic.switches.items[@intFromEnum(block.action.switch_case.selection)];
         const scrutinee = semantic.node(selection.expression).content;
         if (scrutinee != .binding_use) continue;
@@ -642,6 +643,7 @@ fn inferProductFlow(
             }
             continue;
         }
+        if (case.payload_mode != .move) continue;
         if (std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, target) == null)
             try custody.append(allocator, target);
         if (std.mem.indexOfScalar(graph.GlobalSwitchCaseId, case_owners.items, id) == null)
@@ -4002,15 +4004,25 @@ const Domain = struct {
                 if (edge.outcome != .matched) return next;
                 if (arm.payload_binding) |target| {
                     const payload = scrutinee.owner orelse return error.UnsupportedTransformerNode;
-                    if (arm.payload_mode != .move) return error.UnsupportedTransformerNode;
-                    if (payload.variant == arm.variant) return try self.moveChoicePayload(next, payload, target);
+                    if (payload.variant == arm.variant) {
+                        if (arm.payload_mode != .move) return error.UnsupportedTransformerNode;
+                        return try self.moveChoicePayload(next, payload, target);
+                    }
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.plain_payloads, target) == null)
                         return error.UnsupportedTransformerNode;
-                    const source = try self.coordinate(payload.binding);
-                    const initialized = decision.Write{ .slot = payload.initialized, .value = .no };
-                    const ready = try self.context.select(try self.choiceVacant(payload), try self.access(source, true), .no);
-                    const bound = try self.apply(next, ready, &.{initialized});
-                    return try self.apply(bound, .yes, &.{.{ .slot = try self.coordinate(target), .value = .yes }});
+                    const destination: decision.Write = .{ .slot = try self.coordinate(target), .value = .yes };
+                    const vacant = try self.choiceVacant(payload);
+                    switch (arm.payload_mode) {
+                        .value => return try self.apply(next, vacant, &.{destination}),
+                        .move => {
+                            const source = try self.coordinate(payload.binding);
+                            const initialized: decision.Write = .{ .slot = payload.initialized, .value = .no };
+                            const ready = try self.context.select(vacant, try self.access(source, true), .no);
+                            const bound = try self.apply(next, ready, &.{initialized});
+                            return try self.apply(bound, .yes, &.{destination});
+                        },
+                        else => return error.UnsupportedTransformerNode,
+                    }
                 }
                 if (scrutinee.owner) |payload| {
                     if (payload.variant == arm.variant) return error.UnsupportedTransformerNode;

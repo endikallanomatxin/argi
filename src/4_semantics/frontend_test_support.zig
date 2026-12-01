@@ -274,7 +274,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\ProofTestHolder := (.ffi: $&ForeignFunctionInterface)
         \\proof_test_projected_authorization := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
         \\    assume ffi := holder&.ffi
-        \\    result = proof_test_native_authorization()
+        \\    acquired ::= proof_test_native_authorization()
+        \\    match acquired {
+        \\        ..error _ { result = ..error(.reason = ..out_of_memory) }
+        \\        ..ok ~receipt { result = ..ok ~receipt }
+        \\    }
         \\}
         \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
         \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
