@@ -1710,6 +1710,18 @@ fn stableIndexExpression(semantic: *const graph.GlobalSemanticGraph, witness: Es
     return true;
 }
 
+fn evaluationAnchor(semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, consumer: graph.GlobalNodeId, value: graph.GlobalNodeId) ?graph.GlobalNodeId {
+    const node = semantic.node(value).content;
+    if (node != .binding_use) return consumer;
+    const block = semantic.blocks.items[@intFromEnum(body)];
+    for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+        const statement = semantic.node(id).content;
+        if (statement == .binding_declaration and statement.binding_declaration == node.binding_use)
+            return id;
+    }
+    return null;
+}
+
 /// Identify the allocation and index operands of the checked primitive.
 pub fn slotAcquisition(
     semantic: *const graph.GlobalSemanticGraph,
@@ -1717,7 +1729,9 @@ pub fn slotAcquisition(
     consumer: graph.GlobalNodeId,
     pointer: graph.GlobalNodeId,
 ) ?EstablishedSlot {
-    const call = resultCall(semantic, slotInitializer(semantic, body, consumer, pointer)) orelse return null;
+    const operand = forwardedReferenceOperand(semantic, pointer);
+    const initializer = slotInitializer(semantic, body, consumer, operand);
+    const call = resultCall(semantic, forwardedReferenceOperand(semantic, initializer)) orelse return null;
     if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return null;
     const callee = semantic.function(call.callee);
     if (callee.safety_primitive != .establish_allocation_slot or callee.output.len != 1) return null;
@@ -1728,16 +1742,7 @@ pub fn slotAcquisition(
     if (fields.len != callee.input.len or fields.len <= roles.index_input) return null;
     const allocation = semantic.value_fields.items[fields.start + roles.backing_input].value;
     const index = semantic.value_fields.items[fields.start + roles.index_input].value;
-    const pointer_node = semantic.node(pointer).content;
-    const evaluation = if (pointer_node == .binding_use) blk: {
-        const block = semantic.blocks.items[@intFromEnum(body)];
-        for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
-            const statement = semantic.node(id).content;
-            if (statement == .binding_declaration and statement.binding_declaration == pointer_node.binding_use)
-                break :blk id;
-        }
-        return null;
-    } else consumer;
+    const evaluation = evaluationAnchor(semantic, body, consumer, operand) orelse return null;
     const choice = semantic.node(slotInitializer(semantic, body, evaluation, index)).content;
     if (choice != .choice_literal) return null;
     const payload = semantic.node(choice.choice_literal.payload orelse return null).content;
@@ -1745,16 +1750,7 @@ pub fn slotAcquisition(
         return null;
     const result = semantic.value_fields.items[payload.struct_value_literal.fields.start].value;
     if (!types.isBuiltin(semantic, semantic.node(result).ty orelse return null, .UIntNative)) return null;
-    const index_value = semantic.node(index).content;
-    const index_evaluation = if (index_value == .binding_use) blk: {
-        const block = semantic.blocks.items[@intFromEnum(body)];
-        for (semantic.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
-            const statement = semantic.node(id).content;
-            if (statement == .binding_declaration and statement.binding_declaration == index_value.binding_use)
-                break :blk id;
-        }
-        return null;
-    } else evaluation;
+    const index_evaluation = evaluationAnchor(semantic, body, evaluation, index) orelse return null;
     return .{
         .allocation = allocation,
         .raw_slot = semantic.value_fields.items[fields.start + roles.raw_slot_input].value,
