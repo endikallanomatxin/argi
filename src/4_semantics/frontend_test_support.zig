@@ -519,6 +519,7 @@ test "safety composes custody through a result-bearing call" {
         \\    result = ..ok ~owner
         \\}
         \\forward_owner := (.owner: Allocation) -> (.result: Allocation) {
+        \\    if owner.size == 0 { result = ~owner; return }
         \\    result = ~owner
         \\}
         \\forward := (.owner: Allocation) -> (.result: Outcome) {

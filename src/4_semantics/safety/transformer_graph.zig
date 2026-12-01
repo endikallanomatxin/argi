@@ -1296,7 +1296,7 @@ fn inferProductGroupWithSession(
                 .custody = member.custody,
                 .consumed_formals = member.custody,
                 .opaque_unsigned_inputs = opaque_inputs,
-                .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0 or
+                .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0 or member.custody.len != 0 or
                     (member.formals != null and member.result == null),
                 .fresh_unsigned_result = if (self.recipes[index].result_type) |ty|
                     if (untrackedUnsigned(self.graph_ref, ty)) member.result else null
@@ -2760,6 +2760,21 @@ const Domain = struct {
             .struct_field_access => |field| blk: {
                 if (!self.opaque_unsigned_reads) break :blk null;
                 const base = self.semantic.node(field.value).content;
+                if (base == .binding_use) {
+                    const binding = base.binding_use;
+                    if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
+                        break :blk null;
+                    const record = self.semantic.binding(binding);
+                    if (types.isCUnion(self.semantic, record.ty)) break :blk null;
+                    const fields = types.fields(self.semantic, record.ty) orelse break :blk null;
+                    if (field.field_index >= fields.len or
+                        !types.equal(self.semantic, ty, self.semantic.fields.items[fields.start + field.field_index].ty))
+                        return error.InvalidEvidenceCoordinate;
+                    const owner = try self.coordinate(binding);
+                    // Whole custody witnesses initialized fields. Numeric
+                    // evaluation alone does not grant their provenance.
+                    break :blk try self.context.select(try self.context.variable(owner), try self.access(owner, false), .no);
+                }
                 if (base != .dereference) break :blk null;
                 const pointer = self.semantic.node(base.dereference.pointer);
                 if (pointer.content != .binding_use) break :blk null;
