@@ -5616,6 +5616,33 @@ test "safety registered allocation separation resolves both evaluated receipts" 
         .factored_effect = renewal,
     }}, lexical, &context, arena.allocator(), .{}));
 
+    const record: graph.GlobalTypeId = @enumFromInt(3);
+    const record_ref: graph.GlobalTypeId = @enumFromInt(4);
+    try semantic.fields.append(a, .{ .name = name, .source = location, .ty = receipt });
+    try semantic.types.appendSlice(a, &.{
+        .{ .structural = .{ .fields = .{ .start = 0, .len = 1 } } },
+        .{ .pointer = .{ .child = record, .mutability = .read_only } },
+    });
+    semantic.bindings.items[0].ty = record_ref;
+    semantic.nodes.items[@intFromEnum(first)].ty = record_ref;
+    const dereferenced: graph.GlobalNodeId = @enumFromInt(@as(u32, @intCast(semantic.nodes.items.len)));
+    const field: graph.GlobalNodeId = @enumFromInt(@intFromEnum(dereferenced) + 1);
+    const projected: graph.GlobalNodeId = @enumFromInt(@intFromEnum(field) + 1);
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = record, .content = .{ .dereference = .{ .pointer = first, .ty = record, .pointer_type = record_ref } } },
+        .{ .source = location, .ty = receipt, .content = .{ .struct_field_access = .{ .value = dereferenced, .field_name = name, .field_index = 0 } } },
+        .{ .source = location, .ty = reference, .content = .{ .address_of = field } },
+    });
+    semantic.value_fields.items[0].value = projected;
+    var projected_evidence = lexical;
+    projected_evidence.exact_referents = bindings[0..1];
+    projected_evidence.observed_backings = &.{.{ .binding = bindings[0], .field = 0, .live = left_live, .initialized = right_live }};
+    const projected_effect = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, projected_evidence, &context, arena.allocator())).?.effect;
+    const projected_ready = try context.select(right, lexical_ready, .no);
+    try std.testing.expectEqual(projected_ready, try projected_effect.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(projected_ready, .no, .yes), projected_effect.violates);
+    try std.testing.expect(try projected_effect.establishes(projected_ready, separates, &context));
+
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
 }
