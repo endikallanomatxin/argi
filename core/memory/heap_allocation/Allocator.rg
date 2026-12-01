@@ -117,16 +117,14 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
     }
     if prefix != 0 and alignment < metadata.alignment { alignment = metadata.alignment }
     allocated ::= allocate_bytes(self, .size = total, .alignment = alignment)
-    tagged ::= _typed_allocation_result(
-        .allocated    = ~allocated
-        .element_size = element_size
-        .count        = count
-        .prefix       = prefix
-        .payload_size = bytes
-    )
-    match tagged {
+    match allocated {
         ..error ~failure { result = ..error ~failure }
         ..ok ~allocation {
+            allocation._slot_extent = ..some(
+                .value = _AllocationSlotExtent(.element_size = element_size, .count = count)
+            )
+            allocation.data.address = allocation.data.address + prefix
+            allocation.size = bytes
             match preserve {
                 ..some existing {
                     preserved: &Allocation = existing.value

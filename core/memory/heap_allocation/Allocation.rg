@@ -124,30 +124,6 @@ implement Deinit#(Allocation) (
     }
 )
 
--- Shared across element types. Preserve ordinary allocation failures while
--- attaching metadata only to successful receipts.
-_typed_allocation_result := (
-    .allocated    : Errable#(Allocation, (..out_of_memory)),
-    .element_size : UIntNative,
-    .count        : UIntNative,
-    .prefix       : UIntNative,
-    .payload_size : UIntNative
-) -> (.result: Errable#(Allocation, (..out_of_memory))) {
-
-    match allocated {
-        ..ok ~payload {
-            allocation ::= ~payload
-            allocation._slot_extent = ..some(
-                .value = _AllocationSlotExtent(.element_size = element_size, .count = count)
-            )
-            allocation.data.address = allocation.data.address + prefix
-            allocation.size = payload_size
-            result = ..ok ~allocation
-        }
-        ..error ~failure { result = ..error ~failure }
-    }
-}
-
 -- Called only after acquisition or arena range validation. This observation
 -- describes backing without reading its bytes or authorizing their use.
 _observe_allocation_storage := (.address: UIntNative, .size: UIntNative) -> (.reference: ?&UInt8) {
