@@ -1141,7 +1141,17 @@ pub fn inferProductGroup(
             defer frame.deinit();
             const frame_allocator = frame.allocator();
             var origins: std.ArrayList(Evidence.CustodyOrigins) = .empty;
-            var evidence: Evidence = .{ .exact_referents = member.exact_referents, .custody = member.custody, .consumed_formals = member.custody };
+            const formals = member.formals orelse self.ordered_bindings;
+            const scalar_arguments = self.recipes[index].untracked_scalar_arguments;
+            const opaque_inputs = try frame_allocator.alloc(graph.GlobalBindingId, scalar_arguments.len);
+            for (scalar_arguments, opaque_inputs) |ordinal, *input| input.* = formals[ordinal];
+            var evidence: Evidence = .{
+                .exact_referents = member.exact_referents,
+                .custody = member.custody,
+                .consumed_formals = member.custody,
+                .opaque_unsigned_inputs = opaque_inputs,
+                .opaque_unsigned_reads = opaque_inputs.len != 0,
+            };
             if (self.recipes[index].result_payload) |variant| {
                 const width = member.formals.?.len;
                 result_payload = .{
