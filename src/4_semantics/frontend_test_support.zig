@@ -338,6 +338,19 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_deallocator := (.deallocator: Virtual#(Deallocator)) -> () {
         \\    proof_test_accept_deallocator(.deallocator = deallocator)
         \\}
+        \\ProofTestDeallocator := (.marker: Bool)
+        \\implement Deinit#(ProofTestDeallocator) (
+        \\    .deinit = (.self: $&ProofTestDeallocator) -> () {}
+        \\)
+        \\implement Deallocator#($&ProofTestDeallocator) (
+        \\    ._deallocate = (.self: $&ProofTestDeallocator, .data: RawPointer#(UInt8), .size: UIntNative, .alignment: UIntNative) -> () {}
+        \\)
+        \\proof_test_owned_receiver := (.input: ProofTestDeallocator) -> (.result: ProofTestDeallocator) {
+        \\    owner ::= ~input
+        \\    deallocator := Virtual#(Deallocator)($&owner)
+        \\    proof_test_forward_deallocator(.deallocator = deallocator)
+        \\    result = ~owner
+        \\}
         \\proof_test_capture := (.memory: $&Memory) -> () {
         \\    deallocator := Virtual#(Deallocator)(memory)
         \\    proof_test_forward_deallocator(.deallocator = deallocator)
@@ -419,6 +432,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_projected_snapshot(.ffi = system.ffi)
         \\    proof_test_forward_projection(.holder = $&holder)
         \\    proof_test_projected_authorization(.holder = $&holder)
+        \\    owned_deallocator :: ProofTestDeallocator = (.marker = true)
+        \\    proof_test_owned_receiver(.input = ~owned_deallocator)
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
@@ -544,6 +559,10 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const overwritten_origin = try context.variable(decision.Relation.coordinate(@enumFromInt(7), .input));
                 try std.testing.expectEqual(both_observations, try projected_success.returnDomain(&context));
                 try std.testing.expect(try projected_success.establishes(both_observations, try context.select(overwritten_origin, .no, .yes), &context));
+                const owned_receiver = (try summaries.infer(try find(graph, "proof_test_owned_receiver"))).?.factored_effect.?;
+                const owned_input = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+                try std.testing.expectEqual(owned_input, try owned_receiver.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(owned_input, .no, .yes), owned_receiver.violates);
                 const capture = (try summaries.infer(try find(graph, "proof_test_capture"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try capture.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), capture.violates);

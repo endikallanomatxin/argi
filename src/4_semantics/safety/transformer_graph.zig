@@ -729,14 +729,21 @@ fn inferProductFlow(
             if (node != .binding_declaration) continue;
             const binding = node.binding_declaration;
             const local = semantic.binding(binding);
-            if (local.mutability != .constant or local.deferred_initialization or semantic.semanticType(local.ty) != .pointer) continue;
+            if (local.mutability != .constant or local.deferred_initialization) continue;
             const initializer = local.initialization orelse continue;
+            const ty = semantic.semanticType(local.ty);
+            const receiver = if (ty == .virtual)
+                localVirtualReceiver(semantic, initializer, local.ty) orelse continue
+            else if (ty == .pointer)
+                initializer
+            else
+                continue;
             if ((try seen.getOrPut(allocator, binding)).found_existing) continue;
-            if (freshCustodyTarget(semantic, custody.items, initializer)) |target| {
+            if (freshCustodyTarget(semantic, custody.items, receiver)) |target| {
                 try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
                 width = try std.math.add(usize, width, 1);
             } else {
-                const value = semantic.node(readReferenceBase(semantic, initializer) orelse initializer).content;
+                const value = semantic.node(readReferenceBase(semantic, receiver) orelse receiver).content;
                 if (value != .binding_use) continue;
                 const head = try uses.getOrPut(allocator, value.binding_use);
                 const next = if (head.found_existing) head.value_ptr.* else null;
@@ -1738,6 +1745,14 @@ fn sameImmutableValue(semantic: *const graph.GlobalSemanticGraph, a: graph.Globa
     };
 }
 
+fn localVirtualReceiver(semantic: *const graph.GlobalSemanticGraph, initializer: graph.GlobalNodeId, ty: graph.GlobalTypeId) ?graph.GlobalNodeId {
+    const node = semantic.node(initializer).content;
+    if (node != .virtualize) return null;
+    const capture = semantic.virtualizes.items[@intFromEnum(node.virtualize)];
+    if (capture.domains.len != 0 or !types.equal(semantic, ty, capture.virtual_type)) return null;
+    return capture.value;
+}
+
 /// Read-only conversion preserves the observation of its evaluated
 /// argument. Match the registered operation and its sole result field.
 pub fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?graph.GlobalNodeId {
@@ -2000,10 +2015,16 @@ const Domain = struct {
         for (self.custody_observations, 0..) |observation, index| {
             if (index < self.explicit_custody_observations) _ = try self.coordinate(observation.binding);
             try self.validateEvidenceSlot(observation.live);
-            const ty = self.semantic.semanticType(self.semantic.binding(observation.binding).ty);
-            if (ty != .pointer or
+            const binding = self.semantic.binding(observation.binding);
+            const ty = self.semantic.semanticType(binding.ty);
+            const receiver = if (ty == .virtual and index >= self.explicit_custody_observations) blk: {
+                const value = localVirtualReceiver(self.semantic, binding.initialization orelse return error.InvalidEvidenceCoordinate, binding.ty) orelse
+                    return error.InvalidEvidenceCoordinate;
+                break :blk self.semantic.semanticType(self.semantic.node(value).ty orelse return error.InvalidEvidenceCoordinate);
+            } else ty;
+            if (receiver != .pointer or
                 std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, observation.target) == null or
-                !types.equal(self.semantic, ty.pointer.child, self.semantic.binding(observation.target).ty))
+                !types.equal(self.semantic, receiver.pointer.child, self.semantic.binding(observation.target).ty))
                 return error.InvalidEvidenceCoordinate;
             for (self.custody_observations[0..index]) |previous| {
                 if (previous.binding == observation.binding or previous.live == observation.live)
@@ -2298,8 +2319,14 @@ const Domain = struct {
         rhs: graph.GlobalNodeId,
         permission: decision.Formula,
     ) !State {
-        const ty = self.semantic.semanticType(self.semantic.binding(observation.binding).ty).pointer;
-        const target = try self.indirectCustodyTarget(rhs, ty.mutability) orelse return error.UnsupportedTransformerNode;
+        const binding = self.semantic.binding(observation.binding);
+        const receiver = if (self.semantic.semanticType(binding.ty) == .virtual)
+            localVirtualReceiver(self.semantic, rhs, binding.ty) orelse return error.MissingVirtualReceiver
+        else
+            rhs;
+        const ty = self.semantic.semanticType(if (receiver == rhs) binding.ty else self.semantic.node(receiver).ty orelse return error.UnsupportedTransformerNode);
+        if (ty != .pointer) return error.UnsupportedTransformerNode;
+        const target = try self.indirectCustodyTarget(receiver, ty.pointer.mutability) orelse return error.UnsupportedTransformerNode;
         if (target.binding != observation.target) return error.UnsupportedTransformerNode;
         const owner = try self.coordinate(target.binding);
         const occupied = try self.context.variable(owner);
@@ -3726,6 +3753,11 @@ const Domain = struct {
         const capture_id = switch (node.content) {
             .virtualize => |id| id,
             .binding_use => |binding| blk: {
+                for (self.custody_observations) |observation| {
+                    if (observation.binding != binding) continue;
+                    const storage = try self.coordinate(observation.target);
+                    return .{ .storage = storage, .live = observation.live, .initialized = storage };
+                }
                 if (self.findObservedBacking(binding, null) catch null) |backing|
                     return .{ .storage = try self.coordinate(binding), .live = backing.live };
                 const local = self.semantic.binding(binding);
