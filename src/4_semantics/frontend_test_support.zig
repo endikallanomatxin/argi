@@ -282,6 +282,14 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_flip_literal := () -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_flip(.choice = ..accepted).result
         \\}
+        \\proof_test_write_tag := (.target: $&(..accepted, ..skipped)) -> () {
+        \\    target& = ..skipped
+        \\}
+        \\proof_test_forward_tag := () -> (.result: (..accepted, ..skipped)) {
+        \\    tag :: (..accepted, ..skipped) = ..accepted
+        \\    proof_test_write_tag(.target = $&tag)
+        \\    result = tag
+        \\}
         \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    if allocation&._storage_size == 0 { abort }
         \\    result = ..accepted
@@ -484,6 +492,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_snapshot_alias(.initial = first.size != 0)
         \\    proof_test_flip_literal()
+        \\    proof_test_forward_tag()
         \\    proof_test_flip_count(.count = first.size)
         \\    proof_test_forward_count(.count = first.size)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
@@ -553,6 +562,10 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const literal_flip = (try summaries.infer(try find(graph, "proof_test_flip_literal"))).?.effect;
                 try std.testing.expectEqual(decision.Formula.yes, try literal_flip.returnDomain(&context));
                 try std.testing.expect(try literal_flip.establishes(.yes, allowed, &context));
+                const written_tag = (try summaries.infer(try find(graph, "proof_test_forward_tag"))).?.effect;
+                try std.testing.expectEqual(decision.Formula.yes, try written_tag.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, written_tag.violates);
+                try std.testing.expect(try written_tag.establishes(.yes, allowed, &context));
                 const observed_id = try find(graph, "proof_test_observed_outcome");
                 const observed = (try summaries.infer(observed_id)).?.effect;
                 const forwarded_observation_id = try find(graph, "proof_test_forward_observation");

@@ -989,7 +989,7 @@ const GroupMember = struct {
             const parameter = semantic.binding(binding);
             if (result == null and (parameter.mutability != .constant or parameter.deferred_initialization)) return null;
             const ty = parameter.ty;
-            if (types.isBuiltin(semantic, ty, .Bool) or value_shape.tagOnlyChoice(semantic, ty) != null) {
+            if (isSingleBit(semantic, ty)) {
                 if (parameter.deferred_initialization) return null;
                 try copied_bit_arguments.append(arena, ordinal);
                 continue;
@@ -1001,7 +1001,7 @@ const GroupMember = struct {
             const shape = value_shape.describe(semantic, ty);
             if (shape == .reference) {
                 if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
-                if (shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
+                if (shape.reference.mutability == .read_write and isSingleBit(semantic, shape.reference.child)) {
                     try referents.append(arena, binding);
                 } else {
                     // A mutable handle can satisfy an observation-only
@@ -1069,6 +1069,10 @@ fn originCells(allocator: std.mem.Allocator, start: usize, count: usize) ![]Slot
     const cells = try allocator.alloc(Slot, count);
     for (cells, start..) |*cell, index| cell.* = @enumFromInt(index);
     return cells;
+}
+
+fn isSingleBit(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return types.isBuiltin(semantic, ty, .Bool) or value_shape.tagOnlyChoice(semantic, ty) != null;
 }
 
 fn isWholeOwner(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
@@ -2023,14 +2027,13 @@ const Domain = struct {
             _ = try self.coordinate(binding);
             const ty = self.semantic.semanticType(self.semantic.binding(binding).ty);
             if (ty != .pointer) return error.InvalidEvidenceCoordinate;
-            const referent = self.semantic.semanticType(ty.pointer.child);
             const has_unsigned_fields = for (self.unsigned_cells) |cell| {
                 if (cell.binding == binding and cell.field != null) break true;
             } else false;
             const has_backing_fields = for (self.observed_backings) |backing| {
                 if (backing.binding == binding and backing.field != null) break true;
             } else false;
-            if (!has_unsigned_fields and !has_backing_fields and (referent != .builtin or referent.builtin != .Bool))
+            if (!has_unsigned_fields and !has_backing_fields and !isSingleBit(self.semantic, ty.pointer.child))
                 return error.InvalidEvidenceCoordinate;
             if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents[0..index], binding) != null)
                 return error.InvalidEvidenceCoordinate;
@@ -2127,14 +2130,15 @@ const Domain = struct {
         const ty = self.semantic.semanticType(node.ty orelse return error.UnsupportedTransformerNode);
         if (ty != .pointer or (write and ty.pointer.mutability != .read_write))
             return error.UnsupportedTransformerNode;
-        const pointee = self.semantic.semanticType(ty.pointer.child);
-        if (pointee != .builtin or pointee.builtin != .Bool) return error.UnsupportedTransformerNode;
+        if (!isSingleBit(self.semantic, ty.pointer.child)) return error.UnsupportedTransformerNode;
         if (node.content == .address_of) {
             const child = self.semantic.node(node.content.address_of).content;
             if (child != .binding_use) return error.UnsupportedTransformerNode;
             if (write and self.semantic.binding(child.binding_use).mutability == .constant)
                 return error.UnsupportedTransformerNode;
-            const slot = try self.bindingSlot(child.binding_use);
+            if (!types.equal(self.semantic, self.semantic.binding(child.binding_use).ty, ty.pointer.child))
+                return error.UnsupportedTransformerNode;
+            const slot = try self.coordinate(child.binding_use);
             return .{ .when_false = slot, .when_true = slot };
         }
         if (node.content != .binding_use) return error.UnsupportedTransformerNode;
@@ -2144,12 +2148,14 @@ const Domain = struct {
         }
         for (self.references) |reference| {
             if (reference.binding != node.content.binding_use) continue;
-            if (write) for (reference.targets) |binding| {
-                if (self.semantic.binding(binding).mutability == .constant) return error.UnsupportedTransformerNode;
-            };
+            for (reference.targets) |binding| {
+                const decl = self.semantic.binding(binding);
+                if (!types.equal(self.semantic, decl.ty, ty.pointer.child) or (write and decl.mutability == .constant))
+                    return error.UnsupportedTransformerNode;
+            }
             return .{
-                .when_false = try self.bindingSlot(reference.targets[0]),
-                .when_true = try self.bindingSlot(reference.targets[1]),
+                .when_false = try self.coordinate(reference.targets[0]),
+                .when_true = try self.coordinate(reference.targets[1]),
                 .selector = try self.context.variable(try self.coordinate(reference.binding)),
                 .live = try self.evidenceBit(reference.live),
                 .ready = try self.access(try self.coordinate(reference.binding), false),
@@ -3299,7 +3305,7 @@ const Domain = struct {
                     const copied_bit = std.mem.indexOfScalar(usize, resolved.copied_bit_arguments, argument_index) != null;
                     if (copied_bit and argument == .binding_use) {
                         const ty = self.semantic.binding(argument.binding_use).ty;
-                        if (!types.isBuiltin(self.semantic, ty, .Bool) and value_shape.tagOnlyChoice(self.semantic, ty) == null)
+                        if (!isSingleBit(self.semantic, ty))
                             return error.UnsupportedTransformerNode;
                         const slot = try self.coordinate(argument.binding_use);
                         try scalar_snapshots.append(allocator, .{ .formal = argument_index, .actual = slot });
@@ -3398,7 +3404,9 @@ const Domain = struct {
                             const referent = self.semantic.node(id).content;
                             if (referent != .binding_use or self.semantic.binding(referent.binding_use).mutability == .constant)
                                 return error.UnsupportedTransformerNode;
-                            break :blk try self.bindingSlot(referent.binding_use);
+                            if (!isSingleBit(self.semantic, self.semantic.binding(referent.binding_use).ty))
+                                return error.UnsupportedTransformerNode;
+                            break :blk try self.coordinate(referent.binding_use);
                         },
                         else => return error.UnsupportedTransformerNode,
                     };
@@ -4492,10 +4500,12 @@ const Domain = struct {
                     }
                     if (try self.indirectCustodyTarget(assign.pointer, .read_write)) |target|
                         return try self.custodyMove(state, target, assign.value);
-                    // A cleanup target is metadata for this Boolean store.
-                    // A checked replacement node is still unsupported.
                     const target = try self.pointerTarget(assign.pointer, true);
-                    const value = try self.expression(assign.value);
+                    const pointee = self.semantic.semanticType(pointer.ty.?).pointer.child;
+                    const value = if (types.isBuiltin(self.semantic, pointee, .Bool))
+                        try self.expression(assign.value)
+                    else
+                        try self.choiceValue(assign.value, pointee);
                     const safe = try self.context.select(value.safe, try self.authorized(target, true), .no);
                     const yes = [_]decision.Write{.{ .slot = target.when_true, .value = value.value }};
                     const no = [_]decision.Write{.{ .slot = target.when_false, .value = value.value }};
