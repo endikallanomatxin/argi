@@ -414,10 +414,20 @@ test "safety composes custody through a result-bearing call" {
         \\forward := (.owner: Allocation) -> (.result: Outcome) {
         \\    result = pack(.owner = ~owner).result
         \\}
+        \\repack := (.owner: Allocation) -> (.result: Outcome) {
+        \\    intermediate ::= forward(.owner = ~owner).result
+        \\    match intermediate {
+        \\        ..ok ~payload {
+        \\            local ::= ~payload
+        \\            result = ..ok ~local
+        \\        }
+        \\        ..failed { result = ..failed }
+        \\    }
+        \\}
         \\main := (.system: System) -> () {
         \\    allocator ::= GeneralPurposeAllocator(.allocator = system.page_allocator)
         \\    owner ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1))
-        \\    output ::= forward(.owner = ~owner)
+        \\    output ::= repack(.owner = ~owner)
         \\}
         }},
         .check_graph = struct {
@@ -429,13 +439,13 @@ test "safety composes custody through a result-bearing call" {
                 var summaries: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = storage.allocator() };
                 defer summaries.deinit();
                 var pack_id: ?sg.GlobalFunctionId = null;
-                var forward_id: ?sg.GlobalFunctionId = null;
+                var repack_id: ?sg.GlobalFunctionId = null;
                 for (graph.functions.items, 0..) |function, index| {
                     const name = graph.text(graph.declarationSourceName(function.declaration));
                     if (std.mem.eql(u8, name, "pack")) pack_id = @enumFromInt(index);
-                    if (std.mem.eql(u8, name, "forward")) forward_id = @enumFromInt(index);
+                    if (std.mem.eql(u8, name, "repack")) repack_id = @enumFromInt(index);
                 }
-                const summary = (try summaries.infer(forward_id orelse return error.MissingProofTestFunction)) orelse
+                const summary = (try summaries.infer(repack_id orelse return error.MissingProofTestFunction)) orelse
                     return error.MissingCallTransformer;
                 const pack = (try summaries.infer(pack_id orelse return error.MissingProofTestFunction)) orelse
                     return error.MissingCallTransformer;

@@ -628,14 +628,9 @@ fn inferProductFlow(
                     try scalar_locals.append(allocator, id);
                 continue;
             }
-            if (evidence.custody.len == 0) continue;
             const initializer = semantic.node(local.initialization orelse continue).content;
-            if (initializer != .move_value) continue;
-            for (evidence.custody) |owner| {
-                if (!types.equal(semantic, local.ty, semantic.binding(owner).ty)) continue;
+            if (initializer == .move_value and types.hasDestructor(semantic, local.ty))
                 try custody.append(allocator, id);
-                break;
-            }
         }
     }
     var plain_payloads: std.ArrayList(graph.GlobalBindingId) = .empty;
