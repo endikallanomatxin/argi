@@ -3965,3 +3965,19 @@ the allocation result. The entry point stops at the System record.
 These are interface gaps ahead of the relocation and loop transfers.
 Passing the virtual allocator alone would therefore not establish a
 complete growth proof.
+
+A temporary Debug probe admitted virtual values and references to
+virtual values in input frames, leaving transfer rules untouched.
+Across the three collection controls, accepted counts moved from
+19/16/19 to 20/17/20 and the pass still had zero rejections. Growth
+advanced from its signature to frame construction and stopped at the
+local `preserve` choice containing a borrowed receipt. The allocation
+wrapper stopped at the same choice in its signature. Concrete providers
+still stopped at the choice containing an owning result.
+
+The probe was reverted. Admitting the handle type gives little coverage
+without a consistent interpretation of choice payloads. A shared
+payload model needs to carry the observed receipt on one path and
+custody of a returned receipt on another. Virtual calls additionally
+need their verified access and outcome effects. Treating these
+interfaces as plain slots would lose those obligations.
