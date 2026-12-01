@@ -286,39 +286,96 @@ pub const ProcedureSummaries = struct {
     arena: std.mem.Allocator,
     cancellation: Cancellation = .{},
     entries: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, Entry) = .empty,
+    components: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, []const GroupMember) = .empty,
 
     const Entry = union(enum) {
         active,
-        complete: ?ResolvedCall,
+        complete: ResolvedCall,
     };
 
     pub fn deinit(self: *ProcedureSummaries) void {
         self.entries.deinit(self.context.allocator);
+        self.components.deinit(self.context.allocator);
     }
 
     pub fn infer(self: *ProcedureSummaries, id: graph.GlobalFunctionId) anyerror!?ResolvedCall {
         try self.cancellation.check();
-        const entry = try self.entries.getOrPut(self.context.allocator, id);
-        if (entry.found_existing) return switch (entry.value_ptr.*) {
+        if (@intFromEnum(id) >= self.semantic.functions.items.len) return null;
+        if (self.entries.get(id)) |entry| return switch (entry) {
             .active => error.MissingCallTransformer,
             .complete => |summary| summary,
         };
-        entry.value_ptr.* = .active;
-        errdefer _ = self.entries.remove(id);
-        const summary = try self.solve(id);
-        self.entries.getPtr(id).?.* = .{ .complete = summary };
-        return summary;
+        if (!self.components.contains(id)) {
+            var walk: ComponentDiscovery = .{ .session = self };
+            defer walk.deinit();
+            _ = try walk.visit(id);
+        }
+        const members = self.components.get(id).?;
+        if (members.len == 0) return null;
+        const allocator = self.context.allocator;
+        const summaries = try allocator.alloc(ResolvedCall, members.len);
+        defer allocator.free(summaries);
+        const products = try allocator.alloc(Product, members.len);
+        defer allocator.free(products);
+
+        try self.entries.ensureUnusedCapacity(allocator, @intCast(members.len));
+        for (members) |member| self.entries.putAssumeCapacityNoClobber(member.function, .active);
+        errdefer for (members) |member| {
+            _ = self.entries.remove(member.function);
+        };
+        try inferProductGroupWithSession(self, &.{}, members, products, self.arena, summaries);
+        for (members, summaries) |member, summary| {
+            self.entries.getPtr(member.function).?.* = .{ .complete = summary };
+        }
+        return self.entries.get(id).?.complete;
     }
 
-    fn solve(self: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
-        var frame = std.heap.ArenaAllocator.init(self.context.allocator);
-        defer frame.deinit();
-        const member = (try GroupMember.fromFunction(self.semantic, id, frame.allocator())) orelse return null;
-        var summary: ResolvedCall = undefined;
-        var product: [1]Product = undefined;
-        try inferProductGroupWithSession(self, &.{}, &.{member}, &product, self.arena, &summary);
-        return summary;
-    }
+    const ComponentDiscovery = struct {
+        session: *ProcedureSummaries,
+        active: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, usize) = .empty,
+        stack: std.ArrayList(GroupMember) = .empty,
+
+        fn deinit(self: *ComponentDiscovery) void {
+            self.active.deinit(self.session.context.allocator);
+            self.stack.deinit(self.session.context.allocator);
+        }
+
+        // A dependency still on the stack gives the earliest member
+        // reachable from this subtree. Published components are closed.
+        fn visit(self: *ComponentDiscovery, id: graph.GlobalFunctionId) anyerror!?usize {
+            const session = self.session;
+            try session.cancellation.check();
+            if (@intFromEnum(id) >= session.semantic.functions.items.len or session.components.contains(id)) return null;
+            if (self.active.get(id)) |index| return index;
+            const allocator = session.context.allocator;
+            const member = (try GroupMember.fromFunction(session.semantic, id, session.arena)) orelse {
+                try session.components.put(allocator, id, &.{});
+                return null;
+            };
+
+            const index = self.stack.items.len;
+            try self.stack.append(allocator, member);
+            try self.active.put(allocator, id, index);
+            var earliest = index;
+            const flow = try flow_mod.Flow.lower(allocator, session.semantic, member.body);
+            defer flow.deinit(allocator);
+            for (flow.blocks) |block| {
+                const callee = statementCallee(session.semantic, block.action) orelse continue;
+                if (try self.visit(callee)) |dependency| earliest = @min(earliest, dependency);
+            }
+            if (earliest != index) return earliest;
+
+            const suffix = self.stack.items[index..];
+            try session.components.ensureUnusedCapacity(allocator, @intCast(suffix.len));
+            const component = try session.arena.dupe(GroupMember, suffix);
+            for (component) |item| {
+                session.components.putAssumeCapacityNoClobber(item.function, component);
+                _ = self.active.remove(item.function);
+            }
+            self.stack.shrinkRetainingCapacity(index);
+            return null;
+        }
+    };
 };
 
 const ScalarParameter = enum { boolean, opaque_unsigned };
@@ -929,6 +986,18 @@ fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeI
     return if (call == .function_call) call.function_call else null;
 }
 
+fn statementCallee(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Flow.Block.Action) ?graph.GlobalFunctionId {
+    if (action != .statement) return null;
+    const call = switch (semantic.node(action.statement).content) {
+        .function_call => |call| call,
+        .assignment => |assignment| resultCall(semantic, assignment.value) orelse return null,
+        .binding_declaration => |binding| resultCall(semantic, semantic.binding(binding).initialization orelse return null) orelse return null,
+        else => return null,
+    };
+    if (call.callee_value != null) return null;
+    return call.callee;
+}
+
 /// Analyze mutually recursive bodies with either shared coordinates
 /// or exact, explicitly bound formal cells.
 pub fn inferGroup(
@@ -984,7 +1053,7 @@ fn inferProductGroupWithSession(
     members: []const GroupMember,
     results: []Product,
     arena: std.mem.Allocator,
-    single_summary: ?*ResolvedCall,
+    published_calls: ?[]ResolvedCall,
 ) !void {
     const semantic = procedures.semantic;
     const context = procedures.context;
@@ -1022,16 +1091,8 @@ fn inferProductGroupWithSession(
         flow.* = try flow_mod.Flow.lower(allocator, semantic, member.body);
         lowered += 1;
         for (flow.blocks) |block| {
-            if (block.action != .statement) continue;
-            const node = semantic.node(block.action.statement).content;
-            const call = switch (node) {
-                .function_call => |call| call,
-                .assignment => |assignment| resultCall(semantic, assignment.value) orelse continue,
-                .binding_declaration => |binding| resultCall(semantic, semantic.binding(binding).initialization orelse continue) orelse continue,
-                else => continue,
-            };
-            if (call.callee_value != null) continue;
-            const callee = indices.get(call.callee) orelse continue;
+            const id = statementCallee(semantic, block.action) orelse continue;
+            const callee = indices.get(id) orelse continue;
             const uses = &callers[callee];
             if (uses.items.len != 0 and uses.items[uses.items.len - 1] == caller) continue;
             try uses.append(allocator, caller);
@@ -1042,7 +1103,7 @@ fn inferProductGroupWithSession(
     defer workspace.deinit();
     const work = workspace.allocator();
     const recipes = try work.alloc(ResolvedCall, members.len);
-    const recipe_storage = if (single_summary != null) arena else work;
+    const recipe_storage = if (published_calls != null) arena else work;
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
         const arity = formals.len - @intFromBool(member.result != null);
@@ -1223,10 +1284,11 @@ fn inferProductGroupWithSession(
                 return error.UnresolvedReferenceTarget;
         }
     }
-    if (single_summary) |summary| {
-        std.debug.assert(members.len == 1);
-        summary.* = recipes[0];
-        summary.factored_effect = results[0];
+    if (published_calls) |published| {
+        for (published, recipes, results) |*summary, recipe, effect| {
+            summary.* = recipe;
+            summary.factored_effect = effect;
+        }
     }
 }
 

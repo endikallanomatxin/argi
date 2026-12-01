@@ -287,9 +287,12 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_capacity_forward := (.allocation: $&Allocation) -> () {
         \\    proof_test_capacity(.allocation = allocation)
         \\}
+        \\proof_test_recursive_partner := (.allocation: &Allocation) -> () {
+        \\    proof_test_recursive(.allocation = allocation, .descend = false)
+        \\}
         \\proof_test_recursive := (.allocation: &Allocation, .descend: Bool) -> () {
         \\    if descend {
-        \\        proof_test_recursive(.allocation = allocation, .descend = false)
+        \\        proof_test_recursive_partner(.allocation = allocation)
         \\    } else {
         \\        if allocation&._storage_size == 0 { abort }
         \\    }
@@ -404,6 +407,11 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);
                 const recursive = (try summaries.infer(try find(graph, "proof_test_recursive"))).?.factored_effect.?;
+                const partner_id = try find(graph, "proof_test_recursive_partner");
+                try std.testing.expect(summaries.entries.contains(partner_id));
+                const partner = (try summaries.infer(partner_id)).?.factored_effect.?;
+                const partner_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                try std.testing.expectEqual(partner_live, try partner.returnDomain(&context));
                 const recursive_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 try std.testing.expectEqual(recursive_live, try recursive.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(recursive_live, .no, .yes), recursive.violates);
