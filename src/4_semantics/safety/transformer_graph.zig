@@ -94,6 +94,8 @@ pub const Evidence = struct {
     /// Enable exact private unsigned cells for snapshot experiments.
     model_unsigned_locals: bool = false,
     opaque_unsigned_inputs: []const graph.GlobalBindingId = &.{},
+    /// Allow safety-only evaluation of scalar fields through these borrows.
+    opaque_unsigned_reads: bool = false,
     references: []const ReferenceInput = &.{},
     /// Explicitly bound live, exact referents. These bindings name their
     /// pointee cells in the frame, with no separately modeled handle slot.
@@ -354,6 +356,7 @@ pub fn inferReadOnlyProcedure(
     const inferred = (try inferProduct(semantic, body, formals, calls, .{
         .extra_slots = backings.items.len,
         .opaque_unsigned_inputs = opaque_inputs.items,
+        .opaque_unsigned_reads = true,
         .observed_backings = backings.items,
     }, context, arena, cancellation)) orelse return null;
     return .{
@@ -722,6 +725,7 @@ fn inferProductFlow(
         .footprint = footprint,
         .unsigned_cells = evidence.unsigned_cells,
         .opaque_unsigned_inputs = evidence.opaque_unsigned_inputs,
+        .opaque_unsigned_reads = evidence.opaque_unsigned_reads,
         .unsigned_start = unsigned_start,
         .unsigned_order = unsigned_order,
         .unsigned_locals = unsigned_locals.items,
@@ -1519,6 +1523,7 @@ const Domain = struct {
     footprint: []const Slot,
     unsigned_cells: []const Evidence.UnsignedCell,
     opaque_unsigned_inputs: []const graph.GlobalBindingId,
+    opaque_unsigned_reads: bool,
     unsigned_start: usize,
     unsigned_order: []const Slot,
     unsigned_locals: []const graph.GlobalBindingId,
@@ -2348,6 +2353,23 @@ const Domain = struct {
                     return error.InvalidEvidenceCoordinate;
                 break :blk try self.access(try self.coordinate(binding), false);
             },
+            .struct_field_access => |field| blk: {
+                if (!self.opaque_unsigned_reads) break :blk null;
+                const base = self.semantic.node(field.value).content;
+                if (base != .dereference) break :blk null;
+                const pointer = self.semantic.node(base.dereference.pointer);
+                if (pointer.content != .binding_use) break :blk null;
+                const binding = pointer.content.binding_use;
+                const parameter = self.semantic.binding(binding);
+                const reference = self.semantic.semanticType(parameter.ty);
+                if (reference != .pointer or reference.pointer.mutability != .read_only or
+                    parameter.mutability != .constant or parameter.deferred_initialization) break :blk null;
+                const backing = self.findObservedBacking(binding, null) catch break :blk null;
+                const initialized = try self.evidenceBit(backing.initialized);
+                const live = try self.context.variable(backing.live);
+                const readable = try self.access(try self.coordinate(binding), false);
+                break :blk try self.context.select(live, try self.context.select(initialized, readable, .no), .no);
+            },
             .binary_operation => |op| switch (op.operator) {
                 .addition, .subtraction, .multiplication => blk: {
                     const left = (try self.opaqueUnsignedAccess(op.left)) orelse break :blk null;
@@ -2361,7 +2383,7 @@ const Domain = struct {
     }
 
     fn opaqueComparisonAccess(self: Domain, id: graph.GlobalNodeId) !?decision.Formula {
-        if (self.opaque_unsigned_inputs.len == 0) return null;
+        if (!self.opaque_unsigned_reads and self.opaque_unsigned_inputs.len == 0) return null;
         const node = self.semantic.node(id).content;
         if (node != .comparison) return null;
         const left = (try self.opaqueUnsignedAccess(node.comparison.left)) orelse return null;

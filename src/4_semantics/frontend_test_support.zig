@@ -225,8 +225,8 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
         original,
         \\
         \\proof_test_gate := (.first: &Allocation, .second: &Allocation, .pass: Bool, .span: UIntNative) -> () {
+        \\    if span > second&._storage_address - first&._storage_address { abort }
         \\    if pass {
-        \\        if span > 9 - span { abort }
         \\        _trust_disjoint_allocations(.first = first, .second = second)
         \\    } else {
         \\        abort
@@ -269,6 +269,12 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
                 try std.testing.expectEqual([2]usize{ 1, 0 }, guarantee.arguments);
                 const relation = forward.factored_effect.?;
                 const pass = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const first_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                const second_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+                const both_live = try context.select(first_live, second_live, .no);
+                // Even when the Boolean gate aborts, an earlier metadata
+                // read still requires both references to be live.
+                try std.testing.expectEqual(try context.select(both_live, .no, .yes), relation.violates);
                 const returned = try relation.returnDomain(&context);
                 try std.testing.expect(returned != .no);
                 try std.testing.expectEqual(returned, try context.select(pass, returned, .no));
