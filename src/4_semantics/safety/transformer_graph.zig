@@ -1591,7 +1591,7 @@ fn projectedReferentField(semantic: *const graph.GlobalSemanticGraph, expression
 
 fn storedReferenceField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
     if (value_shape.describe(semantic, semantic.node(expression).ty orelse return null) != .reference) return null;
-    return projectedReferentField(semantic, expression);
+    return projectedReferentField(semantic, forwardedReferenceOperand(semantic, expression));
 }
 
 /// Resolve a direct field address relative to the reference it traverses.
