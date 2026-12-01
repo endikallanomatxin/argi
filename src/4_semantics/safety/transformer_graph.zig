@@ -5483,6 +5483,28 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const unauthorized = try context.select(permitted, .no, callable);
     try std.testing.expect(!try guarded_write.establishes(unauthorized, .yes, &context));
 
+    const destination: graph.GlobalBindingId = @enumFromInt(2);
+    try semantic.bindings.append(a, .{ .name = name, .source = location, .ty = receipt, .mutability = .variable });
+    const moved_value: graph.GlobalNodeId = @enumFromInt(7);
+    const move: graph.GlobalNodeId = @enumFromInt(8);
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = receipt, .content = .{ .move_value = second } },
+        .{ .source = location, .ty = null, .content = .{ .assignment = .{ .binding = destination, .value = moved_value } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ call, move });
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 2, .len = 2 } });
+    lexical.observed_backings = &.{.{ .binding = bindings[0], .live = @enumFromInt(3) }};
+    lexical.custody = &.{ bindings[1], destination };
+    const relocated = (try inferProduct(&semantic, @enumFromInt(2), &.{ bindings[0], bindings[1], destination }, &.{}, lexical, &context, arena.allocator(), .{})).?;
+    const destination_owned = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+    const preserved_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const move_ready = try context.select(preserved_live, try context.select(destination_owned, .no, current_owner), .no);
+    const separation_after_move = try context.variable(decision.Relation.coordinate(relocated.reservation_checks[0].separated, .input));
+    const absent = try context.select(separation_after_move, .no, .yes);
+    const custody_moved = try context.select(current_owner, .no, destination_owned);
+    try std.testing.expectEqual(move_ready, try relocated.effect.returnDomain(&context));
+    try std.testing.expect(try relocated.effect.establishes(move_ready, try context.select(custody_moved, absent, .no), &context));
+
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
 }
