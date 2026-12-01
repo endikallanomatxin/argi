@@ -302,6 +302,59 @@ pub const InferredProduct = struct {
     }
 };
 
+/// Derive a frame for a procedure with Boolean and read-only reference
+/// inputs. Reference parameters carry their entry observation; the body
+/// determines which observations it actually requires or refines.
+pub fn inferReadOnlyProcedure(
+    semantic: *const graph.GlobalSemanticGraph,
+    id: graph.GlobalFunctionId,
+    calls: []const ResolvedCall,
+    context: *decision.Context,
+    arena: std.mem.Allocator,
+    cancellation: Cancellation,
+) !?ResolvedCall {
+    const function = semantic.function(id);
+    const body = function.body orelse return null;
+    if (function.safety_primitive != .none or function.flags.is_once or function.flags.is_c_abi or
+        function.output.len != 0 or function.input.len != function.input_bindings.len) return null;
+    const inputs = function.input_bindings;
+    const formals = semantic.binding_refs.items[inputs.start..][0..inputs.len];
+    const scratch = context.allocator;
+    var backings: std.ArrayList(Evidence.ObservedBacking) = .empty;
+    defer backings.deinit(scratch);
+    var observations: std.ArrayList(ResolvedCall.Observation) = .empty;
+    defer observations.deinit(scratch);
+    var booleans: std.ArrayList(usize) = .empty;
+    defer booleans.deinit(scratch);
+    for (formals, 0..) |binding, ordinal| {
+        const parameter = semantic.binding(binding);
+        if (parameter.mutability != .constant) return null;
+        const ty = semantic.semanticType(parameter.ty);
+        if (ty == .builtin and ty.builtin == .Bool) {
+            try booleans.append(scratch, ordinal);
+            continue;
+        }
+        if (ty != .pointer or ty.pointer.mutability != .read_only) return null;
+        try backings.append(scratch, .{
+            .binding = binding,
+            .live = @enumFromInt(formals.len + observations.items.len),
+        });
+        try observations.append(scratch, .{ .argument = ordinal });
+    }
+    const inferred = (try inferProduct(semantic, body, formals, calls, .{
+        .extra_slots = backings.items.len,
+        .observed_backings = backings.items,
+    }, context, arena, cancellation)) orelse return null;
+    return .{
+        .callee = id,
+        .factored_effect = inferred.effect,
+        .formal_count = formals.len,
+        .observations = try arena.dupe(ResolvedCall.Observation, observations.items),
+        .boolean_arguments = try arena.dupe(usize, booleans.items),
+        .reservation_postconditions = try inferred.reservationPostconditions(semantic, formals, arena),
+    };
+}
+
 /// Infer in callee coordinates. The caller's arena owns the factors and
 /// their footprints, so the result can be used as a modular call effect.
 pub fn inferProduct(
@@ -2531,10 +2584,10 @@ const Domain = struct {
                     if (argument == .binding_use) {
                         const actual = self.semantic.binding(argument.binding_use);
                         const ty = self.semantic.semanticType(actual.ty);
-                        const observes_receipt = for (resolved.reservation_postconditions) |post| {
-                            if (post.arguments[0] == argument_index or post.arguments[1] == argument_index) break true;
+                        const observes_reference = for (resolved.observations) |observation| {
+                            if (observation.argument == argument_index and observation.field == null) break true;
                         } else false;
-                        if (observes_receipt and ty == .pointer and ty.pointer.mutability == .read_only) {
+                        if (observes_reference and ty == .pointer and ty.pointer.mutability == .read_only) {
                             const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
                             if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
                                 return error.UnsupportedTransformerNode;
@@ -5650,14 +5703,24 @@ test "safety registered allocation separation resolves both evaluated receipts" 
         .separated = separated,
     }}, reordered);
     try std.testing.expectEqual(@as(usize, 0), (try trusted.reservationPostconditions(&semantic, bindings[0..1], arena.allocator())).len);
-    semantic.functions.items[0].safety_primitive = .none;
-    const modular = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{.{
-        .callee = @enumFromInt(0),
-        .formal_count = 2,
-        .observations = &.{ .{ .argument = 0 }, .{ .argument = 1 } },
-        .reservation_postconditions = published,
-        .factored_effect = trusted.effect,
-    }}, evidence, &context, arena.allocator())).?;
+    try semantic.binding_refs.appendSlice(a, bindings);
+    const wrapper: graph.GlobalFunctionId = @enumFromInt(1);
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 2 },
+        .input_bindings = .{ .start = 0, .len = 2 },
+        .output = .{ .start = 0, .len = 0 },
+        .body = @enumFromInt(0),
+    });
+    const wrapper_summary = (try inferReadOnlyProcedure(&semantic, wrapper, &.{}, &context, arena.allocator(), .{})).?;
+    const caller: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = wrapper, .input = @enumFromInt(2) } } });
+    try semantic.node_refs.append(a, caller);
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 1, .len = 1 } });
+    const modular = (try inferCallEffect(&semantic, @enumFromInt(1), caller, bindings, &.{wrapper_summary}, evidence, &context, arena.allocator())).?;
+    _ = semantic.blocks.pop();
+    _ = semantic.node_refs.pop();
+    _ = semantic.nodes.pop();
     try std.testing.expectEqualDeep(trusted.effect, modular.effect);
     try std.testing.expectEqualSlices(ReservationPostcondition, published, try modular.reservationPostconditions(&semantic, bindings, arena.allocator()));
     semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
