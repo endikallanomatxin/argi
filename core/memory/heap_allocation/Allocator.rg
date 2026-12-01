@@ -120,11 +120,6 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
     match allocated {
         ..error ~failure { result = ..error ~failure }
         ..ok ~allocation {
-            allocation._slot_extent = ..some(
-                .value = _AllocationSlotExtent(.element_size = element_size, .count = count)
-            )
-            allocation.data.address = allocation.data.address + prefix
-            allocation.size = bytes
             match preserve {
                 ..some existing {
                     preserved: &Allocation = existing.value
@@ -132,6 +127,11 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
                 }
                 ..none {}
             }
+            allocation._slot_extent = ..some(
+                .value = _AllocationSlotExtent(.element_size = element_size, .count = count)
+            )
+            allocation.data.address = allocation.data.address + prefix
+            allocation.size = bytes
             if prefix != 0 {
                 allocation._slot_state = _prepare_allocation_metadata#(.t: t)(
                     .allocation = &allocation
