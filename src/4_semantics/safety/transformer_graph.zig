@@ -748,8 +748,12 @@ fn inferProductFlow(
         const initializer = local.initialization orelse continue;
         const call = resultCall(semantic, initializer) orelse continue;
         if (!producesStorageAuthorization(semantic, call)) continue;
-        try storage_authorizations.append(scratch, .{ .binding = binding, .available = @enumFromInt(width) });
-        width = try std.math.add(usize, width, 1);
+        try storage_authorizations.append(scratch, .{
+            .binding = binding,
+            .live = @enumFromInt(width),
+            .available = @enumFromInt(width + 1),
+        });
+        width = try std.math.add(usize, width, 2);
     }
     const runtime_proof_start = width;
     for (evidence.relocations) |relocation| {
@@ -1088,6 +1092,7 @@ fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeI
 
 const StorageAuthorization = struct {
     binding: graph.GlobalBindingId,
+    live: Slot,
     available: Slot,
 };
 
@@ -2426,7 +2431,7 @@ const Domain = struct {
         for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len], 0..) |field, index| {
             const safe = (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
             readable = try self.context.select(readable, safe, .no);
-            if (self.storageAuthorization(field.value)) |authorization| {
+            if (self.storageAuthorization(field.value, .transfer)) |authorization| {
                 if (available != null) return error.UnrepresentedStorageCapability;
                 available = authorization;
                 field_origin = self.fieldOrigin(payload.binding, @intCast(index)) orelse
@@ -2637,7 +2642,7 @@ const Domain = struct {
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
         const owner = try self.coordinate(binding);
         const write_ready = try self.context.select(try self.context.variable(owner), try self.access(owner, true), .no);
-        const ordinary_value = if (self.storageAuthorization(rhs)) |authorization|
+        const ordinary_value = if (self.storageAuthorization(rhs, .check)) |authorization|
             try self.context.select(try self.context.variable(authorization), .no, .yes)
         else
             .yes;
@@ -2739,7 +2744,7 @@ const Domain = struct {
             untrackedUnsigned(self.semantic, self.semantic.binding(binding).ty);
     }
 
-    fn storageAuthorization(self: Domain, value: graph.GlobalNodeId) ?Slot {
+    fn storageAuthorization(self: Domain, value: graph.GlobalNodeId, use: enum { check, transfer }) ?Slot {
         var current = value;
         for (0..self.scalar_locals.len + 1) |_| {
             const node = self.semantic.node(current).content;
@@ -2752,7 +2757,7 @@ const Domain = struct {
             if (node != .binding_use) return null;
             const binding = node.binding_use;
             for (self.storage_authorizations) |authorization| {
-                if (authorization.binding == binding) return authorization.available;
+                if (authorization.binding == binding) return if (use == .check) authorization.live else authorization.available;
             }
             if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) == null) return null;
             const local = self.semantic.binding(binding);
@@ -2770,7 +2775,7 @@ const Domain = struct {
         const value = self.semantic.value_fields.items[fields.start + input].value;
         const readable = (try self.opaqueUnsignedAccess(value)) orelse return error.UnsupportedTransformerNode;
         const read = try self.apply(state, readable, &.{});
-        if (self.storageAuthorization(value)) |available| {
+        if (self.storageAuthorization(value, .check)) |available| {
             const check = try Product.useAuthorization(&.{.{ .selected = .yes, .available = available }}, .check, self.context, self.arena);
             return read.then(check, self.context, self.arena);
         }
@@ -2786,8 +2791,8 @@ const Domain = struct {
         if (arguments != .struct_value_literal) return error.UnsupportedTransformerNode;
         const fields = arguments.struct_value_literal.fields;
         if (fields.len != callee.input.len) return error.InvalidEvidenceCoordinate;
-        const available = for (self.storage_authorizations) |authorization| {
-            if (authorization.binding == binding) break authorization.available;
+        const authorization = for (self.storage_authorizations) |authorization| {
+            if (authorization.binding == binding) break authorization;
         } else return error.UnrepresentedStorageCapability;
 
         var safe: decision.Formula = .yes;
@@ -2804,7 +2809,8 @@ const Domain = struct {
         // explicitly carries it across the function boundary.
         return self.apply(state, safe, &.{
             .{ .slot = initialized, .value = .yes },
-            .{ .slot = available, .value = .yes },
+            .{ .slot = authorization.live, .value = .yes },
+            .{ .slot = authorization.available, .value = .yes },
         });
     }
 
@@ -2819,7 +2825,7 @@ const Domain = struct {
             return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission });
         }
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
-        if (self.storageAuthorization(rhs) != null and
+        if (self.storageAuthorization(rhs, .check) != null and
             (self.fresh_unsigned_result == binding or self.semantic.binding(binding).mutability != .constant))
             return error.UnrepresentedStorageCapability;
         const safe = try self.context.select(readable, permission, .no);
