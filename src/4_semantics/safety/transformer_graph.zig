@@ -2592,6 +2592,44 @@ const Domain = struct {
         return try self.context.select(left, right, .no);
     }
 
+    const ConditionPaths = struct {
+        passes: decision.Formula,
+        fails: decision.Formula,
+        violates: decision.Formula,
+    };
+
+    fn exactCondition(self: Domain, value: Expression) !ConditionPaths {
+        return .{
+            .passes = try self.context.select(value.safe, value.value, .no),
+            .fails = try self.context.select(value.safe, try self.context.select(value.value, .no, .yes), .no),
+            .violates = try self.context.select(value.safe, .no, .yes),
+        };
+    }
+
+    fn conditionPaths(self: Domain, id: graph.GlobalNodeId) anyerror!ConditionPaths {
+        if (try self.opaqueComparisonAccess(id)) |safe| {
+            return .{ .passes = safe, .fails = safe, .violates = try self.context.select(safe, .no, .yes) };
+        }
+        const node = self.semantic.node(id).content;
+        if (node != .logical_operation) return self.exactCondition(try self.expression(id));
+        const op = node.logical_operation;
+        const left = try self.conditionPaths(op.left);
+        const and_op = op.operator == .and_;
+        const evaluate_right = if (and_op) left.passes else left.fails;
+        if (evaluate_right == .no) return left;
+        const right = try self.conditionPaths(op.right);
+        const short_circuit = if (and_op) left.fails else left.passes;
+        const right_same = if (and_op) right.fails else right.passes;
+        const right_opposite = if (and_op) right.passes else right.fails;
+        const same = try self.context.select(short_circuit, .yes, try self.context.select(evaluate_right, right_same, .no));
+        const opposite = try self.context.select(evaluate_right, right_opposite, .no);
+        return .{
+            .passes = if (and_op) opposite else same,
+            .fails = if (and_op) same else opposite,
+            .violates = try self.context.select(left.violates, .yes, try self.context.select(evaluate_right, right.violates, .no)),
+        };
+    }
+
     fn xorBits(self: Domain, lhs: decision.Formula, rhs: decision.Formula) !decision.Formula {
         return self.context.select(lhs, try self.context.select(rhs, .no, .yes), rhs);
     }
@@ -3790,17 +3828,13 @@ const Domain = struct {
                 return next;
             },
             .condition => |condition| {
-                if (try self.opaqueComparisonAccess(condition.expression)) |safe| {
-                    // Both outcomes remain possible. The following operations
-                    // decide what each path can publish on normal return.
-                    const next = try self.apply(state, safe, &.{});
-                    return if (next.isBottom()) null else next;
-                }
-                const predicate = try self.choicePredicate(condition);
-                const passes = if (edge.outcome == .matched) predicate.value else try self.context.select(predicate.value, .no, .yes);
+                const paths = if (condition.choice_test != null)
+                    try self.exactCondition(try self.choicePredicate(condition))
+                else
+                    try self.conditionPaths(condition.expression);
                 const next = try self.applyEffect(state, .{
-                    .returns = try self.context.select(predicate.safe, passes, .no),
-                    .violates = try self.context.select(predicate.safe, .no, .yes),
+                    .returns = if (edge.outcome == .matched) paths.passes else paths.fails,
+                    .violates = paths.violates,
                 });
                 return if (next.isBottom()) null else next;
             },

@@ -257,6 +257,10 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_observation := (.allocation: $&Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_observed_outcome(.allocation = allocation)
         \\}
+        \\proof_test_short_circuit := (.first: &Allocation, .second: &Allocation, .size: UIntNative) -> () {
+        \\    if size != 0 and second&._storage_size == 0 { abort }
+        \\    if size == 0 or first&._storage_size == 0 { abort }
+        \\}
         \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
         \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
         \\    result = rounded
@@ -321,6 +325,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_forward_observation(.allocation = $&first)
+        \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
@@ -378,6 +383,14 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(try context.select(live, .no, .yes), forwarded_observation.violates);
                 try std.testing.expect(try observed.covers(forwarded_observation, &context));
                 try std.testing.expect(try forwarded_observation.covers(observed, &context));
+                const short_circuit = (try summaries.infer(try find(graph, "proof_test_short_circuit"))).?.factored_effect.?;
+                const short_first_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                const short_second_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+                // The size comparisons are opaque. An unsafe evaluation
+                // of a right operand can coexist with a normal path.
+                try std.testing.expectEqual(short_first_live, try short_circuit.returnDomain(&context));
+                const short_both_live = try context.select(short_first_live, short_second_live, .no);
+                try std.testing.expectEqual(try context.select(short_both_live, .no, .yes), short_circuit.violates);
                 const round = (try summaries.infer(try find(graph, "page_allocator_round_up"))).?.factored_effect.?;
                 const round_wrapper = (try summaries.infer(try find(graph, "proof_test_round"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.yes, try round_wrapper.returnDomain(&context));
