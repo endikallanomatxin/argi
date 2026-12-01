@@ -1170,6 +1170,57 @@ fn producesStorageAuthorization(semantic: *const graph.GlobalSemanticGraph, call
     return @import("../primitives/registry.zig").forPrimitive(semantic.function(call.callee).safety_primitive).value == .raw_storage;
 }
 
+fn emptyDestructor(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalFunctionId) bool {
+    const callee = semantic.function(id);
+    if (!callee.flags.is_deinit or callee.flags.is_once or callee.flags.is_c_abi or
+        callee.input.len != 1 or callee.output.len != 0) return false;
+    const formal = semantic.fields.items[callee.input.start];
+    if (!std.mem.eql(u8, semantic.text(formal.name), "self")) return false;
+    const ty = semantic.semanticType(formal.ty);
+    if (ty != .pointer or ty.pointer.mutability != .read_write) return false;
+    const body = semantic.blocks.items[@intFromEnum(callee.body orelse return false)];
+    if (body.nodes.len == 0) return body.ret_val == null;
+    const implementation = semantic.function(forwardedReceiver(semantic, callee, body) orelse return false);
+    const implementation_body = semantic.blocks.items[@intFromEnum(implementation.body orelse return false)];
+    return implementation_body.nodes.len == 0 and implementation_body.ret_val == null;
+}
+
+fn forwardedReceiver(semantic: *const graph.GlobalSemanticGraph, function: graph.Function, body: graph.Block) ?graph.GlobalFunctionId {
+    if (body.nodes.len != 1 or function.input.len != 1 or function.input_bindings.len != 1) return null;
+    const statement = semantic.node_refs.items[body.nodes.start];
+    if (body.ret_val != null and body.ret_val != statement) return null;
+    const node = semantic.node(statement).content;
+    if (node != .function_call or node.function_call.callee_value != null) return null;
+    const call = node.function_call;
+    const callee = semantic.function(call.callee);
+    if (callee.flags.is_once or callee.output.len != 0 or callee.input.len != 1) return null;
+    const arguments = semantic.node(call.input).content;
+    if (arguments != .struct_value_literal or arguments.struct_value_literal.fields.len != 1 or
+        arguments.struct_value_literal.assumed_fields.len != 0) return null;
+    const actual = semantic.value_fields.items[arguments.struct_value_literal.fields.start];
+    const formal = semantic.fields.items[callee.input.start];
+    if (!std.mem.eql(u8, semantic.text(actual.name), semantic.text(formal.name))) return null;
+    const receiver = semantic.binding_refs.items[function.input_bindings.start];
+    const argument = semantic.node(actual.value).content;
+    if (argument != .binding_use or argument.binding_use != receiver) return null;
+    return call.callee;
+}
+
+/// Fresh literal values create a local owner without changing external storage.
+fn isClosedPreparation(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalNodeId) bool {
+    switch (semantic.node(id).content) {
+        .int_literal => return true,
+        .struct_value_literal => |record| {
+            if (record.assumed_fields.len != 0) return false;
+            for (semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+                if (!isClosedPreparation(semantic, field.value)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
 fn statementCallee(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Flow.Block.Action) ?graph.GlobalFunctionId {
     const call = statementCall(semantic, action) orelse return null;
     return call.callee;
@@ -4298,7 +4349,7 @@ const Domain = struct {
         const empty = try self.context.select(occupied, .no, .yes);
         if (cleanup.fields.len == 0 and cleanup.self_field_index == 0) {
             if (cleanup.deinit_fn) |destructor| {
-                if (@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor)) {
+                if (emptyDestructor(self.semantic, destructor)) {
                     const input = cleanup.input orelse return self.apply(state, empty, &.{});
                     const receiver = self.destructorReceiver(input) catch |err| switch (err) {
                         error.UnsupportedTransformerNode => return self.apply(state, empty, &.{}),
@@ -4317,11 +4368,10 @@ const Domain = struct {
         const write = self.semantic.node(plan.write).content;
         if (write == .pointer_assignment) {
             if (self.lifecycleProjection(write.pointer_assignment.pointer, node)) |backing| {
-                const ordered = @import("ordered_observation.zig");
                 const cleanup = self.semantic.auto_deinits.items[@intFromEnum(plan.cleanup)];
                 const initializer = self.semantic.binding(plan.prepared).initialization orelse return error.UnsupportedTransformerNode;
-                if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or !ordered.emptyDestructor(self.semantic, cleanup.deinit_fn orelse return error.UnsupportedTransformerNode) or
-                    !ordered.isClosedPreparation(self.semantic, initializer))
+                if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or !emptyDestructor(self.semantic, cleanup.deinit_fn orelse return error.UnsupportedTransformerNode) or
+                    !isClosedPreparation(self.semantic, initializer))
                     return error.UnsupportedTransformerNode;
                 return self.updateLifecycle(state, write.pointer_assignment.pointer, backing, true);
             }
@@ -4347,7 +4397,7 @@ const Domain = struct {
             const input = self.semantic.node(cleanup.input orelse return error.UnsupportedTransformerNode).content;
             if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1 or
                 input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
-            if (!@import("ordered_observation.zig").emptyDestructor(self.semantic, destructor))
+            if (!emptyDestructor(self.semantic, destructor))
                 return error.UnsupportedTransformerNode;
             // The plan binds cleanup and commit to the destination
             // evaluated before the RHS. Do not re-read its observation.
@@ -4605,7 +4655,7 @@ const Domain = struct {
                             .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
                             else => {},
                         }
-                        if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee)) {
+                        if (emptyDestructor(self.semantic, call.callee)) {
                             const receiver = try self.destructorArgument(call.input);
                             if (self.lifecycleProjection(receiver, id)) |backing|
                                 return try self.updateLifecycle(state, receiver, backing, false);

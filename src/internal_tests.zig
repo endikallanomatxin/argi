@@ -222,7 +222,6 @@ comptime {
     _ = @import("4_semantics/safety/loop_observation.zig");
     _ = @import("4_semantics/safety/finite_dataflow.zig");
     _ = @import("4_semantics/safety/structured_flow.zig");
-    _ = @import("4_semantics/safety/ordered_observation.zig");
     _ = @import("4_semantics/safety/transformer_experiment.zig");
     _ = @import("4_semantics/safety/transformer_ownership_experiment.zig");
     _ = @import("4_semantics/safety/transformer_graph.zig");
