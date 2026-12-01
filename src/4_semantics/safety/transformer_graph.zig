@@ -1536,7 +1536,7 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
 }
 
 fn plainPayloadType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return !types.hasDestructor(semantic, ty) and @import("finite_graph.zig").isPlainValue(semantic, ty);
+    return !types.hasDestructor(semantic, ty) and @import("value_shape.zig").isPlainValue(semantic, ty);
 }
 
 pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {

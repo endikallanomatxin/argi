@@ -3981,3 +3981,20 @@ payload model needs to carry the observed receipt on one path and
 custody of a returned receipt on another. Virtual calls additionally
 need their verified access and outcome effects. Treating these
 interfaces as plain slots would lose those obligations.
+
+### Shared value shape
+
+Keep one type-derived description of safety-relevant values beneath
+both experimental passes. Resolve record fields and variant payloads
+when an operation traverses them. Leave a reference's pointee as a type
+identity so recursive records do not expand through references. Treat
+custody as a property of the value independently of its shape.
+Virtual values retain their contract identity and require separate
+evidence for the captured regions when a call uses them.
+
+Start by extracting the existing plain-value classification into this
+shared layer. Use it from the finite frame and transformer payload
+validation. Then derive formal and result demands from the same
+description. Validate concrete allocation outcomes before virtual
+dispatch and collection growth. Collection names play no role in
+the description or in transfer selection.

@@ -2,6 +2,7 @@
 const std = @import("std");
 const graph = @import("../global/graph.zig");
 const types = @import("../global/types.zig");
+const value_shape = @import("value_shape.zig");
 const slots = @import("finite_slots.zig");
 const Flow = @import("structured_flow.zig").Flow;
 
@@ -87,9 +88,9 @@ pub const LexicalFrame = struct {
                 const binding = semantic.binding(id);
                 const ty = semantic.semanticType(binding.ty);
                 const reason: ?@FieldType(SignatureGap, "reason") = reason: {
-                    if (!isPlainValue(semantic, binding.ty) and
+                    if (!value_shape.isPlainValue(semantic, binding.ty) and
                         !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and
-                            (isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
+                            (value_shape.isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
                         break :reason .type;
                     if (kind == 1) {
                         if (binding.initialization) |initializer| {
@@ -126,8 +127,8 @@ pub const LexicalFrame = struct {
                 try regions.append(allocator, index);
                 switch (ty) {
                     .pointer => try references.append(allocator, .{ .binding = binding, .receiver = index }),
-                    .builtin => if (!isPlainScalar(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
-                    else => if (!isPlainValue(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
+                    .builtin => if (!value_shape.isPlainScalar(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
+                    else => if (!value_shape.isPlainValue(semantic, semantic.binding(binding).ty)) return error.UnsupportedFiniteGraphAction,
                 }
             }
         }
@@ -138,8 +139,8 @@ pub const LexicalFrame = struct {
             const binding = case.payload_binding orelse continue;
             const subject = semantic.switches.items[@intFromEnum(selected.selection)].expression;
             const subject_type = semantic.node(subject).ty orelse return error.UnsupportedFiniteGraphAction;
-            if (!isPlainChoice(semantic, subject_type) or case.payload_mode != .value or
-                !isPlainValue(semantic, semantic.binding(binding).ty))
+            if (!value_shape.isPlainChoice(semantic, subject_type) or case.payload_mode != .value or
+                !value_shape.isPlainValue(semantic, semantic.binding(binding).ty))
                 return error.UnsupportedFiniteGraphAction;
             if ((try seen.getOrPut(allocator, binding)).found_existing) return error.UnsupportedFiniteGraphAction;
             const slot = storage.items.len;
@@ -155,7 +156,7 @@ pub const LexicalFrame = struct {
             try regions.append(allocator, region);
             try unknown_overlaps.append(allocator, region);
         }
-        const tracked_output: ?TrackedOutput = if (outputs.len == 1 and isPlainChoice(semantic, semantic.binding(outputs[0]).ty))
+        const tracked_output: ?TrackedOutput = if (outputs.len == 1 and value_shape.isPlainChoice(semantic, semantic.binding(outputs[0]).ty))
             .{ .binding = outputs[0], .variants = types.variants(semantic, semantic.binding(outputs[0]).ty).? }
         else
             null;
@@ -174,61 +175,6 @@ pub const LexicalFrame = struct {
         };
     }
 };
-
-fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const shape = semantic.semanticType(ty);
-    return shape == .builtin and switch (shape.builtin) {
-        .Bool,
-        .Int8,
-        .Int16,
-        .Int32,
-        .Int64,
-        .UIntNative,
-        .UInt8,
-        .UInt16,
-        .UInt32,
-        .UInt64,
-        .Float16,
-        .Float32,
-        .Float64,
-        => true,
-        else => false,
-    };
-}
-
-pub fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty) or isPlainChoice(semantic, ty);
-}
-
-fn isPlainChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const variants = types.variants(semantic, ty) orelse return false;
-    if (types.hasDestructor(semantic, ty)) return false;
-    for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
-        if (variant.payload_type) |payload| {
-            if (!types.isBuiltin(semantic, payload, .Void) and !isPlainValue(semantic, payload)) return false;
-        }
-    }
-    return true;
-}
-
-fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const shape = semantic.semanticType(ty);
-    const layout = switch (shape) {
-        .structural => |record| record.layout,
-        .nominal => |declaration| semantic.typeDefinition(declaration).struct_layout,
-        .generic => if (types.genericInstance(semantic, ty)) |instance| switch (instance.shape) {
-            .structure => |record| record.layout,
-            else => return false,
-        } else return false,
-        else => return false,
-    };
-    if (layout != .regular or types.hasDestructor(semantic, ty)) return false;
-    const fields = types.fields(semantic, ty) orelse return false;
-    for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
-        if (!isPlainValue(semantic, field.ty)) return false;
-    }
-    return true;
-}
 
 fn isScalarLiteral(node: graph.Node) bool {
     return switch (node.content) {
@@ -330,7 +276,7 @@ pub const Resolver = struct {
                 self.declare(binding)
             else
                 error.UnsupportedFiniteGraphAction,
-            .dereference => |dereference| if (isPlainScalar(self.semantic, dereference.ty))
+            .dereference => |dereference| if (value_shape.isPlainScalar(self.semantic, dereference.ty))
                 self.read(dereference.pointer)
             else
                 error.UnsupportedFiniteGraphAction,
@@ -376,7 +322,7 @@ pub const Resolver = struct {
             return error.UnsupportedFiniteGraphAction;
         const outputs = function.output_bindings;
         for (self.semantic.binding_refs.items[outputs.start..][0..outputs.len]) |output| {
-            if (!isPlainValue(self.semantic, self.semantic.binding(output).ty)) return error.UnsupportedFiniteGraphAction;
+            if (!value_shape.isPlainValue(self.semantic, self.semantic.binding(output).ty)) return error.UnsupportedFiniteGraphAction;
         }
         const arguments = self.semantic.node(input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
@@ -463,7 +409,7 @@ pub const Resolver = struct {
         const storage = try self.storageSlot(id);
         const initializer = binding.initialization orelse return error.UnsupportedFiniteGraphAction;
         const rhs = self.semantic.node(initializer).content;
-        if (isPlainValue(self.semantic, binding.ty)) {
+        if (value_shape.isPlainValue(self.semantic, binding.ty)) {
             const value = try self.readPlainValue(initializer, binding.ty);
             if (!value.may_return) return value;
             return .{ .operations = try std.mem.concat(self.allocator, slots.Slots.Transfer, &.{
@@ -511,7 +457,7 @@ pub const Resolver = struct {
             .binary_operation => |operation| return self.readOperands(operation.left, operation.right),
             .comparison => |operation| return self.readOperands(operation.left, operation.right),
             .dereference => |dereference| {
-                if (!isPlainScalar(self.semantic, dereference.ty)) return error.UnsupportedFiniteGraphAction;
+                if (!value_shape.isPlainScalar(self.semantic, dereference.ty)) return error.UnsupportedFiniteGraphAction;
                 const reference = try self.referenceExpression(dereference.pointer);
                 return self.operations(&.{.{ .require_reference_access = .{
                     .slot = reference.receiver,
@@ -520,8 +466,8 @@ pub const Resolver = struct {
             },
             .explicit_cast => |cast| {
                 const operand = self.semantic.node(cast.value);
-                if (!isPlainScalar(self.semantic, cast.target_type) or
-                    !isPlainScalar(self.semantic, operand.ty orelse return error.UnsupportedFiniteGraphAction))
+                if (!value_shape.isPlainScalar(self.semantic, cast.target_type) or
+                    !value_shape.isPlainScalar(self.semantic, operand.ty orelse return error.UnsupportedFiniteGraphAction))
                     return error.UnsupportedFiniteGraphAction;
                 return self.readScalar(cast.value);
             },
@@ -531,11 +477,11 @@ pub const Resolver = struct {
             const invocation = node.content.function_call;
             const outputs = self.semantic.function(invocation.callee).output_bindings;
             if (invocation.callee_value != null or outputs.len != 1 or
-                !isPlainScalar(self.semantic, self.semantic.binding(self.semantic.binding_refs.items[outputs.start]).ty))
+                !value_shape.isPlainScalar(self.semantic, self.semantic.binding(self.semantic.binding_refs.items[outputs.start]).ty))
                 return error.UnsupportedFiniteGraphAction;
             return self.call(invocation.callee, invocation.input);
         }
-        if (node.content == .struct_field_access and isPlainScalar(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
+        if (node.content == .struct_field_access and value_shape.isPlainScalar(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction)) {
             const field = node.content.struct_field_access;
             if (try self.projectedReference(field.value)) |reference| {
                 return self.operations(&.{.{ .require_reference_access = .{
@@ -544,7 +490,7 @@ pub const Resolver = struct {
                 } }});
             }
             if (self.semantic.node(field.value).ty) |parent| {
-                if (isPlainRecord(self.semantic, parent)) return self.readRecord(field.value);
+                if (value_shape.isPlainRecord(self.semantic, parent)) return self.readRecord(field.value);
             }
             const invocation = self.semantic.node(field.value).content;
             if (invocation != .function_call or invocation.function_call.callee_value != null)
@@ -554,7 +500,7 @@ pub const Resolver = struct {
                 return error.UnsupportedFiniteGraphAction;
             return self.call(direct.callee, direct.input);
         }
-        if (node.content != .binding_use or !isPlainScalar(self.semantic, self.semantic.binding(node.content.binding_use).ty))
+        if (node.content != .binding_use or !value_shape.isPlainScalar(self.semantic, self.semantic.binding(node.content.binding_use).ty))
             return error.UnsupportedFiniteGraphAction;
         return self.readStorage(node.content.binding_use);
     }
@@ -588,14 +534,14 @@ pub const Resolver = struct {
     }
 
     fn readPlainValue(self: Resolver, expression: graph.GlobalNodeId, ty: graph.GlobalTypeId) !Flow.ResolvedEdge {
-        if (isPlainRecord(self.semantic, ty)) return self.readRecord(expression);
-        if (isPlainChoice(self.semantic, ty)) return self.readChoice(expression);
+        if (value_shape.isPlainRecord(self.semantic, ty)) return self.readRecord(expression);
+        if (value_shape.isPlainChoice(self.semantic, ty)) return self.readChoice(expression);
         return self.readScalar(expression);
     }
 
     fn readChoice(self: Resolver, expression: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
         const node = self.semantic.node(expression);
-        if (!isPlainChoice(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
+        if (!value_shape.isPlainChoice(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
             return error.UnsupportedFiniteGraphAction;
         return switch (node.content) {
             .choice_literal => |choice| blk: {
@@ -605,7 +551,7 @@ pub const Resolver = struct {
                 if (types.isBuiltin(self.semantic, ty, .Void) and value.content == .struct_value_literal and
                     value.content.struct_value_literal.fields.len == 0 and value.content.struct_value_literal.assumed_fields.len == 0)
                     break :blk .{};
-                if (!isPlainValue(self.semantic, ty)) return error.UnsupportedFiniteGraphAction;
+                if (!value_shape.isPlainValue(self.semantic, ty)) return error.UnsupportedFiniteGraphAction;
                 break :blk self.readPlainValue(payload, ty);
             },
             .binding_use => |binding| self.readStorage(binding),
@@ -620,7 +566,7 @@ pub const Resolver = struct {
 
     fn readRecord(self: Resolver, expression: graph.GlobalNodeId) anyerror!Flow.ResolvedEdge {
         const node = self.semantic.node(expression);
-        if (!isPlainRecord(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
+        if (!value_shape.isPlainRecord(self.semantic, node.ty orelse return error.UnsupportedFiniteGraphAction))
             return error.UnsupportedFiniteGraphAction;
         return switch (node.content) {
             .binding_use => |binding| self.readStorage(binding),
@@ -637,7 +583,7 @@ pub const Resolver = struct {
                 var may_return = true;
                 for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
                     const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedFiniteGraphAction;
-                    if (!isPlainValue(self.semantic, ty)) return error.UnsupportedFiniteGraphAction;
+                    if (!value_shape.isPlainValue(self.semantic, ty)) return error.UnsupportedFiniteGraphAction;
                     const effect = try self.readPlainValue(field.value, ty);
                     try sequence.appendSlice(self.allocator, effect.operations);
                     if (!effect.may_return) {
@@ -663,7 +609,7 @@ pub const Resolver = struct {
 
     fn assign(self: Resolver, binding: graph.GlobalBindingId, expression: graph.GlobalNodeId) !Flow.ResolvedEdge {
         const destination = self.semantic.binding(binding);
-        if (!isPlainValue(self.semantic, destination.ty)) return self.copy(binding, expression);
+        if (!value_shape.isPlainValue(self.semantic, destination.ty)) return self.copy(binding, expression);
         if (destination.mutability == .constant) return error.UnsupportedFiniteGraphAction;
         const storage = try self.storageSlot(binding);
         const rhs = try self.readPlainValue(expression, destination.ty);
@@ -728,7 +674,7 @@ pub const Resolver = struct {
         if (node.content == .address_of) {
             const address_type = self.semantic.semanticType(node.ty orelse return error.UnsupportedFiniteGraphAction);
             if (address_type != .pointer or address_type.pointer.mutability != .read_write or
-                !isPlainScalar(self.semantic, address_type.pointer.child))
+                !value_shape.isPlainScalar(self.semantic, address_type.pointer.child))
                 return error.UnsupportedFiniteGraphAction;
             const target = node.content.address_of;
             if (self.semantic.node(target).content != .struct_field_access) return error.UnsupportedFiniteGraphAction;
@@ -740,7 +686,7 @@ pub const Resolver = struct {
         const address = try self.referenceExpression(address_node);
         const address_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
         if (address_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
-        if (isPlainScalar(self.semantic, address_type.child)) return self.storeScalar(address.receiver, value_node);
+        if (value_shape.isPlainScalar(self.semantic, address_type.child)) return self.storeScalar(address.receiver, value_node);
         if (has_cleanup_target) return error.UnsupportedFiniteGraphAction;
         const source = try self.referenceExpression(value_node);
         if (address_type.child != self.semantic.binding(source.binding).ty)
@@ -753,7 +699,7 @@ pub const Resolver = struct {
         const pointer_type = self.semantic.semanticType(self.semantic.binding(address.binding).ty).pointer;
         if (pointer_type.mutability != .read_write) return error.UnsupportedFiniteGraphAction;
         const fields = types.fields(self.semantic, pointer_type.child) orelse return error.UnsupportedFiniteGraphAction;
-        if (field_index >= fields.len or !isPlainScalar(self.semantic, self.semantic.fields.items[fields.start + field_index].ty))
+        if (field_index >= fields.len or !value_shape.isPlainScalar(self.semantic, self.semantic.fields.items[fields.start + field_index].ty))
             return error.UnsupportedFiniteGraphAction;
         return self.storeScalar(address.receiver, value);
     }
