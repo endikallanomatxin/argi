@@ -785,3 +785,52 @@ test "safety relocation consumes local trust and publishes custody" {
         }
     }.check);
 }
+
+test "safety infers page acquisition outcomes from the installed provider" {
+    const sg = @import("global/graph.zig");
+    const inference = @import("safety/transformer_graph.zig");
+    const decision = @import("safety/decision_transformer.zig");
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/system/129_page_allocator_provider_access", null, struct {
+        fn check(graph: *const sg.GlobalSemanticGraph) !void {
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            const arena = storage.allocator();
+            var context: decision.Context = .{ .allocator = std.testing.allocator };
+            defer context.deinit();
+            var summaries: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = arena };
+            defer summaries.deinit();
+
+            var checked: usize = 0;
+            for (graph.functions.items, 0..) |function, index| {
+                const name = graph.text(graph.declarationSourceName(function.declaration));
+                if (!std.mem.eql(u8, name, "_memory_map_aligned") and
+                    !std.mem.eql(u8, name, "_memory_acquire_storage")) continue;
+                const id: sg.GlobalFunctionId = @enumFromInt(index);
+                const summary = (try summaries.infer(id)) orelse return error.MissingCallTransformer;
+                const effect = summary.factored_effect.?;
+                const tag = summary.formal_count.? + summary.observations.len;
+                const range = @import("global/types.zig").variants(graph, summary.result_type.?).?;
+                const tag_value = try context.variable(decision.Relation.coordinate(@enumFromInt(tag), .input));
+                const inverted_tag = try context.select(tag_value, .no, .yes);
+                const owner_is_second = @intFromEnum(summary.result_payload.?) != range.start;
+                const success = try effect.selectOutcome(if (owner_is_second) tag_value else inverted_tag, &context, arena);
+                const failure = try effect.selectOutcome(if (owner_is_second) inverted_tag else tag_value, &context, arena);
+                const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(tag + 2), .input));
+                const origin = try context.variable(decision.Relation.coordinate(@enumFromInt(tag + 3), .input));
+                const safe = try context.select(effect.violates, .no, .yes);
+                try std.testing.expect(try context.select(safe, try success.returnDomain(&context), .no) != .no);
+                try std.testing.expect(try context.select(safe, try failure.returnDomain(&context), .no) != .no);
+                try std.testing.expect(try success.establishes(safe, occupied, &context));
+                try std.testing.expect(try success.establishes(safe, origin, &context));
+                try std.testing.expect(try failure.establishes(safe, try context.select(occupied, .no, .yes), &context));
+                try std.testing.expect(try failure.establishes(safe, try context.select(origin, .no, .yes), &context));
+                checked += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 2), checked);
+        }
+    }.check);
+}
