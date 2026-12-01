@@ -2333,7 +2333,8 @@ const Domain = struct {
         );
         const with_receiver = try self.apply(state, ready, &.{});
         const promised = try method.contract.call(self.context);
-        return self.composeRelation(with_receiver, try promised.instantiate(mapping, self.footprint, self.context), self.footprint);
+        const returned = try self.composeRelation(with_receiver, try promised.instantiate(mapping, self.footprint, self.context), self.footprint);
+        return self.retireCallReservationChecks(returned, @as(?[]const Slot, mapping));
     }
 
     const ResultTarget = struct {
@@ -2608,7 +2609,7 @@ const Domain = struct {
                     for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
                     break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
                 };
-                var completed = try self.retireCallReservationChecks(returned, mapping);
+                var completed = try self.retireCallReservationChecks(returned, @as(?[]const ?Slot, mapping));
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
@@ -2648,19 +2649,19 @@ const Domain = struct {
                 }
             }
             const returned = try state.then(effect, self.context, self.arena);
-            return self.retireCallReservationChecks(returned, null);
+            return self.retireCallReservationChecks(returned, @as(?[]const Slot, null));
         }
         return error.MissingCallTransformer;
     }
 
-    fn retireCallReservationChecks(self: Domain, state: State, mapping: ?[]const ?Slot) !State {
+    fn retireCallReservationChecks(self: Domain, state: State, mapping: anytype) !State {
         var next = state;
         for (self.reservation_checks) |check| {
             const exposed = for (check.operands) |operand| {
                 const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
                 const cell = try self.coordinate(binding);
                 if (mapping) |bound| {
-                    if (std.mem.indexOfScalar(?Slot, bound, cell) == null) continue;
+                    if (std.mem.indexOfScalar(@TypeOf(bound[0]), bound, cell) == null) continue;
                 }
                 // A call can replace an occupied owner with another
                 // occupied owner. An unchanged bit cannot frame its identity.
