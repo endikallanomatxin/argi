@@ -1536,29 +1536,33 @@ fn appendStoredObservation(fields: *std.ArrayList(BorrowedField), projection: Bo
     try fields.append(allocator, projection);
 }
 
-fn storedReferenceField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
+fn projectedReferentField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
     const node = semantic.node(expression);
-    if (node.content != .struct_field_access or
-        value_shape.describe(semantic, node.ty orelse return null) != .reference) return null;
+    if (node.content != .struct_field_access) return null;
     const field = node.content.struct_field_access;
     const base = semantic.node(field.value).content;
     if (base != .dereference) return null;
     const pointer = semantic.node(base.dereference.pointer).content;
     if (pointer != .binding_use) return null;
+    const reference = value_shape.describe(semantic, semantic.binding(pointer.binding_use).ty);
+    if (reference != .reference or types.isCUnion(semantic, reference.reference.child)) return null;
+    const field_ty = value_shape.projectedType(semantic, reference.reference.child, .{ .field = field.field_index }) orelse return null;
+    if (!types.equal(semantic, field_ty, node.ty orelse return null)) return null;
     return .{ .binding = pointer.binding_use, .field = field.field_index };
+}
+
+fn storedReferenceField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
+    if (value_shape.describe(semantic, semantic.node(expression).ty orelse return null) != .reference) return null;
+    return projectedReferentField(semantic, expression);
 }
 
 /// Resolve a direct field address relative to the reference it traverses.
 pub fn borrowedField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
     const address = semantic.node(expression).content;
     if (address != .address_of) return null;
-    const projection = semantic.node(address.address_of).content;
-    if (projection != .struct_field_access) return null;
-    const base = semantic.node(projection.struct_field_access.value).content;
-    if (base != .dereference) return null;
-    const reference = semantic.node(base.dereference.pointer).content;
-    if (reference != .binding_use or semantic.binding(reference.binding_use).mutability != .constant) return null;
-    return .{ .binding = reference.binding_use, .field = projection.struct_field_access.field_index };
+    const field = projectedReferentField(semantic, address.address_of) orelse return null;
+    if (semantic.binding(field.binding).mutability != .constant) return null;
+    return field;
 }
 
 fn slotInitializer(semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, consumer: graph.GlobalNodeId, value: graph.GlobalNodeId) graph.GlobalNodeId {
