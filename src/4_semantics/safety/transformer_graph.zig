@@ -1580,7 +1580,7 @@ fn projectedReferentField(semantic: *const graph.GlobalSemanticGraph, expression
     const field = node.content.struct_field_access;
     const base = semantic.node(field.value).content;
     if (base != .dereference) return null;
-    const pointer = semantic.node(base.dereference.pointer).content;
+    const pointer = semantic.node(forwardedReferenceOperand(semantic, base.dereference.pointer)).content;
     if (pointer != .binding_use) return null;
     const reference = value_shape.describe(semantic, semantic.binding(pointer.binding_use).ty);
     if (reference != .reference or types.isCUnion(semantic, reference.reference.child)) return null;
