@@ -350,21 +350,24 @@ test "safety relocation consumes local trust and publishes custody" {
                         backing.* = .{ .binding = binding.*, .live = @enumFromInt(index + 2) };
                     }
                     const evidence: inference.Evidence = .{
-                        .extra_slots = 7,
+                        .extra_slots = 9,
                         .observed_backings = &backings,
+                        .value_observations = &.{
+                            .{ .storage = @enumFromInt(4), .live = @enumFromInt(8) },
+                            .{ .storage = @enumFromInt(9), .live = @enumFromInt(10) },
+                        },
                         .relocations = &.{.{
                             .statement = statement,
                             .source = @enumFromInt(4),
                             .destination = @enumFromInt(5),
                             .authority = @enumFromInt(6),
                             .relocatable = @enumFromInt(7),
-                            .value_observations = &.{@enumFromInt(8)},
                         }},
                     };
                     if (ordinal < 2) return error.MissingRelocationGuard;
                     const resolved = (try inference.inferStatementSequence(graph, body, statements[ordinal - 2 .. ordinal + 1], &bindings, &.{guard}, evidence, &context, arena)).?;
                     try std.testing.expectEqual(@as(usize, 0), resolved.reservation_checks.len);
-                    try std.testing.expectEqual(@as(usize, 9), resolved.width);
+                    try std.testing.expectEqual(@as(usize, 11), resolved.width);
                     const effect = resolved.effect;
                     const ready = try effect.returnDomain(&context);
                     try std.testing.expect(ready != .no);
@@ -378,6 +381,10 @@ test "safety relocation consumes local trust and publishes custody" {
                     const backing_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                     const retired_view = try context.select(old_view, .no, backing_live);
                     try std.testing.expect(try effect.establishes(admitted_view, retired_view, &context));
+                    const unrelated = try context.variable(decision.Relation.coordinate(@enumFromInt(10), .input));
+                    const admitted_unrelated = try context.select(admitted_view, unrelated, .no);
+                    try std.testing.expect(admitted_unrelated != .no);
+                    try std.testing.expect(try effect.establishes(admitted_unrelated, unrelated, &context));
                     try std.testing.expectError(error.UnprovedSeparation, inference.inferCallEffect(graph, body, statement, &bindings, &.{}, evidence, &context, arena));
                     return;
                 }

@@ -113,6 +113,7 @@ pub const Evidence = struct {
     consumed_formals: []const graph.GlobalBindingId = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
+    value_observations: []const ValueObservation = &.{},
 
     observed_backings: []const ObservedBacking = &.{},
     // Tests can inspect the inferred local observation bits on return.
@@ -156,6 +157,10 @@ pub const Evidence = struct {
         };
     };
 
+    /// The observed value occupies this storage coordinate. Its live bit
+    /// describes the captured generation, independently of the backing.
+    pub const ValueObservation = struct { storage: Slot, live: Slot };
+
     /// Exact cells for the two evaluated slots of an opaque relocation.
     /// Admission must establish separation and that the value can
     /// outlive retirement of its source backing.
@@ -165,9 +170,6 @@ pub const Evidence = struct {
         destination: Slot,
         authority: Slot,
         relocatable: Slot,
-        /// Saved value generations at the evaluated slots. These observations
-        /// end on a successful move even when both reservations stay live.
-        value_observations: []const Slot = &.{},
         /// Disjointness of the evaluated storage ranges, independent of
         /// whether their symbolic coordinates or observed generations differ.
         separation: union(enum) {
@@ -685,6 +687,7 @@ fn inferProductFlow(
         .custody_observations = observations.items,
         .opaque_retention = evidence.opaque_retention,
         .relocations = evidence.relocations,
+        .value_observations = evidence.value_observations,
         .runtime_proof_start = runtime_proof_start,
         .observed_backings = evidence.observed_backings,
         .reservation_checks = reservation_checks.items,
@@ -1485,6 +1488,7 @@ const Domain = struct {
     plain_payloads: []const graph.GlobalBindingId,
     opaque_retention: []const Evidence.OpaqueRetention,
     relocations: []const Evidence.Relocation,
+    value_observations: []const Evidence.ValueObservation,
     runtime_proof_start: usize,
     observed_backings: []const Evidence.ObservedBacking,
     reservation_checks: []const ReservationCheck,
@@ -1495,6 +1499,14 @@ const Domain = struct {
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
+        for (self.value_observations, 0..) |observation, index| {
+            try self.validateDependencySlot(observation.storage);
+            try self.validateIndependentEvidenceSlot(observation.live, &.{observation.storage});
+            for (self.value_observations[0..index]) |previous| {
+                if (previous.live == observation.live or previous.storage == observation.live or
+                    previous.live == observation.storage) return error.InvalidEvidenceCoordinate;
+            }
+        }
         for (self.custody_origins, 0..) |origin, ordinal| {
             const choice_owner = for (self.choice_payloads) |choice| {
                 if (choice.binding == origin.binding) break true;
@@ -3016,15 +3028,14 @@ const Domain = struct {
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
         var moved = try self.applyEffect(state, move);
-        for (evidence.value_observations, 0..) |observation, index| {
-            try self.validateIndependentEvidenceSlot(observation, &coordinates);
-            if (std.mem.indexOfScalar(Slot, evidence.value_observations[0..index], observation) != null)
-                return error.InvalidEvidenceCoordinate;
+        for (self.value_observations) |observation| {
+            try self.validateIndependentEvidenceSlot(observation.live, &coordinates);
             for (evidence.dependencies) |dependency| {
-                if (observation == dependency.value or observation == dependency.domain)
+                if (observation.live == dependency.value or observation.live == dependency.domain)
                     return error.InvalidEvidenceCoordinate;
             }
-            moved = try self.apply(moved, .yes, &.{.{ .slot = observation, .value = .no }});
+            if (observation.storage == evidence.source or observation.storage == evidence.destination)
+                moved = try self.apply(moved, .yes, &.{.{ .slot = observation.live, .value = .no }});
         }
         if (self.runtimeProof(statement)) |proof| {
             moved = try self.apply(moved, .yes, &.{.{ .slot = proof, .value = .no }});
