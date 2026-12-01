@@ -3728,7 +3728,9 @@ const Domain = struct {
             .binding_use => |binding| blk: {
                 if (self.findObservedBacking(binding, null) catch null) |backing|
                     return .{ .storage = try self.coordinate(binding), .live = backing.live };
-                const initializer = self.semantic.binding(binding).initialization orelse return error.MissingVirtualReceiver;
+                const local = self.semantic.binding(binding);
+                if (local.mutability != .constant or local.deferred_initialization) return error.MissingVirtualReceiver;
+                const initializer = local.initialization orelse return error.MissingVirtualReceiver;
                 const capture = self.semantic.node(initializer).content;
                 if (capture != .virtualize) return error.MissingVirtualReceiver;
                 break :blk capture.virtualize;
@@ -3738,7 +3740,12 @@ const Domain = struct {
         const capture = self.semantic.virtualizes.items[@intFromEnum(capture_id)];
         if (capture.domains.len != 0 or !types.equal(self.semantic, capture.virtual_type, node.ty orelse return error.MissingVirtualReceiver))
             return error.MissingVirtualReceiver;
-        return self.receiptObservation(capture.value);
+        const receiver = try self.receiptObservation(capture.value);
+        // A lexical handle may outlive the generation it captured. A
+        // current custody bit alone cannot validate that observation.
+        if (node.content == .binding_use and receiver.live == receiver.storage)
+            return error.UnrepresentedObservation;
+        return receiver;
     }
 
     fn storedReceipt(self: Domain, projection: BorrowedField) !ReceiptObservation {
