@@ -510,8 +510,12 @@ test "safety composes custody through a result-bearing call" {
         \\pack := (.owner: Allocation) -> (.result: Outcome) {
         \\    result = ..ok ~owner
         \\}
+        \\forward_owner := (.owner: Allocation) -> (.result: Allocation) {
+        \\    result = ~owner
+        \\}
         \\forward := (.owner: Allocation) -> (.result: Outcome) {
-        \\    result = pack(.owner = ~owner).result
+        \\    local ::= forward_owner(.owner = ~owner).result
+        \\    result = pack(.owner = ~local).result
         \\}
         \\repack := (.owner: Allocation) -> (.result: Outcome) {
         \\    intermediate ::= forward(.owner = ~owner).result
