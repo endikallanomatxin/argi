@@ -115,6 +115,7 @@ pub const Evidence = struct {
     plain_payload_inputs: []const graph.GlobalBindingId = &.{},
     /// Callee-owned result storage starts vacant, independently of its caller.
     fresh_result: ?graph.GlobalBindingId = null,
+    fresh_unsigned_result: ?graph.GlobalBindingId = null,
     consumed_formals: []const graph.GlobalBindingId = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
@@ -784,6 +785,7 @@ fn inferProductFlow(
         .unsigned_cells = evidence.unsigned_cells,
         .opaque_unsigned_inputs = evidence.opaque_unsigned_inputs,
         .opaque_unsigned_reads = evidence.opaque_unsigned_reads,
+        .fresh_unsigned_result = evidence.fresh_unsigned_result,
         .unsigned_start = unsigned_start,
         .unsigned_order = unsigned_order,
         .unsigned_locals = unsigned_locals.items,
@@ -853,6 +855,12 @@ fn inferProductFlow(
         for (domain.originClasses(payload.binding)) |origin|
             entry = try domain.apply(entry, .yes, &.{.{ .slot = origin, .value = .no }});
     }
+    const unsigned_result_slot = if (evidence.fresh_unsigned_result) |binding| blk: {
+        if (!untrackedUnsigned(semantic, semantic.binding(binding).ty)) return error.InvalidEvidenceCoordinate;
+        const slot = try domain.coordinate(binding);
+        entry = try domain.apply(entry, .yes, &.{.{ .slot = slot, .value = .no }});
+        break :blk slot;
+    } else null;
     // Published guarantees describe this invocation's checks.
     for (reservation_checks.items) |check| {
         entry = try domain.apply(entry, .yes, &.{.{ .slot = check.separated, .value = .no }});
@@ -865,6 +873,7 @@ fn inferProductFlow(
     var explicit = if (flow.return_exit) |exit| headers[exit] else null;
     var exit_ready: decision.Formula = .yes;
     if (fresh_result) |payload| exit_ready = try domain.choiceResultReady(payload);
+    if (unsigned_result_slot) |slot| exit_ready = try context.select(try context.variable(slot), exit_ready, .no);
     for (evidence.consumed_formals) |binding| {
         if (std.mem.indexOfScalar(graph.GlobalBindingId, evidence.custody, binding) == null)
             return error.InvalidEvidenceCoordinate;
@@ -942,7 +951,8 @@ pub const GroupMember = struct {
         const result = semantic.binding_refs.items[outputs.start];
         const result_ty = semantic.binding(result).ty;
         const owns = value_shape.owningChoiceVariant(semantic, result_ty) != null;
-        if (!owns and value_shape.tagOnlyChoice(semantic, result_ty) == null) return null;
+        const unsigned_result = untrackedUnsigned(semantic, result_ty);
+        if (!owns and !unsigned_result and value_shape.tagOnlyChoice(semantic, result_ty) == null) return null;
         const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
         var observed: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -950,7 +960,7 @@ pub const GroupMember = struct {
         for (incoming) |binding| {
             const ty = semantic.binding(binding).ty;
             if (scalarParameter(semantic, ty)) |scalar| {
-                if (scalar == .boolean or owns) continue;
+                if (scalar == .boolean or owns or unsigned_result) continue;
             }
             const shape = value_shape.describe(semantic, ty);
             if (shape == .reference) {
@@ -1227,7 +1237,12 @@ fn inferProductGroupWithSession(
                 .consumed_formals = member.custody,
                 .opaque_unsigned_inputs = opaque_inputs,
                 .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0,
+                .fresh_unsigned_result = if (self.recipes[index].result_type) |ty|
+                    if (untrackedUnsigned(self.graph_ref, ty)) member.result else null
+                else
+                    null,
             };
+            evidence.opaque_unsigned_reads = evidence.opaque_unsigned_reads or evidence.fresh_unsigned_result != null;
             if (self.recipes[index].result_payload) |variant| {
                 const width = member.resultSlot() + 1;
                 result_payload = .{
@@ -1644,6 +1659,7 @@ const Domain = struct {
     unsigned_cells: []const Evidence.UnsignedCell,
     opaque_unsigned_inputs: []const graph.GlobalBindingId,
     opaque_unsigned_reads: bool,
+    fresh_unsigned_result: ?graph.GlobalBindingId = null,
     unsigned_start: usize,
     unsigned_order: []const Slot,
     unsigned_locals: []const graph.GlobalBindingId,
@@ -2495,12 +2511,18 @@ const Domain = struct {
     }
 
     fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
+        if (self.fresh_unsigned_result == binding) return true;
         return self.opaque_unsigned_reads and
             std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null and
             untrackedUnsigned(self.semantic, self.semantic.binding(binding).ty);
     }
 
     fn storeOpaqueUnsigned(self: Domain, state: State, slot: Slot, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+        if (resultCall(self.semantic, rhs)) |call| {
+            const ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
+            if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
+            return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission });
+        }
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
         const safe = try self.context.select(readable, permission, .no);
         return self.apply(state, safe, &.{.{ .slot = slot, .value = .yes }});
@@ -5994,6 +6016,7 @@ test "safety checked indices prove separation only within the same backing snaps
     // Literal comparisons need only the graph and decision context.
     var domain: Domain = undefined;
     domain.result_prefix_slots = 0;
+    domain.fresh_unsigned_result = null;
     domain.semantic = &semantic;
     domain.context = &context;
     const actual: graph.ValueField = .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(2) };
@@ -6079,6 +6102,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     semantic.nodes.items[@intFromEnum(first)].ty = reference;
     var consumer: Domain = undefined;
     consumer.result_prefix_slots = 0;
+    consumer.fresh_unsigned_result = null;
     consumer.semantic = &semantic;
     consumer.context = &context;
     consumer.reservation_checks = inferred.reservation_checks;
@@ -6377,6 +6401,7 @@ test "safety choice payload reads and moves require source authority" {
     defer arena.deinit();
     var domain: Domain = undefined;
     domain.result_prefix_slots = 0;
+    domain.fresh_unsigned_result = null;
     domain.semantic = &semantic;
     domain.context = &context;
     domain.arena = arena.allocator();

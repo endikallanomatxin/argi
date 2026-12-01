@@ -257,6 +257,10 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_observation := (.allocation: $&Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_observed_outcome(.allocation = allocation)
         \\}
+        \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
+        \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
+        \\    result = rounded
+        \\}
         \\proof_test_shared_flag := (.flag: Bool) -> () {
         \\    proof_test_same_flag(.left = flag, .right = flag)
         \\}
@@ -317,6 +321,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_forward_observation(.allocation = $&first)
+        \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
@@ -373,6 +378,14 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(try context.select(live, .no, .yes), forwarded_observation.violates);
                 try std.testing.expect(try observed.covers(forwarded_observation, &context));
                 try std.testing.expect(try forwarded_observation.covers(observed, &context));
+                const round = (try summaries.infer(try find(graph, "page_allocator_round_up"))).?.factored_effect.?;
+                const round_wrapper = (try summaries.infer(try find(graph, "proof_test_round"))).?.factored_effect.?;
+                try std.testing.expectEqual(decision.Formula.yes, try round_wrapper.returnDomain(&context));
+                const initialized = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                try std.testing.expect(try round_wrapper.establishes(.yes, initialized, &context));
+                try std.testing.expect(!try round_wrapper.readsEntry(@enumFromInt(2), &context, std.testing.allocator));
+                try std.testing.expect(try round.covers(round_wrapper, &context));
+                try std.testing.expect(try round_wrapper.covers(round, &context));
                 const shared_flag = (try summaries.infer(try find(graph, "proof_test_shared_flag"))).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);
