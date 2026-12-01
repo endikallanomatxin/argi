@@ -2061,10 +2061,10 @@ const Domain = struct {
             if (backing.field) |field| {
                 if (shape != .reference) return error.InvalidEvidenceCoordinate;
                 const base = shape.reference.child;
-                const fields = types.fields(self.semantic, base) orelse return error.InvalidEvidenceCoordinate;
-                if (field >= fields.len or types.isCUnion(self.semantic, base)) return error.InvalidEvidenceCoordinate;
+                if (types.isCUnion(self.semantic, base)) return error.InvalidEvidenceCoordinate;
+                const field_ty = value_shape.projectedType(self.semantic, base, .{ .field = field }) orelse
+                    return error.InvalidEvidenceCoordinate;
                 if (backing.stored_reference) {
-                    const field_ty = self.semantic.fields.items[fields.start + field].ty;
                     if (value_shape.describe(self.semantic, field_ty) != .reference or backing.initialized != null)
                         return error.InvalidEvidenceCoordinate;
                 } else if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, backing.binding) == null)
