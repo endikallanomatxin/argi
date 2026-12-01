@@ -2723,6 +2723,8 @@ const Domain = struct {
                     if (!by_value) authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
                 }
                 var observation_index = count;
+                var read_only_cells: std.AutoHashMapUnmanaged(Slot, Slot) = .empty;
+                defer read_only_cells.deinit(allocator);
                 for (resolved.observations) |observation| {
                     const actual = self.semantic.value_fields.items[fields.start + observation.argument].value;
                     const argument = self.semantic.node(actual).content;
@@ -2733,7 +2735,21 @@ const Domain = struct {
                         if (observation.field != null or observation.initialized or
                             !try product.preservesCell(@enumFromInt(observation_index), self.context))
                             return error.InvalidEvidenceCoordinate;
-                        mapping[observation_index] = (try self.receiptObservation(actual)).live;
+                        const live = (try self.receiptObservation(actual)).live;
+                        const formal: Slot = @enumFromInt(observation_index);
+                        const previous = try read_only_cells.getOrPut(allocator, live);
+                        if (previous.found_existing) {
+                            // Specialize the callee on equal input observations
+                            // before projecting the duplicate coordinate. Both
+                            // cells preserve their input on normal return.
+                            try constants.append(allocator, .{
+                                .slot = formal,
+                                .value = try self.context.variable(previous.value_ptr.*),
+                            });
+                        } else {
+                            previous.value_ptr.* = formal;
+                            mapping[observation_index] = live;
+                        }
                         observation_index += 1;
                         continue;
                     }
@@ -5854,6 +5870,11 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const applied = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{modular_guard}, lexical, &context, arena.allocator())).?.effect;
     try std.testing.expectEqual(lexical_ready, try applied.returnDomain(&context));
     try std.testing.expectEqual(try context.select(lexical_ready, .no, .yes), applied.violates);
+    semantic.value_fields.items[1].value = first;
+    const aliased_read = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{modular_guard}, lexical, &context, arena.allocator())).?.effect;
+    try std.testing.expectEqual(left, try aliased_read.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(left, .no, .yes), aliased_read.violates);
+    semantic.value_fields.items[1].value = address;
     semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
 
     const caller_owner: Slot = @enumFromInt(0);
