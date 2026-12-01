@@ -397,8 +397,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_direct_projection := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
         \\    result = proof_test_native_authorization(.ffi = holder&.ffi).result
         \\}
+        \\proof_test_holder_identity := (.holder: $&ProofTestHolder) -> (.result: $&ProofTestHolder) {
+        \\    result = holder
+        \\}
         \\proof_test_forward_projection := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
-        \\    result = proof_test_direct_projection(.holder = holder).result
+        \\    result = proof_test_direct_projection(.holder = proof_test_holder_identity(.holder = holder).result).result
         \\}
         \\proof_test_projected_snapshot := (.ffi: $&ForeignFunctionInterface) -> (.result: ProofTestAuthorization) {
         \\    acquired ::= proof_test_native_authorization(.ffi = ffi)

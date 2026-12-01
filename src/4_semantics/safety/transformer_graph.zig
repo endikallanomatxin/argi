@@ -448,7 +448,8 @@ pub const ProcedureSummaries = struct {
                         for (callee.observed_fields) |projection| {
                             const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals, projection.binding) orelse continue;
                             if (ordinal >= actuals.len) continue;
-                            const value = semantic.node(semantic.value_fields.items[actuals.start + ordinal].value);
+                            const actual = semantic.value_fields.items[actuals.start + ordinal].value;
+                            const value = semantic.node(forwardedReferenceOperand(semantic, actual));
                             if (value.content != .binding_use) continue;
                             const binding = value.content.binding_use;
                             if (std.mem.indexOfScalar(graph.GlobalBindingId, member.observed_referents, binding) == null) continue;
@@ -1112,6 +1113,14 @@ fn isSingleBit(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeI
 fn isWholeOwner(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return types.hasDestructor(semantic, ty) and types.variants(semantic, ty) == null and
         value_shape.describe(semantic, ty) != .reference;
+}
+
+fn forwardedReferenceOperand(semantic: *const graph.GlobalSemanticGraph, value: graph.GlobalNodeId) graph.GlobalNodeId {
+    var operand = value;
+    while (resultCall(semantic, operand)) |call| {
+        operand = @import("../global/lexical_storage.zig").unaryForwardedArgument(semantic, call) orelse break;
+    }
+    return operand;
 }
 
 fn projectedCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
@@ -3567,8 +3576,9 @@ const Domain = struct {
                             return error.InvalidEvidenceCoordinate;
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
                         const receipt = if (observation.stored_reference) blk: {
-                            if (ty != .pointer or argument != .binding_use) return error.UnrepresentedObservation;
-                            break :blk try self.storedReceipt(.{ .binding = argument.binding_use, .field = observation.field.? });
+                            const base = self.semantic.node(forwardedReferenceOperand(self.semantic, actual)).content;
+                            if (ty != .pointer or base != .binding_use) return error.UnrepresentedObservation;
+                            break :blk try self.storedReceipt(.{ .binding = base.binding_use, .field = observation.field.? });
                         } else switch (ty) {
                             .pointer => try self.receiptObservation(actual),
                             .virtual => try self.virtualReceipt(actual),
@@ -3933,12 +3943,8 @@ const Domain = struct {
     }
 
     fn receiptObservation(self: Domain, value: graph.GlobalNodeId) !ReceiptObservation {
-        var operand = value;
-        while (resultCall(self.semantic, operand)) |call| {
-            const actual = @import("../global/lexical_storage.zig").unaryForwardedArgument(self.semantic, call) orelse break;
-            operand = actual;
-        }
-        operand = readReferenceBase(self.semantic, operand) orelse operand;
+        const forwarded = forwardedReferenceOperand(self.semantic, value);
+        const operand = readReferenceBase(self.semantic, forwarded) orelse forwarded;
         const node = self.semantic.node(operand).content;
         if (node == .binding_use) {
             const binding = node.binding_use;
