@@ -2608,7 +2608,7 @@ const Domain = struct {
                     for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
                     break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
                 };
-                var completed = returned;
+                var completed = try self.retireCallReservationChecks(returned, mapping);
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
@@ -2647,9 +2647,28 @@ const Domain = struct {
                         return error.InvalidEvidenceCoordinate;
                 }
             }
-            return state.then(effect, self.context, self.arena);
+            const returned = try state.then(effect, self.context, self.arena);
+            return self.retireCallReservationChecks(returned, null);
         }
         return error.MissingCallTransformer;
+    }
+
+    fn retireCallReservationChecks(self: Domain, state: State, mapping: ?[]const ?Slot) !State {
+        var next = state;
+        for (self.reservation_checks) |check| {
+            const exposed = for (check.operands) |operand| {
+                const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
+                const cell = try self.coordinate(binding);
+                if (mapping) |bound| {
+                    if (std.mem.indexOfScalar(?Slot, bound, cell) == null) continue;
+                }
+                // A call can replace an occupied owner with another
+                // occupied owner. An unchanged bit cannot frame its identity.
+                break true;
+            } else false;
+            if (exposed) next = try self.apply(next, .yes, &.{.{ .slot = check.separated, .value = .no }});
+        }
+        return next;
     }
 
     fn precedingStatement(self: Domain, consumer: graph.GlobalNodeId) ?graph.GlobalNodeId {
@@ -5566,6 +5585,14 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     }}, lexical, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(lexical_ready, try expired.effect.returnDomain(&context));
     try std.testing.expect(try expired.effect.establishes(lexical_ready, unproved, &context));
+
+    const opaque_call = (try inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
+        .callee = retire,
+        .effect = .{},
+        .factored_effect = .{},
+    }}, lexical, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(lexical_ready, try opaque_call.effect.returnDomain(&context));
+    try std.testing.expect(try opaque_call.effect.establishes(lexical_ready, unproved, &context));
 
     const renewal = try Product.fromTransformer(.{ .writes = &.{.{ .slot = left_live, .value = .yes }} }, &context, arena.allocator());
     try std.testing.expectError(error.InvalidEvidenceCoordinate, inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
