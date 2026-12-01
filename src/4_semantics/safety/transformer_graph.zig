@@ -317,6 +317,14 @@ pub const ProcedureSummaries = struct {
     }
 };
 
+const ScalarParameter = enum { boolean, opaque_unsigned };
+
+fn scalarParameter(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?ScalarParameter {
+    if (types.isBuiltin(semantic, ty, .Bool)) return .boolean;
+    if (untrackedUnsigned(semantic, ty)) return .opaque_unsigned;
+    return null;
+}
+
 /// Infer a read-only procedure over scalar inputs and reference observations.
 /// The frame carries no authority to update referenced storage.
 fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
@@ -343,14 +351,14 @@ fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunction
     for (formals, 0..) |binding, ordinal| {
         const parameter = semantic.binding(binding);
         if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
-        const ty = semantic.semanticType(parameter.ty);
-        if (ty == .builtin and ty.builtin == .Bool) {
-            try booleans.append(scratch, ordinal);
-            continue;
-        }
-        if (untrackedUnsigned(semantic, parameter.ty)) {
-            try scalars.append(scratch, ordinal);
-            try opaque_inputs.append(scratch, binding);
+        if (scalarParameter(semantic, parameter.ty)) |scalar| {
+            switch (scalar) {
+                .boolean => try booleans.append(scratch, ordinal),
+                .opaque_unsigned => {
+                    try scalars.append(scratch, ordinal);
+                    try opaque_inputs.append(scratch, binding);
+                },
+            }
             continue;
         }
         if (value_shape.describe(semantic, parameter.ty) != .reference) return null;
@@ -926,16 +934,16 @@ pub const GroupMember = struct {
         var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
         for (incoming) |binding| {
             const ty = semantic.binding(binding).ty;
-            const shape = semantic.semanticType(ty);
-            switch (shape) {
-                .builtin => if (shape.builtin == .Bool) continue,
-                .pointer => |pointer| if (pointer.mutability == .read_write and types.isBuiltin(semantic, pointer.child, .Bool)) {
-                    try referents.append(arena, binding);
-                    continue;
-                },
-                else => {},
+            if (scalarParameter(semantic, ty)) |scalar| {
+                if (scalar == .boolean or owns) continue;
             }
-            if (owns and untrackedUnsigned(semantic, ty)) continue;
+            const shape = value_shape.describe(semantic, ty);
+            if (shape == .reference and shape.reference.mutability == .read_write and
+                types.isBuiltin(semantic, shape.reference.child, .Bool))
+            {
+                try referents.append(arena, binding);
+                continue;
+            }
             if (!owns or !types.hasDestructor(semantic, ty)) return null;
             try custody.append(arena, binding);
         }
@@ -1072,11 +1080,12 @@ pub fn inferProductGroup(
         var boolean_arguments: std.ArrayList(usize) = .empty;
         var untracked_scalar_arguments: std.ArrayList(usize) = .empty;
         for (formals[0..arity], 0..) |binding, index| {
-            if (std.mem.indexOfScalar(usize, owning, index) == null and
-                types.isBuiltin(semantic, semantic.binding(binding).ty, .Bool))
-                try boolean_arguments.append(work, index);
-            if (std.mem.indexOfScalar(usize, owning, index) == null and untrackedUnsigned(semantic, semantic.binding(binding).ty))
-                try untracked_scalar_arguments.append(work, index);
+            if (std.mem.indexOfScalar(usize, owning, index) != null) continue;
+            const scalar = scalarParameter(semantic, semantic.binding(binding).ty) orelse continue;
+            switch (scalar) {
+                .boolean => try boolean_arguments.append(work, index),
+                .opaque_unsigned => try untracked_scalar_arguments.append(work, index),
+            }
         }
         recipe.* = .{
             .callee = member.function,
