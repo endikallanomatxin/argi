@@ -287,7 +287,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
         \\    copy := address
-        \\    trusted_establish_inherited_storage(.address = copy, .root = trusted_reinterpret_reference#(.from: Allocation, .to: Any)(.base = root).reference)
+        \\    trusted_establish_inherited_storage(.address = copy, .root = erase_reference#(Allocation)(.base = root).reference)
         \\}
         \\proof_test_consume_receipt := (.receipt: AcquiredStorage, .root: &Any) -> (.result: AcquiredStorage) {
         \\    trusted_establish_inherited_storage(.address = receipt._address, .root = root)

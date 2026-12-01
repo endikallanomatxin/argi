@@ -3753,12 +3753,11 @@ const Domain = struct {
 
     // A trusted read-only view keeps its input's lifetime. This is
     // deliberately limited to observation, since its pointee type changes.
-    fn reinterpretedObservationBase(self: Domain, value: graph.GlobalNodeId) ?graph.GlobalNodeId {
+    fn unaryReadOnlyView(self: Domain, value: graph.GlobalNodeId) ?struct { function: graph.GlobalFunctionId, operand: graph.GlobalNodeId } {
         const call = resultCall(self.semantic, value) orelse return null;
         if (call.callee_value != null or @intFromEnum(call.callee) >= self.semantic.functions.items.len) return null;
         const function = self.semantic.function(call.callee);
-        if (function.safety_primitive != .reinterpret_reference or function.input.len != 1 or function.output.len != 1)
-            return null;
+        if (function.input.len != 1 or function.output.len != 1) return null;
         const input = self.semantic.node(call.input).content;
         if (input != .struct_value_literal or input.struct_value_literal.fields.len != 1) return null;
         const operand = self.semantic.value_fields.items[input.struct_value_literal.fields.start].value;
@@ -3766,7 +3765,33 @@ const Domain = struct {
         const to = value_shape.describe(self.semantic, self.semantic.node(value).ty orelse return null);
         if (from != .reference or to != .reference or from.reference.mutability != .read_only or to.reference.mutability != .read_only)
             return null;
-        return operand;
+        return .{ .function = call.callee, .operand = operand };
+    }
+
+    fn reinterpretedObservationBase(self: Domain, value: graph.GlobalNodeId) ?graph.GlobalNodeId {
+        const view = self.unaryReadOnlyView(value) orelse return null;
+        var id = view.function;
+        // A forwarding cycle cannot reach a primitive. Each productive
+        // chain visits at most the number of registered functions.
+        for (0..self.semantic.functions.items.len) |_| {
+            const function = self.semantic.function(id);
+            if (function.safety_primitive == .reinterpret_reference) return view.operand;
+            if (function.safety_primitive != .none or function.flags.is_once or function.flags.is_c_abi or
+                function.input_bindings.len != 1 or function.output_bindings.len != 1) return null;
+            const body = self.semantic.blocks.items[@intFromEnum(function.body orelse return null)];
+            if (body.nodes.len != 1) return null;
+            const statement = self.semantic.node_refs.items[body.nodes.start];
+            if (body.ret_val != null and body.ret_val != statement) return null;
+            const node = self.semantic.node(statement).content;
+            if (node != .assignment or node.assignment.binding != self.semantic.binding_refs.items[function.output_bindings.start])
+                return null;
+            const nested = self.unaryReadOnlyView(node.assignment.value) orelse return null;
+            const operand = self.semantic.node(nested.operand).content;
+            if (operand != .binding_use or operand.binding_use != self.semantic.binding_refs.items[function.input_bindings.start])
+                return null;
+            id = nested.function;
+        }
+        return null;
     }
 
     fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
