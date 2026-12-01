@@ -250,6 +250,16 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_forward_outcome := (.flag: Bool) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_flag_outcome(.flag = flag)
         \\}
+        \\proof_test_snapshot := (.before: Bool, .target: $&Bool, .copy: Bool) -> (.result: (..accepted, ..skipped)) {
+        \\    target& = false
+        \\    if before != copy { abort }
+        \\    if before { result = ..accepted } else { result = ..skipped }
+        \\}
+        \\proof_test_snapshot_alias := (.initial: Bool) -> (.result: (..accepted, ..skipped)) {
+        \\    flag :: Bool = initial
+        \\    result = proof_test_snapshot(.before = flag, .target = $&flag, .copy = flag)
+        \\    if flag { abort }
+        \\}
         \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    if allocation&._storage_size == 0 { abort }
         \\    result = ..accepted
@@ -450,6 +460,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_owned_receiver(.input = ~owned_deallocator, .replacement = ~replacement_deallocator)
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
+        \\    proof_test_snapshot_alias(.initial = first.size != 0)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
@@ -495,6 +506,12 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(allowed, try forwarded.returnDomain(&context));
                 try std.testing.expect(try outcome.covers(forwarded, &context));
                 try std.testing.expect(try forwarded.covers(outcome, &context));
+                const snapshot = (try summaries.infer(try find(graph, "proof_test_snapshot_alias"))).?.effect;
+                const tag = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                try std.testing.expectEqual(decision.Formula.yes, try snapshot.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, snapshot.violates);
+                try std.testing.expect(try snapshot.establishes(allowed, try context.select(tag, .no, .yes), &context));
+                try std.testing.expect(try snapshot.establishes(try context.select(allowed, .no, .yes), tag, &context));
                 const observed_id = try find(graph, "proof_test_observed_outcome");
                 const observed = (try summaries.infer(observed_id)).?.effect;
                 const forwarded_observation_id = try find(graph, "proof_test_forward_observation");

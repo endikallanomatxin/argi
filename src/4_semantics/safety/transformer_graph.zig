@@ -3250,6 +3250,8 @@ const Domain = struct {
                 var authority: decision.Formula = .yes;
                 var constants: std.ArrayList(decision.Write) = .empty;
                 defer constants.deinit(allocator);
+                var scalar_snapshots: std.ArrayList(struct { formal: usize, actual: Slot }) = .empty;
+                defer scalar_snapshots.deinit(allocator);
                 var preserved_inputs: std.AutoHashMapUnmanaged(Slot, Slot) = .empty;
                 defer preserved_inputs.deinit(allocator);
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
@@ -3277,7 +3279,7 @@ const Domain = struct {
                         if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
                             return error.UnsupportedTransformerNode;
                         const slot = try self.bindingSlot(argument.binding_use);
-                        out.* = try self.bindPreservedInput(&preserved_inputs, &constants, @enumFromInt(argument_index), slot);
+                        try scalar_snapshots.append(allocator, .{ .formal = argument_index, .actual = slot });
                         authority = try self.context.select(authority, try self.access(slot, false), .no);
                         continue;
                     }
@@ -3484,6 +3486,21 @@ const Domain = struct {
                             return error.UnsupportedTransformerNode;
                     }
                 } else if (resolved.result_storage != .plain) return error.UnsupportedTransformerNode;
+                if (scalar_snapshots.items.len != 0) {
+                    // Prefer live storage as the coordinate for the entry
+                    // value. Copies observe it before the callee writes.
+                    for (mapping, 0..) |actual, formal| {
+                        if (actual) |slot| try preserved_inputs.put(allocator, slot, @enumFromInt(formal));
+                    }
+                    for (scalar_snapshots.items) |snapshot| {
+                        mapping[snapshot.formal] = try self.bindPreservedInput(
+                            &preserved_inputs,
+                            &constants,
+                            @enumFromInt(snapshot.formal),
+                            snapshot.actual,
+                        );
+                    }
+                }
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
                 const specialized = if (constants.items.len == 0) effect else blk: {
