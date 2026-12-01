@@ -668,6 +668,8 @@ fn inferProductFlow(
         if (normal) |fallthrough| normal = try domain.apply(fallthrough, exit_ready, &.{});
         if (explicit) |early| explicit = try domain.apply(early, exit_ready, &.{});
     }
+    if (normal) |fallthrough| normal = try domain.retainLiveReservationChecks(fallthrough);
+    if (explicit) |early| explicit = try domain.retainLiveReservationChecks(early);
     const returned = if (normal) |fallthrough|
         if (explicit) |early| try fallthrough.join(early, context, domain.arena) else fallthrough
     else
@@ -2689,6 +2691,26 @@ const Domain = struct {
         // Physical overlap aborts at runtime. Only the abstract normal
         // outcome publishes this predicate on the evaluated observations.
         return self.apply(state, ready, &.{.{ .slot = proof.separated, .value = .yes }});
+    }
+
+    fn retainLiveReservationChecks(self: Domain, state: State) !State {
+        var next = state;
+        for (self.reservation_checks) |check| {
+            var valid = try self.context.variable(check.separated);
+            for (check.operands) |operand| {
+                const actual = self.semantic.node(operand).content;
+                if (actual != .binding_use) continue;
+                // Unrepresented observations cannot publish a proof.
+                // This also handles guards on unreachable paths.
+                const backing = self.findObservedBacking(actual.binding_use, null) catch {
+                    valid = .no;
+                    break;
+                };
+                valid = try self.context.select(try self.evidenceBit(backing.live), valid, .no);
+            }
+            next = try self.apply(next, .yes, &.{.{ .slot = check.separated, .value = valid }});
+        }
+        return next;
     }
 
     fn runtimeProof(self: Domain, consumer: graph.GlobalNodeId) ?Slot {
@@ -5504,6 +5526,29 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const custody_moved = try context.select(current_owner, .no, destination_owned);
     try std.testing.expectEqual(move_ready, try relocated.effect.returnDomain(&context));
     try std.testing.expect(try relocated.effect.establishes(move_ready, try context.select(custody_moved, absent, .no), &context));
+
+    const retire: graph.GlobalFunctionId = @enumFromInt(1);
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 0 },
+        .output = .{ .start = 0, .len = 0 },
+    });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 0 } } } },
+        .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = retire, .input = @enumFromInt(9) } } },
+    });
+    try semantic.node_refs.appendSlice(a, &.{ call, @enumFromInt(10) });
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 4, .len = 2 } });
+    lexical.observed_backings = evidence.observed_backings[0..1];
+    lexical.custody = bindings[1..];
+    const retirement = try Product.fromTransformer(.{ .writes = &.{.{ .slot = left_live, .value = .no }} }, &context, arena.allocator());
+    const expired = (try inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
+        .callee = retire,
+        .effect = .{},
+        .factored_effect = retirement,
+    }}, lexical, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqual(lexical_ready, try expired.effect.returnDomain(&context));
+    try std.testing.expect(try expired.effect.establishes(lexical_ready, unproved, &context));
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
