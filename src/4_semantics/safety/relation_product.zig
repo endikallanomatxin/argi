@@ -722,6 +722,27 @@ pub const Product = struct {
         return true;
     }
 
+    pub fn frameCopiedOutputs(self: Product, copied: []const Slot, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        var result = self;
+        var private: std.ArrayList(Slot) = .empty;
+        defer private.deinit(context.allocator);
+        for (self.factors.items, 0..) |factor, index| {
+            private.clearRetainingCapacity();
+            for (factor.footprint) |slot| {
+                if (std.mem.indexOfScalar(Slot, copied, slot) == null) continue;
+                try private.append(context.allocator, slot);
+            }
+            if (private.items.len == 0) continue;
+            const relation = try factor.relation.frameCopiedOutputs(private.items, context);
+            if (relation.returns == factor.relation.returns) continue;
+            if (result.factors.items.ptr == self.factors.items.ptr)
+                result.factors = try self.factors.clone(arena);
+            result.factors.items[index].relation = relation;
+            // Forgetting outputs leaves the normal-return domain intact.
+        }
+        return result;
+    }
+
     /// Test a frame obligation without combining independent factors.
     pub fn preservesCell(self: Product, slot: Slot, context: *decision.Context) !bool {
         if (!self.hasNormalReturn()) return true;

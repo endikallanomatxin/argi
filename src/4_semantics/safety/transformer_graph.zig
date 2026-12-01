@@ -3276,8 +3276,6 @@ const Domain = struct {
                     }
                     const boolean_by_value = std.mem.indexOfScalar(usize, resolved.boolean_arguments, argument_index) != null;
                     if (boolean_by_value and argument == .binding_use) {
-                        if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
-                            return error.UnsupportedTransformerNode;
                         const slot = try self.bindingSlot(argument.binding_use);
                         try scalar_snapshots.append(allocator, .{ .formal = argument_index, .actual = slot });
                         authority = try self.context.select(authority, try self.access(slot, false), .no);
@@ -3346,8 +3344,6 @@ const Domain = struct {
                             const ty = self.semantic.semanticType(record.ty);
                             if (by_value) {
                                 if (record.mutability != .constant or ty == .pointer) return error.UnsupportedTransformerNode;
-                                if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
-                                    return error.InvalidEvidenceCoordinate;
                             } else if (ty != .pointer or ty.pointer.mutability != .read_write) return error.UnsupportedTransformerNode;
                             break :blk try self.coordinate(binding);
                         },
@@ -3453,8 +3449,6 @@ const Domain = struct {
                         for (resolved.unsigned_fields, actual_fields, widths) |formal, *actual, width| {
                             if (bit >= width) continue;
                             if (formal.by_value) {
-                                if (!try effect.preservesCell(@enumFromInt(cursor), self.context))
-                                    return error.InvalidEvidenceCoordinate;
                                 try scalar_snapshots.append(allocator, .{ .formal = cursor, .actual = actual[bit] });
                             } else {
                                 mapping[cursor] = actual[bit];
@@ -3492,6 +3486,12 @@ const Domain = struct {
                             return error.UnsupportedTransformerNode;
                     }
                 } else if (resolved.result_storage != .plain) return error.UnsupportedTransformerNode;
+                const copied_effect = if (scalar_snapshots.items.len == 0) effect else blk: {
+                    const copied = try allocator.alloc(Slot, scalar_snapshots.items.len);
+                    defer allocator.free(copied);
+                    for (scalar_snapshots.items, copied) |snapshot, *slot| slot.* = @enumFromInt(snapshot.formal);
+                    break :blk try effect.frameCopiedOutputs(copied, self.context, self.arena);
+                };
                 if (scalar_snapshots.items.len != 0) {
                     // Prefer live storage as the coordinate for the entry
                     // value. Copies observe it before the callee writes.
@@ -3509,9 +3509,9 @@ const Domain = struct {
                 }
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
-                const specialized = if (constants.items.len == 0) effect else blk: {
+                const specialized = if (constants.items.len == 0) copied_effect else blk: {
                     const initialize = try Product.fromTransformer(.{ .writes = constants.items }, self.context, self.arena);
-                    const initialized = try initialize.then(effect, self.context, self.arena);
+                    const initialized = try initialize.then(copied_effect, self.context, self.arena);
                     const projected = try allocator.alloc(?Slot, mapping.len);
                     defer allocator.free(projected);
                     for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
@@ -6192,20 +6192,32 @@ test "safety graph unsigned range guards constrain all normal returns" {
     semantic.nodes.items[@intFromEnum(input)].content.struct_value_literal.fields.len = 2;
     _ = semantic.value_fields.pop();
 
-    var invalid_copy = copy_resolved;
-    invalid_copy.effect = try Product.fromTransformer(.{ .writes = &.{.{
+    var local_write = copy_resolved;
+    const mutate_copy = try Product.fromTransformer(.{ .writes = &.{.{
         .slot = @enumFromInt(3),
         .value = .no,
     }} }, &wide_context, arena.allocator());
-    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferWithEvidence(
+    const publish_value = try Product.fromTransformer(.{ .writes = &.{.{
+        .slot = @enumFromInt(2),
+        .value = try wide_context.variable(@enumFromInt(3)),
+    }} }, &wide_context, arena.allocator());
+    local_write.effect = try mutate_copy.then(publish_value, &wide_context, arena.allocator());
+    const copied_write = (try inferWithEvidence(
         &semantic,
         caller_body,
         &.{ index, limit },
-        &.{invalid_copy},
+        &.{local_write},
         field_evidence,
         &wide_context,
         .{},
-    ));
+    )).?;
+    try std.testing.expectEqual(decision.Formula.no, copied_write.violates);
+    try std.testing.expectEqual(decision.Formula.yes, try copied_write.returnDomain(&wide_context));
+    const frame = try (decision.Relation{ .returns = .yes }).frame(&.{@enumFromInt(3)}, &wide_context);
+    try std.testing.expectEqual(decision.Formula.no, try wide_context.select(frame.returns, .no, copied_write.returns));
+
+    const written_bit = try wide_context.variable(decision.Relation.coordinate(@enumFromInt(2), .output));
+    try std.testing.expectEqual(decision.Formula.no, try wide_context.select(written_bit, copied_write.returns, .no));
 
     // The callee observes its formal backing coordinate. The caller
     // maps it to the generation carried by the reference argument.

@@ -588,7 +588,16 @@ pub const Relation = struct {
         };
     }
 
-    const Rewrite = union(enum) { lift_input, exists_output, hide_locals: usize, project: []const ?Slot };
+    /// Discard a private copy's final value while retaining all uses of
+    /// its entry value and the effects correlated with its mutations.
+    pub fn frameCopiedOutputs(self: Relation, slots: []const Slot, context: *Context) !Relation {
+        const identity = try (Relation{ .returns = .yes }).frame(slots, context);
+        if (try context.select(identity.returns, .no, self.returns) == .no) return self;
+        const returns = try rewrite(context, self.returns, .{ .hide_outputs = slots });
+        return .{ .returns = try context.select(returns, identity.returns, .no), .violates = self.violates };
+    }
+
+    const Rewrite = union(enum) { lift_input, exists_output, hide_locals: usize, hide_outputs: []const Slot, project: []const ?Slot };
 
     fn rewrite(context: *Context, formula: Formula, action: Rewrite) !Formula {
         var memo: std.AutoHashMapUnmanaged(Formula, Formula) = .empty;
@@ -606,6 +615,8 @@ pub const Relation = struct {
             .lift_input => false,
             .exists_output => index % 3 == 2,
             .hide_locals => |boundary| index / 3 >= boundary,
+            .hide_outputs => |slots| index % 3 == @intFromEnum(Phase.output) and
+                std.mem.indexOfScalar(Slot, slots, decodeCoordinate(node.slot).slot) != null,
             .project => |mapping| mapping[index / 3] == null,
         };
         const result = if (hidden)
@@ -613,7 +624,7 @@ pub const Relation = struct {
         else blk: {
             const mapped: Slot = switch (action) {
                 .lift_input => coordinate(node.slot, .input),
-                .exists_output, .hide_locals => node.slot,
+                .exists_output, .hide_locals, .hide_outputs => node.slot,
                 .project => |mapping| coordinate(mapping[index / 3].?, decodeCoordinate(node.slot).phase),
             };
             break :blk try context.select(try context.variable(mapped), high, low);
