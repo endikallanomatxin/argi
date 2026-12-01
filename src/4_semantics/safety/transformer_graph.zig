@@ -2772,6 +2772,14 @@ const Domain = struct {
 
     fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
         if (call.callee_value != null) return error.UnsupportedTransformerNode;
+        if (@intFromEnum(call.callee) < self.semantic.functions.items.len) {
+            const primitive = self.semantic.function(call.callee).safety_primitive;
+            const semantics = @import("../primitives/registry.zig").forPrimitive(primitive);
+            // A plain scalar frame cannot represent acquiring, checking,
+            // or consuming the authorization carried by an address.
+            if (semantics.value == .raw_storage or semantics.requires_storage_input != null or
+                semantics.consumes_storage_input != null) return error.UnrepresentedStorageCapability;
+        }
         const arguments = self.semantic.node(call.input).content;
         if (arguments != .struct_value_literal) return error.UnsupportedTransformerNode;
         // Resolution materializes selected assumptions as ordinary inputs.

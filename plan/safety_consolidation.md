@@ -3998,3 +3998,25 @@ validation. Then derive formal and result demands from the same
 description. Validate concrete allocation outcomes before virtual
 dispatch and collection growth. Collection names play no role in
 the description or in transfer selection.
+
+### Acquisition authorization at the primitive boundary
+
+The compositional page-provider run reaches the registered native acquisition
+from `_memory_acquire_storage`. The registry marks its memory footprint empty
+with respect to existing Argi storage, while its result carries fresh storage
+authorization. The reference checker creates that authorization independently
+of numerical address facts. The transformer must preserve both dimensions.
+
+A scalar place can carry initialized data and a reference to a storage
+authorization. Copies of the address must share the authorization's identity,
+so spending it through one copy disables every other copy. Record packing,
+moves, and choice selection transport the association through the corresponding
+projection. The failure arm must publish no receipt. Allocation establishment
+spends the authorization and produces an owner with a separate validity root.
+Address comparisons can remain opaque when both continuations preserve these
+obligations. Neither the presence of an integer result nor the absence of an
+access to existing storage proves authorization.
+
+Use the primitive registry's value and input transfer declarations to select
+these transitions. Keep their representation independent of the allocator
+implementation and of the choice used to report allocation failure.

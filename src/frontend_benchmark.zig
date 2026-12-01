@@ -251,6 +251,7 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
             error.MissingVirtualReceiver,
             error.UnprovedSeparation,
             error.UnrepresentedObservation,
+            error.UnrepresentedStorageCapability,
             error.UnresolvedReferenceTarget,
             error.UnsupportedTransformerNode,
             => {
@@ -703,7 +704,7 @@ fn measureDecisionOutcomeGroup(
     const products = try arena.alloc(SafetyProduct, members.len);
     const started = std.Io.Clock.awake.now(io);
     inference.inferProductGroup(semantic, &.{}, members, products, &context, arena, .{}) catch |err| switch (err) {
-        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver => {
+        error.UnsupportedTransformerNode, error.MissingCallTransformer, error.UnresolvedReferenceTarget, error.MissingVirtualReceiver, error.UnrepresentedStorageCapability => {
             std.debug.print("decision_outcome_group unsupported={s}\n", .{@errorName(err)});
             return;
         },
