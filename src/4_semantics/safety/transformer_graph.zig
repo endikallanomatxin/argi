@@ -3429,14 +3429,20 @@ const Domain = struct {
         }
     }
 
-    fn lifecycleProjection(self: Domain, pointer: graph.GlobalNodeId) ?Evidence.ObservedBacking {
+    fn lifecycleProjection(self: Domain, pointer: graph.GlobalNodeId, consumer: ?graph.GlobalNodeId) ?Evidence.ObservedBacking {
         const node = self.semantic.node(pointer).content;
         const address = if (node == .binding_use) address: {
             const binding = self.semantic.binding(node.binding_use);
-            // The initializer identifies the evaluated target only for an
-            // immutable reference binding.
-            if (binding.mutability != .constant or binding.deferred_initialization) return null;
-            break :address binding.initialization orelse return null;
+            // A mutable handle needs local evidence that its initializer
+            // still identifies the evaluated target.
+            if (binding.deferred_initialization) return null;
+            if (binding.mutability == .constant) break :address binding.initialization orelse return null;
+            break :address @import("lexical_forwarding.zig").initializerBeforeUse(
+                self.semantic,
+                self.body,
+                consumer orelse return null,
+                node.binding_use,
+            ) orelse return null;
         } else pointer;
         const field = borrowedField(self.semantic, address) orelse return null;
         const ty = self.semantic.semanticType(self.semantic.node(address).ty orelse return null);
@@ -3545,7 +3551,7 @@ const Domain = struct {
         const plan = try replacement_plan.plan(self.semantic, node);
         const write = self.semantic.node(plan.write).content;
         if (write == .pointer_assignment) {
-            if (self.lifecycleProjection(write.pointer_assignment.pointer)) |backing| {
+            if (self.lifecycleProjection(write.pointer_assignment.pointer, node)) |backing| {
                 const ordered = @import("ordered_observation.zig");
                 const cleanup = self.semantic.auto_deinits.items[@intFromEnum(plan.cleanup)];
                 const initializer = self.semantic.binding(plan.prepared).initialization orelse return error.UnsupportedTransformerNode;
@@ -3700,7 +3706,7 @@ const Domain = struct {
                     const initializer = declaration.initialization orelse return error.UnsupportedTransformerNode;
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.local_owners, binding) != null)
                         return try self.custodyMove(state, .{ .binding = binding }, initializer);
-                    if (self.lifecycleProjection(initializer)) |backing| {
+                    if (self.lifecycleProjection(initializer, id)) |backing| {
                         if (borrowedField(self.semantic, initializer) == null) return error.UnsupportedTransformerNode;
                         return try self.apply(state, try self.lifecycleAccess(initializer, backing, false), &.{});
                     }
@@ -3775,7 +3781,7 @@ const Domain = struct {
                         }
                         if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee)) {
                             const receiver = try self.destructorArgument(call.input);
-                            if (self.lifecycleProjection(receiver)) |backing|
+                            if (self.lifecycleProjection(receiver, id)) |backing|
                                 return try self.updateLifecycle(state, receiver, backing, false);
                             return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
                         }
@@ -6180,10 +6186,10 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const handle_use: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
     try semantic.nodes.append(a, .{ .source = location, .ty = reference, .content = .{ .binding_use = projected_handle } });
     consumer.observed_backings = projected_evidence.observed_backings;
-    try std.testing.expect(consumer.lifecycleProjection(handle_use) != null);
+    try std.testing.expect(consumer.lifecycleProjection(handle_use, null) != null);
     semantic.bindings.items[@intFromEnum(projected_handle)].mutability = .variable;
-    try std.testing.expect(consumer.lifecycleProjection(handle_use) == null);
-    try std.testing.expect(consumer.lifecycleProjection(projected) != null);
+    try std.testing.expect(consumer.lifecycleProjection(handle_use, null) == null);
+    try std.testing.expect(consumer.lifecycleProjection(projected, null) != null);
     consumer.bindings = bindings;
     consumer.footprint = &.{ @enumFromInt(0), @enumFromInt(1) };
     consumer.authority = &.{};
@@ -6192,7 +6198,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     consumer.unsigned_start = 5;
     consumer.local_start = 5;
     consumer.runtime_proof_start = 5;
-    const field_backing = consumer.lifecycleProjection(projected).?;
+    const field_backing = consumer.lifecycleProjection(projected, null).?;
     const enclosing_live: Slot = @enumFromInt(4);
     consumer.observed_backings = &.{ field_backing, .{ .binding = bindings[0], .live = enclosing_live } };
     try std.testing.expectEqual(try context.variable(enclosing_live), try consumer.lifecycleAccess(projected, field_backing, true));

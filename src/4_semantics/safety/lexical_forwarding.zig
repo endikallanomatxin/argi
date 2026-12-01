@@ -172,9 +172,26 @@ pub fn initializerBeforeUse(
             declared = node == .binding_declaration and node.binding_declaration == binding;
             continue;
         }
-        if (!independentExpression(graph, id, &.{}, binding, 0)) return null;
+        if (!independentExpression(graph, id, &.{}, binding, 0) and
+            !passesBindingByValue(graph, id, binding)) return null;
     }
     return null;
+}
+
+/// A direct argument can transport the stored value without exposing its
+/// binding slot. Callee effects on the referent are analyzed separately.
+fn passesBindingByValue(graph: *const graph_mod.GlobalSemanticGraph, id: graph_mod.GlobalNodeId, binding: graph_mod.GlobalBindingId) bool {
+    const node = graph.node(id).content;
+    if (node != .function_call or node.function_call.callee_value != null) return false;
+    const input = graph.node(node.function_call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return false;
+    const fields = input.struct_value_literal.fields;
+    for (graph.value_fields.items[fields.start..][0..fields.len]) |field| {
+        const value = graph.node(field.value).content;
+        if (value == .binding_use and value.binding_use == binding) continue;
+        if (!independentExpression(graph, field.value, &.{}, binding, 0)) return false;
+    }
+    return true;
 }
 
 /// Recover the actual argument whose evaluated value was copied into
@@ -469,5 +486,18 @@ test "safety unsigned field forwarding distinguishes a copied input from a repla
     graph.node_refs.items[3] = @enumFromInt(2);
     graph.blocks.items[0].nodes.len = 3;
     try std.testing.expect(!consecutiveStatements(&graph, @enumFromInt(0), @enumFromInt(3), @enumFromInt(2)));
+    try std.testing.expectEqual(null, initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
+
+    const values: u32 = @intCast(graph.value_fields.items.len);
+    try graph.value_fields.append(a, .{ .name = name, .value = @enumFromInt(5) });
+    try graph.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = null, .content = .{ .binding_use = local } },
+        .{ .source = source, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = values, .len = 1 } } } },
+        .{ .source = source, .ty = null, .content = .{ .function_call = .{ .callee = @enumFromInt(0), .input = @enumFromInt(6) } } },
+        .{ .source = source, .ty = null, .content = .{ .address_of = @enumFromInt(5) } },
+    });
+    graph.node_refs.items[2] = @enumFromInt(7);
+    try std.testing.expectEqual(@as(?graph_mod.GlobalNodeId, @enumFromInt(0)), initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
+    graph.value_fields.items[values].value = @enumFromInt(8);
     try std.testing.expectEqual(null, initializerBeforeUse(&graph, @enumFromInt(0), @enumFromInt(2), local));
 }
