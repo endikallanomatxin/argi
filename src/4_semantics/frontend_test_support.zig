@@ -264,6 +264,13 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_capacity_forward := (.allocation: $&Allocation) -> () {
         \\    proof_test_capacity(.allocation = allocation)
         \\}
+        \\proof_test_recursive := (.allocation: &Allocation, .descend: Bool) -> () {
+        \\    if descend {
+        \\        proof_test_recursive(.allocation = allocation, .descend = false)
+        \\    } else {
+        \\        if allocation&._storage_size == 0 { abort }
+        \\    }
+        \\}
         \\proof_test_loop := (.allocation: &Allocation, .enabled: Bool) -> () {
         \\    pending :: Bool = enabled
         \\    second :: Bool = false
@@ -296,6 +303,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
+        \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
         \\    proof_test_capacity_forward(.allocation = $&first)
         \\    if first.size == 0 { proof_test_stopping_read(.allocation = &first) }
         \\    flag :: Bool = false
@@ -331,6 +339,10 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const shared_flag = (try summaries.infer(try find(graph, "proof_test_shared_flag"))).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);
+                const recursive = (try summaries.infer(try find(graph, "proof_test_recursive"))).?.factored_effect.?;
+                const recursive_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                try std.testing.expectEqual(recursive_live, try recursive.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(recursive_live, .no, .yes), recursive.violates);
                 const loop = (try summaries.infer(try find(graph, "proof_test_loop"))).?;
                 const enabled = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 const loop_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));

@@ -283,7 +283,12 @@ pub const ProcedureSummaries = struct {
     cancellation: Cancellation = .{},
     entries: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, Entry) = .empty,
 
-    const Entry = union(enum) { active, complete: ?ResolvedCall };
+    evaluating: ?graph.GlobalFunctionId = null,
+
+    const Entry = union(enum) {
+        active: struct { approximation: ?ResolvedCall = null, reentered: bool = false },
+        complete: ?ResolvedCall,
+    };
 
     pub fn deinit(self: *ProcedureSummaries) void {
         self.entries.deinit(self.context.allocator);
@@ -293,11 +298,18 @@ pub const ProcedureSummaries = struct {
         try self.cancellation.check();
         const entry = try self.entries.getOrPut(self.context.allocator, id);
         if (entry.found_existing) return switch (entry.value_ptr.*) {
-            .active => error.MissingCallTransformer,
+            .active => |*active| blk: {
+                if (self.evaluating != id) return error.MissingCallTransformer;
+                active.reentered = true;
+                break :blk active.approximation orelse return error.MissingCallTransformer;
+            },
             .complete => |summary| summary,
         };
-        entry.value_ptr.* = .active;
+        entry.value_ptr.* = .{ .active = .{} };
         errdefer _ = self.entries.remove(id);
+        const outer = self.evaluating;
+        self.evaluating = id;
+        defer self.evaluating = outer;
         const summary = try inferReadOnlyProcedure(self, id);
         self.entries.getPtr(id).?.* = .{ .complete = summary };
         return summary;
@@ -347,27 +359,39 @@ fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunction
         });
         try observations.append(scratch, .{ .argument = ordinal, .read_only = true });
     }
-    const inferred = try inferProduct(semantic, body, formals, &.{}, .{
-        .procedure_summaries = session,
-        .extra_slots = backings.items.len,
-        .opaque_unsigned_inputs = opaque_inputs.items,
-        .opaque_unsigned_reads = true,
-        .observed_backings = backings.items,
-    }, context, arena, session.cancellation);
-    const effect = if (inferred) |result| result.effect else try Product.fromRelation(.{}, &.{}, context, arena);
-    for (backings.items, observations.items) |backing, observation| {
-        if (try effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
-            !try effect.preservesCell(backing.live, context))
-            return null;
-    }
-    return .{
+    var summary: ResolvedCall = .{
         .callee = id,
-        .factored_effect = effect,
+        .factored_effect = try Product.fromRelation(.{}, &.{}, context, arena),
         .formal_count = formals.len,
         .observations = try arena.dupe(ResolvedCall.Observation, observations.items),
         .boolean_arguments = try arena.dupe(usize, booleans.items),
         .untracked_scalar_arguments = try arena.dupe(usize, scalars.items),
     };
+    while (true) {
+        session.entries.getPtr(id).?.active = .{ .approximation = summary };
+        var evaluation = std.heap.ArenaAllocator.init(scratch);
+        defer evaluation.deinit();
+        const inferred = try inferProduct(semantic, body, formals, &.{}, .{
+            .procedure_summaries = session,
+            .extra_slots = backings.items.len,
+            .opaque_unsigned_inputs = opaque_inputs.items,
+            .opaque_unsigned_reads = true,
+            .observed_backings = backings.items,
+        }, context, evaluation.allocator(), session.cancellation);
+        const effect = if (inferred) |result| result.effect else summary.factored_effect.?;
+        for (backings.items, observations.items) |backing, observation| {
+            if (try effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
+                !try effect.preservesCell(backing.live, context))
+                return null;
+        }
+        const previous = summary.factored_effect.?;
+        if (!session.entries.get(id).?.active.reentered) {
+            summary.factored_effect = try effect.project(formals.len + backings.items.len, context, arena);
+            return summary;
+        }
+        if (try previous.covers(effect, context)) return summary;
+        summary.factored_effect = try previous.join(effect, context, arena);
+    }
 }
 
 /// Infer in callee coordinates. The caller's arena owns the factors and
