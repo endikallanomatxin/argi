@@ -892,7 +892,7 @@ fn inferProductFlow(
         break :blk slot;
     } else null;
     const unsigned_result_slot = if (evidence.fresh_unsigned_result) |binding| blk: {
-        if (!untrackedUnsigned(semantic, semantic.binding(binding).ty)) return error.InvalidEvidenceCoordinate;
+        if (!opaqueResultType(semantic, semantic.binding(binding).ty)) return error.InvalidEvidenceCoordinate;
         const slot = try domain.coordinate(binding);
         entry = try domain.apply(entry, .yes, &.{.{ .slot = slot, .value = .no }});
         break :blk slot;
@@ -999,7 +999,7 @@ const GroupMember = struct {
         const result = if (outputs.len == 1) semantic.binding_refs.items[outputs.start] else null;
         const result_ty = if (result) |binding| semantic.binding(binding).ty else null;
         const owns = if (result_ty) |ty| value_shape.owningChoiceVariant(semantic, ty) != null or isWholeOwner(semantic, ty) else false;
-        const unsigned_result = if (result_ty) |ty| untrackedUnsigned(semantic, ty) else false;
+        const unsigned_result = if (result_ty) |ty| opaqueResultType(semantic, ty) else false;
         if (result_ty) |ty| {
             if (!owns and !unsigned_result and value_shape.plainBinaryChoice(semantic, ty) == null) return null;
         }
@@ -1451,7 +1451,7 @@ fn inferSummaryGroupWithSession(
                 .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0 or member.custody.len != 0 or
                     (member.formals != null and member.result == null),
                 .fresh_unsigned_result = if (self.recipes[index].result_type) |ty|
-                    if (untrackedUnsigned(self.graph_ref, ty)) member.result else null
+                    if (opaqueResultType(self.graph_ref, ty)) member.result else null
                 else
                     null,
             };
@@ -1909,11 +1909,15 @@ fn unsignedCellType(semantic: *const graph.GlobalSemanticGraph, cell: Evidence.U
 fn opaqueUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     if (!value_shape.isPlainValue(semantic, ty)) return false;
     const fields = types.fields(semantic, ty) orelse return false;
-    if (fields.len < 2) return false;
+    if (fields.len == 0) return false;
     for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
-        if (!untrackedUnsigned(semantic, field.ty)) return false;
+        if (!opaqueResultType(semantic, field.ty)) return false;
     }
     return true;
+}
+
+fn opaqueResultType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return untrackedUnsigned(semantic, ty) or opaqueUnsignedRecord(semantic, ty);
 }
 
 fn untrackedUnsigned(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
@@ -2409,6 +2413,8 @@ const Domain = struct {
         const scalar: Evidence.UnsignedCell = .{ .binding = binding };
         if (unsignedCellIndex(self.unsigned_cells, scalar) != null)
             return self.storeUnsigned(state, scalar, rhs, permission);
+        if (self.isOpaqueUnsignedRecordLocal(binding))
+            return self.storeOpaqueRecord(state, binding, rhs, permission);
         if (self.isOpaqueUnsignedLocal(binding))
             return self.storeOpaqueUnsigned(state, binding, rhs, permission);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
@@ -2912,9 +2918,47 @@ const Domain = struct {
     }
 
     fn isOpaqueUnsignedRecordLocal(self: Domain, binding: graph.GlobalBindingId) bool {
-        const decl = self.semantic.binding(binding);
-        return std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null and
-            opaqueUnsignedRecord(self.semantic, decl.ty);
+        return (self.fresh_unsigned_result == binding or
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) and
+            opaqueUnsignedRecord(self.semantic, self.semantic.binding(binding).ty);
+    }
+
+    fn opaqueRecordAccess(self: Domain, id: graph.GlobalNodeId) anyerror!decision.Formula {
+        const node = self.semantic.node(id);
+        const ty = node.ty orelse return error.UnsupportedTransformerNode;
+        if (untrackedUnsigned(self.semantic, ty)) {
+            if (self.storageAuthorization(id) != null) return error.UnrepresentedStorageCapability;
+            return (try self.opaqueUnsignedAccess(id)) orelse error.UnsupportedTransformerNode;
+        }
+        if (!opaqueUnsignedRecord(self.semantic, ty)) return error.UnsupportedTransformerNode;
+        switch (node.content) {
+            .struct_value_literal => |record| {
+                var ready: decision.Formula = .yes;
+                for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
+                    ready = try self.context.select(ready, try self.opaqueRecordAccess(field.value), .no);
+                return ready;
+            },
+            .binding_use => |binding| {
+                if (!self.isOpaqueUnsignedRecordLocal(binding)) return error.UnsupportedTransformerNode;
+                const slot = try self.coordinate(binding);
+                return self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+            },
+            else => return error.UnsupportedTransformerNode,
+        }
+    }
+
+    fn storeOpaqueRecord(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+        const slot = try self.coordinate(binding);
+        if (resultCall(self.semantic, rhs)) |call| {
+            const ty = self.semantic.binding(binding).ty;
+            if (@intFromEnum(call.callee) < self.semantic.functions.items.len and
+                self.semantic.function(call.callee).output.len == 1)
+                return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
+            const evaluated = try self.directCall(state, call, null, true);
+            return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
+        }
+        const ready = try self.context.select(try self.opaqueRecordAccess(rhs), permission, .no);
+        return self.apply(state, ready, &.{.{ .slot = slot, .value = .yes }});
     }
 
     fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
@@ -3089,13 +3133,15 @@ const Domain = struct {
             },
             .struct_field_access => |field| blk: {
                 if (!self.opaque_unsigned_reads) break :blk null;
+                var root = self.semantic.node(field.value).content;
+                while (root == .struct_field_access) root = self.semantic.node(root.struct_field_access.value).content;
+                if (root == .binding_use and self.isOpaqueUnsignedRecordLocal(root.binding_use)) {
+                    const slot = try self.coordinate(root.binding_use);
+                    break :blk try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+                }
                 const base = self.semantic.node(field.value).content;
                 if (base == .binding_use) {
                     const binding = base.binding_use;
-                    if (self.isOpaqueUnsignedRecordLocal(binding)) {
-                        const slot = try self.coordinate(binding);
-                        break :blk try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
-                    }
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
                         break :blk null;
                     const record = self.semantic.binding(binding);
@@ -4605,12 +4651,8 @@ const Domain = struct {
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
-                    if (self.isOpaqueUnsignedRecordLocal(binding)) {
-                        const value = self.semantic.node(initializer).content;
-                        if (value != .function_call) return error.UnsupportedTransformerNode;
-                        const evaluated = try self.directCall(state, value.function_call, null, true);
-                        return try self.apply(evaluated, .yes, &.{.{ .slot = try self.coordinate(binding), .value = .yes }});
-                    }
+                    if (self.isOpaqueUnsignedRecordLocal(binding))
+                        return try self.storeOpaqueRecord(state, binding, initializer, .yes);
                     if (self.isOpaqueUnsignedLocal(binding)) {
                         if (resultCall(self.semantic, initializer)) |call| {
                             if (producesStorageAuthorization(self.semantic, call))
