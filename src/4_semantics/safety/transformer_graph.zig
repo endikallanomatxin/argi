@@ -262,8 +262,7 @@ pub const ReservationCheck = struct {
 pub const InferredProduct = struct {
     effect: Product,
     width: usize,
-    /// Coordinates for checks in this graph. They describe the evaluated
-    /// snapshots and are local to this analysis frame.
+    /// Diagnostic-only checks retained with local observations.
     reservation_checks: []const ReservationCheck = &.{},
 };
 
@@ -323,7 +322,7 @@ pub fn inferReadOnlyProcedure(
     }, context, arena, cancellation)) orelse return null;
     return .{
         .callee = id,
-        .factored_effect = try inferred.effect.project(formals.len + backings.items.len, context, arena),
+        .factored_effect = inferred.effect,
         .formal_count = formals.len,
         .observations = try arena.dupe(ResolvedCall.Observation, observations.items),
         .boolean_arguments = try arena.dupe(usize, booleans.items),
@@ -450,7 +449,7 @@ fn inferProductFlow(
     defer observations.deinit(allocator);
     try observations.appendSlice(allocator, evidence.custody_observations);
     const unsigned_start = try std.math.add(usize, bindings.len, evidence.extra_slots);
-    var published_width = unsigned_start;
+    var frame_prefix_width = unsigned_start;
     var scalar_record: ?graph.GlobalBindingId = null;
     for (evidence.unsigned_cells, 0..) |cell, index| {
         if (semantic.binding(cell.binding).deferred_initialization or
@@ -468,9 +467,9 @@ fn inferProductFlow(
                 scalar_record = cell.binding;
             }
         }
-        published_width = try std.math.add(usize, published_width, try unsignedWidth(semantic, try unsignedCellType(semantic, cell)));
+        frame_prefix_width = try std.math.add(usize, frame_prefix_width, try unsignedWidth(semantic, try unsignedCellType(semantic, cell)));
     }
-    const unsigned_end = published_width;
+    const unsigned_end = frame_prefix_width;
     var reservation_checks: std.ArrayList(ReservationCheck) = .empty;
     defer reservation_checks.deinit(allocator);
     for (flow.blocks) |block| {
@@ -484,9 +483,9 @@ fn inferProductFlow(
             try reservation_checks.append(allocator, .{
                 .statement = statement,
                 .operands = operands.allocations,
-                .separated = @enumFromInt(published_width),
+                .separated = @enumFromInt(frame_prefix_width),
             });
-            published_width = try std.math.add(usize, published_width, 1);
+            frame_prefix_width = try std.math.add(usize, frame_prefix_width, 1);
         }
     }
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -585,7 +584,7 @@ fn inferProductFlow(
             try case_owners.append(allocator, id);
     }
     const local_owners = custody.items[evidence.custody.len..];
-    const scalar_start = try std.math.add(usize, published_width, local_owners.len);
+    const scalar_start = try std.math.add(usize, frame_prefix_width, local_owners.len);
     var width = try std.math.add(usize, scalar_start, scalar_locals.items.len);
     const unsigned_local_start = width;
     for (unsigned_locals.items) |binding|
@@ -677,7 +676,7 @@ fn inferProductFlow(
         .case_owners = case_owners.items,
         .plain_payloads = plain_payloads.items,
         .local_owners = local_owners,
-        .local_start = published_width,
+        .local_start = frame_prefix_width,
         .scalar_start = scalar_start,
         .scalar_locals = scalar_locals.items,
         .custody_observations = observations.items,
@@ -697,7 +696,7 @@ fn inferProductFlow(
             evidence.relocations.len != 0))
         return error.UnrepresentedObservation;
     var entry: Product = .{};
-    for (unsigned_order[published_width..]) |slot| {
+    for (unsigned_order[frame_prefix_width..]) |slot| {
         const scope = footprint[@intFromEnum(slot)..][0..1];
         const clear = try decision.Relation.fromTransformer(.{
             .writes = &.{.{ .slot = slot, .value = .no }},
@@ -742,8 +741,10 @@ fn inferProductFlow(
         if (normal) |fallthrough| normal = try domain.apply(fallthrough, exit_ready, &.{});
         if (explicit) |early| explicit = try domain.apply(early, exit_ready, &.{});
     }
-    if (normal) |fallthrough| normal = try domain.retainLiveReservationChecks(fallthrough);
-    if (explicit) |early| explicit = try domain.retainLiveReservationChecks(early);
+    if (evidence.retain_local_observations) {
+        if (normal) |fallthrough| normal = try domain.retainLiveReservationChecks(fallthrough);
+        if (explicit) |early| explicit = try domain.retainLiveReservationChecks(early);
+    }
     const returned = if (normal) |fallthrough|
         if (explicit) |early| try fallthrough.join(early, context, domain.arena) else fallthrough
     else
@@ -755,11 +756,11 @@ fn inferProductFlow(
         if (header) |reached| result.violates = try context.select(result.violates, .yes, reached.violates);
     }
     if (returned == null and result.violates == .no) return null;
-    const result_width = if (evidence.retain_local_observations) width else published_width;
+    const result_width = if (evidence.retain_local_observations) width else unsigned_end;
     const mapping = if (!evidence.retain_local_observations and unsigned_locals.items.len != 0) blk: {
         const published = try scratch.alloc(?Slot, width);
         @memset(published, null);
-        for (unsigned_order[0..published_width], 0..) |physical, logical|
+        for (unsigned_order[0..result_width], 0..) |physical, logical|
             published[@intFromEnum(physical)] = @enumFromInt(logical);
         break :blk published;
     } else null;
@@ -772,7 +773,7 @@ fn inferProductFlow(
     return .{
         .effect = try publishFlowExit(result, mapping, result_width, context, arena),
         .width = result_width,
-        .reservation_checks = try arena.dupe(ReservationCheck, reservation_checks.items),
+        .reservation_checks = if (evidence.retain_local_observations) try arena.dupe(ReservationCheck, reservation_checks.items) else &.{},
     };
 }
 
@@ -5665,6 +5666,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const separated: Slot = @enumFromInt(4);
     const evidence: Evidence = .{
         .extra_slots = 2,
+        .retain_local_observations = true,
         .observed_backings = &.{
             .{ .binding = bindings[0], .live = left_live },
             .{ .binding = bindings[1], .live = right_live },

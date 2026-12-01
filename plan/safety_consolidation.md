@@ -3869,3 +3869,8 @@ local fact. Projecting the interval to its ordinary coordinates keeps
 the transfer. This test supplies the entry coordinates for the two
 opaque slots and their authority. It does not infer the enclosing
 growth loop or change the installed same-reservation relocation path.
+
+The common graph publication step now drops local separation
+coordinates by default for both procedures and statement intervals.
+Diagnostic analyses can still retain the local frame. The relocation
+control consumes the ordinary projected product directly.

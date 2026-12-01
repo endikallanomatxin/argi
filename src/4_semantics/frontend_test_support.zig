@@ -362,10 +362,9 @@ test "safety relocation consumes local trust and publishes custody" {
                     };
                     if (ordinal < 2) return error.MissingRelocationGuard;
                     const resolved = (try inference.inferStatementSequence(graph, body, statements[ordinal - 2 .. ordinal + 1], &bindings, &.{guard}, evidence, &context, arena)).?;
-                    try std.testing.expectEqual(@as(usize, 1), resolved.reservation_checks.len);
-                    const proof_slot = resolved.reservation_checks[0].separated;
-                    const effect = try resolved.effect.project(8, &context, arena);
-                    try std.testing.expect(!try effect.referencesCell(proof_slot, &context, arena));
+                    try std.testing.expectEqual(@as(usize, 0), resolved.reservation_checks.len);
+                    try std.testing.expectEqual(@as(usize, 8), resolved.width);
+                    const effect = resolved.effect;
                     const ready = try effect.returnDomain(&context);
                     try std.testing.expect(ready != .no);
                     const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
