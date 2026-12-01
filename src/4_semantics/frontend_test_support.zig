@@ -246,6 +246,17 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_shared_flag := (.flag: Bool) -> () {
         \\    proof_test_same_flag(.left = flag, .right = flag)
         \\}
+        \\proof_test_loop := (.allocation: &Allocation, .enabled: Bool) -> () {
+        \\    pending :: Bool = enabled
+        \\    second :: Bool = false
+        \\    while pending {
+        \\        if second {
+        \\            _require_disjoint_allocations(.first = allocation, .second = allocation)
+        \\            pending = false
+        \\        }
+        \\        second = true
+        \\    }
+        \\}
         \\proof_test_shared := (.allocation: &Allocation) -> () {
         \\    _require_disjoint_allocations(.first = allocation, .second = allocation)
         \\}
@@ -263,6 +274,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward(.first = &first, .second = &second, .pass = true)
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
+        \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\}
         }},
         .check_graph = struct {
@@ -295,6 +307,12 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const shared_flag = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_shared_flag"), &.{same_flag}, &context, storage.allocator(), .{})).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);
+                const loop = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_loop"), &.{guard}, &context, storage.allocator(), .{})).?;
+                const enabled = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                const loop_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const safe = try context.select(enabled, loop_live, .yes);
+                try std.testing.expectEqual(safe, try loop.factored_effect.?.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(safe, .no, .yes), loop.factored_effect.?.violates);
                 const relation = forward.factored_effect.?;
                 const pass = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 const first_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
