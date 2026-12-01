@@ -256,12 +256,48 @@ pub const ReservationCheck = struct {
     separated: Slot,
 };
 
+/// A separation coordinate indexed by the callee's entry references.
+pub const ReservationPostcondition = struct {
+    arguments: [2]usize,
+    separated: Slot,
+};
+
 pub const InferredProduct = struct {
     effect: Product,
     width: usize,
     /// Coordinates for checks in this graph. They describe the evaluated
     /// snapshots and still require rebinding before use at a call boundary.
     reservation_checks: []const ReservationCheck = &.{},
+
+    /// Export only proof coordinates tied to stable entry observations. Keep
+    /// the coordinate in the relation so branches and early returns retain
+    /// their correlation with the guarantee.
+    pub fn reservationPostconditions(
+        self: InferredProduct,
+        semantic: *const graph.GlobalSemanticGraph,
+        formals: []const graph.GlobalBindingId,
+        allocator: std.mem.Allocator,
+    ) ![]const ReservationPostcondition {
+        var exported: std.ArrayList(ReservationPostcondition) = .empty;
+        defer exported.deinit(allocator);
+        for (self.reservation_checks) |check| {
+            const arguments = arguments: {
+                var arguments: [2]usize = undefined;
+                for (check.operands, &arguments) |operand, *out| {
+                    const content = semantic.node(readReferenceBase(semantic, operand) orelse operand).content;
+                    if (content != .binding_use) break :arguments null;
+                    const binding = content.binding_use;
+                    const entry = semantic.binding(binding);
+                    if (entry.mutability != .constant or semantic.semanticType(entry.ty) != .pointer)
+                        break :arguments null;
+                    out.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals, binding) orelse break :arguments null;
+                }
+                break :arguments arguments;
+            } orelse continue;
+            try exported.append(allocator, .{ .arguments = arguments, .separated = check.separated });
+        }
+        return try exported.toOwnedSlice(allocator);
+    }
 };
 
 /// Infer in callee coordinates. The caller's arena owns the factors and
@@ -5536,6 +5572,17 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const trusted = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?;
     try std.testing.expectEqualSlices(ReservationCheck, inferred.reservation_checks, trusted.reservation_checks);
     try std.testing.expectEqualDeep(effect, trusted.effect);
+    const published = try trusted.reservationPostconditions(&semantic, bindings, arena.allocator());
+    try std.testing.expectEqualSlices(ReservationPostcondition, &.{.{
+        .arguments = .{ 0, 1 },
+        .separated = separated,
+    }}, published);
+    const reordered = try trusted.reservationPostconditions(&semantic, &.{ bindings[1], bindings[0] }, arena.allocator());
+    try std.testing.expectEqualSlices(ReservationPostcondition, &.{.{
+        .arguments = .{ 1, 0 },
+        .separated = separated,
+    }}, reordered);
+    try std.testing.expectEqual(@as(usize, 0), (try trusted.reservationPostconditions(&semantic, bindings[0..1], arena.allocator())).len);
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
     const right = try context.variable(decision.Relation.coordinate(right_live, .input));
     const ready = try context.select(left, right, .no);
@@ -5558,7 +5605,9 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     });
     try semantic.node_refs.append(a, branch);
     try semantic.blocks.append(a, .{ .nodes = .{ .start = 1, .len = 1 } });
-    const skipped = (try inferProduct(&semantic, @enumFromInt(1), bindings, &.{}, evidence, &context, arena.allocator(), .{})).?.effect;
+    const skipped_body = (try inferProduct(&semantic, @enumFromInt(1), bindings, &.{}, evidence, &context, arena.allocator(), .{})).?;
+    try std.testing.expectEqualSlices(ReservationPostcondition, published, try skipped_body.reservationPostconditions(&semantic, bindings, arena.allocator()));
+    const skipped = skipped_body.effect;
     const unproved = try context.select(separates, .no, .yes);
     try std.testing.expectEqual(decision.Formula.yes, try skipped.returnDomain(&context));
     try std.testing.expect(try skipped.establishes(separates, unproved, &context));
