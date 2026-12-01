@@ -235,19 +235,14 @@ pub const Storage = struct {
         while (entries.next()) |existing| {
             if (!std.meta.eql(existing.handle, proposed.handle)) continue;
             if (existing.logical_index) |previous| {
-                if (existing.receipt_origin == proposed.receipt_origin and overlappingRanges(previous, existing.count, proposed.logical_index.?, proposed.count)) return error.ExecutionInitializedStorage;
+                if (existing.receipt_origin == proposed.receipt_origin and acquired.extentsOverlap(previous, existing.count, proposed.logical_index.?, proposed.count)) return error.ExecutionInitializedStorage;
             }
             const previous_bytes = std.math.mul(usize, existing.count, existing.layout.size) catch return error.ExecutionInvalidReference;
             const proposed_bytes = std.math.mul(usize, proposed.count, proposed.layout.size) catch return error.ExecutionInvalidReference;
-            if (overlappingRanges(existing.offset, previous_bytes, proposed.offset, proposed_bytes)) return error.ExecutionInitializedStorage;
+            const previous_range: acquired.Range = .{ .handle = existing.handle, .offset = existing.offset, .length = previous_bytes };
+            if (previous_range.overlaps(.{ .handle = proposed.handle, .offset = proposed.offset, .length = proposed_bytes }))
+                return error.ExecutionInitializedStorage;
         }
-    }
-
-    // Compare by subtraction so a valid last slot at maxInt needs no exclusive
-    // end value beyond the representable range. Empty ranges never intersect.
-    fn overlappingRanges(left: u64, left_count: u64, right: u64, right_count: u64) bool {
-        if (left_count == 0 or right_count == 0) return false;
-        return if (left <= right) right - left < left_count else left - right < right_count;
     }
 
     /// Project a previously reserved identity without allocating. The lowering
@@ -350,7 +345,7 @@ pub const Storage = struct {
             if (!std.meta.eql(view.handle, handle)) continue;
             const logical = view.value_layout orelse return error.ExecutionMissingCleanup;
             const extent = try std.math.mul(usize, view.count, view.layout.size);
-            if (!overlappingRanges(offset, length, view.offset, extent)) continue;
+            if (!acquired.extentsOverlap(offset, length, view.offset, extent)) continue;
             const first = (offset -| view.offset) / view.layout.size;
             const last = @min(view.count, (offset + length - 1 -| view.offset) / view.layout.size + 1);
             const values = try self.frameValues(frame);
@@ -364,12 +359,12 @@ pub const Storage = struct {
     }
 
     fn invalidateReferenceBytes(record: *partial.Storage, layout: *const numeric.Layout, base: usize, offset: usize, length: usize, path: *[64]v.Projection, depth: usize) anyerror!void {
-        if (!layout.has_references or !overlappingRanges(base, layout.size, offset, length)) return;
+        if (!layout.has_references or !acquired.extentsOverlap(base, layout.size, offset, length)) return;
         if (depth > path.len) return error.ExecutionValueDepthLimit;
         switch (layout.shape) {
             .reference, .virtual_reference => try record.clear(path[0..depth]),
             .choice => |variants| {
-                if (overlappingRanges(base, 4, offset, length)) return record.clear(path[0..depth]);
+                if (acquired.extentsOverlap(base, 4, offset, length)) return record.clear(path[0..depth]);
                 const value = record.storedValue(path[0..depth]) catch |err| switch (err) {
                     error.ExecutionUninitializedStorage => return,
                     else => return err,

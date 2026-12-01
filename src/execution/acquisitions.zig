@@ -4,7 +4,24 @@ const v = @import("../5_codegen/bytecode/value.zig");
 
 pub const RegionId = enum(u32) { _ };
 pub const Handle = struct { context: v.ContextId, region: RegionId };
-pub const Range = struct { handle: Handle, offset: usize, length: usize };
+pub const Range = struct {
+    handle: Handle,
+    offset: usize,
+    length: usize,
+
+    /// Compare validated ranges. A region identity comes from the
+    /// acquisition table, so different regions occupy disjoint bytes.
+    pub fn overlaps(self: Range, other: Range) bool {
+        return std.meta.eql(self.handle, other.handle) and
+            extentsOverlap(self.offset, self.length, other.offset, other.length);
+    }
+};
+
+/// Compare by subtraction to avoid an overflowing exclusive end.
+pub fn extentsOverlap(left: u64, left_count: u64, right: u64, right_count: u64) bool {
+    if (left_count == 0 or right_count == 0) return false;
+    return if (left <= right) right - left < left_count else left - right < right_count;
+}
 const Region = struct { address: usize, length: usize, alignment: usize, bytes: []u8, initialized: []u8, live: bool = true };
 
 // Virtual byte addresses are process-unique tokens, never native pointers.
