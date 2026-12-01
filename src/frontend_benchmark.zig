@@ -240,12 +240,18 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
     const start = std.Io.Clock.awake.now(io);
     var inferred: usize = 0;
     var unsupported: usize = 0;
+    var returning: usize = 0;
+    var always_violates: usize = 0;
+    var inference_ns: i96 = 0;
     for (graph.functions.items, 0..) |function, index| {
         const id: @import("4_semantics/global/graph.zig").GlobalFunctionId = @enumFromInt(index);
         if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
         if (function.body == null or function.safety_primitive != .none) continue;
         const name = graph.text(graph.declarationSourceName(function.declaration));
-        const summary = session.infer(id) catch |err| switch (err) {
+        const inference_start = std.Io.Clock.awake.now(io);
+        const attempt = session.infer(id);
+        inference_ns += inference_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+        const summary = attempt catch |err| switch (err) {
             error.MissingCallTransformer,
             error.MissingCoordinate,
             error.MissingVirtualReceiver,
@@ -266,14 +272,26 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
             std.debug.print("transformer_unsupported function={s} id={d} reason=no_summary\n", .{ name, index });
             continue;
         }
+        const effect = summary.?.factored_effect.?;
+        const normal = effect.hasNormalReturn();
         inferred += 1;
-        std.debug.print("transformer_inferred function={s} id={d} result={} conditional_safety={}\n", .{
-            name, index, summary.?.result_type != null, summary.?.factored_effect.?.violates != .no,
+        returning += @intFromBool(normal);
+        always_violates += @intFromBool(effect.violates == .yes);
+        std.debug.print("transformer_inferred function={s} id={d} result={} normal_return={} violations={s}\n", .{
+            name, index, summary.?.result_type != null, normal,
+            switch (effect.violates) {
+                .no => "none",
+                .yes => "all",
+                else => "conditional",
+            },
         });
     }
-    std.debug.print("transformer_coverage inferred={d} unsupported={d} wall_us={d} requested_bytes={d} interned_nodes={d}\n", .{
+    std.debug.print("transformer_coverage inferred={d} unsupported={d} returning={d} always_violates={d} inference_us={d} wall_us={d} requested_bytes={d} interned_nodes={d}\n", .{
         inferred,
         unsupported,
+        returning,
+        always_violates,
+        @divTrunc(inference_ns, 1000),
         @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000),
         requested_bytes,
         context.nodes.count(),
