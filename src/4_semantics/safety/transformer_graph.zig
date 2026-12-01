@@ -5697,7 +5697,7 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expect(!try premature.establishes(begin, invariant, &context));
 
     try std.testing.expectEqual(
-        decision.Contract.Failure.stronger_requirement,
+        Product.ContractFailure.stronger_requirement,
         (try modular.effect.checkContract(.yes, promised, &context)).?,
     );
 
@@ -5706,7 +5706,7 @@ test "safety graph moves consume custody through the decision relation" {
     const bypass: Product = .{};
     try std.testing.expectError(error.ContractReturnsOutsideDeclaration, bypass.publishContract(admitted, promised, &context, published_arena.allocator()));
     try std.testing.expectEqual(
-        decision.Contract.Failure.unexpected_return,
+        Product.ContractFailure.unexpected_return,
         (try bypass.checkContract(admitted, promised, &context)).?,
     );
 

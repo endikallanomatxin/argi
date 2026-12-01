@@ -437,17 +437,18 @@ test "safety transformer erased dispatch composes admitted contract outcomes" {
     const complete = try decisionRelation(.complete, &context, allocator);
     const wrong = try decisionRelation(.retarget, &context, allocator);
     const possible_outcomes = try identity.join(write, &context);
-    const contract: decisions.Contract = .{
-        .accepts = try context.select(write.violates, .no, .yes),
-        .outcomes = possible_outcomes.returns,
-    };
-    try std.testing.expectEqual(null, try contract.check(identity, &context));
-    try std.testing.expectEqual(null, try contract.check(write, &context));
-    try std.testing.expectEqual(.unexpected_return, (try contract.check(wrong, &context)).?);
-    const unguarded: decisions.Contract = .{ .outcomes = possible_outcomes.returns };
-    try std.testing.expectEqual(.stronger_requirement, (try unguarded.check(write, &context)).?);
+    const Product = @import("relation_product.zig").Product;
+    const footprint = [_]decisions.Slot{ Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot() };
+    const accepts = try context.select(write.violates, .no, .yes);
+    const outcomes = try Product.fromRelation(possible_outcomes, &footprint, &context, allocator);
+    const writer = try Product.fromRelation(write, &footprint, &context, allocator);
+    const retarget = try Product.fromRelation(wrong, &footprint, &context, allocator);
+    try std.testing.expectEqual(null, try (Product{}).checkContract(accepts, outcomes, &context));
+    try std.testing.expectEqual(.unexpected_return, (try retarget.checkContract(accepts, outcomes, &context)).?);
+    try std.testing.expectEqual(.stronger_requirement, (try writer.checkContract(.yes, outcomes, &context)).?);
 
-    const call = try contract.call(&context);
+    const published = try writer.publishContract(accepts, outcomes, &context, allocator);
+    const call = try published.materialize(&footprint, &context, allocator);
     const call_before_completion = try call.then(complete, &context);
     const call_after_completion = try complete.then(call, &context);
     for (0..32) |index| {

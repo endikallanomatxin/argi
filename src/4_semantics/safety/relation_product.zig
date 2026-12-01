@@ -455,6 +455,8 @@ pub const Product = struct {
         return (try context.select(pre, violations, .no)) == .no;
     }
 
+    pub const ContractFailure = enum { stronger_requirement, unexpected_return };
+
     /// Verify a contract only on admitted entries. Both the body and
     /// promised outcomes are in the same frame, with implicit identity
     /// on cells outside their factors.
@@ -463,7 +465,7 @@ pub const Product = struct {
         accepts: decision.Formula,
         outcomes: Product,
         context: *decision.Context,
-    ) !?decision.Contract.Failure {
+    ) !?ContractFailure {
         if (try context.select(accepts, self.violates, .no) != .no)
             return .stronger_requirement;
         if (accepts == .no or !self.hasNormalReturn()) return null;
@@ -1362,4 +1364,137 @@ test "safety authorization consumption is shared by aliases" {
     }, .consume, &context, arena);
     try std.testing.expectEqual(.no, try unresolved.returnDomain(&context));
     try std.testing.expectEqual(.yes, unresolved.violates);
+}
+
+test "safety decision contracts retain custody correlated with the return tag" {
+    var context: decision.Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const resident: Slot = @enumFromInt(0);
+    const success: Slot = @enumFromInt(1);
+    const footprint: []const Slot = &.{ resident, success };
+    const established = try decision.Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = resident, .value = .yes },
+        .{ .slot = success, .value = .yes },
+    } }, footprint, &context);
+    const unchanged = try decision.Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = success, .value = .no },
+    } }, footprint, &context);
+    const body = try established.join(unchanged, &context);
+    const entry_live = try context.variable(decision.Relation.coordinate(resident, .input));
+    const accepts = try context.select(entry_live, .no, .yes);
+    const outcomes = try Product.fromRelation(body, footprint, &context, arena);
+    const wrong_error = try decision.Relation.fromTransformer(.{ .writes = &.{
+        .{ .slot = resident, .value = .yes },
+        .{ .slot = success, .value = .no },
+    } }, footprint, &context);
+    const wrong = try Product.fromRelation(wrong_error, footprint, &context, arena);
+    try std.testing.expectEqual(Product.ContractFailure.unexpected_return, (try wrong.checkContract(accepts, outcomes, &context)).?);
+
+    const tag = try context.variable(success);
+    const has_resident = try context.variable(resident);
+    const missing_resident = try context.select(has_resident, .no, .yes);
+    const observe_success = try decision.Relation.fromTransformer(.{
+        .returns = try context.select(tag, has_resident, .no),
+        .violates = try context.select(tag, missing_resident, .no),
+    }, footprint, &context);
+    const observe_unconditionally = try decision.Relation.fromTransformer(.{
+        .returns = has_resident,
+        .violates = missing_resident,
+    }, footprint, &context);
+    const call = try outcomes.publishContract(accepts, outcomes, &context, arena);
+    const guarded = try call.then(try Product.fromRelation(observe_success, footprint, &context, arena), &context, arena);
+    const unguarded = try call.then(try Product.fromRelation(observe_unconditionally, footprint, &context, arena), &context, arena);
+    try std.testing.expectEqual(.no, try context.select(accepts, guarded.violates, .no));
+    try std.testing.expectEqual(accepts, try context.select(accepts, unguarded.violates, .no));
+}
+
+test "safety custody transfer checks exact ownership and authority across all entries" {
+    var context: decision.Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const source: Slot = @enumFromInt(1);
+    const destination: Slot = @enumFromInt(0);
+    const permission: Slot = @enumFromInt(2);
+    const footprint: []const Slot = &.{ destination, source, permission };
+    const authority = try context.variable(permission);
+    const transfer = try decision.Relation.moveCustody(source, destination, authority, footprint, &context);
+    try std.testing.expectError(error.UnprovedSeparation, decision.Relation.moveCustody(source, source, authority, footprint, &context));
+
+    const Values = struct {
+        entry: u3,
+        exit: u3,
+        pub fn read(self: @This(), slot: Slot) bool {
+            const coordinate = decision.Relation.decodeCoordinate(slot);
+            const value = if (coordinate.phase == .output) self.exit else self.entry;
+            return value & (@as(u3, 1) << @as(u2, @intCast(@intFromEnum(coordinate.slot)))) != 0;
+        }
+    };
+    for (0..8) |raw| {
+        const entry: u3 = @intCast(raw);
+        const accepted = entry == 6;
+        try std.testing.expectEqual(!accepted, context.evaluate(transfer.violates, Values{ .entry = entry, .exit = 0 }));
+        for (0..8) |exit| {
+            try std.testing.expectEqual(accepted and exit == 5, context.evaluate(transfer.returns, Values{
+                .entry = entry,
+                .exit = @intCast(exit),
+            }));
+        }
+    }
+
+    const accepts = try transfer.returnDomain(&context);
+    const outcomes = try Product.fromRelation(transfer, footprint, &context, arena);
+    try std.testing.expectEqual(null, try outcomes.checkContract(accepts, outcomes, &context));
+    const repeated = try transfer.then(transfer, &context);
+    try std.testing.expectEqual(Product.ContractFailure.stronger_requirement, (try (try Product.fromRelation(repeated, footprint, &context, arena)).checkContract(accepts, outcomes, &context)).?);
+    const copy_instead = try decision.Relation.fromTransformer(.{ .writes = &.{.{
+        .slot = destination,
+        .value = .yes,
+    }} }, footprint, &context);
+    try std.testing.expectEqual(Product.ContractFailure.unexpected_return, (try (try Product.fromRelation(copy_instead, footprint, &context, arena)).checkContract(accepts, outcomes, &context)).?);
+}
+
+test "safety opaque transfers retain dependencies that block later relocation" {
+    var context: decision.Context = .{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const local: Slot = @enumFromInt(0);
+    const occupied: Slot = @enumFromInt(1);
+    const value_dependency: Slot = @enumFromInt(2);
+    const domain_dependency: Slot = @enumFromInt(3);
+    const footprint: []const Slot = &.{ local, occupied, value_dependency, domain_dependency };
+    const custody = try decision.Relation.moveCustody(local, occupied, .yes, footprint, &context);
+    const retain = try decision.Relation.retainDependencies(&.{.{ .value = value_dependency, .domain = domain_dependency }}, footprint, &context);
+    const insert = try custody.then(retain, &context);
+
+    const blocked = try context.variable(domain_dependency);
+    const relocate = try decision.Relation.moveCustody(occupied, local, try context.select(blocked, .no, .yes), footprint, &context);
+    const composed = try insert.then(relocate, &context);
+    const Values = struct {
+        bits: u4,
+        pub fn read(self: @This(), coordinate_id: Slot) bool {
+            const slot = decision.Relation.decodeCoordinate(coordinate_id).slot;
+            return self.bits & (@as(u4, 1) << @as(u2, @intCast(@intFromEnum(slot)))) != 0;
+        }
+    };
+    const returns = try composed.returnDomain(&context);
+    for (0..16) |raw| {
+        const bits: u4 = @intCast(raw);
+        const succeeds = bits == 1;
+        try std.testing.expectEqual(succeeds, context.evaluate(returns, Values{ .bits = bits }));
+        try std.testing.expectEqual(!succeeds, context.evaluate(composed.violates, Values{ .bits = bits }));
+    }
+
+    // Even a body that faithfully transfers custody fails this contract
+    // if it omits the dependency contribution.
+    const accepts = try insert.returnDomain(&context);
+    const outcomes = try Product.fromRelation(insert, footprint, &context, arena);
+    try std.testing.expectEqual(null, try outcomes.checkContract(accepts, outcomes, &context));
+    try std.testing.expectEqual(Product.ContractFailure.unexpected_return, (try (try Product.fromRelation(custody, footprint, &context, arena)).checkContract(accepts, outcomes, &context)).?);
 }
