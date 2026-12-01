@@ -1001,14 +1001,19 @@ pub const GroupMember = struct {
             for (flow.blocks) |block| {
                 if (block.action != .statement) continue;
                 const statement = semantic.node(block.action.statement).content;
-                if (statement != .binding_declaration) continue;
-                const local = semantic.binding(statement.binding_declaration);
-                if (local.mutability != .constant) continue;
-                const projection = storedReferenceField(semantic, local.initialization orelse continue) orelse continue;
-                if (std.mem.indexOfScalar(graph.GlobalBindingId, observed.items, projection.binding) == null) continue;
-                for (observed_fields.items) |existing| {
-                    if (existing.binding == projection.binding and existing.field == projection.field) break;
-                } else try observed_fields.append(arena, projection);
+                if (statement == .binding_declaration) {
+                    const local = semantic.binding(statement.binding_declaration);
+                    if (local.mutability == .constant) {
+                        if (local.initialization) |initializer|
+                            try collectStoredObservation(semantic, initializer, observed.items, &observed_fields, arena);
+                    }
+                }
+                const call = statementCall(semantic, block.action) orelse continue;
+                const input = semantic.node(call.input).content;
+                if (input != .struct_value_literal) continue;
+                const fields = input.struct_value_literal.fields;
+                for (semantic.value_fields.items[fields.start..][0..fields.len]) |field|
+                    try collectStoredObservation(semantic, field.value, observed.items, &observed_fields, arena);
             }
         }
         return .{
@@ -1102,6 +1107,11 @@ fn producesStorageAuthorization(semantic: *const graph.GlobalSemanticGraph, call
 }
 
 fn statementCallee(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Flow.Block.Action) ?graph.GlobalFunctionId {
+    const call = statementCall(semantic, action) orelse return null;
+    return call.callee;
+}
+
+fn statementCall(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Flow.Block.Action) ?@FieldType(graph.Node.Content, "function_call") {
     if (action != .statement) return null;
     const call = switch (semantic.node(action.statement).content) {
         .function_call => |call| call,
@@ -1109,8 +1119,7 @@ fn statementCallee(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.
         .binding_declaration => |binding| resultCall(semantic, semantic.binding(binding).initialization orelse return null) orelse return null,
         else => return null,
     };
-    if (call.callee_value != null) return null;
-    return call.callee;
+    return if (call.callee_value == null) call else null;
 }
 
 /// Analyze mutually recursive bodies with either shared coordinates
@@ -1437,6 +1446,15 @@ fn inferProductGroupWithSession(
 }
 
 pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
+
+fn collectStoredObservation(semantic: *const graph.GlobalSemanticGraph, value: graph.GlobalNodeId, observed: []const graph.GlobalBindingId, fields: *std.ArrayList(BorrowedField), arena: std.mem.Allocator) !void {
+    const projection = storedReferenceField(semantic, value) orelse return;
+    if (std.mem.indexOfScalar(graph.GlobalBindingId, observed, projection.binding) == null) return;
+    for (fields.items) |existing| {
+        if (existing.binding == projection.binding and existing.field == projection.field) return;
+    }
+    try fields.append(arena, projection);
+}
 
 fn storedReferenceField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
     const node = semantic.node(expression);
@@ -3698,6 +3716,8 @@ const Domain = struct {
             const backing = try self.findObservedBacking(binding, null);
             return .{ .storage = try self.coordinate(binding), .live = backing.live };
         }
+        if (storedReferenceField(self.semantic, operand)) |projection|
+            return self.storedReceipt(projection);
         if (borrowedField(self.semantic, operand)) |field| {
             const backing = try self.findObservedBacking(field.binding, field.field);
             return .{
