@@ -4188,6 +4188,25 @@ const Domain = struct {
                         break;
                     }
                 }
+                // These coordinates belong to this lexical activation.
+                // A receipt that escaped carries its own authorization.
+                for (self.storage_authorizations) |authorization| {
+                    for (statements) |id| {
+                        const node = self.semantic.node(id).content;
+                        if (node != .binding_declaration or node.binding_declaration != authorization.binding) continue;
+                        try retired.appendSlice(allocator, &.{
+                            .{ .slot = try self.coordinate(authorization.binding), .value = .no },
+                            .{ .slot = authorization.live, .value = .no },
+                            .{ .slot = authorization.available, .value = .no },
+                        });
+                        break;
+                    }
+                }
+                std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
+                    fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
+                        return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+                    }
+                }.lessThan);
                 if (safe != .yes or retired.items.len != 0) return try self.apply(state, safe, retired.items);
                 return state;
             },
