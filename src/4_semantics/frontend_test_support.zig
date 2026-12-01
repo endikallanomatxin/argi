@@ -271,6 +271,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    _require_storage_capability(.address = copy)
         \\    result = ..ok(._address = copy, ._size = 8, ._alignment = 8)
         \\}
+        \\ProofTestHolder := (.ffi: $&ForeignFunctionInterface)
+        \\proof_test_projected_authorization := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
+        \\    assume ffi := holder&.ffi
+        \\    result = proof_test_native_authorization()
+        \\}
         \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
         \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
         \\    result = rounded
@@ -340,6 +345,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward_observation(.allocation = $&first)
         \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
         \\    proof_test_native_authorization(.ffi = system.ffi)
+        \\    holder :: ProofTestHolder = (.ffi = system.ffi)
+        \\    proof_test_projected_authorization(.holder = $&holder)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
@@ -377,7 +384,7 @@ test "safety projects local trust while preserving compiled procedure obligation
                 // normal edge retains only the shared liveness requirement.
                 try std.testing.expectEqual(shared_live, try shared_relation.returnDomain(&context));
                 const outcome_id = try find(graph, "proof_test_flag_outcome");
-                const member = (try inference.GroupMember.fromFunction(graph, outcome_id, storage.allocator())).?;
+                const member = (try inference.GroupMember.fromFunction(graph, outcome_id, storage.allocator(), context.allocator)).?;
                 var products: [1]@import("safety/relation_product.zig").Product = undefined;
                 try inference.inferProductGroup(graph, &.{}, &.{member}, &products, &context, storage.allocator(), .{});
                 const allowed = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
@@ -418,6 +425,12 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(ffi_live, try failure.returnDomain(&context));
                 try std.testing.expect(try success.establishes(ffi_live, try context.select(occupied, origin, .no), &context));
                 try std.testing.expect(try failure.establishes(ffi_live, try context.select(occupied, .no, try context.select(origin, .no, .yes)), &context));
+                const projected = (try summaries.infer(try find(graph, "proof_test_projected_authorization"))).?.factored_effect.?;
+                const holder_live = ffi_live;
+                const stored_ffi_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const both_observations = try context.select(holder_live, stored_ffi_live, .no);
+                try std.testing.expectEqual(both_observations, try projected.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(both_observations, .no, .yes), projected.violates);
                 const round = (try summaries.infer(try find(graph, "page_allocator_round_up"))).?.factored_effect.?;
                 const round_wrapper = (try summaries.infer(try find(graph, "proof_test_round"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.yes, try round_wrapper.returnDomain(&context));

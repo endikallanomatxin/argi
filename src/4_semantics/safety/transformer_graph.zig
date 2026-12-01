@@ -51,6 +51,7 @@ pub const ResolvedCall = struct {
         field: ?u32 = null,
         initialized: bool = false,
         read_only: bool = false,
+        stored_reference: bool = false,
     };
 
     pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
@@ -200,6 +201,7 @@ pub const Evidence = struct {
         binding: graph.GlobalBindingId,
         live: Slot,
         field: ?u32 = null,
+        stored_reference: bool = false,
         /// Initialization of the current value, independent of saved validity.
         initialized: ?Slot = null,
     };
@@ -348,7 +350,7 @@ pub const ProcedureSummaries = struct {
             if (@intFromEnum(id) >= session.semantic.functions.items.len or session.components.contains(id)) return null;
             if (self.active.get(id)) |index| return index;
             const allocator = session.context.allocator;
-            const member = (try GroupMember.fromFunction(session.semantic, id, session.arena)) orelse {
+            const member = (try GroupMember.fromFunction(session.semantic, id, session.arena, allocator)) orelse {
                 try session.components.put(allocator, id, &.{});
                 return null;
             };
@@ -915,11 +917,16 @@ pub const GroupMember = struct {
     exact_referents: []const graph.GlobalBindingId = &.{},
     custody: []const graph.GlobalBindingId = &.{},
     observed_referents: []const graph.GlobalBindingId = &.{},
+    observed_fields: []const BorrowedField = &.{},
+
+    fn observationCount(self: GroupMember) usize {
+        return self.observed_referents.len + self.observed_fields.len;
+    }
 
     /// Derive a frame for a supported direct-call signature. Mutable
     /// reference formals are exact, distinct referents at this boundary.
     /// Instantiation checks that the supplied caller coordinates are distinct.
-    pub fn fromFunction(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalFunctionId, arena: std.mem.Allocator) !?GroupMember {
+    pub fn fromFunction(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalFunctionId, arena: std.mem.Allocator, scratch: std.mem.Allocator) !?GroupMember {
         const function = semantic.function(id);
         const body = function.body orelse return null;
         if (function.flags.is_once or function.flags.is_c_abi or function.safety_primitive != .none) return null;
@@ -960,6 +967,23 @@ pub const GroupMember = struct {
             if (!owns or !types.hasDestructor(semantic, ty)) return null;
             try custody.append(arena, binding);
         }
+        var observed_fields: std.ArrayList(BorrowedField) = .empty;
+        if (observed.items.len != 0) {
+            const flow = try flow_mod.Flow.lower(scratch, semantic, body);
+            defer flow.deinit(scratch);
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const statement = semantic.node(block.action.statement).content;
+                if (statement != .binding_declaration) continue;
+                const local = semantic.binding(statement.binding_declaration);
+                if (local.mutability != .constant) continue;
+                const projection = storedReferenceField(semantic, local.initialization orelse continue) orelse continue;
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, observed.items, projection.binding) == null) continue;
+                for (observed_fields.items) |existing| {
+                    if (existing.binding == projection.binding and existing.field == projection.field) break;
+                } else try observed_fields.append(arena, projection);
+            }
+        }
         return .{
             .function = id,
             .body = body,
@@ -968,15 +992,16 @@ pub const GroupMember = struct {
             .exact_referents = referents.items,
             .custody = custody.items,
             .observed_referents = observed.items,
+            .observed_fields = observed_fields.items,
         };
     }
 
     pub fn resultSlot(self: GroupMember) usize {
-        return self.formals.?.len - 1 + self.observed_referents.len;
+        return self.formals.?.len - 1 + self.observationCount();
     }
 
     pub fn resultEnd(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
-        return (self.formals orelse shared).len + self.observed_referents.len + @as(usize, if (self.owningResult(semantic) != null) 3 else 0);
+        return (self.formals orelse shared).len + self.observationCount() + @as(usize, if (self.owningResult(semantic) != null) 3 else 0);
     }
 
     pub fn publishedWidth(self: GroupMember, semantic: *const graph.GlobalSemanticGraph, shared: []const graph.GlobalBindingId) usize {
@@ -1128,11 +1153,15 @@ fn inferProductGroupWithSession(
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
         const arity = formals.len - @intFromBool(member.result != null);
-        if (member.observed_referents.len != 0 and member.formals == null) return error.InvalidRecursiveGroup;
-        const observations = try recipe_storage.alloc(ResolvedCall.Observation, member.observed_referents.len);
-        for (member.observed_referents, observations) |binding, *observation| {
+        if (member.observationCount() != 0 and member.formals == null) return error.InvalidRecursiveGroup;
+        const observations = try recipe_storage.alloc(ResolvedCall.Observation, member.observationCount());
+        for (member.observed_referents, observations[0..member.observed_referents.len]) |binding, *observation| {
             const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
             observation.* = .{ .argument = ordinal, .read_only = true };
+        }
+        for (member.observed_fields, observations[member.observed_referents.len..]) |projection, *observation| {
+            const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], projection.binding) orelse return error.InvalidRecursiveGroup;
+            observation.* = .{ .argument = ordinal, .field = projection.field, .read_only = true, .stored_reference = true };
         }
         const owning = try recipe_storage.alloc(usize, member.custody.len);
         for (member.custody, owning, 0..) |binding, *ordinal, index| {
@@ -1218,10 +1247,16 @@ fn inferProductGroupWithSession(
             const scalar_arguments = self.recipes[index].untracked_scalar_arguments;
             const opaque_inputs = try frame_allocator.alloc(graph.GlobalBindingId, scalar_arguments.len);
             for (scalar_arguments, opaque_inputs) |ordinal, *input| input.* = formals[ordinal];
-            const backings = try frame_allocator.alloc(Evidence.ObservedBacking, member.observed_referents.len);
-            const arity = self.recipes[index].formal_count orelse 0;
-            for (member.observed_referents, backings, arity..) |binding, *backing, cell| {
-                backing.* = .{ .binding = binding, .live = @enumFromInt(cell) };
+            const recipe = self.recipes[index];
+            const backings = try frame_allocator.alloc(Evidence.ObservedBacking, recipe.observations.len);
+            const arity = recipe.formal_count orelse 0;
+            for (recipe.observations, backings, arity..) |observation, *backing, cell| {
+                backing.* = .{
+                    .binding = formals[observation.argument],
+                    .live = @enumFromInt(cell),
+                    .field = observation.field,
+                    .stored_reference = observation.stored_reference,
+                };
             }
             var evidence: Evidence = .{
                 .procedure_summaries = self.procedures,
@@ -1314,6 +1349,18 @@ fn inferProductGroupWithSession(
 }
 
 pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
+
+fn storedReferenceField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
+    const node = semantic.node(expression);
+    if (node.content != .struct_field_access or
+        value_shape.describe(semantic, node.ty orelse return null) != .reference) return null;
+    const field = node.content.struct_field_access;
+    const base = semantic.node(field.value).content;
+    if (base != .dereference) return null;
+    const pointer = semantic.node(base.dereference.pointer).content;
+    if (pointer != .binding_use) return null;
+    return .{ .binding = pointer.binding_use, .field = field.field_index };
+}
 
 /// Resolve a direct field address relative to the reference it traverses.
 pub fn borrowedField(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?BorrowedField {
@@ -1771,10 +1818,15 @@ const Domain = struct {
             if (backing.field) |field| {
                 const base = self.semantic.semanticType(self.semantic.binding(backing.binding).ty).pointer.child;
                 const fields = types.fields(self.semantic, base) orelse return error.InvalidEvidenceCoordinate;
-                if (field >= fields.len or types.isCUnion(self.semantic, base) or
-                    std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, backing.binding) == null)
+                if (field >= fields.len or types.isCUnion(self.semantic, base)) return error.InvalidEvidenceCoordinate;
+                if (backing.stored_reference) {
+                    const field_ty = self.semantic.fields.items[fields.start + field].ty;
+                    if (value_shape.describe(self.semantic, field_ty) != .reference or backing.initialized != null)
+                        return error.InvalidEvidenceCoordinate;
+                } else if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, backing.binding) == null)
                     return error.InvalidEvidenceCoordinate;
             }
+            if (backing.stored_reference and backing.field == null) return error.InvalidEvidenceCoordinate;
             for (self.observed_backings[0..index]) |previous| {
                 if ((previous.binding == backing.binding and previous.field == backing.field) or previous.live == backing.live or
                     previous.initialized == backing.live or (backing.initialized != null and
@@ -3111,13 +3163,16 @@ const Domain = struct {
                     const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
                     const formal: Slot = @enumFromInt(observation_index);
                     if (observation.read_only) {
-                        if (observation.field != null or observation.initialized or
+                        if ((observation.field != null) != observation.stored_reference or observation.initialized or
                             try product.referencesCell(@enumFromInt(observation.argument), self.context, allocator) or
                             !try product.preservesCell(formal, self.context))
                             return error.InvalidEvidenceCoordinate;
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
                         if (ty != .pointer) return error.UnsupportedTransformerNode;
-                        const receipt = try self.receiptObservation(actual);
+                        const receipt = if (observation.stored_reference) blk: {
+                            if (argument != .binding_use) return error.UnrepresentedObservation;
+                            break :blk try self.storedReceipt(.{ .binding = argument.binding_use, .field = observation.field.? });
+                        } else try self.receiptObservation(actual);
                         authority = try self.context.select(authority, try self.receiptAccess(receipt), .no);
                         mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
                         observation_index += 1;
@@ -3349,6 +3404,16 @@ const Domain = struct {
         return self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
     }
 
+    fn storedReceipt(self: Domain, projection: BorrowedField) !ReceiptObservation {
+        const backing = try self.findObservedBacking(projection.binding, projection.field);
+        if (!backing.stored_reference) return error.UnrepresentedObservation;
+        return .{
+            .storage = try self.coordinate(projection.binding),
+            .live = backing.live,
+            .enclosing = projection.binding,
+        };
+    }
+
     fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
         const node = self.semantic.node(readReferenceBase(self.semantic, operand) orelse operand).content;
         if (node == .binding_use) {
@@ -3364,6 +3429,10 @@ const Domain = struct {
                 };
             }
             if (self.semantic.binding(binding).mutability != .constant) return error.UnrepresentedObservation;
+            if (self.semantic.binding(binding).initialization) |initializer| {
+                if (storedReferenceField(self.semantic, initializer)) |projection|
+                    return self.storedReceipt(projection);
+            }
             const backing = try self.findObservedBacking(binding, null);
             return .{ .storage = try self.coordinate(binding), .live = backing.live };
         }
@@ -3993,6 +4062,12 @@ const Domain = struct {
                     for (self.custody_observations) |observation| {
                         if (observation.binding == binding)
                             return try self.bindCustodyObservation(state, observation, initializer, .yes);
+                    }
+                    if (declaration.mutability == .constant) {
+                        if (storedReferenceField(self.semantic, initializer)) |projection| {
+                            const receipt = try self.storedReceipt(projection);
+                            return try self.apply(state, try self.receiptAccess(receipt), &.{});
+                        }
                     }
                     return error.UnsupportedTransformerNode;
                 },

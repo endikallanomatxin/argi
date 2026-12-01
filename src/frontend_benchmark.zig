@@ -2064,7 +2064,7 @@ fn measureDecisionOutcomes(
     if (inputs.len != function.input.len or outputs.len != function.output.len or outputs.len == 0) return;
     const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
     const outgoing = semantic.binding_refs.items[outputs.start..][0..outputs.len];
-    if (try inference.GroupMember.fromFunction(semantic, id, frame_allocator)) |member| {
+    if (try inference.GroupMember.fromFunction(semantic, id, frame_allocator, allocator)) |member| {
         try group.append(allocator, member);
         return;
     }
