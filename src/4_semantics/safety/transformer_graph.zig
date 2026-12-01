@@ -2746,10 +2746,7 @@ const Domain = struct {
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
                         if (ty != .pointer or ty.pointer.mutability != .read_only) return error.UnsupportedTransformerNode;
                         const receipt = try self.receiptObservation(actual);
-                        if (receipt.handle) |handle|
-                            authority = try self.context.select(authority, try self.access(handle, false), .no);
-                        authority = try self.context.select(authority, try self.access(receipt.storage, false), .no);
-                        authority = try self.context.select(authority, try self.evidenceBit(receipt.initialized), .no);
+                        authority = try self.context.select(authority, try self.receiptAccess(receipt), .no);
                         mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
                         observation_index += 1;
                         continue;
@@ -2758,6 +2755,7 @@ const Domain = struct {
                         return error.InvalidEvidenceCoordinate;
                     const backing = if (borrowedField(self.semantic, actual)) |projection| blk: {
                         if (observation.field != null) return error.UnsupportedTransformerNode;
+                        authority = try self.context.select(authority, try self.enclosingAccess(projection.binding, false), .no);
                         break :blk try self.findObservedBacking(projection.binding, projection.field);
                     } else blk: {
                         if (argument != .binding_use) return error.UnsupportedTransformerNode;
@@ -2962,7 +2960,23 @@ const Domain = struct {
         return next;
     }
 
-    const ReceiptObservation = struct { storage: Slot, live: Slot, initialized: ?Slot = null, handle: ?Slot = null };
+    const ReceiptObservation = struct {
+        storage: Slot,
+        live: Slot,
+        initialized: ?Slot = null,
+        handle: ?Slot = null,
+        enclosing: ?graph.GlobalBindingId = null,
+    };
+
+    fn receiptAccess(self: Domain, observation: ReceiptObservation) !decision.Formula {
+        var ready = if (observation.enclosing) |binding|
+            try self.enclosingAccess(binding, false)
+        else
+            try self.access(observation.storage, false);
+        if (observation.handle) |handle|
+            ready = try self.context.select(try self.access(handle, false), ready, .no);
+        return self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
+    }
 
     fn receiptObservation(self: Domain, operand: graph.GlobalNodeId) !ReceiptObservation {
         const node = self.semantic.node(readReferenceBase(self.semantic, operand) orelse operand).content;
@@ -2988,6 +3002,7 @@ const Domain = struct {
                 .storage = try self.coordinate(field.binding),
                 .live = backing.live,
                 .initialized = backing.initialized orelse return error.UnrepresentedObservation,
+                .enclosing = field.binding,
             };
         }
         // A fresh address observes the owner currently in the lexical slot.
@@ -3003,11 +3018,8 @@ const Domain = struct {
         var ready: decision.Formula = .yes;
         for (proof.operands) |operand| {
             const observation = try self.receiptObservation(operand);
-            if (observation.handle) |handle|
-                ready = try self.context.select(try self.access(handle, false), ready, .no);
-            const readable = try self.access(observation.storage, false);
+            const readable = try self.receiptAccess(observation);
             const live = try self.context.variable(observation.live);
-            ready = try self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
             ready = try self.context.select(live, try self.context.select(readable, ready, .no), .no);
         }
         // Physical overlap aborts at runtime. Only the abstract normal
@@ -6030,6 +6042,16 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectEqual(projected_ready, try projected_effect.returnDomain(&context));
     try std.testing.expectEqual(try context.select(projected_ready, .no, .yes), projected_effect.violates);
     try std.testing.expect(try projected_effect.establishes(projected_ready, separates, &context));
+    var with_enclosing = projected_evidence;
+    with_enclosing.extra_slots = 3;
+    with_enclosing.observed_backings = &.{
+        projected_evidence.observed_backings[0],
+        .{ .binding = bindings[0], .live = @enumFromInt(4) },
+    };
+    const required_enclosing = try context.select(separates, projected_ready, .no);
+    const checked_enclosing = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, with_enclosing, &context, arena.allocator())).?.effect;
+    try std.testing.expectEqual(required_enclosing, try checked_enclosing.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(required_enclosing, .no, .yes), checked_enclosing.violates);
 
     // Projected cleanup can follow an immutable handle, but a retargetable
     // handle's initializer is not evidence of its current destination.
