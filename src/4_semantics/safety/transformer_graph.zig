@@ -731,6 +731,16 @@ fn inferProductFlow(
             }
         }
     }
+    var storage_authorizations: std.ArrayList(StorageAuthorization) = .empty;
+    for (scalar_locals.items) |binding| {
+        const local = semantic.binding(binding);
+        if (!untrackedUnsigned(semantic, local.ty)) continue;
+        const initializer = local.initialization orelse continue;
+        const call = resultCall(semantic, initializer) orelse continue;
+        if (!producesStorageAuthorization(semantic, call)) continue;
+        try storage_authorizations.append(scratch, .{ .binding = binding, .available = @enumFromInt(width) });
+        width = try std.math.add(usize, width, 1);
+    }
     const runtime_proof_start = width;
     for (evidence.relocations) |relocation| {
         if (relocation.separation == .checked) width = try std.math.add(usize, width, 1);
@@ -777,6 +787,7 @@ fn inferProductFlow(
         .relocations = evidence.relocations,
         .value_observations = evidence.value_observations,
         .runtime_proof_start = runtime_proof_start,
+        .storage_authorizations = storage_authorizations.items,
         .observed_backings = evidence.observed_backings,
         .reservation_checks = reservation_checks.items,
         .explicit_custody_observations = evidence.custody_observations.len,
@@ -984,6 +995,16 @@ fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeI
         else => value,
     };
     return if (call == .function_call) call.function_call else null;
+}
+
+const StorageAuthorization = struct {
+    binding: graph.GlobalBindingId,
+    available: Slot,
+};
+
+fn producesStorageAuthorization(semantic: *const graph.GlobalSemanticGraph, call: @FieldType(graph.Node.Content, "function_call")) bool {
+    if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return false;
+    return @import("../primitives/registry.zig").forPrimitive(semantic.function(call.callee).safety_primitive).value == .raw_storage;
 }
 
 fn statementCallee(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Flow.Block.Action) ?graph.GlobalFunctionId {
@@ -1666,6 +1687,7 @@ const Domain = struct {
     relocations: []const Evidence.Relocation,
     value_observations: []const Evidence.ValueObservation,
     runtime_proof_start: usize,
+    storage_authorizations: []const StorageAuthorization = &.{},
     observed_backings: []const Evidence.ObservedBacking,
     reservation_checks: []const ReservationCheck,
     explicit_custody_observations: usize,
@@ -2059,7 +2081,7 @@ const Domain = struct {
         if (unsignedCellIndex(self.unsigned_cells, scalar) != null)
             return self.storeUnsigned(state, scalar, rhs, permission);
         if (self.isOpaqueUnsignedLocal(binding))
-            return self.storeOpaqueUnsigned(state, destination, rhs, permission);
+            return self.storeOpaqueUnsigned(state, binding, rhs, permission);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
             return self.custodyMove(state, .{ .binding = binding }, rhs);
         for (self.custody_observations) |observation| {
@@ -2499,13 +2521,87 @@ const Domain = struct {
             untrackedUnsigned(self.semantic, self.semantic.binding(binding).ty);
     }
 
-    fn storeOpaqueUnsigned(self: Domain, state: State, slot: Slot, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+    fn storageAuthorization(self: Domain, value: graph.GlobalNodeId) ?Slot {
+        var current = value;
+        for (0..self.scalar_locals.len) |_| {
+            const node = self.semantic.node(current).content;
+            if (node != .binding_use) return null;
+            const binding = node.binding_use;
+            for (self.storage_authorizations) |authorization| {
+                if (authorization.binding == binding) return authorization.available;
+            }
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) == null) return null;
+            const local = self.semantic.binding(binding);
+            if (local.mutability != .constant or !untrackedUnsigned(self.semantic, local.ty)) return null;
+            current = local.initialization orelse return null;
+        }
+        return null;
+    }
+
+    fn observeStorageAuthorization(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), input: u32) !State {
+        const arguments = self.semantic.node(call.input).content;
+        if (arguments != .struct_value_literal) return error.UnsupportedTransformerNode;
+        const fields = arguments.struct_value_literal.fields;
+        if (fields.len != 1 or input != 0) return error.InvalidEvidenceCoordinate;
+        const value = self.semantic.value_fields.items[fields.start + input].value;
+        const readable = (try self.opaqueUnsignedAccess(value)) orelse return error.UnsupportedTransformerNode;
+        const read = try self.apply(state, readable, &.{});
+        if (self.storageAuthorization(value)) |available| {
+            const check = try Product.useAuthorization(&.{.{ .selected = .yes, .available = available }}, .check, self.context, self.arena);
+            return read.then(check, self.context, self.arena);
+        }
+        return error.UnrepresentedStorageCapability;
+    }
+
+    fn acquireStorage(self: Domain, state: State, binding: graph.GlobalBindingId, call: @FieldType(graph.Node.Content, "function_call")) !State {
+        const registry = @import("../primitives/registry.zig");
+        const callee = self.semantic.function(call.callee);
+        const footprint = registry.memoryAccesses(callee.safety_primitive) orelse return error.UnsupportedTransformerNode;
+        if (footprint.len != 0) return error.UnsupportedTransformerNode;
+        const arguments = self.semantic.node(call.input).content;
+        if (arguments != .struct_value_literal) return error.UnsupportedTransformerNode;
+        const fields = arguments.struct_value_literal.fields;
+        if (fields.len != callee.input.len) return error.InvalidEvidenceCoordinate;
+        const available = for (self.storage_authorizations) |authorization| {
+            if (authorization.binding == binding) break authorization.available;
+        } else return error.UnrepresentedStorageCapability;
+
+        var safe: decision.Formula = .yes;
+        for (self.semantic.value_fields.items[fields.start..][0..fields.len]) |field| {
+            const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
+            const readable = if (value_shape.describe(self.semantic, ty) == .reference) blk: {
+                const observation = try self.receiptObservation(field.value);
+                break :blk try self.context.select(
+                    try self.context.variable(observation.live),
+                    try self.receiptAccess(observation),
+                    .no,
+                );
+            } else (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
+            safe = try self.context.select(safe, readable, .no);
+        }
+        const initialized = try self.coordinate(binding);
+        // The primitive's authorization is local until a value transport
+        // explicitly carries it across the function boundary.
+        return self.apply(state, safe, &.{
+            .{ .slot = initialized, .value = .yes },
+            .{ .slot = available, .value = .yes },
+        });
+    }
+
+    fn storeOpaqueUnsigned(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+        for (self.storage_authorizations) |authorization| {
+            if (authorization.binding == binding) return error.UnrepresentedStorageCapability;
+        }
+        const slot = try self.coordinate(binding);
         if (resultCall(self.semantic, rhs)) |call| {
             const ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
             return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission });
         }
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
+        if (self.storageAuthorization(rhs) != null and
+            (self.fresh_unsigned_result == binding or self.semantic.binding(binding).mutability != .constant))
+            return error.UnrepresentedStorageCapability;
         const safe = try self.context.select(readable, permission, .no);
         return self.apply(state, safe, &.{.{ .slot = slot, .value = .yes }});
     }
@@ -3844,8 +3940,13 @@ const Domain = struct {
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
-                    if (self.isOpaqueUnsignedLocal(binding))
-                        return try self.storeOpaqueUnsigned(state, try self.coordinate(binding), initializer, .yes);
+                    if (self.isOpaqueUnsignedLocal(binding)) {
+                        if (resultCall(self.semantic, initializer)) |call| {
+                            if (producesStorageAuthorization(self.semantic, call))
+                                return try self.acquireStorage(state, binding, call);
+                        }
+                        return try self.storeOpaqueUnsigned(state, binding, initializer, .yes);
+                    }
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
                         for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
                             if (choice.binding == binding) return try self.packChoice(state, choice, initializer, .yes);
@@ -3899,6 +4000,8 @@ const Domain = struct {
                     if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len) {
                         const callee = self.semantic.function(call.callee);
                         const semantics = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
+                        if (semantics.requires_storage_input) |input|
+                            return try self.observeStorageAuthorization(state, call, input);
                         if (semantics.normal_return_fact) |check| switch (check) {
                             .disjoint_byte_ranges => return try self.checkedRangeReturn(state, id),
                             .disjoint_allocations => return try self.checkedReservationReturn(state, id),
@@ -6042,6 +6145,7 @@ test "safety checked indices prove separation only within the same backing snaps
     var domain: Domain = undefined;
     domain.result_prefix_slots = 0;
     domain.fresh_unsigned_result = null;
+    domain.storage_authorizations = &.{};
     domain.semantic = &semantic;
     domain.context = &context;
     const actual: graph.ValueField = .{ .name = .{ .start = 0, .len = 0 }, .value = @enumFromInt(2) };
@@ -6128,6 +6232,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     var consumer: Domain = undefined;
     consumer.result_prefix_slots = 0;
     consumer.fresh_unsigned_result = null;
+    consumer.storage_authorizations = &.{};
     consumer.semantic = &semantic;
     consumer.context = &context;
     consumer.reservation_checks = inferred.reservation_checks;
@@ -6427,6 +6532,7 @@ test "safety choice payload reads and moves require source authority" {
     var domain: Domain = undefined;
     domain.result_prefix_slots = 0;
     domain.fresh_unsigned_result = null;
+    domain.storage_authorizations = &.{};
     domain.semantic = &semantic;
     domain.context = &context;
     domain.arena = arena.allocator();
