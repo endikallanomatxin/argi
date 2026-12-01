@@ -2629,8 +2629,25 @@ const Domain = struct {
             if (self.custody_origins.len != 0 or resolved.result_origin_count != 0 or resolved.argument_origin_count != 0)
                 return error.UnrepresentedObservation;
             if (fields.len != 0 or result != null or resolved.unsigned_fields.len != 0 or resolved.observations.len != 0) return error.UnsupportedTransformerNode;
-            if (resolved.factored_effect) |product| return state.then(product, self.context, self.arena);
-            return self.composeRelation(state, resolved.effect, self.footprint);
+            const effect = if (resolved.factored_effect) |product|
+                product
+            else
+                try Product.fromRelation(resolved.effect, self.footprint, self.context, self.arena);
+            // Shared-coordinate calls have no substitution for checked
+            // snapshots. They may retire observations, but cannot overwrite
+            // the caller's proofs or revive the observations they describe.
+            for (self.reservation_checks) |check| {
+                if (!try effect.preservesCell(check.separated, self.context))
+                    return error.InvalidEvidenceCoordinate;
+                for (check.operands) |operand| {
+                    const actual = self.semantic.node(operand).content;
+                    if (actual != .binding_use) continue;
+                    const observation = self.findObservedBacking(actual.binding_use, null) catch continue;
+                    if (!try effect.cannotRenewCell(observation.live, self.context))
+                        return error.InvalidEvidenceCoordinate;
+                }
+            }
+            return state.then(effect, self.context, self.arena);
         }
         return error.MissingCallTransformer;
     }
@@ -5549,6 +5566,13 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     }}, lexical, &context, arena.allocator(), .{})).?;
     try std.testing.expectEqual(lexical_ready, try expired.effect.returnDomain(&context));
     try std.testing.expect(try expired.effect.establishes(lexical_ready, unproved, &context));
+
+    const renewal = try Product.fromTransformer(.{ .writes = &.{.{ .slot = left_live, .value = .yes }} }, &context, arena.allocator());
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferProduct(&semantic, @enumFromInt(3), bindings, &.{.{
+        .callee = retire,
+        .effect = .{},
+        .factored_effect = renewal,
+    }}, lexical, &context, arena.allocator(), .{}));
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
