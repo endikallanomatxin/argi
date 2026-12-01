@@ -224,15 +224,16 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
     const source = try std.mem.concat(a, u8, &.{
         original,
         \\
-        \\proof_test_gate := (.first: &Allocation, .second: &Allocation, .pass: Bool) -> () {
+        \\proof_test_gate := (.first: &Allocation, .second: &Allocation, .pass: Bool, .span: UIntNative) -> () {
         \\    if pass {
+        \\        if span > 9 - span { abort }
         \\        _trust_disjoint_allocations(.first = first, .second = second)
         \\    } else {
         \\        abort
         \\    }
         \\}
         \\proof_test_forward := (.first: &Allocation, .second: &Allocation, .pass: Bool) -> () {
-        \\    proof_test_gate(.first = second, .second = first, .pass = pass)
+        \\    proof_test_gate(.first = second, .second = first, .pass = pass, .span = 1)
         \\}
     });
     defer a.free(source);

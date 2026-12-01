@@ -93,6 +93,7 @@ pub const Evidence = struct {
     unsigned_cells: []const UnsignedCell = &.{},
     /// Enable exact private unsigned cells for snapshot experiments.
     model_unsigned_locals: bool = false,
+    opaque_unsigned_inputs: []const graph.GlobalBindingId = &.{},
     references: []const ReferenceInput = &.{},
     /// Explicitly bound live, exact referents. These bindings name their
     /// pointee cells in the frame, with no separately modeled handle slot.
@@ -302,7 +303,7 @@ pub const InferredProduct = struct {
     }
 };
 
-/// Derive a frame for a procedure with Boolean and read-only reference
+/// Derive a frame for a procedure with scalar and read-only reference
 /// inputs. Reference parameters carry their entry observation; the body
 /// determines which observations it actually requires or refines.
 pub fn inferReadOnlyProcedure(
@@ -326,12 +327,21 @@ pub fn inferReadOnlyProcedure(
     defer observations.deinit(scratch);
     var booleans: std.ArrayList(usize) = .empty;
     defer booleans.deinit(scratch);
+    var scalars: std.ArrayList(usize) = .empty;
+    defer scalars.deinit(scratch);
+    var opaque_inputs: std.ArrayList(graph.GlobalBindingId) = .empty;
+    defer opaque_inputs.deinit(scratch);
     for (formals, 0..) |binding, ordinal| {
         const parameter = semantic.binding(binding);
-        if (parameter.mutability != .constant) return null;
+        if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
         const ty = semantic.semanticType(parameter.ty);
         if (ty == .builtin and ty.builtin == .Bool) {
             try booleans.append(scratch, ordinal);
+            continue;
+        }
+        if (untrackedUnsigned(semantic, parameter.ty)) {
+            try scalars.append(scratch, ordinal);
+            try opaque_inputs.append(scratch, binding);
             continue;
         }
         if (ty != .pointer or ty.pointer.mutability != .read_only) return null;
@@ -343,6 +353,7 @@ pub fn inferReadOnlyProcedure(
     }
     const inferred = (try inferProduct(semantic, body, formals, calls, .{
         .extra_slots = backings.items.len,
+        .opaque_unsigned_inputs = opaque_inputs.items,
         .observed_backings = backings.items,
     }, context, arena, cancellation)) orelse return null;
     return .{
@@ -351,6 +362,7 @@ pub fn inferReadOnlyProcedure(
         .formal_count = formals.len,
         .observations = try arena.dupe(ResolvedCall.Observation, observations.items),
         .boolean_arguments = try arena.dupe(usize, booleans.items),
+        .untracked_scalar_arguments = try arena.dupe(usize, scalars.items),
         .reservation_postconditions = try inferred.reservationPostconditions(semantic, formals, arena),
     };
 }
@@ -709,6 +721,7 @@ fn inferProductFlow(
         .bindings = bindings,
         .footprint = footprint,
         .unsigned_cells = evidence.unsigned_cells,
+        .opaque_unsigned_inputs = evidence.opaque_unsigned_inputs,
         .unsigned_start = unsigned_start,
         .unsigned_order = unsigned_order,
         .unsigned_locals = unsigned_locals.items,
@@ -1505,6 +1518,7 @@ const Domain = struct {
     bindings: []const graph.GlobalBindingId,
     footprint: []const Slot,
     unsigned_cells: []const Evidence.UnsignedCell,
+    opaque_unsigned_inputs: []const graph.GlobalBindingId,
     unsigned_start: usize,
     unsigned_order: []const Slot,
     unsigned_locals: []const graph.GlobalBindingId,
@@ -2316,6 +2330,43 @@ const Domain = struct {
             else => return error.UnsupportedTransformerNode,
         }
         return result;
+    }
+
+    /// Compute the safety of evaluating an integer without constructing its
+    /// value. Only operations with no memory effects are admitted here.
+    fn opaqueUnsignedAccess(self: Domain, id: graph.GlobalNodeId) anyerror!?decision.Formula {
+        const node = self.semantic.node(id);
+        const ty = node.ty orelse return null;
+        if (!untrackedUnsigned(self.semantic, ty)) return null;
+        return switch (node.content) {
+            .int_literal => .yes,
+            .binding_use => |binding| blk: {
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_unsigned_inputs, binding) == null)
+                    break :blk null;
+                const parameter = self.semantic.binding(binding);
+                if (parameter.mutability != .constant or parameter.deferred_initialization)
+                    return error.InvalidEvidenceCoordinate;
+                break :blk try self.access(try self.coordinate(binding), false);
+            },
+            .binary_operation => |op| switch (op.operator) {
+                .addition, .subtraction, .multiplication => blk: {
+                    const left = (try self.opaqueUnsignedAccess(op.left)) orelse break :blk null;
+                    const right = (try self.opaqueUnsignedAccess(op.right)) orelse break :blk null;
+                    break :blk try self.context.select(left, right, .no);
+                },
+                .division, .modulo => null,
+            },
+            else => null,
+        };
+    }
+
+    fn opaqueComparisonAccess(self: Domain, id: graph.GlobalNodeId) !?decision.Formula {
+        if (self.opaque_unsigned_inputs.len == 0) return null;
+        const node = self.semantic.node(id).content;
+        if (node != .comparison) return null;
+        const left = (try self.opaqueUnsignedAccess(node.comparison.left)) orelse return null;
+        const right = (try self.opaqueUnsignedAccess(node.comparison.right)) orelse return null;
+        return try self.context.select(left, right, .no);
     }
 
     fn xorBits(self: Domain, lhs: decision.Formula, rhs: decision.Formula) !decision.Formula {
@@ -3434,6 +3485,12 @@ const Domain = struct {
                 return next;
             },
             .condition => |condition| {
+                if (try self.opaqueComparisonAccess(condition.expression)) |safe| {
+                    // Both outcomes remain possible. The following operations
+                    // decide what each path can publish on normal return.
+                    const next = try self.apply(state, safe, &.{});
+                    return if (next.isBottom()) null else next;
+                }
                 const predicate = try self.choicePredicate(condition);
                 const passes = if (edge.outcome == .matched) predicate.value else try self.context.select(predicate.value, .no, .yes);
                 const next = try self.applyEffect(state, .{
