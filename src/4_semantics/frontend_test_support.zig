@@ -249,7 +249,10 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_loop := (.allocation: &Allocation, .enabled: Bool) -> () {
         \\    pending :: Bool = enabled
         \\    second :: Bool = false
+        \\    index :: UIntNative = 0
         \\    while pending {
+        \\        index = index + 1
+        \\        if index > 2 { abort }
         \\        if second {
         \\            _require_disjoint_allocations(.first = allocation, .second = allocation)
         \\            pending = false

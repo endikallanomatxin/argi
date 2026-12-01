@@ -540,6 +540,11 @@ fn inferProductFlow(
                     continue;
                 } else |err| if (err != error.UnsupportedTransformerNode) return err;
             }
+            if (node == .binding_declaration and evidence.opaque_unsigned_reads and untrackedUnsigned(semantic, local.ty)) {
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
+                    try scalar_locals.append(allocator, id);
+                continue;
+            }
             if (evidence.custody.len == 0) continue;
             const initializer = semantic.node(local.initialization orelse continue).content;
             if (initializer != .move_value) continue;
@@ -1915,6 +1920,8 @@ const Domain = struct {
         const scalar: Evidence.UnsignedCell = .{ .binding = binding };
         if (unsignedCellIndex(self.unsigned_cells, scalar) != null)
             return self.storeUnsigned(state, scalar, rhs, permission);
+        if (self.isOpaqueUnsignedLocal(binding))
+            return self.storeOpaqueUnsigned(state, destination, rhs, permission);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
             return self.custodyMove(state, .{ .binding = binding }, rhs);
         for (self.custody_observations) |observation| {
@@ -2342,6 +2349,18 @@ const Domain = struct {
         return result;
     }
 
+    fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
+        return self.opaque_unsigned_reads and
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null and
+            untrackedUnsigned(self.semantic, self.semantic.binding(binding).ty);
+    }
+
+    fn storeOpaqueUnsigned(self: Domain, state: State, slot: Slot, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+        const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
+        const safe = try self.context.select(readable, permission, .no);
+        return self.apply(state, safe, &.{.{ .slot = slot, .value = .yes }});
+    }
+
     /// Compute the safety of evaluating an integer without constructing its
     /// value. Only operations with no memory effects are admitted here.
     fn opaqueUnsignedAccess(self: Domain, id: graph.GlobalNodeId) anyerror!?decision.Formula {
@@ -2351,6 +2370,10 @@ const Domain = struct {
         return switch (node.content) {
             .int_literal => .yes,
             .binding_use => |binding| blk: {
+                if (self.isOpaqueUnsignedLocal(binding)) {
+                    const slot = try self.coordinate(binding);
+                    break :blk try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+                }
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_unsigned_inputs, binding) == null)
                     break :blk null;
                 const parameter = self.semantic.binding(binding);
@@ -3599,6 +3622,8 @@ const Domain = struct {
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
+                    if (self.isOpaqueUnsignedLocal(binding))
+                        return try self.storeOpaqueUnsigned(state, try self.coordinate(binding), initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
                         for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
                             if (choice.binding == binding) return try self.packChoice(state, choice, initializer, .yes);
