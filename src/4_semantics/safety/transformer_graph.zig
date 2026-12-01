@@ -979,6 +979,10 @@ pub const GroupMember = struct {
                 }
                 continue;
             }
+            if (shape == .virtual and parameter.mutability == .constant and !parameter.deferred_initialization) {
+                try observed.append(arena, binding);
+                continue;
+            }
             if (!owns or !types.hasDestructor(semantic, ty)) return null;
             try custody.append(arena, binding);
         }
@@ -1848,10 +1852,11 @@ const Domain = struct {
                 try self.validateDependencySlot(slot);
                 if (slot == backing.live or backing.field == null) return error.InvalidEvidenceCoordinate;
             }
-            if (self.semantic.semanticType(self.semantic.binding(backing.binding).ty) != .pointer)
-                return error.InvalidEvidenceCoordinate;
+            const shape = value_shape.describe(self.semantic, self.semantic.binding(backing.binding).ty);
+            if (shape != .reference and shape != .virtual) return error.InvalidEvidenceCoordinate;
             if (backing.field) |field| {
-                const base = self.semantic.semanticType(self.semantic.binding(backing.binding).ty).pointer.child;
+                if (shape != .reference) return error.InvalidEvidenceCoordinate;
+                const base = shape.reference.child;
                 const fields = types.fields(self.semantic, base) orelse return error.InvalidEvidenceCoordinate;
                 if (field >= fields.len or types.isCUnion(self.semantic, base)) return error.InvalidEvidenceCoordinate;
                 if (backing.stored_reference) {
@@ -3209,12 +3214,20 @@ const Domain = struct {
                             !try product.preservesCell(formal, self.context))
                             return error.InvalidEvidenceCoordinate;
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
-                        if (ty != .pointer) return error.UnsupportedTransformerNode;
                         const receipt = if (observation.stored_reference) blk: {
-                            if (argument != .binding_use) return error.UnrepresentedObservation;
+                            if (ty != .pointer or argument != .binding_use) return error.UnrepresentedObservation;
                             break :blk try self.storedReceipt(.{ .binding = argument.binding_use, .field = observation.field.? });
-                        } else try self.receiptObservation(actual);
-                        authority = try self.context.select(authority, try self.receiptAccess(receipt), .no);
+                        } else switch (ty) {
+                            .pointer => try self.receiptObservation(actual),
+                            .virtual => try self.virtualReceipt(actual),
+                            else => return error.UnsupportedTransformerNode,
+                        };
+                        const readable = try self.receiptAccess(receipt);
+                        const ready = if (ty == .virtual)
+                            try self.context.select(try self.context.variable(receipt.live), readable, .no)
+                        else
+                            readable;
+                        authority = try self.context.select(authority, ready, .no);
                         mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
                         observation_index += 1;
                         continue;
@@ -3464,6 +3477,26 @@ const Domain = struct {
         // The semantic graph has already selected the implementation.
         // Construction evaluates the receiver without applying any method.
         return self.apply(state, try self.liveReceiptAccess(capture.value), &.{});
+    }
+
+    fn virtualReceipt(self: Domain, value: graph.GlobalNodeId) !ReceiptObservation {
+        const node = self.semantic.node(value);
+        const capture_id = switch (node.content) {
+            .virtualize => |id| id,
+            .binding_use => |binding| blk: {
+                if (self.findObservedBacking(binding, null) catch null) |backing|
+                    return .{ .storage = try self.coordinate(binding), .live = backing.live };
+                const initializer = self.semantic.binding(binding).initialization orelse return error.MissingVirtualReceiver;
+                const capture = self.semantic.node(initializer).content;
+                if (capture != .virtualize) return error.MissingVirtualReceiver;
+                break :blk capture.virtualize;
+            },
+            else => return error.MissingVirtualReceiver,
+        };
+        const capture = self.semantic.virtualizes.items[@intFromEnum(capture_id)];
+        if (capture.domains.len != 0 or !types.equal(self.semantic, capture.virtual_type, node.ty orelse return error.MissingVirtualReceiver))
+            return error.MissingVirtualReceiver;
+        return self.receiptObservation(capture.value);
     }
 
     fn storedReceipt(self: Domain, projection: BorrowedField) !ReceiptObservation {

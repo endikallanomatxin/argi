@@ -280,8 +280,13 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\        ..ok ~receipt { result = ..ok ~receipt }
         \\    }
         \\}
+        \\proof_test_accept_deallocator := (.deallocator: Virtual#(Deallocator)) -> () {}
+        \\proof_test_forward_deallocator := (.deallocator: Virtual#(Deallocator)) -> () {
+        \\    proof_test_accept_deallocator(.deallocator = deallocator)
+        \\}
         \\proof_test_capture := (.memory: $&Memory) -> () {
         \\    deallocator := Virtual#(Deallocator)(memory)
+        \\    proof_test_forward_deallocator(.deallocator = deallocator)
         \\}
         \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
         \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
@@ -439,6 +444,9 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const both_observations = try context.select(holder_live, stored_ffi_live, .no);
                 try std.testing.expectEqual(both_observations, try projected.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(both_observations, .no, .yes), projected.violates);
+                const forward_deallocator = (try summaries.infer(try find(graph, "proof_test_forward_deallocator"))).?.factored_effect.?;
+                try std.testing.expectEqual(ffi_live, try forward_deallocator.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), forward_deallocator.violates);
                 const capture = (try summaries.infer(try find(graph, "proof_test_capture"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try capture.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), capture.violates);
