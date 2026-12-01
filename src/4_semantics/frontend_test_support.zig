@@ -917,7 +917,7 @@ test "safety infers page acquisition outcomes from the installed provider" {
                 const range = @import("global/types.zig").variants(graph, summary.result_type.?).?;
                 const tag_value = try context.variable(decision.Relation.coordinate(@enumFromInt(tag), .input));
                 const inverted_tag = try context.select(tag_value, .no, .yes);
-                const owner_is_second = @intFromEnum(summary.result_payload.?) != range.start;
+                const owner_is_second = @intFromEnum(summary.result_storage.owning_choice) != range.start;
                 const success = try effect.selectOutcome(if (owner_is_second) tag_value else inverted_tag, &context, arena);
                 const failure = try effect.selectOutcome(if (owner_is_second) inverted_tag else tag_value, &context, arena);
                 const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(tag + 2), .input));
