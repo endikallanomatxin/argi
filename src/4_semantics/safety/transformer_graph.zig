@@ -630,6 +630,11 @@ fn inferProductFlow(
                     try scalar_locals.append(allocator, id);
                 continue;
             }
+            if (node == .binding_declaration and opaqueUnsignedRecord(semantic, local.ty)) {
+                if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
+                    try scalar_locals.append(allocator, id);
+                continue;
+            }
             const initializer = local.initialization orelse continue;
             if (types.hasDestructor(semantic, local.ty) and
                 (semantic.node(initializer).content == .move_value or resultCall(semantic, initializer) != null))
@@ -1864,6 +1869,16 @@ fn unsignedCellType(semantic: *const graph.GlobalSemanticGraph, cell: Evidence.U
     return semantic.fields.items[fields.start + field].ty;
 }
 
+fn opaqueUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    if (!value_shape.isPlainValue(semantic, ty)) return false;
+    const fields = types.fields(semantic, ty) orelse return false;
+    if (fields.len < 2) return false;
+    for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
+        if (!untrackedUnsigned(semantic, field.ty)) return false;
+    }
+    return true;
+}
+
 fn untrackedUnsigned(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     _ = unsignedWidth(semantic, ty) catch return false;
     return !types.hasDestructor(semantic, ty);
@@ -2859,6 +2874,12 @@ const Domain = struct {
         return result;
     }
 
+    fn isOpaqueUnsignedRecordLocal(self: Domain, binding: graph.GlobalBindingId) bool {
+        const decl = self.semantic.binding(binding);
+        return std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null and
+            opaqueUnsignedRecord(self.semantic, decl.ty);
+    }
+
     fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
         if (self.fresh_unsigned_result == binding or std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_outputs, binding) != null) return true;
         return self.opaque_unsigned_reads and
@@ -3029,6 +3050,10 @@ const Domain = struct {
                 const base = self.semantic.node(field.value).content;
                 if (base == .binding_use) {
                     const binding = base.binding_use;
+                    if (self.isOpaqueUnsignedRecordLocal(binding)) {
+                        const slot = try self.coordinate(binding);
+                        break :blk try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+                    }
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) == null)
                         break :blk null;
                     const record = self.semantic.binding(binding);
@@ -4536,6 +4561,12 @@ const Domain = struct {
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
+                    if (self.isOpaqueUnsignedRecordLocal(binding)) {
+                        const value = self.semantic.node(initializer).content;
+                        if (value != .function_call) return error.UnsupportedTransformerNode;
+                        const evaluated = try self.directCall(state, value.function_call, null, true);
+                        return try self.apply(evaluated, .yes, &.{.{ .slot = try self.coordinate(binding), .value = .yes }});
+                    }
                     if (self.isOpaqueUnsignedLocal(binding)) {
                         if (resultCall(self.semantic, initializer)) |call| {
                             if (producesStorageAuthorization(self.semantic, call))

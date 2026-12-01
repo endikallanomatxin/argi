@@ -268,9 +268,14 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    other = 0
         \\    result = 1
         \\}
+        \\proof_test_number_forward := (.target: $&Bool) -> (.other: UIntNative, .result: UIntNative) {
+        \\    pair ::= proof_test_number(.target = target)
+        \\    other = pair.other
+        \\    result = pair.result
+        \\}
         \\proof_test_call_condition := (.initial: Bool) -> (.result: (..accepted, ..skipped)) {
         \\    flag :: Bool = initial
-        \\    if proof_test_number(.target = $&flag).result == 0 {
+        \\    if proof_test_number_forward(.target = $&flag).result == 0 {
         \\        if flag { abort }
         \\        result = ..accepted
         \\    } else {
