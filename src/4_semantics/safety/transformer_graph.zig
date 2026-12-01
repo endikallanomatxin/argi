@@ -33,6 +33,7 @@ pub const ResolvedCall = struct {
     /// Argument ordinals whose observed generations occupy extra
     /// coordinates immediately after the formal bindings.
     observations: []const Observation = &.{},
+    reservation_postconditions: []const ReservationPostcondition = &.{},
 
     /// The result tag follows the argument, observation and field cells.
     result_type: ?graph.GlobalTypeId = null,
@@ -254,6 +255,7 @@ pub const ReservationCheck = struct {
     statement: graph.GlobalNodeId,
     operands: [2]graph.GlobalNodeId,
     separated: Slot,
+    callee_slot: ?Slot = null,
 };
 
 /// A separation coordinate indexed by the callee's entry references.
@@ -445,13 +447,42 @@ fn inferProductFlow(
     for (flow.blocks) |block| {
         if (block.action != .statement) continue;
         const statement = block.action.statement;
-        const operands = checkedOperands(semantic, statement) orelse continue;
-        if (operands != .allocations) continue;
         for (reservation_checks.items) |previous| {
             if (previous.statement == statement) break;
         } else {
-            try reservation_checks.append(allocator, .{ .statement = statement, .operands = operands.allocations, .separated = @enumFromInt(published_width) });
-            published_width = try std.math.add(usize, published_width, 1);
+            if (checkedOperands(semantic, statement)) |operands| {
+                if (operands == .allocations) {
+                    try reservation_checks.append(allocator, .{ .statement = statement, .operands = operands.allocations, .separated = @enumFromInt(published_width) });
+                    published_width = try std.math.add(usize, published_width, 1);
+                }
+                continue;
+            }
+            const node = semantic.node(statement).content;
+            if (node != .function_call or node.function_call.callee_value != null) continue;
+            const call = node.function_call;
+            for (calls) |resolved| {
+                if (resolved.callee != call.callee) continue;
+                if (resolved.reservation_postconditions.len == 0) break;
+                const input = semantic.node(call.input).content;
+                if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0)
+                    return error.UnsupportedTransformerNode;
+                const fields = input.struct_value_literal.fields;
+                for (resolved.reservation_postconditions) |post| {
+                    var operands: [2]graph.GlobalNodeId = undefined;
+                    for (post.arguments, &operands) |ordinal, *operand| {
+                        if (ordinal >= fields.len) return error.InvalidEvidenceCoordinate;
+                        operand.* = semantic.value_fields.items[fields.start + ordinal].value;
+                    }
+                    try reservation_checks.append(allocator, .{
+                        .statement = statement,
+                        .operands = operands,
+                        .separated = @enumFromInt(published_width),
+                        .callee_slot = post.separated,
+                    });
+                    published_width = try std.math.add(usize, published_width, 1);
+                }
+                break;
+            }
         }
     }
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -1772,7 +1803,7 @@ const Domain = struct {
                 try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
             }
         }
-        try self.collectRetiredReservations(&retired, .{ .move = .{ source, destination } }, when);
+        try self.collectRetiredReservations(&retired, .{ .move = .{ source, destination } }, when, null);
         if (retired.items.len == 0) return state;
         std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
             fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
@@ -1883,7 +1914,7 @@ const Domain = struct {
             const rhs_ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
             _ = try self.binaryChoice(ty);
-            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission });
+            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission }, null);
         }
         const value = try self.choiceValue(rhs, ty);
         const safe = try self.context.select(value.safe, permission, .no);
@@ -1980,7 +2011,7 @@ const Domain = struct {
         if (resultCall(self.semantic, rhs)) |call| {
             const rhs_ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
-            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission, .payload = payload });
+            return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission, .payload = payload }, null);
         }
         const literal = self.semantic.node(rhs).content;
         if (literal == .move_value) {
@@ -2371,7 +2402,7 @@ const Domain = struct {
         payload: ?Evidence.ChoicePayload = null,
     };
 
-    fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
+    fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget, statement: ?graph.GlobalNodeId) !State {
         if (call.callee_value != null) return error.UnsupportedTransformerNode;
         const arguments = self.semantic.node(call.input).content;
         if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
@@ -2404,9 +2435,25 @@ const Domain = struct {
                     0;
                 const result_end = try std.math.add(usize, argument_width, result_width);
                 const origins_width = try std.math.mul(usize, resolved.argument_origin_count, resolved.owning_arguments.len);
-                const mapping = try allocator.alloc(?Slot, try std.math.add(usize, result_end, origins_width));
+                const ordinary_width = try std.math.add(usize, result_end, origins_width);
+                var call_width = ordinary_width;
+                for (resolved.reservation_postconditions) |post| {
+                    if (@intFromEnum(post.separated) < ordinary_width or statement == null or resolved.factored_effect == null)
+                        return error.InvalidEvidenceCoordinate;
+                    call_width = @max(call_width, @as(usize, @intFromEnum(post.separated)) + 1);
+                }
+                const mapping = try allocator.alloc(?Slot, call_width);
                 defer allocator.free(mapping);
                 @memset(mapping, null);
+                for (self.reservation_checks) |check| {
+                    if (statement == null or statement.? != check.statement) continue;
+                    const slot = check.callee_slot orelse continue;
+                    const index = @intFromEnum(slot);
+                    if (index >= mapping.len or mapping[index] != null) return error.InvalidEvidenceCoordinate;
+                    const product = resolved.factored_effect orelse return error.InvalidEvidenceCoordinate;
+                    if (try product.readsEntry(slot, self.context, allocator)) return error.InvalidEvidenceCoordinate;
+                    mapping[index] = check.separated;
+                }
                 var authority: decision.Formula = .yes;
                 var constants: std.ArrayList(decision.Write) = .empty;
                 defer constants.deinit(allocator);
@@ -2480,6 +2527,21 @@ const Domain = struct {
                         authority = try self.context.select(authority, try self.access(slot, false), .no);
                         out.* = null;
                         continue;
+                    }
+                    if (argument == .binding_use) {
+                        const actual = self.semantic.binding(argument.binding_use);
+                        const ty = self.semantic.semanticType(actual.ty);
+                        const observes_receipt = for (resolved.reservation_postconditions) |post| {
+                            if (post.arguments[0] == argument_index or post.arguments[1] == argument_index) break true;
+                        } else false;
+                        if (observes_receipt and ty == .pointer and ty.pointer.mutability == .read_only) {
+                            const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
+                            if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                                return error.UnsupportedTransformerNode;
+                            const observation = try self.receiptObservation(field.value);
+                            authority = try self.context.select(authority, try self.access(observation.storage, false), .no);
+                            continue;
+                        }
                     }
                     const temporal_only = for (resolved.observations) |observation| {
                         if (observation.argument == argument_index and observation.field != null) break true;
@@ -2636,7 +2698,7 @@ const Domain = struct {
                     for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
                     break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
                 };
-                var completed = try self.retireReservationChecks(returned, .{ .sparse_call = mapping });
+                var completed = try self.retireReservationChecksExcept(returned, .{ .sparse_call = mapping }, statement);
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
@@ -2688,8 +2750,9 @@ const Domain = struct {
         sparse_call: []const ?Slot,
     };
 
-    fn collectRetiredReservations(self: Domain, writes: *std.ArrayList(decision.Write), change: ReservationChange, when: decision.Formula) !void {
+    fn collectRetiredReservations(self: Domain, writes: *std.ArrayList(decision.Write), change: ReservationChange, when: decision.Formula, producing: ?graph.GlobalNodeId) !void {
         for (self.reservation_checks) |check| {
+            if (producing != null and producing.? == check.statement and check.callee_slot != null) continue;
             const affected = for (check.operands) |operand| {
                 const observation = self.receiptObservation(operand) catch continue;
                 if (change == .generation) {
@@ -2716,9 +2779,13 @@ const Domain = struct {
     }
 
     fn retireReservationChecks(self: Domain, state: State, change: ReservationChange) !State {
+        return self.retireReservationChecksExcept(state, change, null);
+    }
+
+    fn retireReservationChecksExcept(self: Domain, state: State, change: ReservationChange, producing: ?graph.GlobalNodeId) !State {
         var writes: std.ArrayList(decision.Write) = .empty;
         defer writes.deinit(self.context.allocator);
-        try self.collectRetiredReservations(&writes, change, .yes);
+        try self.collectRetiredReservations(&writes, change, .yes, producing);
         return if (writes.items.len == 0) state else self.apply(state, .yes, writes.items);
     }
 
@@ -3408,7 +3475,7 @@ const Domain = struct {
                             return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
                         }
                     }
-                    return try self.directCall(state, call, null);
+                    return try self.directCall(state, call, null, id);
                 },
                 .virtual_call => |call| return try self.dispatch(call, state),
                 .return_statement => |ret| {
@@ -5583,6 +5650,17 @@ test "safety registered allocation separation resolves both evaluated receipts" 
         .separated = separated,
     }}, reordered);
     try std.testing.expectEqual(@as(usize, 0), (try trusted.reservationPostconditions(&semantic, bindings[0..1], arena.allocator())).len);
+    semantic.functions.items[0].safety_primitive = .none;
+    const modular = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{.{
+        .callee = @enumFromInt(0),
+        .formal_count = 2,
+        .observations = &.{ .{ .argument = 0 }, .{ .argument = 1 } },
+        .reservation_postconditions = published,
+        .factored_effect = trusted.effect,
+    }}, evidence, &context, arena.allocator())).?;
+    try std.testing.expectEqualDeep(trusted.effect, modular.effect);
+    try std.testing.expectEqualSlices(ReservationPostcondition, published, try modular.reservationPostconditions(&semantic, bindings, arena.allocator()));
+    semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
     const right = try context.variable(decision.Relation.coordinate(right_live, .input));
     const ready = try context.select(left, right, .no);
@@ -5611,6 +5689,16 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const unproved = try context.select(separates, .no, .yes);
     try std.testing.expectEqual(decision.Formula.yes, try skipped.returnDomain(&context));
     try std.testing.expect(try skipped.establishes(separates, unproved, &context));
+    semantic.functions.items[0].safety_primitive = .none;
+    const modular_skipped = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{.{
+        .callee = @enumFromInt(0),
+        .formal_count = 2,
+        .observations = &.{ .{ .argument = 0 }, .{ .argument = 1 } },
+        .reservation_postconditions = published,
+        .factored_effect = skipped,
+    }}, evidence, &context, arena.allocator())).?;
+    try std.testing.expect(try modular_skipped.effect.establishes(separates, unproved, &context));
+    semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
 
     const address: graph.GlobalNodeId = @enumFromInt(6);
     try semantic.nodes.append(a, .{ .source = location, .ty = reference, .content = .{ .address_of = second } });
