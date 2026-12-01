@@ -250,6 +250,24 @@ fn reportCheckedReservationProducers(
         const summary = engine.summaries.get(call.callee) orelse continue;
         if (summary.outputs.len != 1) continue;
         const variants = @import("4_semantics/global/types.zig").variants(semantic, binding.ty) orelse continue;
+        const producer = semantic.function(call.callee);
+        if (producer.body) |producer_body| {
+            var producer_nodes = try @import("4_semantics/global/reachability.zig").localBodyNodes(allocator, semantic, producer_body);
+            defer producer_nodes.deinit();
+            var evaluated = producer_nodes.keyIterator();
+            while (evaluated.next()) |producer_node| {
+                const dispatch = semantic.node(producer_node.*).content;
+                if (dispatch != .virtual_call) continue;
+                const method = semantic.virtual_calls.items[@intFromEnum(dispatch.virtual_call)];
+                const registry = semantic.virtual_registries.items[@intFromEnum(method.safety_methods)];
+                const contract = registry.safety_contract;
+                std.debug.print("reservation_provider_dispatch producer={s} method={s} bounded_access={}\n", .{
+                    semantic.text(semantic.declaration(producer.declaration).name),
+                    semantic.text(method.method_name),
+                    if (contract) |spec| spec.bounded_access else false,
+                });
+            }
+        }
         for (summary.outputs[0].variants) |variant| {
             const value = variant.value;
             var transfers: usize = 0;

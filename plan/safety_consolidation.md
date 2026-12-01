@@ -3771,3 +3771,14 @@ mapping. Its call and cleanup effects need independent bounds. Keep this
 separation guarantee on the successful result relative to the evaluated
 preserved receipt, and consume it before framing metadata writes or a
 subsequent release.
+
+After removing the intermediate typed-result repack, both owning collection
+reproducers select the result of `allocate_bytes` directly. The footprint
+benchmark follows that resolved call and reports that its allocator
+dispatch has no bounded access contract. The success outcome publishes one
+owner root and the error outcome publishes none. The unknown access applies
+to the call as a whole, including execution before either outcome. The
+subsequent separation guard cannot discharge it. An exact receiver can use
+a verified implementation footprint when that evidence survives forwarding.
+An erased receiver requires a checked footprint that covers each permitted
+provider, including any regions reached through its internal state.
