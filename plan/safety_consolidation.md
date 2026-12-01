@@ -4081,3 +4081,19 @@ programs, with the stale-view diagnostic attributed to the compositional
 analysis and cleanup decisions checked against the baseline. Allocation
 and aggregate value shapes need to cross the generic function boundary
 before these fixtures can provide that evidence.
+
+The plain binary Choice representation admitted the signature of owning
+`push` on fixture 28. A serial Debug trace reached its first upper-bound
+comparison. The opaque condition evaluator handles the read of
+`self&._length`, but cannot evaluate the projected `.maximum` from the
+two-output `integer_limits` call. The comparison then tries exact integer
+evaluation and attempts to resolve `_length` as a tracked bit vector.
+The missing coordinate produces `UnresolvedReferenceTarget` before the
+growth call is reached. The signature of `integer_limits` exceeds the
+current one-output frame.
+
+The comparison only needs to preserve the reads and other safety effects
+of evaluating its operands, followed by either runtime outcome. The
+remaining representation problem is therefore to sequence calls in
+expressions and bind the safety state of individual result fields. A
+bit-vector coordinate for `_length` would leave that problem open.
