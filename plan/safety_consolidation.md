@@ -4020,3 +4020,11 @@ access to existing storage proves authorization.
 Use the primitive registry's value and input transfer declarations to select
 these transitions. Keep their representation independent of the allocator
 implementation and of the choice used to report allocation failure.
+
+The current transformer transfers authorization into a receipt as a linear
+move. A previously copied scalar address therefore loses the ability to check
+that authorization as soon as the receipt is formed. The reference checker
+still accepts that check until actual consumption. The real-core test records
+this precision difference. Preserving that case requires retaining shared
+identity across both scalar and receipt places, including after projection
+through function results.

@@ -2433,15 +2433,16 @@ const Domain = struct {
                     return error.UnrepresentedStorageCapability;
             }
         }
-        // The record publishes membership in the acquired origin class.
-        // This does not establish a generation or access to the bytes.
+        // A receipt owns the available authorization. Publishing it
+        // does not establish a generation or access to the bytes.
         const authorization = available orelse return error.UnrepresentedStorageCapability;
-        const check = try Product.useAuthorization(&.{.{ .selected = .yes, .available = authorization }}, .check, self.context, self.arena);
-        const checked = try state.then(check, self.context, self.arena);
-        return self.apply(checked, try self.context.select(try self.choiceVacant(payload), readable, .no), &.{
+        const ready = try self.context.select(try self.choiceVacant(payload), readable, .no);
+        const prepared = try self.apply(state, ready, &.{});
+        const transfer_effect = try Product.moveCustody(authorization, field_origin.?, .yes, &.{}, self.context, self.arena);
+        const issued = try prepared.then(transfer_effect, self.context, self.arena);
+        return self.apply(issued, .yes, &.{
             .{ .slot = payload.occupied, .value = .yes },
             .{ .slot = origins[0], .value = .yes },
-            .{ .slot = field_origin.?, .value = .yes },
         });
     }
 

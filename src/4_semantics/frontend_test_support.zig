@@ -271,6 +271,12 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    _require_storage_capability(.address = copy)
         \\    result = ..ok(._address = copy, ._size = 8, ._alignment = 8)
         \\}
+        \\proof_test_reuse_packed_address := (.ffi: $&ForeignFunctionInterface) -> (.result: ProofTestAuthorization) {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    copy := address
+        \\    result = ..ok(._address = address, ._size = 8, ._alignment = 8)
+        \\    _require_storage_capability(.address = copy)
+        \\}
         \\ProofTestHolder := (.ffi: $&ForeignFunctionInterface)
         \\proof_test_projected_authorization := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
         \\    assume ffi := holder&.ffi
@@ -359,6 +365,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_forward_observation(.allocation = $&first)
         \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
+        \\    proof_test_reuse_packed_address(.ffi = system.ffi)
         \\    proof_test_native_authorization(.ffi = system.ffi)
         \\    holder :: ProofTestHolder = (.ffi = system.ffi)
         \\    proof_test_projected_authorization(.holder = $&holder)
@@ -448,6 +455,9 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expect(try success.establishes(ffi_live, try context.select(size_origin, .no, .yes), &context));
                 try std.testing.expect(try success.establishes(ffi_live, try context.select(alignment_origin, .no, .yes), &context));
                 try std.testing.expect(try failure.establishes(ffi_live, try context.select(address_origin, .no, .yes), &context));
+                const reused = (try summaries.infer(try find(graph, "proof_test_reuse_packed_address"))).?.factored_effect.?;
+                try std.testing.expectEqual(decision.Formula.no, try reused.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.yes, reused.violates);
                 const projected = (try summaries.infer(try find(graph, "proof_test_projected_authorization"))).?.factored_effect.?;
                 const holder_live = ffi_live;
                 const stored_ffi_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
