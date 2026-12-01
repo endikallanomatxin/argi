@@ -114,3 +114,16 @@ pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph
     }
     return owner;
 }
+
+/// A tag can describe the entire value only when neither alternative
+/// carries a payload and the envelope has no destruction obligation.
+pub fn tagOnlyChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {
+    const shape = describe(semantic, ty);
+    if (shape != .choice or types.hasDestructor(semantic, ty)) return null;
+    const variants = shape.choice;
+    if (variants.len != 2) return null;
+    for (semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
+        if (alternative.payload_type != null) return null;
+    }
+    return variants;
+}

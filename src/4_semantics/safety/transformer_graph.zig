@@ -591,7 +591,7 @@ fn inferProductFlow(
             const local = semantic.binding(id);
             if (local.deferred_initialization) continue;
             const local_type = semantic.semanticType(local.ty);
-            if ((local_type == .builtin and local_type.builtin == .Bool) or binaryChoiceRange(semantic, local.ty) != null) {
+            if ((local_type == .builtin and local_type.builtin == .Bool) or value_shape.tagOnlyChoice(semantic, local.ty) != null) {
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
                     try scalar_locals.append(allocator, id);
                 continue;
@@ -928,7 +928,7 @@ pub const GroupMember = struct {
         const result = semantic.binding_refs.items[outputs.start];
         const result_ty = semantic.binding(result).ty;
         const owns = value_shape.owningChoiceVariant(semantic, result_ty) != null;
-        if (!owns and binaryChoiceRange(semantic, result_ty) == null) return null;
+        if (!owns and value_shape.tagOnlyChoice(semantic, result_ty) == null) return null;
         const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
         var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -1559,15 +1559,6 @@ fn plainPayloadType(semantic: *const graph.GlobalSemanticGraph, ty: graph.Global
     return value_shape.isPlainValue(semantic, ty);
 }
 
-fn binaryChoiceRange(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {
-    const variants = types.variants(semantic, ty) orelse return null;
-    if (variants.len != 2) return null;
-    for (semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
-        if (alternative.payload_type != null) return null;
-    }
-    return variants;
-}
-
 const Domain = struct {
     pub const State = Product;
     arena: std.mem.Allocator,
@@ -2056,7 +2047,7 @@ const Domain = struct {
     const Expression = struct { value: decision.Formula, safe: decision.Formula = .yes };
 
     fn binaryChoice(self: Domain, ty: graph.GlobalTypeId) !graph.VariantRange {
-        return binaryChoiceRange(self.semantic, ty) orelse error.UnsupportedTransformerNode;
+        return value_shape.tagOnlyChoice(self.semantic, ty) orelse error.UnsupportedTransformerNode;
     }
 
     fn storeChoice(self: Domain, state: State, destination: Slot, ty: graph.GlobalTypeId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
@@ -3731,7 +3722,7 @@ const Domain = struct {
                         for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
                             if (choice.binding == binding) return try self.packChoice(state, choice, initializer, .yes);
                         }
-                        if (binaryChoiceRange(self.semantic, declaration.ty) != null)
+                        if (value_shape.tagOnlyChoice(self.semantic, declaration.ty) != null)
                             return try self.storeChoice(state, try self.coordinate(binding), declaration.ty, initializer, .yes);
                         const value = try self.expression(initializer);
                         return try self.apply(state, value.safe, &.{.{ .slot = try self.coordinate(binding), .value = value.value }});
