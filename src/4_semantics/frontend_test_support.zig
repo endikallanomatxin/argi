@@ -19,11 +19,14 @@ pub const ExpectedDiagnostic = struct {
     no_syntax_noise: bool = true,
 };
 
+const GraphCheck = *const fn (*const @import("global/graph.zig").GlobalSemanticGraph) anyerror!void;
+
 pub const Case = struct {
     name: []const u8,
     /// Paths are relative to this case's module root. Every supplied source is user code.
     files: []const sf.SourceFile,
     diagnostic: ?ExpectedDiagnostic = null,
+    check_graph: ?GraphCheck = null,
 };
 
 pub const Stats = struct { cache_hits: usize, cache_misses: usize };
@@ -87,7 +90,7 @@ pub const Environment = struct {
             errdefer a.free(path);
             try files.append(a, .{ .path = path, .code = file.code });
         }
-        return self.run(a, files.items, root, case.diagnostic, execution);
+        return self.run(a, files.items, root, case.diagnostic, execution, case.check_graph);
     }
 
     /// Use the ordinary source collector, including import discovery and core origins.
@@ -98,10 +101,10 @@ pub const Environment = struct {
         defer allocator.free(root);
         var files = try sf.collectModuleWithOptions(&allocator, self.io, .{ .source_overrides = self.core.items }, root);
         defer sf.freeList(&allocator, &files);
-        return self.run(allocator, files.items, root, expected, null);
+        return self.run(allocator, files.items, root, expected, null, null);
     }
 
-    fn run(self: *Environment, a: std.mem.Allocator, files: []const sf.SourceFile, root: []const u8, expected_diagnostic: ?ExpectedDiagnostic, execution: ?Execution) !Stats {
+    fn run(self: *Environment, a: std.mem.Allocator, files: []const sf.SourceFile, root: []const u8, expected_diagnostic: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
         // Shared immutable facts intentionally borrow the compilation lifetime.
         // This is not an assertion that all inference scratch is freed individually.
         var invocation = std.heap.ArenaAllocator.init(a);
@@ -140,6 +143,7 @@ pub const Environment = struct {
             try std.testing.expectEqual(@as(usize, 0), diagnostics.list.items.len);
             try std.testing.expect(pipeline.safety_ctx != null);
         }
+        if (check_graph) |inspect| try inspect(graph orelse return error.MissingGraph);
         if (execution) |request| {
             const checked = graph orelse return error.MissingExecutionGraph;
             const entry = for (checked.functions.items, 0..) |function, index| {
@@ -204,4 +208,72 @@ test "frontend diagnostic matching checks all candidate locations and source ori
         .message = "same diagnostic",
         .origin = .bundled_core,
     }));
+}
+
+test "safety infers separation through ordinary procedures compiled from Argi" {
+    const sg = @import("global/graph.zig");
+    const inference = @import("safety/transformer_graph.zig");
+    const decision = @import("safety/decision_transformer.zig");
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/heap_allocation/Allocator.rg")) break candidate;
+    } else return error.MissingCoreAllocator;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{
+        original,
+        \\
+        \\proof_test_gate := (.first: &Allocation, .second: &Allocation, .pass: Bool) -> () {
+        \\    if pass {
+        \\        _trust_disjoint_allocations(.first = first, .second = second)
+        \\    } else {
+        \\        abort
+        \\    }
+        \\}
+        \\proof_test_forward := (.first: &Allocation, .second: &Allocation, .pass: Bool) -> () {
+        \\    proof_test_gate(.first = second, .second = first, .pass = pass)
+        \\}
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    _ = try environment.check(.{
+        .name = "separation_summary",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := (.system: System) -> () {
+        \\    allocator ::= GeneralPurposeAllocator(.allocator = system.page_allocator)
+        \\    first ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1, .alignment = 1))
+        \\    second ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1, .alignment = 1))
+        \\    proof_test_forward(.first = &first, .second = &second, .pass = true)
+        \\}
+        }},
+        .check_graph = struct {
+            fn find(graph: *const sg.GlobalSemanticGraph, name: []const u8) !sg.GlobalFunctionId {
+                for (graph.functions.items, 0..) |function, index| {
+                    if (std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), name))
+                        return @enumFromInt(index);
+                }
+                return error.MissingProofTestFunction;
+            }
+
+            fn check(graph: *const sg.GlobalSemanticGraph) !void {
+                var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer storage.deinit();
+                var context: decision.Context = .{ .allocator = std.testing.allocator };
+                defer context.deinit();
+                const gate = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_gate"), &.{}, &context, storage.allocator(), .{})).?;
+                const forward = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_forward"), &.{gate}, &context, storage.allocator(), .{})).?;
+                const guarantee = forward.reservation_postconditions[0];
+                try std.testing.expectEqual([2]usize{ 1, 0 }, guarantee.arguments);
+                const relation = forward.factored_effect.?;
+                const pass = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const returned = try relation.returnDomain(&context);
+                try std.testing.expect(returned != .no);
+                try std.testing.expectEqual(returned, try context.select(pass, returned, .no));
+                const separated = try context.variable(decision.Relation.coordinate(guarantee.separated, .input));
+                try std.testing.expect(try relation.establishes(returned, separated, &context));
+            }
+        }.check,
+    });
 }
