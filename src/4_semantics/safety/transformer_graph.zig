@@ -747,7 +747,7 @@ pub const GroupMember = struct {
     }
 };
 
-pub fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
+fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
     const value = semantic.node(rhs).content;
     const call = switch (value) {
         .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,

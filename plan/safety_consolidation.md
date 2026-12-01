@@ -3799,3 +3799,24 @@ relation through result reconstruction and projected updates. Once
 that is preserved, proving that metadata writes are private also needs
 a physical reservation guarantee. Neither can be inferred from the
 presence of an origin label alone.
+
+### Allocation proof boundary
+
+The fragment benchmark that assembled the reservation, metadata and
+result effects manually has been removed. The prior measurements
+describe the retired experiment. The reservation guard still has a
+Semantic Graph transfer and compiler unit coverage. Collection coverage
+requires an inferred summary that composes through the actual provider
+call and survives the success and error paths.
+
+Model physical separation as an acquisition guarantee over live
+reservations. Primitive acquisition can establish that guarantee at
+its audited boundary. Suballocation must preserve it when carving a
+range from a shared reservation. Moves carry the guarantee with the
+acquired range, and release ends it. A new owner root, or an origin
+label without range evidence, cannot supply the guarantee. Typed
+preparation and collection growth can consume it without proving
+address arithmetic. Keep the existing runtime check and its
+`preserve` argument until the acquisition boundary supplies equivalent
+evidence. The current guard cannot justify provider effects that occur
+before it runs.
