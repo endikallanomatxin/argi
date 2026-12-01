@@ -345,10 +345,11 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\implement Deallocator#($&ProofTestDeallocator) (
         \\    ._deallocate = (.self: $&ProofTestDeallocator, .data: RawPointer#(UInt8), .size: UIntNative, .alignment: UIntNative) -> () {}
         \\)
-        \\proof_test_owned_receiver := (.input: ProofTestDeallocator) -> (.result: ProofTestDeallocator) {
+        \\proof_test_owned_receiver := (.input: ProofTestDeallocator, .replacement: ProofTestDeallocator) -> (.result: ProofTestDeallocator) {
         \\    owner ::= ~input
         \\    deallocator := Virtual#(Deallocator)($&owner)
         \\    proof_test_forward_deallocator(.deallocator = deallocator)
+        \\    owner = ~replacement
         \\    result = ~owner
         \\}
         \\proof_test_capture := (.memory: $&Memory) -> () {
@@ -433,7 +434,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward_projection(.holder = $&holder)
         \\    proof_test_projected_authorization(.holder = $&holder)
         \\    owned_deallocator :: ProofTestDeallocator = (.marker = true)
-        \\    proof_test_owned_receiver(.input = ~owned_deallocator)
+        \\    replacement_deallocator :: ProofTestDeallocator = (.marker = false)
+        \\    proof_test_owned_receiver(.input = ~owned_deallocator, .replacement = ~replacement_deallocator)
         \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
@@ -561,8 +563,36 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expect(try projected_success.establishes(both_observations, try context.select(overwritten_origin, .no, .yes), &context));
                 const owned_receiver = (try summaries.infer(try find(graph, "proof_test_owned_receiver"))).?.factored_effect.?;
                 const owned_input = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
-                try std.testing.expectEqual(owned_input, try owned_receiver.returnDomain(&context));
-                try std.testing.expectEqual(try context.select(owned_input, .no, .yes), owned_receiver.violates);
+                const replacement_input = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                const both_owners = try context.select(owned_input, replacement_input, .no);
+                try std.testing.expectEqual(both_owners, try owned_receiver.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(both_owners, .no, .yes), owned_receiver.violates);
+                // Reorder only the already lowered call. The reference
+                // checker admits the original program, where use precedes
+                // the move. The experimental interpreter must reject a
+                // use after a replacement occupies the same storage.
+                const owned_id = try find(graph, "proof_test_owned_receiver");
+                const owned_body = graph.blocks.items[@intFromEnum(graph.function(owned_id).body.?)];
+                var reordered = graph.*;
+                reordered.node_refs.items = try storage.allocator().dupe(sg.GlobalNodeId, graph.node_refs.items);
+                const statements = reordered.node_refs.items[owned_body.nodes.start..][0..owned_body.nodes.len];
+                const forwarding_id = try find(graph, "proof_test_forward_deallocator");
+                const call_index = for (statements, 0..) |statement, ordinal| {
+                    const content = graph.node(statement).content;
+                    if (content == .function_call and content.function_call.callee == forwarding_id) break ordinal;
+                } else return error.MissingCallTransformer;
+                const restore_index = for (statements[call_index + 1 ..], call_index + 1..) |statement, ordinal| {
+                    const content = graph.node(statement).content;
+                    if (content == .assignment or content == .replacement) break ordinal;
+                } else return error.MissingOwnerRestoration;
+                const use = statements[call_index];
+                std.mem.copyForwards(sg.GlobalNodeId, statements[call_index..restore_index], statements[call_index + 1 .. restore_index + 1]);
+                statements[restore_index] = use;
+                var stale_summaries: inference.ProcedureSummaries = .{ .semantic = &reordered, .context = &context, .arena = storage.allocator() };
+                defer stale_summaries.deinit();
+                const stale = (try stale_summaries.infer(owned_id)).?.factored_effect.?;
+                try std.testing.expectEqual(decision.Formula.no, try stale.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.yes, stale.violates);
                 const capture = (try summaries.infer(try find(graph, "proof_test_capture"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try capture.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), capture.violates);
