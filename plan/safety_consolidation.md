@@ -3914,3 +3914,38 @@ unsupported. Its frame supplies a live bit for each reservation but
 omits the bindings needed to verify receipt read authority. Comparisons
 against the earlier fragment timing require restoring equivalent proof
 coverage first.
+
+#### Cost attribution and complete coverage
+
+The aggregate finite-graph timer includes independent transformer
+probes, repeated observation probes, frame construction, and the
+finite edge solver. The benchmark now reports the initial fragment
+phase, the full worklist phase, and the observation and edge-solver
+subsets of that worklist phase.
+
+A serial Debug run measured the following times in milliseconds.
+
+| Program | Production safety | Fragment phase | Worklist phase | Edge solver within worklist |
+| --- | ---: | ---: | ---: | ---: |
+| Owning growth | 143.0 | 4.56 | 2.40 | 1.18 |
+| Saved alias after growth | 116.2 | 3.90 | 2.44 | 1.17 |
+| Atomic growth failure | 144.3 | 4.35 | 2.56 | 1.17 |
+
+Coverage was 19, 16, and 19 accepted bodies respectively. The
+relocation fragment was unsupported and the finite pass did not
+independently reject the stale alias. The low edge-solver times are
+measurements of this partial coverage. The earlier roughly 48 ms
+relocation measurement included an induction experiment outside that
+solver. Neither set of measurements estimates the cost of a complete
+collection proof.
+
+The next comparison should require the same inferred behaviors on both
+sides. On successful growth, follow acquisition, transfer of resident
+values, retirement of the old observations, and publication of the new
+owner. On allocation failure, preserve the entry owner and its
+observations. Only count these properties if they come from ordinary
+analysis of the compiled body and its callee summaries. Keep occupancy
+and reservation provenance as separate facts. Prefer an abstract
+partition of resident and vacant storage over bit-blasting cursor
+arithmetic. Local trusted facts can justify operations inside a helper;
+its summary exports the ordinary safety effects.

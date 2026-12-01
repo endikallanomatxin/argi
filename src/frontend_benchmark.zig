@@ -309,6 +309,9 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         }
     }
     try measureDecisionOutcomeGroup(io, semantic, allocator, outcome_group.items);
+    const fragment_end = std.Io.Clock.awake.now(io);
+    var observation_ns: i96 = 0;
+    var solve_ns: i96 = 0;
     while (pending.count() != 0) {
         const previous = proofs.count();
         for (semantic.functions.items, 0..) |function, index| {
@@ -319,7 +322,11 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const transient = arena.allocator();
-            try measureObservationCalls(semantic, body, transient);
+            {
+                const observation_start = std.Io.Clock.awake.now(io);
+                defer observation_ns += observation_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+                try measureObservationCalls(semantic, body, transient);
+            }
             const flow = try Flow.lower(transient, semantic, body);
             var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
                 error.UnsupportedFiniteSignature => {
@@ -344,7 +351,12 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             const initial = try frame.entry(transient);
             var unsupported: ?Flow.Block.Action = null;
             const resolver: TracedResolver = .{ .inner = frame.resolver, .unsupported = &unsupported };
-            flow.solveSlots(transient, headers, initial, resolver, null, .{}) catch |err| {
+            const solved = run: {
+                const solve_start = std.Io.Clock.awake.now(io);
+                defer solve_ns += solve_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+                break :run flow.solveSlots(transient, headers, initial, resolver, null, .{});
+            };
+            solved catch |err| {
                 if (err == error.UnprovedFiniteCallee) {
                     pending.set(index);
                     continue;
@@ -378,6 +390,13 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
         if (proofs.count() == previous) break;
     }
     counts.unproved_callee = pending.count();
+    const worklist_ns = fragment_end.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    std.debug.print("finite_graph_fragment_us={d} observation_probe_us={d} worklist_us={d} edge_solver_us={d}\n", .{
+        @divTrunc(start.durationTo(fragment_end).toNanoseconds(), 1000),
+        @divTrunc(observation_ns, 1000),
+        @divTrunc(worklist_ns, 1000),
+        @divTrunc(solve_ns, 1000),
+    });
     inline for (std.meta.fields(@TypeOf(counts))) |field| {
         std.debug.print("{s}={d}\n", .{ field.name, @field(counts, field.name) });
     }
