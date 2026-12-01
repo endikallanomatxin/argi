@@ -451,20 +451,7 @@ pub const SafetyChecker = struct {
             const plain_write = blk: {
                 var target = if (direct_reference) self.graph.semanticType(field.ty).pointer.child else field.ty;
                 for (projections) |projection| {
-                    target = switch (projection) {
-                        .field => |index| field_ty: {
-                            const fields = types.fields(self.graph, target) orelse break :blk false;
-                            if (index >= fields.len) break :blk false;
-                            break :field_ty self.graph.fields.items[fields.start + index].ty;
-                        },
-                        .variant => |index| variant_ty: {
-                            const variants = types.variants(self.graph, target) orelse break :blk false;
-                            if (index >= variants.len) break :blk false;
-                            break :variant_ty self.graph.variants.items[variants.start + index].payload_type orelse break :blk false;
-                        },
-                        .static_index, .dynamic_index => types.arrayElement(self.graph, target) orelse break :blk false,
-                        .dereference => if (isPointer(self.graph, target)) self.graph.semanticType(target).pointer.child else break :blk false,
-                    };
+                    target = value_shape.projectedType(self.graph, target, projection) orelse break :blk false;
                 }
                 break :blk value_shape.isPlainExecutionStorage(self.graph, target) and post.initialization == .definite and post.initializedness == .initialized;
             };
@@ -2730,20 +2717,8 @@ pub const SafetyChecker = struct {
         if (path.projections.len != 0) {
             if (path.projections[path.projections.len - 1] != .dereference) return null;
             for (path.projections[0 .. path.projections.len - 1]) |projection| {
-                ty = switch (projection) {
-                    .field => |index| blk: {
-                        const fields = types.fields(self.graph, ty) orelse return null;
-                        if (index >= fields.len) return null;
-                        break :blk (self.graph.fields.items[fields.start + index]).ty;
-                    },
-                    .variant => |index| blk: {
-                        const variants = types.variants(self.graph, ty) orelse return null;
-                        if (index >= variants.len) return null;
-                        break :blk self.graph.variants.items[variants.start + index].payload_type orelse return null;
-                    },
-                    .static_index, .dynamic_index => types.arrayElement(self.graph, ty) orelse return null,
-                    .dereference => return null,
-                };
+                if (projection == .dereference) return null;
+                ty = value_shape.projectedType(self.graph, ty, projection) orelse return null;
                 argument = try self.projectValueFacts(argument, &.{projection});
             }
         }
@@ -7669,9 +7644,7 @@ pub const SafetyChecker = struct {
         index: u32,
     ) ?graph_mod.GlobalTypeId {
         if (types.arrayElement(self.graph, ty)) |element| return element;
-        const range = types.fields(self.graph, ty) orelse return null;
-        if (index >= range.len) return null;
-        return self.graph.fields.items[range.start + index].ty;
+        return value_shape.projectedType(self.graph, ty, .{ .field = index });
     }
 
     fn variantPayloadTypeAt(
@@ -7679,9 +7652,7 @@ pub const SafetyChecker = struct {
         ty: graph_mod.GlobalTypeId,
         index: u32,
     ) ?graph_mod.GlobalTypeId {
-        const range = types.variants(self.graph, ty) orelse return null;
-        if (index >= range.len) return null;
-        return self.graph.variants.items[range.start + index].payload_type;
+        return value_shape.projectedType(self.graph, ty, .{ .variant = index });
     }
 
     fn typeContainsPointer(self: *SafetyChecker, ty: graph_mod.GlobalTypeId) bool {
