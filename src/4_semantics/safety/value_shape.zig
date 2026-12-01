@@ -3,6 +3,30 @@ const graph = @import("../global/graph.zig");
 const types = @import("../global/types.zig");
 const c_abi = @import("../global/c_abi.zig");
 
+const Projection = @import("place.zig").Projection;
+
+/// Resolve one projection. A variant selects its payload type without
+/// proving it active. Array projections describe element type only.
+pub fn projectedType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, projection: Projection) ?graph.GlobalTypeId {
+    return switch (projection) {
+        .field => |index| blk: {
+            const fields = types.fields(semantic, ty) orelse return null;
+            if (index >= fields.len) return null;
+            break :blk semantic.fields.items[fields.start + index].ty;
+        },
+        .variant => |index| blk: {
+            const variants = types.variants(semantic, ty) orelse return null;
+            if (index >= variants.len) return null;
+            break :blk semantic.variants.items[variants.start + index].payload_type;
+        },
+        .static_index, .dynamic_index => types.arrayElement(semantic, ty),
+        .dereference => switch (semantic.resolvedSemanticType(ty) orelse return null) {
+            .pointer => |pointer| pointer.child,
+            else => null,
+        },
+    };
+}
+
 /// A shallow view of the semantic type. Children are graph identities,
 /// so consumers expand only the fields or alternatives they need.
 pub const Shape = union(enum) {

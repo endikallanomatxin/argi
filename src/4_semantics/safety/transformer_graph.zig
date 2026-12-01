@@ -1864,9 +1864,7 @@ fn unsignedCellType(semantic: *const graph.GlobalSemanticGraph, cell: Evidence.U
     const base = semantic.semanticType(ty);
     const record = if (base == .pointer) base.pointer.child else ty;
     if (types.isCUnion(semantic, record)) return error.UnsupportedTransformerNode;
-    const fields = types.fields(semantic, record) orelse return error.UnsupportedTransformerNode;
-    if (field >= fields.len) return error.UnsupportedTransformerNode;
-    return semantic.fields.items[fields.start + field].ty;
+    return value_shape.projectedType(semantic, record, .{ .field = field }) orelse error.UnsupportedTransformerNode;
 }
 
 fn opaqueUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {

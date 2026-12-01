@@ -6582,20 +6582,8 @@ pub const Infer = struct {
         var ty = initial;
         if (self.graph.semanticType(ty) == .pointer) return true;
         for (projections) |projection| {
-            ty = switch (projection) {
-                .field => |index| blk: {
-                    const fields = types.fields(self.graph, ty) orelse return false;
-                    if (index >= fields.len) return false;
-                    break :blk (self.graph.fields.items[fields.start + index]).ty;
-                },
-                .variant => |index| blk: {
-                    const variants = types.variants(self.graph, ty) orelse return false;
-                    if (index >= variants.len) return false;
-                    break :blk self.graph.variants.items[variants.start + index].payload_type orelse return false;
-                },
-                .static_index, .dynamic_index => types.arrayElement(self.graph, ty) orelse return false,
-                .dereference => return self.graph.semanticType(ty) == .pointer,
-            };
+            if (projection == .dereference) return self.graph.semanticType(ty) == .pointer;
+            ty = @import("value_shape.zig").projectedType(self.graph, ty, projection) orelse return false;
         }
         return false;
     }

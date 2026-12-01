@@ -24,24 +24,7 @@ fn selectedType(graph: *const graph_mod.GlobalSemanticGraph, function: graph_mod
                 ty = semantic.pointer.child;
             }
         }
-        ty = switch (projection) {
-            .field => |index| blk: {
-                const range = types.fields(graph, ty) orelse return null;
-                if (index >= range.len) return null;
-                break :blk graph.fields.items[range.start + index].ty;
-            },
-            .variant => |index| blk: {
-                const range = types.variants(graph, ty) orelse return null;
-                if (index >= range.len) return null;
-                break :blk graph.variants.items[range.start + index].payload_type orelse return null;
-            },
-            .static_index, .dynamic_index => types.arrayElement(graph, ty) orelse return null,
-            .dereference => blk: {
-                const semantic = graph.resolvedSemanticType(ty) orelse return null;
-                if (semantic != .pointer) return null;
-                break :blk semantic.pointer.child;
-            },
-        };
+        ty = @import("value_shape.zig").projectedType(graph, ty, projection) orelse return null;
     }
     return ty;
 }
