@@ -3329,10 +3329,26 @@ const Domain = struct {
         return null;
     }
 
-    fn updateLifecycle(self: Domain, state: State, backing: Evidence.ObservedBacking, initialize: bool) !State {
-        const cell = backing.initialized.?;
+    fn lifecycleAccess(self: Domain, pointer: graph.GlobalNodeId, backing: Evidence.ObservedBacking, write: bool) !decision.Formula {
         const base = try self.coordinate(backing.binding);
-        const permission = try self.context.select(try self.access(base, false), try self.access(base, true), .no);
+        var permission = try self.access(base, false);
+        if (write) permission = try self.context.select(permission, try self.access(base, true), .no);
+        // The enclosing reference and the value observed in its field have
+        // independent lifetimes. Updating the field requires the former.
+        if (self.findObservedBacking(backing.binding, null) catch null) |enclosing| {
+            permission = try self.context.select(try self.evidenceBit(enclosing.live), permission, .no);
+        }
+        const operand = self.semantic.node(pointer).content;
+        if (operand == .binding_use) {
+            if (self.coordinate(operand.binding_use) catch null) |handle|
+                permission = try self.context.select(try self.access(handle, false), permission, .no);
+        }
+        return permission;
+    }
+
+    fn updateLifecycle(self: Domain, state: State, pointer: graph.GlobalNodeId, backing: Evidence.ObservedBacking, initialize: bool) !State {
+        const cell = backing.initialized.?;
+        const permission = try self.lifecycleAccess(pointer, backing, true);
         const safe = if (initialize) permission else try self.context.select(try self.evidenceBit(cell), permission, .no);
         const live: decision.Write = .{ .slot = backing.live, .value = .no };
         const occupancy: decision.Write = .{ .slot = cell, .value = if (initialize) .yes else .no };
@@ -3413,7 +3429,7 @@ const Domain = struct {
                 if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or !ordered.emptyDestructor(self.semantic, cleanup.deinit_fn orelse return error.UnsupportedTransformerNode) or
                     !ordered.isClosedPreparation(self.semantic, initializer))
                     return error.UnsupportedTransformerNode;
-                return self.updateLifecycle(state, backing, true);
+                return self.updateLifecycle(state, write.pointer_assignment.pointer, backing, true);
             }
         }
         const destination: CustodyTarget = switch (write) {
@@ -3560,7 +3576,7 @@ const Domain = struct {
                         return try self.custodyMove(state, .{ .binding = binding }, initializer);
                     if (self.lifecycleProjection(initializer)) |backing| {
                         if (borrowedField(self.semantic, initializer) == null) return error.UnsupportedTransformerNode;
-                        return try self.apply(state, try self.access(try self.coordinate(backing.binding), false), &.{});
+                        return try self.apply(state, try self.lifecycleAccess(initializer, backing, false), &.{});
                     }
                     if (unsignedCellIndex(self.unsigned_cells, .{ .binding = binding }) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
@@ -3632,8 +3648,9 @@ const Domain = struct {
                             else => {},
                         }
                         if (@import("ordered_observation.zig").emptyDestructor(self.semantic, call.callee)) {
-                            if (self.lifecycleProjection(try self.destructorArgument(call.input))) |backing|
-                                return try self.updateLifecycle(state, backing, false);
+                            const receiver = try self.destructorArgument(call.input);
+                            if (self.lifecycleProjection(receiver)) |backing|
+                                return try self.updateLifecycle(state, receiver, backing, false);
                             return try self.destroyCustody(state, try self.destructorReceiver(call.input), false);
                         }
                     }
@@ -6031,6 +6048,18 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     semantic.bindings.items[@intFromEnum(projected_handle)].mutability = .variable;
     try std.testing.expect(consumer.lifecycleProjection(handle_use) == null);
     try std.testing.expect(consumer.lifecycleProjection(projected) != null);
+    consumer.bindings = bindings;
+    consumer.footprint = &.{ @enumFromInt(0), @enumFromInt(1) };
+    consumer.authority = &.{};
+    consumer.local_owners = &.{};
+    consumer.scalar_locals = &.{};
+    consumer.unsigned_start = 5;
+    consumer.local_start = 5;
+    consumer.runtime_proof_start = 5;
+    const field_backing = consumer.lifecycleProjection(projected).?;
+    const enclosing_live: Slot = @enumFromInt(4);
+    consumer.observed_backings = &.{ field_backing, .{ .binding = bindings[0], .live = enclosing_live } };
+    try std.testing.expectEqual(try context.variable(enclosing_live), try consumer.lifecycleAccess(projected, field_backing, true));
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
