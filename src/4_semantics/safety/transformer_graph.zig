@@ -251,6 +251,7 @@ pub fn inferWithEvidence(
 
 pub const ReservationCheck = struct {
     statement: graph.GlobalNodeId,
+    operands: [2]graph.GlobalNodeId,
     separated: Slot,
 };
 
@@ -412,7 +413,7 @@ fn inferProductFlow(
         for (reservation_checks.items) |previous| {
             if (previous.statement == statement) break;
         } else {
-            try reservation_checks.append(allocator, .{ .statement = statement, .separated = @enumFromInt(published_width) });
+            try reservation_checks.append(allocator, .{ .statement = statement, .operands = operands.allocations, .separated = @enumFromInt(published_width) });
             published_width = try std.math.add(usize, published_width, 1);
         }
     }
@@ -1732,6 +1733,17 @@ const Domain = struct {
                 try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
             }
         }
+        for (self.reservation_checks) |check| {
+            const affected = for (check.operands) |operand| {
+                const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
+                if (binding == source or binding == destination) break true;
+            } else false;
+            if (!affected) continue;
+            // These coordinates describe the values evaluated by the guard.
+            // A different owner in either lexical slot needs fresh evidence.
+            const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(check.separated));
+            try retired.append(self.context.allocator, .{ .slot = check.separated, .value = value });
+        }
         if (retired.items.len == 0) return state;
         std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
             fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
@@ -2653,13 +2665,11 @@ const Domain = struct {
     }
 
     fn checkedReservationReturn(self: Domain, state: State, statement: graph.GlobalNodeId) !State {
-        const operands = checkedOperands(self.semantic, statement) orelse return error.UnsupportedTransformerNode;
-        if (operands != .allocations) return error.UnsupportedTransformerNode;
         const proof = for (self.reservation_checks) |candidate| {
             if (candidate.statement == statement) break candidate;
         } else return error.UnrepresentedObservation;
         var ready: decision.Formula = .yes;
-        for (operands.allocations) |operand| {
+        for (proof.operands) |operand| {
             const actual = self.semantic.node(operand).content;
             const observation = if (actual == .binding_use) blk: {
                 const binding = actual.binding_use;
@@ -5387,7 +5397,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     defer arena.deinit();
     const inferred = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?;
     try std.testing.expectEqual(@as(usize, 5), inferred.width);
-    try std.testing.expectEqualSlices(ReservationCheck, &.{.{ .statement = call, .separated = separated }}, inferred.reservation_checks);
+    try std.testing.expectEqualSlices(ReservationCheck, &.{.{ .statement = call, .operands = .{ first, second }, .separated = separated }}, inferred.reservation_checks);
     const effect = inferred.effect;
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
     const right = try context.variable(decision.Relation.coordinate(right_live, .input));
