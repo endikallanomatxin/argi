@@ -270,15 +270,12 @@ pub const ProcedureSummaries = struct {
         const allocator = self.context.allocator;
         const summaries = try allocator.alloc(ResolvedCall, members.len);
         defer allocator.free(summaries);
-        const products = try allocator.alloc(Product, members.len);
-        defer allocator.free(products);
-
         try self.entries.ensureUnusedCapacity(allocator, @intCast(members.len));
         for (members) |member| self.entries.putAssumeCapacityNoClobber(member.function, .active);
         errdefer for (members) |member| {
             _ = self.entries.remove(member.function);
         };
-        try inferProductGroupWithSession(self, &.{}, members, products, self.arena, summaries);
+        try inferSummaryGroupWithSession(self, &.{}, members, summaries, self.arena);
         for (members, summaries) |member, summary| {
             self.entries.getPtr(member.function).?.* = .{ .complete = summary };
         }
@@ -884,7 +881,7 @@ fn publishFlowExit(effect: Product, mapping: ?[]const ?Slot, width: usize, conte
     return effect.project(width, context, arena);
 }
 
-pub const GroupMember = struct {
+const GroupMember = struct {
     function: graph.GlobalFunctionId,
     body: graph.GlobalBlockId,
     // The initial model exports every cell in a callee-local frame.
@@ -1136,11 +1133,11 @@ fn statementCall(semantic: *const graph.GlobalSemanticGraph, action: flow_mod.Fl
 
 /// Solve recursive equations over products in each member's own frame.
 /// As with inferProduct, the supplied arena owns the returned factors.
-pub fn inferProductGroup(
+fn inferSummaryGroup(
     semantic: *const graph.GlobalSemanticGraph,
     bindings: []const graph.GlobalBindingId,
     members: []const GroupMember,
-    results: []Product,
+    results: []ResolvedCall,
     context: *decision.Context,
     arena: std.mem.Allocator,
     cancellation: Cancellation,
@@ -1154,16 +1151,15 @@ pub fn inferProductGroup(
         .cancellation = cancellation,
     };
     defer procedures.deinit();
-    try inferProductGroupWithSession(&procedures, bindings, members, results, arena, null);
+    try inferSummaryGroupWithSession(&procedures, bindings, members, results, arena);
 }
 
-fn inferProductGroupWithSession(
+fn inferSummaryGroupWithSession(
     procedures: *ProcedureSummaries,
     bindings: []const graph.GlobalBindingId,
     members: []const GroupMember,
-    results: []Product,
+    results: []ResolvedCall,
     arena: std.mem.Allocator,
-    published_calls: ?[]ResolvedCall,
 ) !void {
     const semantic = procedures.semantic;
     const context = procedures.context;
@@ -1212,13 +1208,12 @@ fn inferProductGroupWithSession(
     var workspace = std.heap.ArenaAllocator.init(allocator);
     defer workspace.deinit();
     const work = workspace.allocator();
-    const recipes = try work.alloc(ResolvedCall, members.len);
-    const recipe_storage = if (published_calls != null) arena else work;
+    const recipes = results;
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
         const arity = formals.len - @intFromBool(member.result != null);
         if (member.observationCount() != 0 and member.formals == null) return error.InvalidRecursiveGroup;
-        const observations = try recipe_storage.alloc(ResolvedCall.Observation, member.observationCount());
+        const observations = try arena.alloc(ResolvedCall.Observation, member.observationCount());
         for (member.observed_referents, observations[0..member.observed_referents.len]) |binding, *observation| {
             const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
             observation.* = .{ .argument = ordinal, .read_only = true };
@@ -1227,12 +1222,12 @@ fn inferProductGroupWithSession(
             const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], projection.binding) orelse return error.InvalidRecursiveGroup;
             observation.* = .{ .argument = ordinal, .field = projection.field, .read_only = true, .stored_reference = true };
         }
-        const owning = try recipe_storage.alloc(usize, member.custody.len);
+        const owning = try arena.alloc(usize, member.custody.len);
         for (member.custody, owning, 0..) |binding, *ordinal, index| {
             ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
             if (std.mem.indexOfScalar(usize, owning[0..index], ordinal.*) != null) return error.InvalidRecursiveGroup;
         }
-        const offsets = try recipe_storage.alloc(usize, member.custody.len + 1);
+        const offsets = try arena.alloc(usize, member.custody.len + 1);
         offsets[0] = 0;
         for (member.custody, 0..) |binding, index| {
             offsets[index + 1] = offsets[index] + ownerOriginWidth(semantic, semantic.binding(binding).ty);
@@ -1243,8 +1238,8 @@ fn inferProductGroupWithSession(
             if (std.mem.indexOfScalar(usize, owning, index) != null) continue;
             const scalar = scalarParameter(semantic, semantic.binding(binding).ty) orelse continue;
             switch (scalar) {
-                .boolean => try boolean_arguments.append(recipe_storage, index),
-                .opaque_unsigned => try untracked_scalar_arguments.append(recipe_storage, index),
+                .boolean => try boolean_arguments.append(arena, index),
+                .opaque_unsigned => try untracked_scalar_arguments.append(arena, index),
             }
         }
         recipe.* = .{
@@ -1415,19 +1410,14 @@ fn inferProductGroupWithSession(
         .procedures = procedures,
         .initial = initial,
     });
-    for (members, recipes, current, results) |member, recipe, product, *result| {
-        result.* = try product.project(member.publishedWidth(semantic, bindings), context, arena);
-        for (recipe.observations, recipe.formal_count orelse 0..) |observation, cell| {
-            if (try result.referencesCell(@enumFromInt(observation.argument), context, allocator) or
-                !try result.preservesCell(@enumFromInt(cell), context))
+    for (members, current, results) |member, product, *summary| {
+        const effect = try product.project(member.publishedWidth(semantic, bindings), context, arena);
+        for (summary.observations, summary.formal_count orelse 0..) |observation, cell| {
+            if (try effect.referencesCell(@enumFromInt(observation.argument), context, allocator) or
+                !try effect.preservesCell(@enumFromInt(cell), context))
                 return error.UnresolvedReferenceTarget;
         }
-    }
-    if (published_calls) |published| {
-        for (published, recipes, results) |*summary, recipe, effect| {
-            summary.* = recipe;
-            summary.effect = effect;
-        }
+        summary.effect = effect;
     }
 }
 
@@ -4587,14 +4577,14 @@ fn inferGroup(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const storage = arena.allocator();
-    const products = try storage.alloc(Product, results.len);
-    try inferProductGroup(semantic, bindings, members, products, context, storage, cancellation);
-    for (members, products, results) |member, product, *result| {
+    const summaries = try storage.alloc(ResolvedCall, results.len);
+    try inferSummaryGroup(semantic, bindings, members, summaries, context, storage, cancellation);
+    for (members, summaries, results) |member, summary, *result| {
         const width = member.publishedWidth(semantic, bindings);
         const footprint = try allocator.alloc(Slot, width);
         defer allocator.free(footprint);
         for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
-        result.* = try product.materialize(footprint, context, storage);
+        result.* = try summary.effect.materialize(footprint, context, storage);
     }
 }
 
@@ -4968,12 +4958,12 @@ test "safety transformer infers mutually recursive semantic graph bodies" {
     semantic.node_refs.items[0] = @enumFromInt(7);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var diverging: [2]Product = undefined;
-    try inferProductGroup(&semantic, &.{}, &.{
+    var diverging: [2]ResolvedCall = undefined;
+    try inferSummaryGroup(&semantic, &.{}, &.{
         .{ .function = first, .body = @enumFromInt(0), .formals = &.{ flag, output } },
         .{ .function = second, .body = @enumFromInt(2), .formals = &.{ output, flag } },
     }, &diverging, &context, arena.allocator(), .{});
-    for (diverging) |product| try std.testing.expect(product.isBottom());
+    for (diverging) |summary| try std.testing.expect(summary.effect.isBottom());
 }
 
 test "safety graph choice assignments correlate canonical results with state changes" {

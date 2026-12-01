@@ -486,17 +486,15 @@ test "safety projects local trust while preserving compiled procedure obligation
                 // normal edge retains only the shared liveness requirement.
                 try std.testing.expectEqual(shared_live, try shared_relation.returnDomain(&context));
                 const outcome_id = try find(graph, "proof_test_flag_outcome");
-                const member = (try inference.GroupMember.fromFunction(graph, outcome_id, storage.allocator(), context.allocator)).?;
-                var products: [1]@import("safety/relation_product.zig").Product = undefined;
-                try inference.inferProductGroup(graph, &.{}, &.{member}, &products, &context, storage.allocator(), .{});
+                const outcome = (try summaries.infer(outcome_id)).?.effect;
                 const allowed = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
-                try std.testing.expectEqual(allowed, try products[0].returnDomain(&context));
-                try std.testing.expectEqual(decision.Formula.no, products[0].violates);
+                try std.testing.expectEqual(allowed, try outcome.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, outcome.violates);
                 const forwarded_id = try find(graph, "proof_test_forward_outcome");
                 const forwarded = (try summaries.infer(forwarded_id)).?.effect;
                 try std.testing.expectEqual(allowed, try forwarded.returnDomain(&context));
-                try std.testing.expect(try products[0].covers(forwarded, &context));
-                try std.testing.expect(try forwarded.covers(products[0], &context));
+                try std.testing.expect(try outcome.covers(forwarded, &context));
+                try std.testing.expect(try forwarded.covers(outcome, &context));
                 const observed_id = try find(graph, "proof_test_observed_outcome");
                 const observed = (try summaries.infer(observed_id)).?.effect;
                 const forwarded_observation_id = try find(graph, "proof_test_forward_observation");

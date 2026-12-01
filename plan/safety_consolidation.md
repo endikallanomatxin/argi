@@ -4057,3 +4057,27 @@ product representation as direct calls. Compare the inferred provider
 against the contract in callee coordinates and instantiate the admitted
 effect at the caller with the existing access, generation and ownership
 obligations.
+
+### Coverage gate for replacing collection checks
+
+A serial Debug run of `frontend-benchmark <fixture> --transformers 1`
+at `fd36a8787` with local production checker changes present gave:
+
+| Collection fixture | Production safety verdict | Inferred / eligible bodies | Transformer inference | Production safety |
+|---|---|---:|---:|---:|
+| Owning growth (28) | Accept | 11 / 64 | 11.0 ms | 129.7 ms |
+| Stale alias after growth (29X) | Reject | 8 / 65 | 9.9 ms | 105.4 ms |
+| Allocation failure atomicity (30) | Accept | 11 / 77 | 12.4 ms | 129.9 ms |
+
+The benchmark executes both phases in one process. Its peak RSS of
+124–132 MiB includes the frontend and both safety phases; it cannot measure
+the isolated footprint of either checker. The inference timings cover
+different work and do not support a speedup claim. All three programs had
+unsupported `main` and `push` bodies. The rejection in 29X was produced
+by the production checker.
+
+A useful substitution gate is a complete reachable proof for these
+programs, with the stale-view diagnostic attributed to the compositional
+analysis and cleanup decisions checked against the baseline. Allocation
+and aggregate value shapes need to cross the generic function boundary
+before these fixtures can provide that evidence.
