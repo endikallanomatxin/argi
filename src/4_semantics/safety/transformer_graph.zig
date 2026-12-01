@@ -273,9 +273,8 @@ pub const InferredProduct = struct {
     reservation_checks: []const ReservationCheck = &.{},
 };
 
-/// Derive a frame for a procedure with scalar and read-only reference
-/// inputs. Reference parameters carry their entry observation; the body
-/// determines which observations it actually requires or refines.
+/// Infer a read-only procedure over scalar inputs and reference observations.
+/// The frame carries no authority to update referenced storage.
 pub fn inferReadOnlyProcedure(
     semantic: *const graph.GlobalSemanticGraph,
     id: graph.GlobalFunctionId,
@@ -314,7 +313,7 @@ pub fn inferReadOnlyProcedure(
             try opaque_inputs.append(scratch, binding);
             continue;
         }
-        if (ty != .pointer or ty.pointer.mutability != .read_only) return null;
+        if (ty != .pointer) return null;
         try backings.append(scratch, .{
             .binding = binding,
             .live = @enumFromInt(formals.len + observations.items.len),
@@ -327,6 +326,11 @@ pub fn inferReadOnlyProcedure(
         .opaque_unsigned_reads = true,
         .observed_backings = backings.items,
     }, context, arena, cancellation)) orelse return null;
+    for (backings.items, observations.items) |backing, observation| {
+        if (try inferred.effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
+            !try inferred.effect.preservesCell(backing.live, context))
+            return null;
+    }
     return .{
         .callee = id,
         .factored_effect = inferred.effect,
@@ -2784,7 +2788,7 @@ const Domain = struct {
                             !try product.preservesCell(formal, self.context))
                             return error.InvalidEvidenceCoordinate;
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
-                        if (ty != .pointer or ty.pointer.mutability != .read_only) return error.UnsupportedTransformerNode;
+                        if (ty != .pointer) return error.UnsupportedTransformerNode;
                         const receipt = try self.receiptObservation(actual);
                         authority = try self.context.select(authority, try self.receiptAccess(receipt), .no);
                         mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
