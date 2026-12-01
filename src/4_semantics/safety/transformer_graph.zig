@@ -2536,6 +2536,27 @@ const Domain = struct {
         payload: ?Evidence.ChoicePayload = null,
     };
 
+    fn bindPreservedInput(
+        self: Domain,
+        cells: *std.AutoHashMapUnmanaged(Slot, Slot),
+        initializers: *std.ArrayList(decision.Write),
+        formal: Slot,
+        actual: Slot,
+    ) !?Slot {
+        const allocator = self.context.allocator;
+        const previous = try cells.getOrPut(allocator, actual);
+        if (!previous.found_existing) {
+            previous.value_ptr.* = formal;
+            return actual;
+        }
+        // Specialize on equal inputs before projecting the duplicate.
+        try initializers.append(allocator, .{
+            .slot = formal,
+            .value = try self.context.variable(previous.value_ptr.*),
+        });
+        return null;
+    }
+
     fn directCall(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), result: ?ResultTarget) !State {
         if (call.callee_value != null) return error.UnsupportedTransformerNode;
         const arguments = self.semantic.node(call.input).content;
@@ -2576,6 +2597,8 @@ const Domain = struct {
                 var authority: decision.Formula = .yes;
                 var constants: std.ArrayList(decision.Write) = .empty;
                 defer constants.deinit(allocator);
+                var preserved_inputs: std.AutoHashMapUnmanaged(Slot, Slot) = .empty;
+                defer preserved_inputs.deinit(allocator);
                 for (self.semantic.value_fields.items[fields.start..][0..fields.len], mapping[0..count], 0..) |field, *out, argument_index| {
                     const argument = self.semantic.node(field.value).content;
                     if (std.mem.indexOfScalar(usize, resolved.owning_arguments, argument_index)) |owner_index| {
@@ -2599,7 +2622,7 @@ const Domain = struct {
                         if (!try effect.preservesCell(@enumFromInt(argument_index), self.context))
                             return error.UnsupportedTransformerNode;
                         const slot = try self.bindingSlot(argument.binding_use);
-                        out.* = slot;
+                        out.* = try self.bindPreservedInput(&preserved_inputs, &constants, @enumFromInt(argument_index), slot);
                         authority = try self.context.select(authority, try self.access(slot, false), .no);
                         continue;
                     }
@@ -2723,8 +2746,6 @@ const Domain = struct {
                     if (!by_value) authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
                 }
                 var observation_index = count;
-                var read_only_cells: std.AutoHashMapUnmanaged(Slot, Slot) = .empty;
-                defer read_only_cells.deinit(allocator);
                 for (resolved.observations) |observation| {
                     const actual = self.semantic.value_fields.items[fields.start + observation.argument].value;
                     const argument = self.semantic.node(actual).content;
@@ -2737,19 +2758,7 @@ const Domain = struct {
                             return error.InvalidEvidenceCoordinate;
                         const live = (try self.receiptObservation(actual)).live;
                         const formal: Slot = @enumFromInt(observation_index);
-                        const previous = try read_only_cells.getOrPut(allocator, live);
-                        if (previous.found_existing) {
-                            // Specialize the callee on equal input observations
-                            // before projecting the duplicate coordinate. Both
-                            // cells preserve their input on normal return.
-                            try constants.append(allocator, .{
-                                .slot = formal,
-                                .value = try self.context.variable(previous.value_ptr.*),
-                            });
-                        } else {
-                            previous.value_ptr.* = formal;
-                            mapping[observation_index] = live;
-                        }
+                        mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, live);
                         observation_index += 1;
                         continue;
                     }
