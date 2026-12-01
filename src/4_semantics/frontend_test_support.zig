@@ -280,6 +280,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\        ..ok ~receipt { result = ..ok ~receipt }
         \\    }
         \\}
+        \\proof_test_capture := (.memory: $&Memory) -> () {
+        \\    deallocator := Virtual#(Deallocator)(memory)
+        \\}
         \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
         \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
         \\    result = rounded
@@ -351,6 +354,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_native_authorization(.ffi = system.ffi)
         \\    holder :: ProofTestHolder = (.ffi = system.ffi)
         \\    proof_test_projected_authorization(.holder = $&holder)
+        \\    proof_test_capture(.memory = system.memory)
         \\    proof_test_round(.size = first.size, .alignment = 1)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
@@ -435,6 +439,9 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const both_observations = try context.select(holder_live, stored_ffi_live, .no);
                 try std.testing.expectEqual(both_observations, try projected.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(both_observations, .no, .yes), projected.violates);
+                const capture = (try summaries.infer(try find(graph, "proof_test_capture"))).?.factored_effect.?;
+                try std.testing.expectEqual(ffi_live, try capture.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), capture.violates);
                 const round = (try summaries.infer(try find(graph, "page_allocator_round_up"))).?.factored_effect.?;
                 const round_wrapper = (try summaries.infer(try find(graph, "proof_test_round"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.yes, try round_wrapper.returnDomain(&context));

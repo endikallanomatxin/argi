@@ -2657,14 +2657,10 @@ const Domain = struct {
         var safe: decision.Formula = .yes;
         for (self.semantic.value_fields.items[fields.start..][0..fields.len]) |field| {
             const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
-            const readable = if (value_shape.describe(self.semantic, ty) == .reference) blk: {
-                const observation = try self.receiptObservation(field.value);
-                break :blk try self.context.select(
-                    try self.context.variable(observation.live),
-                    try self.receiptAccess(observation),
-                    .no,
-                );
-            } else (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
+            const readable = if (value_shape.describe(self.semantic, ty) == .reference)
+                try self.liveReceiptAccess(field.value)
+            else
+                (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
             safe = try self.context.select(safe, readable, .no);
         }
         const initialized = try self.coordinate(binding);
@@ -3406,6 +3402,20 @@ const Domain = struct {
         return self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
     }
 
+    fn liveReceiptAccess(self: Domain, value: graph.GlobalNodeId) !decision.Formula {
+        const observation = try self.receiptObservation(value);
+        return self.context.select(try self.context.variable(observation.live), try self.receiptAccess(observation), .no);
+    }
+
+    fn captureVirtual(self: Domain, state: State, id: graph.GlobalVirtualizeId, ty: graph.GlobalTypeId) !State {
+        const capture = self.semantic.virtualizes.items[@intFromEnum(id)];
+        if (!types.equal(self.semantic, capture.virtual_type, ty) or capture.domains.len != 0)
+            return error.MissingVirtualReceiver;
+        // The semantic graph has already selected the implementation.
+        // Construction evaluates the receiver without applying any method.
+        return self.apply(state, try self.liveReceiptAccess(capture.value), &.{});
+    }
+
     fn storedReceipt(self: Domain, projection: BorrowedField) !ReceiptObservation {
         const backing = try self.findObservedBacking(projection.binding, projection.field);
         if (!backing.stored_reference) return error.UnrepresentedObservation;
@@ -4081,6 +4091,9 @@ const Domain = struct {
                             return try self.apply(state, try self.receiptAccess(receipt), &.{});
                         }
                     }
+                    const value = self.semantic.node(initializer).content;
+                    if (value == .virtualize)
+                        return try self.captureVirtual(state, value.virtualize, declaration.ty);
                     return error.UnsupportedTransformerNode;
                 },
                 .assignment => |assign| return try self.assignment(state, assign.binding, assign.value),
