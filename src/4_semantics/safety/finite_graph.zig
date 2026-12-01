@@ -29,10 +29,16 @@ pub const LexicalFrame = struct {
 
     const ExternalReference = struct { receiver: usize, region: usize };
 
-    pub fn buildFunction(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow, function: graph.Function) !LexicalFrame {
+    pub const SignatureGap = struct {
+        binding: graph.GlobalBindingId,
+        output: bool,
+        reason: enum { type, initializer, duplicate_binding },
+    };
+
+    pub fn buildFunction(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow, function: graph.Function, gap: ?*SignatureGap) !LexicalFrame {
         const inputs = semantic.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
         const outputs = semantic.binding_refs.items[function.output_bindings.start..][0..function.output_bindings.len];
-        return buildFrame(allocator, semantic, flow, inputs, outputs);
+        return buildFrame(allocator, semantic, flow, inputs, outputs, gap);
     }
 
     pub fn entry(self: LexicalFrame, allocator: std.mem.Allocator) !slots.Slots {
@@ -60,7 +66,7 @@ pub const LexicalFrame = struct {
     }
 
     pub fn build(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, flow: Flow) !LexicalFrame {
-        return buildFrame(allocator, semantic, flow, &.{}, &.{});
+        return buildFrame(allocator, semantic, flow, &.{}, &.{}, null);
     }
 
     fn buildFrame(
@@ -69,6 +75,7 @@ pub const LexicalFrame = struct {
         flow: Flow,
         inputs: []const graph.GlobalBindingId,
         outputs: []const graph.GlobalBindingId,
+        gap: ?*SignatureGap,
     ) !LexicalFrame {
         var storage: std.ArrayList(StorageSlot) = .empty;
         var references: std.ArrayList(ReferenceSlot) = .empty;
@@ -79,16 +86,23 @@ pub const LexicalFrame = struct {
             for (bindings) |id| {
                 const binding = semantic.binding(id);
                 const ty = semantic.semanticType(binding.ty);
-                if (!isPlainValue(semantic, binding.ty) and
-                    !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and
-                        (isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
-                    return error.UnsupportedFiniteSignature;
-                if (kind == 1) {
-                    if (binding.initialization) |initializer| {
-                        if (!isScalarLiteral(semantic.node(initializer))) return error.UnsupportedFiniteSignature;
+                const reason: ?@FieldType(SignatureGap, "reason") = reason: {
+                    if (!isPlainValue(semantic, binding.ty) and
+                        !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and
+                            (isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
+                        break :reason .type;
+                    if (kind == 1) {
+                        if (binding.initialization) |initializer| {
+                            if (!isScalarLiteral(semantic.node(initializer))) break :reason .initializer;
+                        }
                     }
+                    if ((try seen.getOrPut(allocator, id)).found_existing) break :reason .duplicate_binding;
+                    break :reason null;
+                };
+                if (reason) |why| {
+                    if (gap) |out| out.* = .{ .binding = id, .output = kind == 1, .reason = why };
+                    return error.UnsupportedFiniteSignature;
                 }
-                if ((try seen.getOrPut(allocator, id)).found_existing) return error.UnsupportedFiniteSignature;
                 const index = storage.items.len;
                 try storage.append(allocator, .{ .binding = id, .region = index, .producer = index });
                 try regions.append(allocator, index);
@@ -1056,7 +1070,7 @@ test "safety finite function frames require initialized outputs on every returni
         semantic.bindings.items[1].initialization = if (defaulted) @enumFromInt(1) else null;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const frame = try LexicalFrame.buildFunction(arena.allocator(), &semantic, flow, function);
+        const frame = try LexicalFrame.buildFunction(arena.allocator(), &semantic, flow, function, null);
         const headers = try a.alloc(?slots.Slots, flow.blocks.len);
         defer a.free(headers);
         @memset(headers, null);
@@ -1098,7 +1112,7 @@ test "safety symbolic reference parameters do not prove separate authority" {
         .input = .{ .start = 0, .len = 2 },
         .output = .{ .start = 0, .len = 0 },
         .input_bindings = .{ .start = 0, .len = 2 },
-    });
+    }, null);
     frame.layout.receipt_sites = 1;
     try std.testing.expectEqual(@as(usize, 2), frame.external.len);
     for ([_]bool{ false, true }) |loaned| {

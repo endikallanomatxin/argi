@@ -3956,3 +3956,12 @@ allocation providers at signature construction. Those bodies never
 reach the finite edge solver. Treat that boundary as the first coverage
 gap in the whole-program comparison; fragment results measure a separate
 path and cannot establish coverage of these bodies.
+
+The finite signature report now identifies the first rejected binding.
+Across the three collection controls, growth stops at the virtual
+allocator input. The public allocation wrapper stops at its aggregate
+reference receiver, and concrete providers stop at the choice holding
+the allocation result. The entry point stops at the System record.
+These are interface gaps ahead of the relocation and loop transfers.
+Passing the virtual allocator alone would therefore not establish a
+complete growth proof.

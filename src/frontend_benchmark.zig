@@ -329,7 +329,8 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                 try measureObservationCalls(semantic, body, transient);
             }
             const flow = try Flow.lower(transient, semantic, body);
-            var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function) catch |err| switch (err) {
+            var gap: finite.LexicalFrame.SignatureGap = undefined;
+            var frame = finite.LexicalFrame.buildFunction(transient, semantic, flow, function, &gap) catch |err| switch (err) {
                 error.UnsupportedFiniteSignature => {
                     for ([_]@TypeOf(function.input_bindings){ function.input_bindings, function.output_bindings }, &unsupported_shapes) |range, *shapes| {
                         for (semantic.binding_refs.items[range.start..][0..range.len]) |binding| {
@@ -337,7 +338,11 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                             shapes[@intFromEnum(shape)] += 1;
                         }
                     }
-                    std.debug.print("finite_graph_unsupported function={d} name={s} phase=signature\n", .{ index, name });
+                    const binding = semantic.binding(gap.binding);
+                    std.debug.print("finite_graph_unsupported function={d} name={s} phase=signature direction={s} binding={s} shape={s} reason={s}\n", .{
+                        index,                                          name,                 if (gap.output) "output" else "input", semantic.text(binding.name),
+                        @tagName(signatureShape(semantic, binding.ty)), @tagName(gap.reason),
+                    });
                     counts.unsupported_signature += 1;
                     continue;
                 },
