@@ -86,12 +86,13 @@ pub const LexicalFrame = struct {
         for ([_][]const graph.GlobalBindingId{ inputs, outputs }, 0..) |bindings, kind| {
             for (bindings) |id| {
                 const binding = semantic.binding(id);
-                const ty = semantic.semanticType(binding.ty);
+                const shape = value_shape.describe(semantic, binding.ty);
                 const reason: ?@FieldType(SignatureGap, "reason") = reason: {
-                    if (!value_shape.isPlainValue(semantic, binding.ty) and
-                        !(kind == 0 and ty == .pointer and ty.pointer.mutability != .concurrent and
-                            (value_shape.isPlainScalar(semantic, ty.pointer.child) or types.fields(semantic, ty.pointer.child) != null)))
-                        break :reason .type;
+                    if (shape == .reference) {
+                        if (kind != 0 or shape.reference.mutability == .concurrent) break :reason .type;
+                        const referent = value_shape.describe(semantic, shape.reference.child);
+                        if (referent != .scalar and referent != .record) break :reason .type;
+                    } else if (!value_shape.isPlainShape(semantic, binding.ty, shape)) break :reason .type;
                     if (kind == 1) {
                         if (binding.initialization) |initializer| {
                             if (!isScalarLiteral(semantic.node(initializer))) break :reason .initializer;
@@ -107,7 +108,7 @@ pub const LexicalFrame = struct {
                 const index = storage.items.len;
                 try storage.append(allocator, .{ .binding = id, .region = index, .producer = index });
                 try regions.append(allocator, index);
-                if (ty == .pointer) try references.append(allocator, .{ .binding = id, .receiver = index });
+                if (shape == .reference) try references.append(allocator, .{ .binding = id, .receiver = index });
             }
         }
         var scopes: std.AutoHashMapUnmanaged(graph.GlobalBlockId, void) = .empty;

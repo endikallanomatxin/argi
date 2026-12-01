@@ -47,13 +47,25 @@ pub fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
 }
 
 pub fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return isPlainScalar(semantic, ty) or isPlainRecord(semantic, ty) or isPlainChoice(semantic, ty);
+    return isPlainShape(semantic, ty, describe(semantic, ty));
+}
+
+pub fn isPlainShape(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, shape: Shape) bool {
+    return switch (shape) {
+        .scalar => true,
+        .record => |fields| plainRecordFields(semantic, ty, fields),
+        .choice => |variants| plainVariants(semantic, ty, variants),
+        else => false,
+    };
 }
 
 pub fn isPlainChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const shape = describe(semantic, ty);
     if (shape != .choice) return false;
-    const variants = shape.choice;
+    return plainVariants(semantic, ty, shape.choice);
+}
+
+fn plainVariants(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, variants: graph.VariantRange) bool {
     if (types.hasDestructor(semantic, ty)) return false;
     for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
         if (variant.payload_type) |payload| {
@@ -64,8 +76,13 @@ pub fn isPlainChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
 }
 
 pub fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const shape = semantic.semanticType(ty);
-    const layout = switch (shape) {
+    const shape = describe(semantic, ty);
+    if (shape != .record) return false;
+    return plainRecordFields(semantic, ty, shape.record);
+}
+
+fn plainRecordFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, fields: graph.FieldRange) bool {
+    const layout = switch (semantic.semanticType(ty)) {
         .structural => |record| record.layout,
         .nominal => |declaration| semantic.typeDefinition(declaration).struct_layout,
         .generic => if (types.genericInstance(semantic, ty)) |instance| switch (instance.shape) {
@@ -75,7 +92,6 @@ pub fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
         else => return false,
     };
     if (layout != .regular or types.hasDestructor(semantic, ty)) return false;
-    const fields = types.fields(semantic, ty) orelse return false;
     for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
         if (!isPlainValue(semantic, field.ty)) return false;
     }

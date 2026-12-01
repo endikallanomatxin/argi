@@ -353,7 +353,7 @@ fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunction
             try opaque_inputs.append(scratch, binding);
             continue;
         }
-        if (ty != .pointer) return null;
+        if (value_shape.describe(semantic, parameter.ty) != .reference) return null;
         try backings.append(scratch, .{
             .binding = binding,
             .live = @enumFromInt(formals.len + observations.items.len),
