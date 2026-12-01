@@ -2144,7 +2144,9 @@ const Domain = struct {
                     return error.UnsupportedTransformerNode;
                 const slot = try self.coordinate(value.binding_use);
                 const live = try self.context.variable(slot);
-                return self.apply(state, live, if (moved) &.{.{ .slot = slot, .value = .no }} else &.{});
+                var safe = try self.context.select(live, try self.access(slot, false), .no);
+                if (moved) safe = try self.context.select(safe, try self.access(slot, true), .no);
+                return self.apply(state, safe, if (moved) &.{.{ .slot = slot, .value = .no }} else &.{});
             },
             else => return error.UnsupportedTransformerNode,
         }
@@ -6239,4 +6241,44 @@ test "safety registered allocation separation resolves both evaluated receipts" 
 
     semantic.functions.items[0].safety_primitive = .none;
     try std.testing.expect(checkedOperands(&semantic, call) == null);
+}
+
+test "safety choice payload reads and moves require source authority" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const ty: graph.GlobalTypeId = @enumFromInt(0);
+    const binding: graph.GlobalBindingId = @enumFromInt(0);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    try semantic.types.append(a, .{ .builtin = .UInt8 });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = source, .ty = ty, .content = .{ .binding_use = binding } },
+        .{ .source = source, .ty = ty, .content = .{ .move_value = @enumFromInt(0) } },
+    });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var domain: Domain = undefined;
+    domain.semantic = &semantic;
+    domain.context = &context;
+    domain.arena = arena.allocator();
+    domain.bindings = &.{binding};
+    domain.plain_payloads = &.{binding};
+    domain.footprint = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) };
+    domain.authority = &.{.{ .binding = binding, .read = @enumFromInt(1), .write = @enumFromInt(2) }};
+    domain.unsigned_start = 3;
+    domain.local_start = 3;
+    domain.runtime_proof_start = 3;
+
+    const live = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+    const read = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+    const write = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+    const copy_safe = try context.select(live, read, .no);
+    const move_safe = try context.select(copy_safe, write, .no);
+    const copied = try domain.evaluatePlainPayload(.{}, @enumFromInt(0));
+    const moved = try domain.evaluatePlainPayload(.{}, @enumFromInt(1));
+    try std.testing.expectEqual(copy_safe, try copied.returnDomain(&context));
+    try std.testing.expectEqual(move_safe, try moved.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(move_safe, .no, .yes), moved.violates);
 }
