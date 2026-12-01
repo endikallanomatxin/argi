@@ -2,7 +2,7 @@
 //! All effects must explicitly declare their exact read and write footprint.
 const std = @import("std");
 const decision = @import("decision_transformer.zig");
-const Slot = @import("guarded_transformer.zig").Slot;
+const Slot = @import("decision_transformer.zig").Slot;
 
 pub const Factor = struct {
     /// Sorted unique coordinates, covering every read and write.

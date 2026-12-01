@@ -2,7 +2,7 @@
 //! predicates across writes. Overlapping distinct outcomes need a relation
 //! beyond this representation.
 const std = @import("std");
-const Slot = @import("guarded_transformer.zig").Slot;
+pub const Slot = enum(u32) { _ };
 
 pub const Formula = enum(u32) { no, yes, _ };
 const Node = struct { slot: Slot, low: Formula, high: Formula };

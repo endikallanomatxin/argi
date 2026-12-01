@@ -4,7 +4,7 @@ const facts = @import("facts.zig");
 const graph = @import("../global/graph.zig");
 const input_route = @import("input_route.zig");
 const decision = @import("decision_transformer.zig");
-const Slot = @import("guarded_transformer.zig").Slot;
+const Slot = @import("decision_transformer.zig").Slot;
 
 /// Slots index a callee-local predicate table. Caller storage identities
 /// never enter the decision context.

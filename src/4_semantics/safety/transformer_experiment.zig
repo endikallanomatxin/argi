@@ -181,7 +181,7 @@ test "safety transformer composition is monotone across joined alternatives" {
     };
 }
 
-const guarded = @import("guarded_transformer.zig");
+const decisions = @import("decision_transformer.zig");
 const Coordinates = enum(u32) {
     reference,
     saved,
@@ -189,227 +189,50 @@ const Coordinates = enum(u32) {
     second,
     pending,
 
-    fn slot(self: Coordinates) guarded.Slot {
+    fn slot(self: Coordinates) decisions.Slot {
         return @enumFromInt(@intFromEnum(self));
-    }
-
-    fn read(self: Coordinates) guarded.Expression {
-        return .{ .entry = .{ .slot = self.slot(), .value = true } };
     }
 };
 
-fn symbolic(operation: Machine.Operation, allocator: std.mem.Allocator) !guarded.Transformer {
-    return switch (operation) {
-        .capture => comptime .{ .alternatives = &.{.{ .result = .{ .returns = &.{.{
-            .slot = Coordinates.saved.slot(),
-            .value = Coordinates.reference.read(),
-        }} } }} },
-        .retarget => comptime .{ .alternatives = &.{.{ .result = .{ .returns = &.{.{
-            .slot = Coordinates.reference.slot(),
-            .value = .{ .entry = .{ .slot = Coordinates.reference.slot(), .value = false } },
-        }} } }} },
-        .complete => comptime .{ .alternatives = &.{.{ .result = .{ .returns = &.{.{
-            .slot = Coordinates.pending.slot(),
-            .value = .{ .constant = false },
-        }} } }} },
-        .diverge => .{},
-        .copy_indirect => blk: {
-            var alternatives = try allocator.alloc(guarded.Alternative, 5);
-            alternatives[0] = comptime .{ .guard = &.{
-                .{ .slot = Coordinates.reference.slot(), .value = false },
-                .{ .slot = Coordinates.pending.slot(), .value = true },
-            }, .result = .violation };
-            var index: usize = 1;
-            for ([_]bool{ false, true }) |destination| for ([_]bool{ false, true }) |source| {
-                const guard = try allocator.alloc(guarded.Literal, if (destination) 2 else 3);
-                guard[0] = .{ .slot = Coordinates.reference.slot(), .value = destination };
-                guard[1] = .{ .slot = Coordinates.saved.slot(), .value = source };
-                if (!destination) guard[2] = .{ .slot = Coordinates.pending.slot(), .value = false };
-                const writes = try allocator.alloc(guarded.Write, 1);
-                writes[0] = .{
-                    .slot = (if (destination) Coordinates.second else Coordinates.first).slot(),
-                    .value = (if (source) Coordinates.second else Coordinates.first).read(),
-                };
-                alternatives[index] = .{ .guard = guard, .result = .{ .returns = writes } };
-                index += 1;
-            };
-            break :blk .{ .alternatives = alternatives };
-        },
-    };
-}
-
-fn entryBit(state: Machine.Index, slot: guarded.Slot) bool {
+fn entryBit(state: Machine.Index, slot: decisions.Slot) bool {
     return state & (@as(Machine.Index, 1) << @as(u3, @intCast(@intFromEnum(slot)))) != 0;
 }
 
-fn applySymbolic(summary: guarded.Transformer, input: Machine.Index) Machine.Summary.Row {
-    var result: Machine.Summary.Row = .{};
-    for (summary.alternatives) |alternative| {
-        for (alternative.guard) |term| {
-            if (entryBit(input, term.slot) != term.value) break;
-        } else switch (alternative.result) {
-            .violation => result.violation = true,
-            .returns => |writes| {
-                var output = input;
-                for (writes) |write| {
-                    const value = switch (write.value) {
-                        .constant => |value| value,
-                        .entry => |term| entryBit(input, term.slot) == term.value,
-                    };
-                    const mask = @as(Machine.Index, 1) << @as(u3, @intCast(@intFromEnum(write.slot)));
-                    output = if (value) output | mask else output & ~mask;
-                }
-                result.exits |= Machine.Summary.bit(output);
-            },
-        }
-    }
-    return result;
-}
-
-test "safety transformer guarded normal form matches the concrete oracle" {
-    const operations = std.enums.values(Machine.Operation);
-    for (operations) |a| for (operations) |b| for (operations) |c| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-        const first = try symbolic(a, allocator);
-        const second = try symbolic(b, allocator);
-        const third = try symbolic(c, allocator);
-        const sequential = try (try first.then(second, allocator)).then(third, allocator);
-        const associated = try first.then(try second.then(third, allocator), allocator);
-        const branch = try (try first.join(second, allocator)).then(third, allocator);
-        for (0..32) |index| {
-            const entry: Machine.Index = @intCast(index);
-            const expected = Machine.interpret(entry, &.{ a, b, c });
-            try std.testing.expectEqualDeep(expected, applySymbolic(sequential, entry));
-            try std.testing.expectEqualDeep(expected, applySymbolic(associated, entry));
-            try std.testing.expectEqualDeep(
-                Machine.interpret(entry, &.{ a, c }).join(Machine.interpret(entry, &.{ b, c })),
-                applySymbolic(branch, entry),
-            );
-        }
-    };
-}
-
-test "safety transformer repeated call composition keeps a single overwrite row" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const complete = try symbolic(.complete, allocator);
-    var summary = guarded.Transformer.identity;
-    for (0..4096) |_| summary = try summary.then(complete, allocator);
-    try std.testing.expectEqual(@as(usize, 1), summary.alternatives.len);
-    try std.testing.expectEqual(@as(usize, 1), summary.alternatives[0].result.returns.len);
-    for (0..32) |entry|
-        try std.testing.expectEqualDeep(Machine.interpret(@intCast(entry), &.{.complete}), applySymbolic(summary, @intCast(entry)));
-}
-
-test "safety transformer complementary guards reduce without losing violations" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const yes = guarded.Literal{ .slot = Coordinates.pending.slot(), .value = true };
-    const no = guarded.Literal{ .slot = Coordinates.pending.slot(), .value = false };
-    const alternatives = [_]guarded.Alternative{
-        .{ .guard = &.{yes}, .result = .violation },
-        .{ .guard = &.{no}, .result = .violation },
-        .{ .guard = &.{no} },
-    };
-    const combined = try (guarded.Transformer{ .alternatives = &alternatives }).join(.{}, allocator);
-    try std.testing.expectEqual(@as(usize, 2), combined.alternatives.len);
-    for (0..32) |index| {
-        const entry: Machine.Index = @intCast(index);
-        try std.testing.expectEqualDeep(
-            applySymbolic(.{ .alternatives = &alternatives }, entry),
-            applySymbolic(combined, entry),
-        );
-    }
-}
-
-test "safety transformer reduces independent irrelevant branches before composition grows" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var summary = guarded.Transformer.identity;
-    for (0..64) |index| {
-        const slot: guarded.Slot = @enumFromInt(index);
-        const arms = [_]guarded.Alternative{
-            .{ .guard = &.{.{ .slot = slot, .value = false }} },
-            .{ .guard = &.{.{ .slot = slot, .value = true }} },
-        };
-        summary = try summary.then(.{ .alternatives = &arms }, allocator);
-        try std.testing.expectEqual(@as(usize, 1), summary.alternatives.len);
-        try std.testing.expectEqual(@as(usize, 0), summary.alternatives[0].guard.len);
-    }
-}
-
-test "safety transformer measures cross product of independent conditional writes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var summary = guarded.Transformer.identity;
-    for (0..8) |index| {
-        const test_slot: guarded.Slot = @enumFromInt(index * 2);
-        const output: guarded.Slot = @enumFromInt(index * 2 + 1);
-        const alternatives = [_]guarded.Alternative{
-            .{
-                .guard = &.{.{ .slot = test_slot, .value = false }},
-                .result = .{ .returns = &.{.{ .slot = output, .value = .{ .constant = false } }} },
-            },
-            .{
-                .guard = &.{.{ .slot = test_slot, .value = true }},
-                .result = .{ .returns = &.{.{ .slot = output, .value = .{ .constant = true } }} },
-            },
-        };
-        summary = try summary.then(.{ .alternatives = &alternatives }, allocator);
-        try std.testing.expectEqual(@as(usize, 1) << @intCast(index + 1), summary.alternatives.len);
-    }
-}
-
-const decisions = @import("decision_transformer.zig");
 const DecisionInput = struct {
     bits: Machine.Index,
 
-    pub fn read(self: @This(), slot: guarded.Slot) bool {
+    pub fn read(self: @This(), slot: decisions.Slot) bool {
         return entryBit(self.bits, slot);
     }
 };
 
-fn fromDisjointGuards(transformer: guarded.Transformer, context: *decisions.Context, allocator: std.mem.Allocator) !decisions.Transformer {
-    var result: decisions.Transformer = .{ .returns = .no };
-    var covered: decisions.Formula = .no;
-    for (transformer.alternatives) |alternative| {
-        var predicate: decisions.Formula = .yes;
-        for (alternative.guard) |literal| {
-            const variable = try context.variable(literal.slot);
-            predicate = if (literal.value)
-                try context.select(variable, predicate, .no)
-            else
-                try context.select(variable, .no, predicate);
-        }
-        if (try context.select(covered, predicate, .no) != .no) return error.OverlappingAlternatives;
-        covered = try context.select(covered, .yes, predicate);
-        var row: decisions.Transformer = .{};
-        switch (alternative.result) {
-            .violation => row = .{ .returns = .no, .violates = .yes },
-            .returns => |writes| {
-                const resolved = try allocator.alloc(decisions.Write, writes.len);
-                for (writes, resolved) |write, *out| out.* = .{
-                    .slot = write.slot,
-                    .value = switch (write.value) {
-                        .constant => |value| if (value) .yes else .no,
-                        .entry => |entry| if (entry.value)
-                            try context.variable(entry.slot)
-                        else
-                            try context.select(try context.variable(entry.slot), .no, .yes),
-                    },
-                };
-                row.writes = resolved;
-            },
-        }
-        result = try decisions.Transformer.branch(predicate, row, result, context, allocator);
-    }
-    return result;
+fn decisionStep(operation: Machine.Operation, context: *decisions.Context, allocator: std.mem.Allocator) !decisions.Transformer {
+    const reference = Coordinates.reference.slot();
+    const saved = Coordinates.saved.slot();
+    const first = Coordinates.first.slot();
+    const second = Coordinates.second.slot();
+    const pending = Coordinates.pending.slot();
+    const target = try context.variable(reference);
+    return switch (operation) {
+        .capture => .{ .writes = try allocator.dupe(decisions.Write, &.{.{ .slot = saved, .value = target }}) },
+        .retarget => .{ .writes = try allocator.dupe(decisions.Write, &.{.{ .slot = reference, .value = try context.select(target, .no, .yes) }}) },
+        .complete => .{ .writes = try allocator.dupe(decisions.Write, &.{.{ .slot = pending, .value = .no }}) },
+        .diverge => .{ .returns = .no },
+        .copy_indirect => blk: {
+            const left = try context.variable(first);
+            const right = try context.variable(second);
+            const value = try context.select(try context.variable(saved), right, left);
+            const blocked = try context.select(target, .no, try context.variable(pending));
+            break :blk .{
+                .returns = try context.select(blocked, .no, .yes),
+                .violates = blocked,
+                .writes = try allocator.dupe(decisions.Write, &.{
+                    .{ .slot = first, .value = try context.select(target, left, value) },
+                    .{ .slot = second, .value = try context.select(target, value, right) },
+                }),
+            };
+        },
+    };
 }
 
 fn applyDecision(transformer: decisions.Transformer, context: *const decisions.Context, entry: Machine.Index) Machine.Summary.Row {
@@ -432,9 +255,9 @@ test "safety transformer decision formulas match concrete execution" {
         const allocator = arena.allocator();
         var context: decisions.Context = .{ .allocator = allocator };
         defer context.deinit();
-        const first = try fromDisjointGuards(try symbolic(a, allocator), &context, allocator);
-        const second = try fromDisjointGuards(try symbolic(b, allocator), &context, allocator);
-        const third = try fromDisjointGuards(try symbolic(c, allocator), &context, allocator);
+        const first = try decisionStep(a, &context, allocator);
+        const second = try decisionStep(b, &context, allocator);
+        const third = try decisionStep(c, &context, allocator);
         const composed = try (try first.then(second, &context, allocator)).then(third, &context, allocator);
         for (0..32) |index| {
             const entry: Machine.Index = @intCast(index);
@@ -451,8 +274,8 @@ test "safety transformer decision formulas retain one row per independent condit
     defer context.deinit();
     var summary: decisions.Transformer = .{};
     for (0..64) |index| {
-        const test_slot: guarded.Slot = @enumFromInt(index * 2);
-        const output: guarded.Slot = @enumFromInt(index * 2 + 1);
+        const test_slot: decisions.Slot = @enumFromInt(index * 2);
+        const output: decisions.Slot = @enumFromInt(index * 2 + 1);
         const yes = [_]decisions.Write{.{ .slot = output, .value = .yes }};
         const no = [_]decisions.Write{.{ .slot = output, .value = .no }};
         const branch = try decisions.Transformer.branch(try context.variable(test_slot), .{ .writes = &yes }, .{ .writes = &no }, &context, allocator);
@@ -463,8 +286,8 @@ test "safety transformer decision formulas retain one row per independent condit
 }
 
 fn decisionRelation(operation: Machine.Operation, context: *decisions.Context, allocator: std.mem.Allocator) !decisions.Relation {
-    const transformer = try fromDisjointGuards(try symbolic(operation, allocator), context, allocator);
-    const footprint = comptime [_]guarded.Slot{
+    const transformer = try decisionStep(operation, context, allocator);
+    const footprint = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(),   Coordinates.first.slot(),
         Coordinates.second.slot(),    Coordinates.pending.slot(),
     };
@@ -475,7 +298,7 @@ const RelationInput = struct {
     entry: Machine.Index,
     exit: Machine.Index,
 
-    pub fn read(self: @This(), slot: guarded.Slot) bool {
+    pub fn read(self: @This(), slot: decisions.Slot) bool {
         const index = @intFromEnum(slot);
         std.debug.assert(index % 3 != 1);
         return entryBit(if (index % 3 == 0) self.entry else self.exit, @enumFromInt(index / 3));
@@ -549,7 +372,7 @@ test "safety transformer decision relations converge by canonical fixed point" {
 }
 
 fn decisionRelationIdentity(context: *decisions.Context) !decisions.Relation {
-    const footprint = comptime [_]guarded.Slot{
+    const footprint = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(),   Coordinates.first.slot(),
         Coordinates.second.slot(),    Coordinates.pending.slot(),
     };
@@ -562,7 +385,7 @@ test "safety transformer caller instantiation substitutes aliased entry coordina
     const allocator = arena.allocator();
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const capture = try fromDisjointGuards(try symbolic(.capture, allocator), &context, allocator);
+    const capture = try decisionStep(.capture, &context, allocator);
     const alias = try capture.instantiate(&.{ Coordinates.reference.slot(), Coordinates.reference.slot() }, &.{}, &context, allocator);
     try std.testing.expectEqual(@as(usize, 0), alias.writes.len);
     const swapped = try capture.instantiate(&.{ Coordinates.saved.slot(), Coordinates.reference.slot() }, &.{}, &context, allocator);
@@ -582,7 +405,7 @@ test "safety transformer caller instantiation checks conflicting aliased writes 
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
     const dst = Coordinates.first.slot();
-    const aliases = [_]guarded.Slot{ dst, dst };
+    const aliases = [_]decisions.Slot{ dst, dst };
     const first = try context.variable(Coordinates.reference.slot());
     const writes = [_]decisions.Write{
         .{ .slot = Coordinates.reference.slot(), .value = first },
@@ -591,7 +414,7 @@ test "safety transformer caller instantiation checks conflicting aliased writes 
     var summary: decisions.Transformer = .{ .writes = &writes };
     try std.testing.expectError(error.ConflictingAliasedWrites, summary.instantiate(&aliases, &.{}, &context, allocator));
     summary.returns = first;
-    const distinct = [_][2]guarded.Slot{.{ Coordinates.reference.slot(), Coordinates.saved.slot() }};
+    const distinct = [_][2]decisions.Slot{.{ Coordinates.reference.slot(), Coordinates.saved.slot() }};
     try std.testing.expectError(error.UnprovedSeparation, summary.instantiate(&aliases, &distinct, &context, allocator));
     const instantiated = try summary.instantiate(&aliases, &.{}, &context, allocator);
     try std.testing.expectEqual(try context.variable(dst), instantiated.returns);
@@ -648,7 +471,7 @@ test "safety transformer independent relation factors preserve internal correlat
     const allocator = arena.allocator();
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const footprint = comptime [_]guarded.Slot{
+    const footprint = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
     };
     var whole = try decisions.Relation.fromTransformer(.{}, &footprint, &context);
@@ -688,7 +511,7 @@ test "safety transformer product merges connected factors before applying an eff
     const allocator = arena.allocator();
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const scope = comptime [_]guarded.Slot{
+    const scope = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
     };
     var product: product_mod.Product = .{};
@@ -702,16 +525,16 @@ test "safety transformer product merges connected factors before applying an eff
             &context,
         );
         try product.append(.{ .footprint = pair, .relation = local }, &context, allocator);
-        const untouched: []const guarded.Slot = if (index == 0) scope[2..] else &.{ scope[0], scope[1], scope[4] };
+        const untouched: []const decisions.Slot = if (index == 0) scope[2..] else &.{ scope[0], scope[1], scope[4] };
         full = try full.then(try local.frame(untouched, &context), &context);
     }
     try std.testing.expectEqual(@as(usize, 2), product.factors.items.len);
-    const glue_scope = [_]guarded.Slot{ scope[0], scope[2] };
+    const glue_scope = [_]decisions.Slot{ scope[0], scope[2] };
     const writes = [_]decisions.Write{.{ .slot = scope[2], .value = try context.variable(scope[0]) }};
     const glue = try decisions.Relation.fromTransformer(.{ .writes = &writes }, &glue_scope, &context);
     try product.append(.{ .footprint = &glue_scope, .relation = glue }, &context, allocator);
     try std.testing.expectEqual(@as(usize, 1), product.factors.items.len);
-    try std.testing.expectEqualSlices(guarded.Slot, scope[0..4], product.factors.items[0].footprint);
+    try std.testing.expectEqualSlices(decisions.Slot, scope[0..4], product.factors.items[0].footprint);
     try std.testing.expectEqualDeep(
         try full.then(try glue.frame(&.{ scope[1], scope[3], scope[4] }, &context), &context),
         try product.materialize(&scope, &context, allocator),
@@ -727,7 +550,7 @@ test "safety transformer product keeps failure order across independent partial 
     defer context.deinit();
     const a = Coordinates.reference.slot();
     const b = Coordinates.saved.slot();
-    const remaining = comptime [_]guarded.Slot{ Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot() };
+    const remaining = comptime [_]decisions.Slot{ Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot() };
     const witness = try context.variable(a);
     // No return when a is false. A different coordinate can fail, but
     // only after the first operation returns.
@@ -750,7 +573,7 @@ test "safety transformer product keeps failure order across independent partial 
     try reverse.append(pass, &context, allocator);
     try std.testing.expectEqual(@as(usize, 2), forward.factors.items.len);
     try std.testing.expectEqual(@as(usize, 2), reverse.factors.items.len);
-    const scope = comptime [_]guarded.Slot{ Coordinates.reference.slot(), Coordinates.saved.slot() } ++ remaining;
+    const scope = comptime [_]decisions.Slot{ Coordinates.reference.slot(), Coordinates.saved.slot() } ++ remaining;
     const first = try pass.relation.frame(&.{b}, &context);
     const second = try fault.relation.frame(&.{a}, &context);
     const left = try forward.materialize(&scope, &context, allocator);
@@ -813,12 +636,12 @@ test "safety transformer relational instantiation permutes formal cells and fram
     const allocator = arena.allocator();
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const footprint = comptime [_]guarded.Slot{
+    const footprint = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(),   Coordinates.first.slot(),
         Coordinates.second.slot(),    Coordinates.pending.slot(),
     };
     const formals = footprint[0..2];
-    const capture = try fromDisjointGuards(try symbolic(.capture, allocator), &context, allocator);
+    const capture = try decisionStep(.capture, &context, allocator);
     const relation = try decisions.Relation.fromTransformer(capture, formals, &context);
     const a = Coordinates.second.slot();
     const b = Coordinates.first.slot();
@@ -873,21 +696,21 @@ test "safety reduced products compose associatively against all concrete operati
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
 
-    const scope = comptime [_]guarded.Slot{
+    const scope = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
     };
     const operations = std.enums.values(Machine.Operation);
     var products: [operations.len]Product = undefined;
     for (operations, &products) |operation, *product| {
         product.* = .{};
-        const footprint: []const guarded.Slot = switch (operation) {
+        const footprint: []const decisions.Slot = switch (operation) {
             .capture => scope[0..2],
             .retarget => scope[0..1],
             .copy_indirect => &scope,
             .complete => scope[4..5],
             .diverge => &.{},
         };
-        const transformer = try fromDisjointGuards(try symbolic(operation, allocator), &context, allocator);
+        const transformer = try decisionStep(operation, &context, allocator);
         try product.append(.{
             .footprint = footprint,
             .relation = try decisions.Relation.fromTransformer(transformer, footprint, &context),
@@ -921,7 +744,7 @@ test "safety product composition preserves both returning and violating outcomes
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
     const pending = Coordinates.pending.slot();
-    const scope = [_]guarded.Slot{pending};
+    const scope = [_]decisions.Slot{pending};
     var access: Product = .{};
     try access.append(.{ .footprint = &scope, .relation = try decisions.Relation.fromTransformer(.{
         .violates = try context.variable(pending),
@@ -944,7 +767,7 @@ test "safety bound product matches eager instantiation without rebuilding local 
     const allocator = arena.allocator();
     var context: decisions.Context = .{ .allocator = allocator };
     defer context.deinit();
-    const scope = comptime [_]guarded.Slot{
+    const scope = comptime [_]decisions.Slot{
         Coordinates.reference.slot(), Coordinates.saved.slot(), Coordinates.first.slot(), Coordinates.second.slot(), Coordinates.pending.slot(),
     };
     var product: Product = .{};
@@ -961,7 +784,7 @@ test "safety bound product matches eager instantiation without rebuilding local 
     const Truth = decisions.Context.Truth;
     var scratch: std.AutoHashMapUnmanaged(decisions.Formula, Truth) = .empty;
     defer scratch.deinit(allocator);
-    for ([_][4]guarded.Slot{
+    for ([_][4]decisions.Slot{
         .{ scope[0], scope[1], scope[2], scope[3] },
         .{ scope[4], scope[2], scope[0], scope[1] },
     }) |mapping| {

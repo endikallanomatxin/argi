@@ -1,10 +1,9 @@
 //! Run with zig run -O ReleaseFast transformer_benchmark.zig -- MODE WIDTH.
 const std = @import("std");
-const guarded = @import("guarded_transformer.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
 
-const Mode = enum { guarded_rows, decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order, retention_factored, retention_call_full, retention_call_mixed, retention_call_factored };
+const Mode = enum { decision_writes, decision_relation, correlated_full, correlated_local, correlated_product, deferred_apply, retention_batched, retention_serial, retention_split_order, retention_factored, retention_call_full, retention_call_mixed, retention_call_factored };
 
 pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
@@ -20,7 +19,6 @@ pub fn main(init: std.process.Init) !void {
     defer roots.deinit(std.heap.page_allocator);
     const start = std.Io.Clock.awake.now(init.io);
     const rows = switch (mode) {
-        .guarded_rows => try guardedRows(arena.allocator(), width),
         .decision_writes => try decisionWrites(arena.allocator(), &context, width, false, &roots),
         .decision_relation => try decisionWrites(arena.allocator(), &context, width, true, &roots),
         .correlated_full => try correlatedRelations(arena.allocator(), &context, width, .full, &roots),
@@ -61,7 +59,7 @@ fn retentionRelations(
     roots: *std.ArrayList(decision.Formula),
 ) !usize {
     const allocator = context.allocator;
-    const footprint = try allocator.alloc(guarded.Slot, @as(usize, width) * 2);
+    const footprint = try allocator.alloc(decision.Slot, @as(usize, width) * 2);
     defer allocator.free(footprint);
     const dependencies = try allocator.alloc(decision.Relation.Dependency, width);
     defer allocator.free(dependencies);
@@ -127,9 +125,9 @@ fn measureDeferredApplication(io: std.Io, width: usize) !void {
     defer context.deinit();
     var product: Product = .{};
     for (0..width) |index| {
-        const left: guarded.Slot = @enumFromInt(index * 2);
-        const right: guarded.Slot = @enumFromInt(index * 2 + 1);
-        const scope = try retained.dupe(guarded.Slot, &.{ left, right });
+        const left: decision.Slot = @enumFromInt(index * 2);
+        const right: decision.Slot = @enumFromInt(index * 2 + 1);
+        const scope = try retained.dupe(decision.Slot, &.{ left, right });
         // Each independent pair copies its left entry bit to the right.
         const relation = try decision.Relation.fromTransformer(.{
             .writes = &.{.{ .slot = right, .value = try context.variable(left) }},
@@ -138,7 +136,7 @@ fn measureDeferredApplication(io: std.Io, width: usize) !void {
     }
 
     const Truth = decision.Context.Truth;
-    const mapping = try retained.alloc(guarded.Slot, width * 2);
+    const mapping = try retained.alloc(decision.Slot, width * 2);
     const frame = try retained.alloc(bool, mapping.len);
     const entry = try retained.alloc(Truth, mapping.len);
     const exit = try retained.alloc(Truth, mapping.len);
@@ -209,9 +207,9 @@ fn measureRemapping(io: std.Io, mode: Mode, width: usize, published: *const deci
     var imported: [2]decision.Formula = roots[0..2].*;
     try published.copyRoots(&work, &imported);
     const effect: decision.Relation = .{ .returns = imported[0], .violates = imported[1] };
-    const footprint = try allocator.alloc(guarded.Slot, width * 2);
-    const mapping = try allocator.alloc(guarded.Slot, footprint.len);
-    const inverse = try allocator.alloc(guarded.Slot, footprint.len);
+    const footprint = try allocator.alloc(decision.Slot, width * 2);
+    const mapping = try allocator.alloc(decision.Slot, footprint.len);
+    const inverse = try allocator.alloc(decision.Slot, footprint.len);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     var renamed = effect;
     const start = std.Io.Clock.awake.now(io);
@@ -233,34 +231,14 @@ fn measureRemapping(io: std.Io, mode: Mode, width: usize, published: *const deci
     });
 }
 
-fn guardedRows(allocator: std.mem.Allocator, width: usize) !usize {
-    var summary = guarded.Transformer.identity;
-    for (0..width) |index| {
-        const input: guarded.Slot = @enumFromInt(index * 2);
-        const output: guarded.Slot = @enumFromInt(index * 2 + 1);
-        const branches = [_]guarded.Alternative{
-            .{
-                .guard = &.{.{ .slot = input, .value = true }},
-                .result = .{ .returns = &.{.{ .slot = output, .value = .{ .constant = true } }} },
-            },
-            .{
-                .guard = &.{.{ .slot = input, .value = false }},
-                .result = .{ .returns = &.{.{ .slot = output, .value = .{ .constant = false } }} },
-            },
-        };
-        summary = try summary.then(.{ .alternatives = &branches }, allocator);
-    }
-    return summary.alternatives.len;
-}
-
 fn decisionWrites(allocator: std.mem.Allocator, context: *decision.Context, width: usize, relational: bool, roots: *std.ArrayList(decision.Formula)) !usize {
     var summary: decision.Transformer = .{};
-    const footprint = try allocator.alloc(guarded.Slot, if (relational) width * 2 else 0);
+    const footprint = try allocator.alloc(decision.Slot, if (relational) width * 2 else 0);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     var relation: decision.Relation = if (relational) try decision.Relation.fromTransformer(.{}, footprint, context) else .{};
     for (0..width) |index| {
-        const input: guarded.Slot = @enumFromInt(index * 2);
-        const output: guarded.Slot = @enumFromInt(index * 2 + 1);
+        const input: decision.Slot = @enumFromInt(index * 2);
+        const output: decision.Slot = @enumFromInt(index * 2 + 1);
         const yes = [_]decision.Write{.{ .slot = output, .value = .yes }};
         const no = [_]decision.Write{.{ .slot = output, .value = .no }};
         const next = try decision.Transformer.branch(try context.variable(input), .{ .writes = &yes }, .{ .writes = &no }, context, allocator);
@@ -281,7 +259,7 @@ fn decisionWrites(allocator: std.mem.Allocator, context: *decision.Context, widt
 }
 
 fn correlatedRelations(allocator: std.mem.Allocator, context: *decision.Context, width: usize, mode: enum { full, local, product }, roots: *std.ArrayList(decision.Formula)) !usize {
-    const footprint = try allocator.alloc(guarded.Slot, width * 2);
+    const footprint = try allocator.alloc(decision.Slot, width * 2);
     for (footprint, 0..) |*slot, index| slot.* = @enumFromInt(index);
     const factors = try allocator.alloc(decision.Relation, switch (mode) {
         .full => 1,

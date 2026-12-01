@@ -1,7 +1,7 @@
 //! Concrete two-element oracle for compositional opaque custody.
 const std = @import("std");
 const decision = @import("decision_transformer.zig");
-const Slot = @import("guarded_transformer.zig").Slot;
+const Slot = @import("decision_transformer.zig").Slot;
 
 const Operation = enum { insert, grow, select_first, use_saved, extract_first, destroy };
 const Fact = enum(u32) {

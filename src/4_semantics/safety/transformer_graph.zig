@@ -9,7 +9,7 @@ const value_shape = @import("value_shape.zig");
 const flow_mod = @import("structured_flow.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
-const Slot = @import("guarded_transformer.zig").Slot;
+const Slot = @import("decision_transformer.zig").Slot;
 const Cancellation = @import("finite_dataflow.zig").Cancellation;
 
 pub fn infer(
