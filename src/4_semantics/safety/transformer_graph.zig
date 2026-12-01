@@ -953,16 +953,16 @@ pub const GroupMember = struct {
                 if (scalar == .boolean or owns) continue;
             }
             const shape = value_shape.describe(semantic, ty);
-            if (shape == .reference and shape.reference.mutability == .read_only and
-                semantic.binding(binding).mutability == .constant)
-            {
-                try observed.append(arena, binding);
-                continue;
-            }
-            if (shape == .reference and shape.reference.mutability == .read_write and
-                types.isBuiltin(semantic, shape.reference.child, .Bool))
-            {
-                try referents.append(arena, binding);
+            if (shape == .reference) {
+                if (semantic.binding(binding).mutability != .constant or semantic.binding(binding).deferred_initialization)
+                    return null;
+                if (shape.reference.mutability == .read_write and types.isBuiltin(semantic, shape.reference.child, .Bool)) {
+                    try referents.append(arena, binding);
+                } else {
+                    // A mutable handle can satisfy an observation-only
+                    // interface. Its frame still cannot write the referent.
+                    try observed.append(arena, binding);
+                }
                 continue;
             }
             if (!owns or !types.hasDestructor(semantic, ty)) return null;

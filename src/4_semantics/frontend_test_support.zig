@@ -254,7 +254,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if allocation&._storage_size == 0 { abort }
         \\    result = ..accepted
         \\}
-        \\proof_test_forward_observation := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
+        \\proof_test_forward_observation := (.allocation: $&Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    result = proof_test_observed_outcome(.allocation = allocation)
         \\}
         \\proof_test_shared_flag := (.flag: Bool) -> () {
@@ -316,7 +316,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward(.first = &first, .second = &second, .pass = true)
         \\    if first.size == 0 { proof_test_shared(.allocation = &first) }
         \\    proof_test_shared_flag(.flag = first.size != 0)
-        \\    proof_test_forward_observation(.allocation = &first)
+        \\    proof_test_forward_observation(.allocation = $&first)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
