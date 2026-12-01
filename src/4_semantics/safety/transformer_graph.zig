@@ -2807,16 +2807,23 @@ const Domain = struct {
     }
 
     fn retirePublishedAddressObservers(self: Domain, state: State) !State {
-        var next = state;
+        if (self.storage_authorizations.len == 0) return state;
+        var retirement: Product = .{};
         for (self.storage_authorizations) |authorization| {
             const available = try self.context.variable(authorization.available);
             const live = try self.context.variable(authorization.live);
-            next = try self.apply(next, .yes, &.{.{
+            const writes = [_]decision.Write{.{
                 .slot = authorization.live,
                 .value = try self.context.select(available, live, .no),
-            }});
+            }};
+            const scope = self.footprint[@intFromEnum(authorization.live)..][0..2];
+            std.debug.assert(scope[1] == authorization.available);
+            const relation = try decision.Relation.fromTransformer(.{ .writes = &writes }, scope, self.context);
+            try retirement.append(.{ .footprint = scope, .relation = relation }, self.context, self.arena);
         }
-        return next;
+        // Compose once, keeping the effects for independent acquisitions
+        // in separate factors.
+        return state.then(retirement, self.context, self.arena);
     }
 
     fn acquireStorage(self: Domain, state: State, binding: graph.GlobalBindingId, call: @FieldType(graph.Node.Content, "function_call")) !State {
