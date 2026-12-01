@@ -4117,3 +4117,17 @@ payload leaves must remain conditional on the tag. A summary should
 substitute these leaves across calls without manufacturing fresh
 provenance or deriving separation from distinct fields. Plain data
 fields can continue to use aggregate initialization evidence.
+
+Serial Debug measurements at `38ddae0e0` with peak allocation
+instrumentation and the local production checker changes present:
+
+| Fixture | Production verdict | Inferred / eligible | Transformer inference | Production safety | Transformer peak live allocation |
+|---|---|---:|---:|---:|---:|
+| 28 | Accept | 14 / 64 | 15.9 ms | 129.5 ms | 114,696 B |
+| 29X | Reject | 11 / 65 | 13.5 ms | 106.0 ms | 73,879 B |
+| 30 | Accept | 14 / 77 | 17.1 ms | 129.9 ms | 114,468 B |
+
+Peak live allocation covers requested blocks held by the transformer
+decision context, summary storage and temporary allocators. Process RSS
+includes both checks and the frontend. The timings still compare
+different coverage. The rejection in 29X comes from production safety.

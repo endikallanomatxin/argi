@@ -208,9 +208,12 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const graph = &pipeline.global_graph.?;
     var requested_bytes: u64 = 0;
-    var allocations: @import("1_base/profile.zig").AllocationCounter = .{
+    const AllocationCounter = @import("1_base/profile.zig").AllocationCounter;
+    var live_bytes: AllocationCounter.LiveBytes = .{};
+    var allocations: AllocationCounter = .{
         .child = allocator,
         .requested_bytes = &requested_bytes,
+        .live = &live_bytes,
     };
     var context: SafetyDecision.Context = .{ .allocator = allocations.allocator() };
     defer context.deinit();
@@ -268,7 +271,7 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
             },
         });
     }
-    std.debug.print("transformer_coverage inferred={d} unsupported={d} returning={d} always_violates={d} inference_us={d} wall_us={d} requested_bytes={d} interned_nodes={d}\n", .{
+    std.debug.print("transformer_coverage inferred={d} unsupported={d} returning={d} always_violates={d} inference_us={d} wall_us={d} requested_bytes={d} peak_live_bytes={d} interned_nodes={d}\n", .{
         inferred,
         unsupported,
         returning,
@@ -276,6 +279,7 @@ fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *cons
         @divTrunc(inference_ns, 1000),
         @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000),
         requested_bytes,
+        live_bytes.peak,
         context.nodes.count(),
     });
 }

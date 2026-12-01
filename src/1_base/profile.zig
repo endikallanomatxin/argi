@@ -13,6 +13,20 @@ pub fn accumulate(io: ?std.Io, start: i96, elapsed_ns: *u64) void {
 pub const AllocationCounter = struct {
     child: std.mem.Allocator,
     requested_bytes: *u64,
+    live: ?*LiveBytes = null,
+
+    pub const LiveBytes = struct {
+        current: u64 = 0,
+        peak: u64 = 0,
+    };
+
+    fn recordResize(self: *AllocationCounter, before: usize, after: usize) void {
+        if (after > before) self.requested_bytes.* += after - before;
+        if (self.live) |live| {
+            live.current = live.current - before + after;
+            live.peak = @max(live.peak, live.current);
+        }
+    }
 
     pub fn allocator(self: *AllocationCounter) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -21,26 +35,27 @@ pub const AllocationCounter = struct {
     fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *AllocationCounter = @ptrCast(@alignCast(context));
         const result = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
-        self.requested_bytes.* += len;
+        self.recordResize(0, len);
         return result;
     }
 
     fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *AllocationCounter = @ptrCast(@alignCast(context));
         if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        if (new_len > memory.len) self.requested_bytes.* += new_len - memory.len;
+        self.recordResize(memory.len, new_len);
         return true;
     }
 
     fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *AllocationCounter = @ptrCast(@alignCast(context));
         const result = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        if (new_len > memory.len) self.requested_bytes.* += new_len - memory.len;
+        self.recordResize(memory.len, new_len);
         return result;
     }
 
     fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *AllocationCounter = @ptrCast(@alignCast(context));
         self.child.rawFree(memory, alignment, ret_addr);
+        self.recordResize(memory.len, 0);
     }
 };
