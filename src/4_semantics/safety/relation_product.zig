@@ -66,6 +66,51 @@ pub const Product = struct {
         destination: Slot,
     };
 
+    pub const AuthorizationTarget = struct {
+        selected: decision.Formula,
+        available: Slot,
+    };
+
+    /// A copied address retains a selector, while availability belongs to
+    /// the authorization itself. All aliases must name the same cell.
+    /// Each admitted state must select exactly one represented identity.
+    pub fn useAuthorization(
+        targets: []const AuthorizationTarget,
+        mode: enum { check, consume },
+        context: *decision.Context,
+        arena: std.mem.Allocator,
+    ) !Product {
+        const scratch = context.allocator;
+        const writes = try scratch.alloc(decision.Write, if (mode == .consume) targets.len else 0);
+        defer scratch.free(writes);
+        var selected: decision.Formula = .no;
+        var valid: decision.Formula = .yes;
+        for (targets, 0..) |target, index| {
+            const available = try context.variable(target.available);
+            const unique_and_available = try context.select(selected, .no, available);
+            valid = try context.select(target.selected, try context.select(unique_and_available, valid, .no), valid);
+            selected = try context.select(target.selected, .yes, selected);
+            if (mode == .consume) writes[index] = .{
+                .slot = target.available,
+                .value = try context.select(target.selected, .no, available),
+            };
+        }
+        std.mem.sortUnstable(decision.Write, writes, {}, struct {
+            fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
+                return @intFromEnum(left.slot) < @intFromEnum(right.slot);
+            }
+        }.lessThan);
+        for (writes, 0..) |write, index| {
+            if (index != 0 and writes[index - 1].slot == write.slot) return error.UnprovedSeparation;
+        }
+        const ready = try context.select(selected, valid, .no);
+        return fromTransformer(.{
+            .returns = ready,
+            .violates = try context.select(ready, .no, .yes),
+            .writes = writes,
+        }, context, arena);
+    }
+
     pub const RangeMembership = struct {
         source: Slot,
         destination: Slot,
@@ -1272,4 +1317,49 @@ test "safety range separation rejects incomplete and shared partition membership
     const expected = try context.select(entry_relation.returns, admitted, .no);
     try std.testing.expectEqual(expected, try context.select(entry_relation.returns, try composed.returnDomain(&context), .no));
     try std.testing.expectEqual(try context.select(entry_relation.returns, try context.select(admitted, .no, .yes), .no), try context.select(entry_relation.returns, composed.violates, .no));
+}
+
+test "safety authorization consumption is shared by aliases" {
+    const allocator = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = allocator };
+    defer context.deinit();
+    var storage = std.heap.ArenaAllocator.init(allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+
+    const left: Slot = @enumFromInt(0);
+    const right: Slot = @enumFromInt(1);
+    const selector: Slot = @enumFromInt(2);
+    const choose_left = try context.variable(selector);
+    const choose_right = try context.select(choose_left, .no, .yes);
+    const targets = [_]Product.AuthorizationTarget{
+        .{ .selected = choose_right, .available = right },
+        .{ .selected = choose_left, .available = left },
+    };
+    const check = try Product.useAuthorization(&targets, .check, &context, arena);
+    const consume = try Product.useAuthorization(&targets, .consume, &context, arena);
+    const left_live = try context.variable(decision.Relation.coordinate(left, .input));
+    const right_live = try context.variable(decision.Relation.coordinate(right, .input));
+    const entry_choose_left = try context.variable(decision.Relation.coordinate(selector, .input));
+    try std.testing.expectEqual(try context.select(entry_choose_left, left_live, right_live), try consume.returnDomain(&context));
+    try std.testing.expect(try check.preservesCell(left, &context));
+    try std.testing.expect(try check.preservesCell(right, &context));
+
+    const alias_use = try consume.then(check, &context, arena);
+    try std.testing.expectEqual(.no, try alias_use.returnDomain(&context));
+    try std.testing.expectEqual(.yes, alias_use.violates);
+
+    const other = try Product.useAuthorization(&.{
+        .{ .selected = choose_right, .available = left },
+        .{ .selected = choose_left, .available = right },
+    }, .consume, &context, arena);
+    const independent = try consume.then(other, &context, arena);
+    try std.testing.expectEqual(try context.select(left_live, right_live, .no), try independent.returnDomain(&context));
+
+    const unresolved = try Product.useAuthorization(&.{
+        .{ .selected = .yes, .available = left },
+        .{ .selected = .yes, .available = right },
+    }, .consume, &context, arena);
+    try std.testing.expectEqual(.no, try unresolved.returnDomain(&context));
+    try std.testing.expectEqual(.yes, unresolved.violates);
 }
