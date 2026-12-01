@@ -4104,8 +4104,10 @@ owning growth fixture infers 14 of 64 eligible bodies, including
 transfers:
 
 - In the fast path, `push_assume_capacity` binds the generic result of
-  `_trusted_uninit_slot`. The current result layout has no representation
-  for an initialized aggregate containing a storage observation.
+  `_trusted_uninit_slot`. Its `MaybeUninit` result carries an address
+  and a logical index. The checked `allocation_slot` path also attaches an
+  allocation dependency. Neither path proves slot occupancy. The result
+  layout needs to preserve these distinctions across the call boundary.
 - In the growth path, `_grow_dynamic_array` wraps a reference to the old
   allocation in the optional argument passed to `allocate`. The tag-only
   representation cannot carry this borrow.

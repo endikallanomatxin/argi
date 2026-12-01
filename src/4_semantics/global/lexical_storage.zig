@@ -82,7 +82,7 @@ pub fn unaryForwardedArgument(graph: *const g.GlobalSemanticGraph, call: @FieldT
 fn forwardedArgument(graph: *const g.GlobalSemanticGraph, call: anytype, remaining: *usize) ?g.GlobalNodeId {
     if (call.callee_value != null) return null;
     const function = graph.function(call.callee);
-    if (function.flags.is_c_abi or function.safety_primitive != .none or
+    if (function.flags.is_once or function.flags.is_c_abi or function.safety_primitive != .none or
         function.output.len != 1 or function.output_bindings.len != 1 or
         function.input.len != function.input_bindings.len) return null;
     if (graph.semanticType(graph.fields.items[function.output.start].ty) != .pointer) return null;
@@ -91,9 +91,14 @@ fn forwardedArgument(graph: *const g.GlobalSemanticGraph, call: anytype, remaini
     const body = graph.blocks.items[@intFromEnum(function.body orelse return null)];
     const output = graph.binding_refs.items[function.output_bindings.start];
     if (graph.binding(output).initialization != null) return null;
+    // A standalone result expression is an additional evaluation.
+    const statements = graph.node_refs.items[body.nodes.start..][0..body.nodes.len];
+    if (body.ret_val) |result| {
+        if (statements.len == 0 or statements[statements.len - 1] != result) return null;
+    }
     var source: ?g.GlobalBindingId = null;
     var returned = false;
-    for (graph.node_refs.items[body.nodes.start..][0..body.nodes.len]) |id| {
+    for (statements) |id| {
         if (remaining.* == 0 or returned) return null;
         remaining.* -= 1;
         switch (graph.node(id).content) {
@@ -286,6 +291,11 @@ test "forwarded reference proofs select actual inputs and reject effects or cycl
     graph.blocks.items[0].nodes.len = 2;
     try std.testing.expect(addressedTarget(&graph, call) == null);
     graph.blocks.items[0].nodes.len = 1;
+    graph.blocks.items[0].ret_val = @enumFromInt(8);
+    try std.testing.expect(addressedTarget(&graph, call) == null);
+    graph.blocks.items[0].ret_val = @enumFromInt(5);
+    try std.testing.expectEqual(@as(g.GlobalNodeId, @enumFromInt(2)), addressedTarget(&graph, call).?);
+    graph.blocks.items[0].ret_val = null;
     graph.bindings.items[4].initialization = @enumFromInt(1);
     try std.testing.expect(addressedTarget(&graph, call) == null);
     graph.bindings.items[4].initialization = null;
