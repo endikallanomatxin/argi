@@ -4024,5 +4024,7 @@ implementation and of the choice used to report allocation failure.
 The current transformer makes receipt publication linear while preserving a
 separate live observation for lexical copies of the address. A check through
 one of those copies after publication now agrees with the reference checker.
-Actual consumption must retire the shared live observation. Until that is
-represented across calls, consuming primitives stay outside this fragment.
+The discarded-result form of inherited storage establishment can consume an
+unpublished lexical authorization and retire its shared live observation.
+Consuming a published receipt still requires identity shared across calls.
+Retaining the result also requires modeling its lifetime dependencies.

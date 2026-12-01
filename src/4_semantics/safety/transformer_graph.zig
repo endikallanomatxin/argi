@@ -2785,6 +2785,27 @@ const Domain = struct {
         return error.UnrepresentedStorageCapability;
     }
 
+    fn consumeInheritedStorage(self: Domain, state: State, call: @FieldType(graph.Node.Content, "function_call"), input: u32) !State {
+        const arguments = self.semantic.node(call.input).content;
+        if (arguments != .struct_value_literal) return error.UnsupportedTransformerNode;
+        const fields = arguments.struct_value_literal.fields;
+        if (fields.len != 2 or input != 0) return error.InvalidEvidenceCoordinate;
+        const address = self.semantic.value_fields.items[fields.start].value;
+        const root = self.semantic.value_fields.items[fields.start + 1].value;
+        const readable = (try self.opaqueUnsignedAccess(address)) orelse return error.UnsupportedTransformerNode;
+        const available = self.storageAuthorization(address, .transfer) orelse return error.UnrepresentedStorageCapability;
+        const live = self.storageAuthorization(address, .check) orelse return error.UnrepresentedStorageCapability;
+        // A published receipt can have observers outside this frame. For
+        // now only a still-unpublished lexical acquisition can be spent here.
+        for (self.storage_authorizations) |authorization| {
+            if (authorization.available == available) break;
+        } else return error.UnrepresentedStorageCapability;
+        const ready = try self.context.select(readable, try self.liveReceiptAccess(root), .no);
+        const prepared = try self.apply(state, ready, &.{});
+        const consume = try Product.useAuthorization(&.{.{ .selected = .yes, .available = available }}, .consume, self.context, self.arena);
+        return self.apply(try prepared.then(consume, self.context, self.arena), .yes, &.{.{ .slot = live, .value = .no }});
+    }
+
     fn acquireStorage(self: Domain, state: State, binding: graph.GlobalBindingId, call: @FieldType(graph.Node.Content, "function_call")) !State {
         const registry = @import("../primitives/registry.zig");
         const callee = self.semantic.function(call.callee);
@@ -4380,6 +4401,7 @@ const Domain = struct {
                             .disjoint_allocations => return try self.checkedReservationReturn(state, id),
                         };
                         switch (callee.safety_primitive) {
+                            .establish_inherited_storage => return try self.consumeInheritedStorage(state, call, semantics.consumes_storage_input.?),
                             .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
                             .trusted_opaque_relocate => return try self.relocateOpaqueSlots(state, id, call.input),
                             .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),

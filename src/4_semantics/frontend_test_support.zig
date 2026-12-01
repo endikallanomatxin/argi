@@ -283,6 +283,12 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    first :: ProofTestAuthorization = ..ok(._address = address, ._size = 8, ._alignment = 8)
         \\    result = ..ok(._address = copy, ._size = 8, ._alignment = 8)
         \\}
+        \\proof_test_consume_address := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    copy := address
+        \\    trusted_establish_inherited_storage(.address = copy, .root = root)
+        \\}
         \\ProofTestHolder := (.ffi: $&ForeignFunctionInterface)
         \\proof_test_projected_authorization := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
         \\    assume ffi := holder&.ffi
@@ -385,6 +391,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward_observation(.allocation = $&first)
         \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
         \\    proof_test_publish_address_twice(.ffi = system.ffi)
+        \\    proof_test_consume_address(.ffi = system.ffi, .root = erase_reference#(Allocation)(.base = &first).reference)
         \\    proof_test_reuse_packed_address(.ffi = system.ffi)
         \\    proof_test_native_authorization(.ffi = system.ffi)
         \\    holder :: ProofTestHolder = (.ffi = system.ffi)
@@ -479,6 +486,12 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const reused = (try summaries.infer(try find(graph, "proof_test_reuse_packed_address"))).?.factored_effect.?;
                 try std.testing.expectEqual(ffi_live, try reused.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), reused.violates);
+                const consumed = (try summaries.infer(try find(graph, "proof_test_consume_address"))).?.factored_effect.?;
+                const consume_ffi_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const consume_root_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                try std.testing.expectEqual(consume_ffi_live, try consumed.returnDomain(&context));
+                const consume_inputs_live = try context.select(consume_ffi_live, consume_root_live, .no);
+                try std.testing.expectEqual(try context.select(consume_inputs_live, .no, .yes), consumed.violates);
                 const repeated_publication = (try summaries.infer(try find(graph, "proof_test_publish_address_twice"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.no, try repeated_publication.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.yes, repeated_publication.violates);
