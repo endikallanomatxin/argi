@@ -242,7 +242,7 @@ pub const Evidence = struct {
         method: u32,
         /// Checked externally for every permitted implementation. Formal
         /// coordinates are receiver regions followed by explicit arguments.
-        contract: decision.Contract,
+        effect: Product,
         arity: usize,
     };
 
@@ -3286,8 +3286,8 @@ const Domain = struct {
             .no,
         );
         const with_receiver = try self.apply(state, ready, &.{});
-        const promised = try method.contract.call(self.context);
-        const returned = try self.composeRelation(with_receiver, try promised.instantiate(mapping, self.footprint, self.context), self.footprint);
+        const effect = try method.effect.rebase(mapping, self.footprint.len, self.context, self.arena);
+        const returned = try with_receiver.then(effect, self.context, self.arena);
         return self.retireReservationChecks(returned, .{ .dense_call = mapping });
     }
 
@@ -4930,17 +4930,20 @@ test "safety transformer semantic graph virtual dispatch keeps handle and receiv
     var context: decision.Context = .{ .allocator = a };
     defer context.deinit();
     const slot: Slot = @enumFromInt(0);
-    const keep = try decision.Relation.fromTransformer(.{}, &.{slot}, &context);
-    const clear = try decision.Relation.fromTransformer(.{ .writes = &.{.{ .slot = slot, .value = .no }} }, &.{slot}, &context);
-    const contract: decision.Contract = .{ .outcomes = (try keep.join(clear, &context)).returns };
-    try std.testing.expectEqual(null, try contract.check(clear, &context));
+    var storage = std.heap.ArenaAllocator.init(a);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const keep: Product = .{};
+    const clear = try Product.fromTransformer(.{ .writes = &.{.{ .slot = slot, .value = .no }} }, &context, arena);
+    const outcomes = try keep.join(clear, &context, arena);
+    const effect = try Product.publishContract(clear, .yes, outcomes, &context, arena);
     var evidence: Evidence = .{
         .extra_slots = 2,
         .virtual_handles = &.{.{ .binding = handle, .regions = &.{region}, .live = @enumFromInt(2) }},
         .authority = &.{.{ .binding = handle, .read = @enumFromInt(3) }},
     };
     try std.testing.expectError(error.MissingCallTransformer, inferWithEvidence(&semantic, @enumFromInt(0), &.{ handle, region }, &.{}, evidence, &context, .{}));
-    evidence.virtual_methods = &.{.{ .registry = registry, .method = 1, .contract = contract, .arity = 1 }};
+    evidence.virtual_methods = &.{.{ .registry = registry, .method = 1, .effect = effect, .arity = 1 }};
     const relation = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ handle, region }, &.{}, evidence, &context, .{})).?;
     const Valuation = struct {
         entry: u4,
