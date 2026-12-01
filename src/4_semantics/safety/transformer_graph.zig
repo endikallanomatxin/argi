@@ -1735,17 +1735,7 @@ const Domain = struct {
                 try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
             }
         }
-        for (self.reservation_checks) |check| {
-            const affected = for (check.operands) |operand| {
-                const binding = freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
-                if (binding == source or binding == destination) break true;
-            } else false;
-            if (!affected) continue;
-            // These coordinates describe the values evaluated by the guard.
-            // A different owner in either lexical slot needs fresh evidence.
-            const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(check.separated));
-            try retired.append(self.context.allocator, .{ .slot = check.separated, .value = value });
-        }
+        try self.collectRetiredReservations(&retired, .{ .move = .{ source, destination } }, when);
         if (retired.items.len == 0) return state;
         std.mem.sortUnstable(decision.Write, retired.items, {}, struct {
             fn lessThan(_: void, left: decision.Write, right: decision.Write) bool {
@@ -2334,7 +2324,7 @@ const Domain = struct {
         const with_receiver = try self.apply(state, ready, &.{});
         const promised = try method.contract.call(self.context);
         const returned = try self.composeRelation(with_receiver, try promised.instantiate(mapping, self.footprint, self.context), self.footprint);
-        return self.retireCallReservationChecks(returned, @as(?[]const Slot, mapping));
+        return self.retireReservationChecks(returned, .{ .dense_call = mapping });
     }
 
     const ResultTarget = struct {
@@ -2609,7 +2599,7 @@ const Domain = struct {
                     for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
                     break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
                 };
-                var completed = try self.retireCallReservationChecks(returned, @as(?[]const ?Slot, mapping));
+                var completed = try self.retireReservationChecks(returned, .{ .sparse_call = mapping });
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
@@ -2648,30 +2638,51 @@ const Domain = struct {
                 }
             }
             const returned = try state.then(effect, self.context, self.arena);
-            return self.retireCallReservationChecks(returned, @as(?[]const Slot, null));
+            return self.retireReservationChecks(returned, .shared_call);
         }
         return error.MissingCallTransformer;
     }
 
-    fn retireCallReservationChecks(self: Domain, state: State, mapping: anytype) !State {
-        var next = state;
+    const ReservationChange = union(enum) {
+        move: [2]graph.GlobalBindingId,
+        generation: Slot,
+        shared_call,
+        dense_call: []const Slot,
+        sparse_call: []const ?Slot,
+    };
+
+    fn collectRetiredReservations(self: Domain, writes: *std.ArrayList(decision.Write), change: ReservationChange, when: decision.Formula) !void {
         for (self.reservation_checks) |check| {
-            const exposed = for (check.operands) |operand| {
-                const binding = if (borrowedField(self.semantic, operand)) |field|
-                    field.binding
-                else
-                    freshCustodyTarget(self.semantic, self.custody, operand) orelse continue;
-                const cell = try self.coordinate(binding);
-                if (mapping) |bound| {
-                    if (std.mem.indexOfScalar(@TypeOf(bound[0]), bound, cell) == null) continue;
+            const affected = for (check.operands) |operand| {
+                const observation = self.receiptObservation(operand) catch continue;
+                if (change == .generation) {
+                    if (observation.live == change.generation) break true;
+                    continue;
                 }
-                // A call can replace an occupied owner with another
-                // occupied owner. An unchanged bit cannot frame its identity.
-                break true;
+                // A saved reference is invalidated through its live bit.
+                // A fresh address must also track replacement of its slot.
+                if (observation.live != observation.storage and observation.initialized == null) continue;
+                const changed = switch (change) {
+                    .generation => unreachable,
+                    .shared_call => true,
+                    .dense_call => |slots| std.mem.indexOfScalar(Slot, slots, observation.storage) != null,
+                    .sparse_call => |slots| std.mem.indexOfScalar(?Slot, slots, observation.storage) != null,
+                    .move => |bindings| try self.coordinate(bindings[0]) == observation.storage or
+                        try self.coordinate(bindings[1]) == observation.storage,
+                };
+                if (changed) break true;
             } else false;
-            if (exposed) next = try self.apply(next, .yes, &.{.{ .slot = check.separated, .value = .no }});
+            if (!affected) continue;
+            const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(check.separated));
+            try writes.append(self.context.allocator, .{ .slot = check.separated, .value = value });
         }
-        return next;
+    }
+
+    fn retireReservationChecks(self: Domain, state: State, change: ReservationChange) !State {
+        var writes: std.ArrayList(decision.Write) = .empty;
+        defer writes.deinit(self.context.allocator);
+        try self.collectRetiredReservations(&writes, change, .yes);
+        return if (writes.items.len == 0) state else self.apply(state, .yes, writes.items);
     }
 
     fn precedingStatement(self: Domain, consumer: graph.GlobalNodeId) ?graph.GlobalNodeId {
@@ -3034,16 +3045,8 @@ const Domain = struct {
             [2]decision.Write{ occupancy, live }
         else
             [2]decision.Write{ live, occupancy };
-        var updated = try self.apply(state, safe, &writes);
-        for (self.reservation_checks) |check| {
-            const observes_field = for (check.operands) |operand| {
-                const observation = self.receiptObservation(operand) catch continue;
-                if (observation.live == backing.live) break true;
-            } else false;
-            if (observes_field)
-                updated = try self.apply(updated, .yes, &.{.{ .slot = check.separated, .value = .no }});
-        }
-        return updated;
+        const updated = try self.apply(state, safe, &writes);
+        return self.retireReservationChecks(updated, .{ .generation = backing.live });
     }
 
     fn destructorArgument(self: Domain, input_id: graph.GlobalNodeId) !graph.GlobalNodeId {
