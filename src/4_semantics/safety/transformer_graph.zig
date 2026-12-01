@@ -2923,25 +2923,27 @@ const Domain = struct {
             opaqueUnsignedRecord(self.semantic, self.semantic.binding(binding).ty);
     }
 
-    fn opaqueRecordAccess(self: Domain, id: graph.GlobalNodeId) anyerror!decision.Formula {
+    fn evaluateOpaqueRecord(self: Domain, state: State, id: graph.GlobalNodeId) anyerror!State {
         const node = self.semantic.node(id);
         const ty = node.ty orelse return error.UnsupportedTransformerNode;
+        if (!opaqueResultType(self.semantic, ty)) return error.UnsupportedTransformerNode;
+        if (projectedCall(self.semantic, id)) |call|
+            return self.directCall(state, call, null, true);
         if (untrackedUnsigned(self.semantic, ty)) {
             if (self.storageAuthorization(id) != null) return error.UnrepresentedStorageCapability;
-            return (try self.opaqueUnsignedAccess(id)) orelse error.UnsupportedTransformerNode;
+            return self.apply(state, (try self.opaqueUnsignedAccess(id)) orelse return error.UnsupportedTransformerNode, &.{});
         }
-        if (!opaqueUnsignedRecord(self.semantic, ty)) return error.UnsupportedTransformerNode;
         switch (node.content) {
             .struct_value_literal => |record| {
-                var ready: decision.Formula = .yes;
+                var evaluated = state;
                 for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
-                    ready = try self.context.select(ready, try self.opaqueRecordAccess(field.value), .no);
-                return ready;
+                    evaluated = try self.evaluateOpaqueRecord(evaluated, field.value);
+                return evaluated;
             },
             .binding_use => |binding| {
                 if (!self.isOpaqueUnsignedRecordLocal(binding)) return error.UnsupportedTransformerNode;
                 const slot = try self.coordinate(binding);
-                return self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+                return self.apply(state, try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no), &.{});
             },
             else => return error.UnsupportedTransformerNode,
         }
@@ -2957,8 +2959,8 @@ const Domain = struct {
             const evaluated = try self.directCall(state, call, null, true);
             return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
         }
-        const ready = try self.context.select(try self.opaqueRecordAccess(rhs), permission, .no);
-        return self.apply(state, ready, &.{.{ .slot = slot, .value = .yes }});
+        const evaluated = try self.evaluateOpaqueRecord(state, rhs);
+        return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
     }
 
     fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
@@ -3134,7 +3136,16 @@ const Domain = struct {
             .struct_field_access => |field| blk: {
                 if (!self.opaque_unsigned_reads) break :blk null;
                 var root = self.semantic.node(field.value).content;
-                while (root == .struct_field_access) root = self.semantic.node(root.struct_field_access.value).content;
+                var first_field = field.field_index;
+                while (root == .struct_field_access) {
+                    const projection = root.struct_field_access;
+                    const parent_ty = self.semantic.node(projection.value).ty orelse break :blk null;
+                    if (types.isCUnion(self.semantic, parent_ty)) break :blk null;
+                    const projected_ty = value_shape.projectedType(self.semantic, parent_ty, .{ .field = projection.field_index }) orelse break :blk null;
+                    if (!opaqueUnsignedRecord(self.semantic, projected_ty)) break :blk null;
+                    first_field = projection.field_index;
+                    root = self.semantic.node(projection.value).content;
+                }
                 if (root == .binding_use and self.isOpaqueUnsignedRecordLocal(root.binding_use)) {
                     const slot = try self.coordinate(root.binding_use);
                     break :blk try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
@@ -3155,15 +3166,15 @@ const Domain = struct {
                     // evaluation alone does not grant their provenance.
                     break :blk try self.context.select(try self.context.variable(owner), try self.access(owner, false), .no);
                 }
-                if (base != .dereference) break :blk null;
-                const pointer = self.semantic.node(base.dereference.pointer);
+                if (root != .dereference) break :blk null;
+                const pointer = self.semantic.node(root.dereference.pointer);
                 if (pointer.content != .binding_use) break :blk null;
                 const binding = pointer.content.binding_use;
                 const parameter = self.semantic.binding(binding);
                 const reference = self.semantic.semanticType(parameter.ty);
                 if (reference != .pointer or parameter.mutability != .constant or
                     parameter.deferred_initialization) break :blk null;
-                if (unsignedCellIndex(self.unsigned_cells, .{ .binding = binding, .field = field.field_index }) != null)
+                if (unsignedCellIndex(self.unsigned_cells, .{ .binding = binding, .field = first_field }) != null)
                     break :blk null;
                 _ = self.findObservedBacking(binding, null) catch break :blk null;
                 break :blk try self.enclosingAccess(binding, false);
@@ -3447,7 +3458,7 @@ const Domain = struct {
             if (discard_opaque_result) {
                 if (result != null or resolved.formal_count == null or resolved.result_storage != .plain or
                     (resolved.opaque_outputs.len == 0 and
-                        !untrackedUnsigned(self.semantic, resolved.result_type orelse return error.UnsupportedTransformerNode)))
+                        !opaqueResultType(self.semantic, resolved.result_type orelse return error.UnsupportedTransformerNode)))
                     return error.UnsupportedTransformerNode;
             } else if (resolved.opaque_outputs.len != 0 or (result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
             if (resolved.formal_count) |count| {
