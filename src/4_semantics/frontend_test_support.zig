@@ -262,10 +262,13 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    if size != 0 and second&._storage_size == 0 { abort }
         \\    if size == 0 or first&._storage_size == 0 { abort }
         \\}
-        \\proof_test_native_authorization := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\ProofTestAuthorization := (..ok AcquiredStorage, ..failed)
+        \\proof_test_native_authorization := (.ffi: $&ForeignFunctionInterface) -> (.result: ProofTestAuthorization) {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { result = ..failed; return }
         \\    copy := address
         \\    _require_storage_capability(.address = copy)
+        \\    result = ..ok(._address = copy, ._size = 8, ._alignment = 8)
         \\}
         \\proof_test_round := (.size: UIntNative, .alignment: UIntNative) -> (.result: UIntNative) {
         \\    rounded ::= page_allocator_round_up(.size = size, .alignment = alignment).rounded
@@ -405,6 +408,15 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const ffi_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(ffi_live, try native.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(ffi_live, .no, .yes), native.violates);
+                const error_tag = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+                const origin = try context.variable(decision.Relation.coordinate(@enumFromInt(5), .input));
+                const success = try native.selectOutcome(try context.select(error_tag, .no, .yes), &context, storage.allocator());
+                const failure = try native.selectOutcome(error_tag, &context, storage.allocator());
+                try std.testing.expectEqual(ffi_live, try success.returnDomain(&context));
+                try std.testing.expectEqual(ffi_live, try failure.returnDomain(&context));
+                try std.testing.expect(try success.establishes(ffi_live, try context.select(occupied, origin, .no), &context));
+                try std.testing.expect(try failure.establishes(ffi_live, try context.select(occupied, .no, try context.select(origin, .no, .yes)), &context));
                 const round = (try summaries.infer(try find(graph, "page_allocator_round_up"))).?.factored_effect.?;
                 const round_wrapper = (try summaries.infer(try find(graph, "proof_test_round"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.yes, try round_wrapper.returnDomain(&context));

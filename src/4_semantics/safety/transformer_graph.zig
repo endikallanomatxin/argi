@@ -2249,6 +2249,38 @@ const Domain = struct {
         }
     }
 
+    fn packAcquiredRecord(self: Domain, state: State, payload: Evidence.ChoicePayload, value: graph.GlobalNodeId, permission: decision.Formula) !State {
+        const node = self.semantic.node(value);
+        const ty = node.ty orelse return error.UnsupportedTransformerNode;
+        if (node.content != .struct_value_literal or types.isCUnion(self.semantic, ty))
+            return error.UnsupportedTransformerNode;
+        const record = node.content.struct_value_literal;
+        const fields = types.fields(self.semantic, ty) orelse return error.UnsupportedTransformerNode;
+        if (record.fields.len != fields.len) return error.UnsupportedTransformerNode;
+        const origins = self.originClasses(payload.binding);
+        if (origins.len != 1) return error.UnrepresentedStorageCapability;
+
+        var readable = permission;
+        var available: ?Slot = null;
+        for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+            const safe = (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
+            readable = try self.context.select(readable, safe, .no);
+            if (self.storageAuthorization(field.value)) |authorization| {
+                if (available != null) return error.UnrepresentedStorageCapability;
+                available = authorization;
+            }
+        }
+        // The record publishes membership in the acquired origin class.
+        // This does not establish a generation or access to the bytes.
+        const authorization = available orelse return error.UnrepresentedStorageCapability;
+        const check = try Product.useAuthorization(&.{.{ .selected = .yes, .available = authorization }}, .check, self.context, self.arena);
+        const checked = try state.then(check, self.context, self.arena);
+        return self.apply(checked, try self.context.select(try self.choiceVacant(payload), readable, .no), &.{
+            .{ .slot = payload.occupied, .value = .yes },
+            .{ .slot = origins[0], .value = .yes },
+        });
+    }
+
     fn packChoice(self: Domain, state: State, payload: Evidence.ChoicePayload, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
         const ty = self.semantic.binding(payload.binding).ty;
         const destination = try self.coordinate(payload.binding);
@@ -2280,6 +2312,8 @@ const Domain = struct {
         const installed = if (choice.variant == payload.variant) blk: {
             const value = choice.payload orelse return error.UnsupportedTransformerNode;
             const move = self.semantic.node(value).content;
+            if (move == .struct_value_literal)
+                break :blk try self.packAcquiredRecord(state, payload, value, permission);
             if (move != .move_value) return error.UnsupportedTransformerNode;
             const selected = self.semantic.node(move.move_value).content;
             if (selected != .binding_use) return error.UnsupportedTransformerNode;
