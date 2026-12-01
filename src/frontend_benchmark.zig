@@ -202,22 +202,19 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
 const SignatureShape = enum { builtin, scalar_reference, aggregate_reference, concurrent_reference, record, choice, virtual, other };
 
 fn signatureShape(semantic: *const @import("4_semantics/global/graph.zig").GlobalSemanticGraph, id: @import("4_semantics/global/graph.zig").GlobalTypeId) SignatureShape {
-    const types = @import("4_semantics/global/types.zig");
-    return switch (semantic.semanticType(id)) {
-        .builtin => .builtin,
+    const value_shape = @import("4_semantics/safety/value_shape.zig");
+    return switch (value_shape.describe(semantic, id)) {
+        .scalar => .builtin,
         .virtual => .virtual,
-        .pointer => |pointer| if (pointer.mutability == .concurrent)
+        .reference => |pointer| if (pointer.mutability == .concurrent)
             .concurrent_reference
         else if (semantic.semanticType(pointer.child) == .builtin)
             .scalar_reference
         else
             .aggregate_reference,
-        else => if (types.variants(semantic, id) != null)
-            .choice
-        else if (types.fields(semantic, id) != null)
-            .record
-        else
-            .other,
+        .choice => .choice,
+        .record => .record,
+        .opaque_value => if (semantic.semanticType(id) == .builtin) .builtin else .other,
     };
 }
 
@@ -428,7 +425,7 @@ fn measureOwningChoiceTransfers(semantic: *const @import("4_semantics/global/gra
     if (function.output_bindings.len != 1) return;
     const output = semantic.binding_refs.items[function.output_bindings.start];
     const ty = semantic.binding(output).ty;
-    const owner = inference.owningChoiceVariant(semantic, ty) orelse return;
+    const owner = @import("4_semantics/safety/value_shape.zig").owningChoiceVariant(semantic, ty) orelse return;
     const body_id = function.body orelse return;
     const body = semantic.blocks.items[@intFromEnum(body_id)];
     const statements = semantic.node_refs.items[body.nodes.start..][0..body.nodes.len];

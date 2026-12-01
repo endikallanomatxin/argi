@@ -5,6 +5,7 @@ const std = @import("std");
 const graph = @import("../global/graph.zig");
 const replacement_plan = @import("../global/replacement.zig");
 const types = @import("../global/types.zig");
+const value_shape = @import("value_shape.zig");
 const flow_mod = @import("structured_flow.zig");
 const decision = @import("decision_transformer.zig");
 const Product = @import("relation_product.zig").Product;
@@ -587,7 +588,7 @@ fn inferProductFlow(
                     try scalar_locals.append(allocator, id);
                 continue;
             }
-            if (node == .binding_declaration and owningChoiceVariant(semantic, local.ty) != null) {
+            if (node == .binding_declaration and value_shape.owningChoiceVariant(semantic, local.ty) != null) {
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null) {
                     try scalar_locals.append(allocator, id);
                     try local_choices.append(allocator, id);
@@ -639,7 +640,7 @@ fn inferProductFlow(
         const variant = for (evidence.choice_payloads) |payload| {
             if (payload.binding == scrutinee.binding_use) break payload.variant;
         } else if (std.mem.indexOfScalar(graph.GlobalBindingId, local_choices.items, scrutinee.binding_use) != null)
-            owningChoiceVariant(semantic, semantic.binding(scrutinee.binding_use).ty).?
+            value_shape.owningChoiceVariant(semantic, semantic.binding(scrutinee.binding_use).ty).?
         else
             continue;
         if (case.variant != variant) {
@@ -712,7 +713,7 @@ fn inferProductFlow(
         const end = try std.math.add(usize, width, 2);
         try choice_payloads.append(allocator, .{
             .binding = binding,
-            .variant = owningChoiceVariant(semantic, semantic.binding(binding).ty).?,
+            .variant = value_shape.owningChoiceVariant(semantic, semantic.binding(binding).ty).?,
             .initialized = @enumFromInt(width),
             .occupied = @enumFromInt(width + 1),
         });
@@ -918,7 +919,7 @@ pub const GroupMember = struct {
         if (inputs.len != function.input.len or outputs.len != 1 or function.output.len != 1) return null;
         const result = semantic.binding_refs.items[outputs.start];
         const result_ty = semantic.binding(result).ty;
-        const owns = owningChoiceVariant(semantic, result_ty) != null;
+        const owns = value_shape.owningChoiceVariant(semantic, result_ty) != null;
         if (!owns and binaryChoiceRange(semantic, result_ty) == null) return null;
         const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -957,7 +958,7 @@ pub const GroupMember = struct {
     }
 
     fn owningResult(self: GroupMember, semantic: *const graph.GlobalSemanticGraph) ?graph.GlobalVariantId {
-        return owningChoiceVariant(semantic, semantic.binding(self.result orelse return null).ty);
+        return value_shape.owningChoiceVariant(semantic, semantic.binding(self.result orelse return null).ty);
     }
 };
 
@@ -1536,22 +1537,7 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
 }
 
 fn plainPayloadType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return !types.hasDestructor(semantic, ty) and @import("value_shape.zig").isPlainValue(semantic, ty);
-}
-
-pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
-    const range = types.variants(semantic, ty) orelse return null;
-    if (range.len != 2) return null;
-    var owner: ?graph.GlobalVariantId = null;
-    for (semantic.variants.items[range.start..][0..range.len], range.start..) |variant, index| {
-        if (variant.payload_type) |payload| {
-            if (types.hasDestructor(semantic, payload)) {
-                if (owner != null) return null;
-                owner = @enumFromInt(index);
-            } else if (!plainPayloadType(semantic, payload)) return null;
-        }
-    }
-    return owner;
+    return value_shape.isPlainValue(semantic, ty);
 }
 
 fn binaryChoiceRange(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {

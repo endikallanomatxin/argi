@@ -2,6 +2,29 @@
 const graph = @import("../global/graph.zig");
 const types = @import("../global/types.zig");
 
+/// A shallow view of the semantic type. Children are graph identities,
+/// so consumers expand only the fields or alternatives they need.
+pub const Shape = union(enum) {
+    scalar,
+    reference: @FieldType(graph.GlobalType, "pointer"),
+    record: graph.FieldRange,
+    choice: graph.VariantRange,
+    virtual: graph.GlobalTypeId,
+    opaque_value,
+};
+
+pub fn describe(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) Shape {
+    switch (semantic.semanticType(ty)) {
+        .pointer => |reference| return .{ .reference = reference },
+        .virtual => |contract| return .{ .virtual = contract },
+        else => {},
+    }
+    if (isPlainScalar(semantic, ty)) return .scalar;
+    if (types.fields(semantic, ty)) |fields| return .{ .record = fields };
+    if (types.variants(semantic, ty)) |variants| return .{ .choice = variants };
+    return .opaque_value;
+}
+
 pub fn isPlainScalar(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const shape = semantic.semanticType(ty);
     return shape == .builtin and switch (shape.builtin) {
@@ -28,7 +51,9 @@ pub fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.Global
 }
 
 pub fn isPlainChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const variants = types.variants(semantic, ty) orelse return false;
+    const shape = describe(semantic, ty);
+    if (shape != .choice) return false;
+    const variants = shape.choice;
     if (types.hasDestructor(semantic, ty)) return false;
     for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
         if (variant.payload_type) |payload| {
@@ -55,4 +80,21 @@ pub fn isPlainRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.Globa
         if (!isPlainValue(semantic, field.ty)) return false;
     }
     return true;
+}
+
+pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
+    const shape = describe(semantic, ty);
+    if (shape != .choice) return null;
+    const range = shape.choice;
+    if (range.len != 2) return null;
+    var owner: ?graph.GlobalVariantId = null;
+    for (semantic.variants.items[range.start..][0..range.len], range.start..) |variant, index| {
+        if (variant.payload_type) |payload| {
+            if (types.hasDestructor(semantic, payload)) {
+                if (owner != null) return null;
+                owner = @enumFromInt(index);
+            } else if (!isPlainValue(semantic, payload)) return null;
+        }
+    }
+    return owner;
 }
