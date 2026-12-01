@@ -227,7 +227,7 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
         \\proof_test_gate := (.first: &Allocation, .second: &Allocation, .pass: Bool, .span: UIntNative) -> () {
         \\    if span > second&._storage_address - first&._storage_address { abort }
         \\    if pass {
-        \\        _trust_disjoint_allocations(.first = first, .second = second)
+        \\        _require_disjoint_allocations(.first = first, .second = second)
         \\    } else {
         \\        abort
         \\    }
@@ -263,7 +263,10 @@ test "safety infers separation through ordinary procedures compiled from Argi" {
                 defer storage.deinit();
                 var context: decision.Context = .{ .allocator = std.testing.allocator };
                 defer context.deinit();
-                const gate = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_gate"), &.{}, &context, storage.allocator(), .{})).?;
+                const guard_id = try find(graph, "_require_disjoint_allocations");
+                try std.testing.expect(graph.function(guard_id).safety_primitive == .none);
+                const guard = (try inference.inferReadOnlyProcedure(graph, guard_id, &.{}, &context, storage.allocator(), .{})).?;
+                const gate = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_gate"), &.{guard}, &context, storage.allocator(), .{})).?;
                 const forward = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_forward"), &.{gate}, &context, storage.allocator(), .{})).?;
                 const guarantee = forward.reservation_postconditions[0];
                 try std.testing.expectEqual([2]usize{ 1, 0 }, guarantee.arguments);

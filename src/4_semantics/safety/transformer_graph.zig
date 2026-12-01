@@ -2386,6 +2386,13 @@ const Domain = struct {
         if (!self.opaque_unsigned_reads and self.opaque_unsigned_inputs.len == 0) return null;
         const node = self.semantic.node(id).content;
         if (node != .comparison) return null;
+        const comparison_node = node.comparison;
+        if (comparison_node.operator == .equal or comparison_node.operator == .not_equal) {
+            if (self.semantic.node(comparison_node.right).content == .bool_literal)
+                return self.opaqueComparisonAccess(comparison_node.left);
+            if (self.semantic.node(comparison_node.left).content == .bool_literal)
+                return self.opaqueComparisonAccess(comparison_node.right);
+        }
         const left = (try self.opaqueUnsignedAccess(node.comparison.left)) orelse return null;
         const right = (try self.opaqueUnsignedAccess(node.comparison.right)) orelse return null;
         return try self.context.select(left, right, .no);
@@ -5707,7 +5714,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
         .declaration = @enumFromInt(0),
         .input = .{ .start = 0, .len = 2 },
         .output = .{ .start = 0, .len = 0 },
-        .safety_primitive = .require_disjoint_allocations,
+        .safety_primitive = .trust_disjoint_allocations,
     });
     const first: graph.GlobalNodeId = @enumFromInt(0);
     const second: graph.GlobalNodeId = @enumFromInt(1);
@@ -5767,21 +5774,17 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectError(error.UnprovedSeparation, consumer.checkedBackingSeparation(.{ bindings[0], bindings[0] }, first));
 
     const effect = inferred.effect;
-    semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
-    const trusted = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?;
-    try std.testing.expectEqualSlices(ReservationCheck, inferred.reservation_checks, trusted.reservation_checks);
-    try std.testing.expectEqualDeep(effect, trusted.effect);
-    const published = try trusted.reservationPostconditions(&semantic, bindings, arena.allocator());
+    const published = try inferred.reservationPostconditions(&semantic, bindings, arena.allocator());
     try std.testing.expectEqualSlices(ReservationPostcondition, &.{.{
         .arguments = .{ 0, 1 },
         .separated = separated,
     }}, published);
-    const reordered = try trusted.reservationPostconditions(&semantic, &.{ bindings[1], bindings[0] }, arena.allocator());
+    const reordered = try inferred.reservationPostconditions(&semantic, &.{ bindings[1], bindings[0] }, arena.allocator());
     try std.testing.expectEqualSlices(ReservationPostcondition, &.{.{
         .arguments = .{ 1, 0 },
         .separated = separated,
     }}, reordered);
-    try std.testing.expectEqual(@as(usize, 0), (try trusted.reservationPostconditions(&semantic, bindings[0..1], arena.allocator())).len);
+    try std.testing.expectEqual(@as(usize, 0), (try inferred.reservationPostconditions(&semantic, bindings[0..1], arena.allocator())).len);
     try semantic.binding_refs.appendSlice(a, bindings);
     const wrapper: graph.GlobalFunctionId = @enumFromInt(1);
     try semantic.functions.append(a, .{
@@ -5800,7 +5803,7 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     _ = semantic.blocks.pop();
     _ = semantic.node_refs.pop();
     _ = semantic.nodes.pop();
-    try std.testing.expectEqualDeep(trusted.effect, modular.effect);
+    try std.testing.expectEqualDeep(inferred.effect, modular.effect);
     try std.testing.expectEqualSlices(ReservationPostcondition, published, try modular.reservationPostconditions(&semantic, bindings, arena.allocator()));
     semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));

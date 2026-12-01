@@ -3904,3 +3904,13 @@ registration once an ordinary function summary can export the receipt
 pair and instantiate it on a caller's snapshots. A callee-local proof
 bit alone cannot identify that pair. Test the transition with an
 unregistered wrapper and a caller that consumes its inferred guarantee.
+
+The allocation guard now uses ordinary control flow and establishes the
+fact with `_trust_disjoint_allocations` after the range check. The
+compiled-source test infers its summary and composes it through two
+ordinary callers. The guard checks both declared extents against the
+distance between ordered starts and retains the empty-range behavior.
+The experimental analysis treats those comparisons as nondeterministic
+branches after checking operand reads. The byte-range helper used by
+the separate opaque relocation experiment still has its existing
+registration.

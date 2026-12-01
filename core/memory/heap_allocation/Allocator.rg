@@ -38,14 +38,24 @@ allocate_bytes := #(.SelfType: Type: Allocator#(SelfType)) (
 -- Check both authenticated storage extents and the extents passed to
 -- cleanup. A provider still owns any effects beyond those bounds.
 _require_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> () {
-    first_size ::= first&._storage_size
-    if first&._release_size > first_size { first_size = first&._release_size }
-    second_size ::= second&._storage_size
-    if second&._release_size > second_size { second_size = second&._release_size }
-    _require_disjoint_byte_ranges(
-        .first = first&._storage_address, .first_size = first_size,
-        .second = second&._storage_address, .second_size = second_size
-    )
+    if [
+        [first&._storage_size != 0 or first&._release_size != 0]
+        and [second&._storage_size != 0 or second&._release_size != 0]
+    ] {
+        -- Compare both extents against the distance between the ordered starts.
+        if first&._storage_address <= second&._storage_address {
+            if [
+                first&._storage_size > second&._storage_address - first&._storage_address
+                or first&._release_size > second&._storage_address - first&._storage_address
+            ] { abort }
+        } else {
+            if [
+                second&._storage_size > first&._storage_address - second&._storage_address
+                or second&._release_size > first&._storage_address - second&._storage_address
+            ] { abort }
+        }
+    }
+    _trust_disjoint_allocations(.first = first, .second = second)
 }
 
 -- Assume the evaluated live reservations have disjoint storage and release
