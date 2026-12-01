@@ -110,7 +110,6 @@ pub const Evidence = struct {
     consumed_formals: []const graph.GlobalBindingId = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
-    reservation_checks: []const ReservationCheck = &.{},
 
     observed_backings: []const ObservedBacking = &.{},
     // Tests can inspect the inferred local observation bits on return.
@@ -119,12 +118,6 @@ pub const Evidence = struct {
     authority: []const Authority = &.{},
     virtual_handles: []const VirtualHandle = &.{},
     virtual_methods: []const VirtualMethod = &.{},
-
-    pub const ReservationCheck = struct {
-        statement: graph.GlobalNodeId,
-        /// Predicate on the pair of observations evaluated by statement.
-        separated: Slot,
-    };
 
     pub const UnsignedCell = struct {
         binding: graph.GlobalBindingId,
@@ -256,7 +249,18 @@ pub fn inferWithEvidence(
     return try inferred.effect.materialize(footprint, context, arena.allocator());
 }
 
-pub const InferredProduct = struct { effect: Product, width: usize };
+pub const ReservationCheck = struct {
+    statement: graph.GlobalNodeId,
+    separated: Slot,
+};
+
+pub const InferredProduct = struct {
+    effect: Product,
+    width: usize,
+    /// Coordinates for checks in this graph. They describe the evaluated
+    /// snapshots and still require rebinding before use at a call boundary.
+    reservation_checks: []const ReservationCheck = &.{},
+};
 
 /// Infer in callee coordinates. The caller's arena owns the factors and
 /// their footprints, so the result can be used as a modular call effect.
@@ -396,6 +400,21 @@ fn inferProductFlow(
             }
         }
         published_width = try std.math.add(usize, published_width, try unsignedWidth(semantic, try unsignedCellType(semantic, cell)));
+    }
+    const unsigned_end = published_width;
+    var reservation_checks: std.ArrayList(ReservationCheck) = .empty;
+    defer reservation_checks.deinit(allocator);
+    for (flow.blocks) |block| {
+        if (block.action != .statement) continue;
+        const statement = block.action.statement;
+        const operands = checkedOperands(semantic, statement) orelse continue;
+        if (operands != .allocations) continue;
+        for (reservation_checks.items) |previous| {
+            if (previous.statement == statement) break;
+        } else {
+            try reservation_checks.append(allocator, .{ .statement = statement, .separated = @enumFromInt(published_width) });
+            published_width = try std.math.add(usize, published_width, 1);
+        }
     }
     var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer custody.deinit(allocator);
@@ -559,7 +578,7 @@ fn inferProductFlow(
     const unsigned_order = if (unsigned_locals.items.len == 0)
         footprint
     else
-        try interleaveUnsigned(semantic, evidence.unsigned_cells, unsigned_locals.items, unsigned_start, published_width, unsigned_local_start, footprint, scratch);
+        try interleaveUnsigned(semantic, evidence.unsigned_cells, unsigned_locals.items, unsigned_start, unsigned_end, unsigned_local_start, footprint, scratch);
     const domain: Domain = .{
         .arena = scratch,
         .semantic = semantic,
@@ -591,7 +610,7 @@ fn inferProductFlow(
         .relocations = evidence.relocations,
         .runtime_proof_start = runtime_proof_start,
         .observed_backings = evidence.observed_backings,
-        .reservation_checks = evidence.reservation_checks,
+        .reservation_checks = reservation_checks.items,
         .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
@@ -627,7 +646,7 @@ fn inferProductFlow(
             entry = try domain.apply(entry, .yes, &.{.{ .slot = origin, .value = .no }});
     }
     // Published guarantees describe this invocation's checks.
-    for (evidence.reservation_checks) |check| {
+    for (reservation_checks.items) |check| {
         entry = try domain.apply(entry, .yes, &.{.{ .slot = check.separated, .value = .no }});
     }
     for (runtime_proof_start..width) |index| {
@@ -673,7 +692,11 @@ fn inferProductFlow(
             .returned = if (explicit) |effect| try publishFlowExit(effect, mapping, result_width, context, arena) else null,
         };
     }
-    return .{ .effect = try publishFlowExit(result, mapping, result_width, context, arena), .width = result_width };
+    return .{
+        .effect = try publishFlowExit(result, mapping, result_width, context, arena),
+        .width = result_width,
+        .reservation_checks = try arena.dupe(ReservationCheck, reservation_checks.items),
+    };
 }
 
 fn publishFlowExit(effect: Product, mapping: ?[]const ?Slot, width: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
@@ -1381,7 +1404,7 @@ const Domain = struct {
     relocations: []const Evidence.Relocation,
     runtime_proof_start: usize,
     observed_backings: []const Evidence.ObservedBacking,
-    reservation_checks: []const Evidence.ReservationCheck,
+    reservation_checks: []const ReservationCheck,
     explicit_custody_observations: usize,
 
     authority: []const Evidence.Authority,
@@ -1389,21 +1412,6 @@ const Domain = struct {
     virtual_methods: []const Evidence.VirtualMethod,
 
     fn validateEvidence(self: Domain) !void {
-        for (self.reservation_checks, 0..) |check, index| {
-            try self.validateIndependentEvidenceSlot(check.separated, &.{});
-            for (self.choice_payloads) |payload| {
-                if (payload.initialized == check.separated or payload.occupied == check.separated)
-                    return error.InvalidEvidenceCoordinate;
-            }
-            for (self.custody_origins) |origin| {
-                if (std.mem.indexOfScalar(Slot, origin.classes, check.separated) != null)
-                    return error.InvalidEvidenceCoordinate;
-            }
-            for (self.reservation_checks[0..index]) |previous| {
-                if (previous.statement == check.statement or previous.separated == check.separated)
-                    return error.InvalidEvidenceCoordinate;
-            }
-        }
         for (self.custody_origins, 0..) |origin, ordinal| {
             const choice_owner = for (self.choice_payloads) |choice| {
                 if (choice.binding == origin.binding) break true;
@@ -5367,18 +5375,20 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const right_live: Slot = @enumFromInt(3);
     const separated: Slot = @enumFromInt(4);
     const evidence: Evidence = .{
-        .extra_slots = 3,
+        .extra_slots = 2,
         .observed_backings = &.{
             .{ .binding = bindings[0], .live = left_live },
             .{ .binding = bindings[1], .live = right_live },
         },
-        .reservation_checks = &.{.{ .statement = call, .separated = separated }},
     };
     var context: decision.Context = .{ .allocator = a };
     defer context.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const effect = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?.effect;
+    const inferred = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?;
+    try std.testing.expectEqual(@as(usize, 5), inferred.width);
+    try std.testing.expectEqualSlices(ReservationCheck, &.{.{ .statement = call, .separated = separated }}, inferred.reservation_checks);
+    const effect = inferred.effect;
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
     const right = try context.variable(decision.Relation.coordinate(right_live, .input));
     const ready = try context.select(left, right, .no);
