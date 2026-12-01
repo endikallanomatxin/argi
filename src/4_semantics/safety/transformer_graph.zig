@@ -82,7 +82,6 @@ pub const Evidence = struct {
     choice_payloads: []const ChoicePayload = &.{},
     /// Materialized plain values at a fragment entry. Their binding
     /// coordinates describe initialization rather than payload bits.
-    plain_payload_inputs: []const graph.GlobalBindingId = &.{},
     /// Callee-owned result storage starts vacant, independently of its caller.
     fresh_result: ?graph.GlobalBindingId = null,
     fresh_owner_result: ?graph.GlobalBindingId = null,
@@ -572,13 +571,6 @@ fn inferProductFlow(
     }
     var plain_payloads: std.ArrayList(graph.GlobalBindingId) = .empty;
     defer plain_payloads.deinit(allocator);
-    for (evidence.plain_payload_inputs) |binding| {
-        if (std.mem.indexOfScalar(graph.GlobalBindingId, bindings, binding) == null or
-            std.mem.indexOfScalar(graph.GlobalBindingId, custody.items, binding) != null or
-            !value_shape.isPlainValue(semantic, semantic.binding(binding).ty))
-            return error.InvalidEvidenceCoordinate;
-        try plain_payloads.append(allocator, binding);
-    }
     var case_owners: std.ArrayList(graph.GlobalSwitchCaseId) = .empty;
     defer case_owners.deinit(allocator);
     for (flow.blocks) |block| {
@@ -3300,33 +3292,14 @@ const Domain = struct {
                         else => {},
                     }
                     if (std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null) {
-                        if (try self.opaqueUnsignedAccess(field.value)) |readable| {
-                            if (try effect.referencesCell(@enumFromInt(argument_index), self.context, allocator))
-                                return error.InvalidEvidenceCoordinate;
-                            if (by_value) return error.InvalidEvidenceCoordinate;
-                            for (resolved.observations) |observation| {
-                                if (observation.argument == argument_index) return error.InvalidEvidenceCoordinate;
-                            }
-                            authority = try self.context.select(authority, readable, .no);
-                            continue;
+                        const readable = (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
+                        if (try effect.referencesCell(@enumFromInt(argument_index), self.context, allocator))
+                            return error.InvalidEvidenceCoordinate;
+                        if (by_value) return error.InvalidEvidenceCoordinate;
+                        for (resolved.observations) |observation| {
+                            if (observation.argument == argument_index) return error.InvalidEvidenceCoordinate;
                         }
-                    }
-                    if (argument == .binding_use and
-                        std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null)
-                    {
-                        const binding = argument.binding_use;
-                        const actual = self.semantic.binding(binding);
-                        // Only initialized, immutable entry values can be
-                        // read without modeling local initialization.
-                        if (actual.mutability != .constant or actual.deferred_initialization or
-                            std.mem.indexOfScalar(graph.GlobalBindingId, self.bindings, binding) == null or
-                            unsignedCellIndex(self.unsigned_cells, .{ .binding = binding }) != null or
-                            !untrackedUnsigned(self.semantic, actual.ty) or
-                            resolved.observations.len != 0 or resolved.unsigned_fields.len != 0)
-                            return error.UnsupportedTransformerNode;
-                        const slot = try self.coordinate(binding);
-                        authority = try self.context.select(authority, try self.access(slot, false), .no);
-                        out.* = null;
+                        authority = try self.context.select(authority, readable, .no);
                         continue;
                     }
                     const read_only = for (resolved.observations) |observation| {
