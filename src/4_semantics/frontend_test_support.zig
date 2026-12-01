@@ -396,6 +396,67 @@ test "safety projects local trust while preserving compiled procedure obligation
     });
 }
 
+test "safety composes custody through a result-bearing call" {
+    const sg = @import("global/graph.zig");
+    const inference = @import("safety/transformer_graph.zig");
+    const decision = @import("safety/decision_transformer.zig");
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+
+    _ = try environment.check(.{
+        .name = "owner_result",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Outcome := (..ok Allocation, ..failed)
+        \\pack := (.owner: Allocation) -> (.result: Outcome) {
+        \\    result = ..ok ~owner
+        \\}
+        \\forward := (.owner: Allocation) -> (.result: Outcome) {
+        \\    result = pack(.owner = ~owner).result
+        \\}
+        \\main := (.system: System) -> () {
+        \\    allocator ::= GeneralPurposeAllocator(.allocator = system.page_allocator)
+        \\    owner ::= unwrap_or_abort(.value = allocate_bytes(.self = $&allocator, .size = 1))
+        \\    output ::= forward(.owner = ~owner)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const sg.GlobalSemanticGraph) !void {
+                var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer storage.deinit();
+                var context: decision.Context = .{ .allocator = std.testing.allocator };
+                defer context.deinit();
+                var summaries: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = storage.allocator() };
+                defer summaries.deinit();
+                var pack_id: ?sg.GlobalFunctionId = null;
+                var forward_id: ?sg.GlobalFunctionId = null;
+                for (graph.functions.items, 0..) |function, index| {
+                    const name = graph.text(graph.declarationSourceName(function.declaration));
+                    if (std.mem.eql(u8, name, "pack")) pack_id = @enumFromInt(index);
+                    if (std.mem.eql(u8, name, "forward")) forward_id = @enumFromInt(index);
+                }
+                const summary = (try summaries.infer(forward_id orelse return error.MissingProofTestFunction)) orelse
+                    return error.MissingCallTransformer;
+                const pack = (try summaries.infer(pack_id orelse return error.MissingProofTestFunction)) orelse
+                    return error.MissingCallTransformer;
+                const effect = summary.factored_effect.?;
+                const packed_effect = pack.factored_effect.?;
+                try std.testing.expect(try effect.covers(packed_effect, &context));
+                try std.testing.expect(try packed_effect.covers(effect, &context));
+
+                // Compose the exit test in entry coordinates. The input
+                // owner is consumed and the selected payload takes custody.
+                const occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
+                const result_occupied = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                const vacant = try context.select(occupied, .no, .yes);
+                try std.testing.expectEqual(occupied, try effect.returnDomain(&context));
+                try std.testing.expectEqual(vacant, effect.violates);
+                try std.testing.expect(try effect.establishes(occupied, try context.select(result_occupied, vacant, .no), &context));
+            }
+        }.check,
+    });
+}
+
 test "safety relocation consumes local trust and publishes custody" {
     const sg = @import("global/graph.zig");
     const inference = @import("safety/transformer_graph.zig");
