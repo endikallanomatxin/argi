@@ -109,6 +109,18 @@ fn isRegularRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalT
     return layout == .regular;
 }
 
+pub const ChoicePayload = enum { plain, borrowed, owned, unsupported };
+
+/// Classify the payload independently of the tag and the envelope's
+/// destructor. A reference leaf observes storage but never owns it.
+pub fn choicePayload(semantic: *const graph.GlobalSemanticGraph, ty: ?graph.GlobalTypeId) ChoicePayload {
+    const payload = ty orelse return .plain;
+    const shape = describe(semantic, payload);
+    if (shape == .reference or shape == .virtual) return .borrowed;
+    if (types.hasDestructor(semantic, payload)) return .owned;
+    return if (isPlainValue(semantic, payload)) .plain else .unsupported;
+}
+
 pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
     const shape = describe(semantic, ty);
     if (shape != .choice) return null;
@@ -116,11 +128,13 @@ pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph
     if (range.len != 2) return null;
     var owner: ?graph.GlobalVariantId = null;
     for (semantic.variants.items[range.start..][0..range.len], range.start..) |variant, index| {
-        if (variant.payload_type) |payload| {
-            if (types.hasDestructor(semantic, payload)) {
+        switch (choicePayload(semantic, variant.payload_type)) {
+            .plain => {},
+            .owned => {
                 if (owner != null) return null;
                 owner = @enumFromInt(index);
-            } else if (!isPlainValue(semantic, payload)) return null;
+            },
+            .borrowed, .unsupported => return null,
         }
     }
     return owner;
@@ -134,9 +148,7 @@ pub fn plainBinaryChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.G
     const variants = shape.choice;
     if (variants.len != 2) return null;
     for (semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
-        if (alternative.payload_type) |payload| {
-            if (!isPlainValue(semantic, payload)) return null;
-        }
+        if (choicePayload(semantic, alternative.payload_type) != .plain) return null;
     }
     return variants;
 }
