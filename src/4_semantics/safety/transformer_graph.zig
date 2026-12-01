@@ -3379,6 +3379,10 @@ const Domain = struct {
                     // mutable argument can be read or written before return.
                     authority = try self.context.select(authority, try self.access(out.*.?, false), .no);
                     if (!by_value) authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
+                    if (by_value) {
+                        try scalar_snapshots.append(allocator, .{ .formal = argument_index, .actual = out.*.? });
+                        out.* = null;
+                    }
                 }
                 var observation_index = count;
                 for (resolved.observations) |observation| {
@@ -3451,8 +3455,10 @@ const Domain = struct {
                             if (formal.by_value) {
                                 if (!try effect.preservesCell(@enumFromInt(cursor), self.context))
                                     return error.InvalidEvidenceCoordinate;
+                                try scalar_snapshots.append(allocator, .{ .formal = cursor, .actual = actual[bit] });
+                            } else {
+                                mapping[cursor] = actual[bit];
                             }
-                            mapping[cursor] = actual[bit];
                             cursor += 1;
                         }
                     }
@@ -6155,6 +6161,37 @@ test "safety graph unsigned range guards constrain all normal returns" {
         .{},
     )).?;
     try std.testing.expectEqualDeep(record_snapshot, copy_caller);
+    // Two by-value parameters can observe the same record. Their
+    // envelope and field snapshots agree without aliasing callee storage.
+    try semantic.value_fields.append(allocator, .{ .name = .{ .start = 0, .len = 0 }, .value = value_field_base });
+    semantic.nodes.items[@intFromEnum(input)].content.struct_value_literal.fields.len = 3;
+    const left = try wide_context.variable(@enumFromInt(4));
+    const right = try wide_context.variable(@enumFromInt(5));
+    const different = try wide_context.select(left, try wide_context.select(right, .no, .yes), right);
+    const copied_twice: ResolvedCall = .{
+        .callee = callee_fn,
+        .effect = try Product.fromTransformer(.{ .violates = different }, &wide_context, arena.allocator()),
+        .formal_count = 3,
+        .unsigned_fields = &.{
+            .{ .argument = 0, .field = 0, .ty = integer },
+            .{ .argument = 1, .field = 0, .ty = integer, .by_value = true },
+            .{ .argument = 2, .field = 0, .ty = integer, .by_value = true },
+        },
+    };
+    const repeated_copy = (try inferWithEvidence(
+        &semantic,
+        caller_body,
+        &.{ index, limit },
+        &.{copied_twice},
+        field_evidence,
+        &wide_context,
+        .{},
+    )).?;
+    try std.testing.expectEqual(decision.Formula.no, repeated_copy.violates);
+    try std.testing.expectEqual(decision.Formula.yes, try repeated_copy.returnDomain(&wide_context));
+    semantic.nodes.items[@intFromEnum(input)].content.struct_value_literal.fields.len = 2;
+    _ = semantic.value_fields.pop();
+
     var invalid_copy = copy_resolved;
     invalid_copy.effect = try Product.fromTransformer(.{ .writes = &.{.{
         .slot = @enumFromInt(3),
