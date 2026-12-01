@@ -594,22 +594,40 @@ fn inferProductFlow(
     const unsigned_local_start = width;
     for (unsigned_locals.items) |binding|
         width = try std.math.add(usize, width, try unsignedWidth(semantic, semantic.binding(binding).ty));
-    if (evidence.custody.len != 0) {
-        for (flow.blocks) |block| {
-            if (block.action != .statement) continue;
-            const node = semantic.node(block.action.statement).content;
-            if (node != .binding_declaration) continue;
-            const binding = node.binding_declaration;
-            for (observations.items) |existing| {
-                if (existing.binding == binding) break;
-            } else {
+    if (custody.items.len != 0) {
+        // Flow block order is independent of declaration order. Resolve
+        // immutable copies after their source is known. Each successful
+        // pass adds a binding from this graph, so cycles cannot allocate
+        // identities or keep the scan running.
+        var unresolved = true;
+        while (unresolved) {
+            unresolved = false;
+            const previous_count = observations.items.len;
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const node = semantic.node(block.action.statement).content;
+                if (node != .binding_declaration) continue;
+                const binding = node.binding_declaration;
                 const local = semantic.binding(binding);
-                if (local.mutability != .constant or local.deferred_initialization) continue;
+                if (local.mutability != .constant or local.deferred_initialization or semantic.semanticType(local.ty) != .pointer) continue;
                 const initializer = local.initialization orelse continue;
-                const target = freshCustodyTarget(semantic, custody.items, initializer) orelse continue;
-                try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
-                width = try std.math.add(usize, width, 1);
+                for (observations.items) |existing| {
+                    if (existing.binding == binding) break;
+                } else {
+                    const target = freshCustodyTarget(semantic, custody.items, initializer) orelse copied: {
+                        const value = semantic.node(readReferenceBase(semantic, initializer) orelse initializer).content;
+                        if (value != .binding_use) continue;
+                        for (observations.items) |source| {
+                            if (source.binding == value.binding_use) break :copied source.target;
+                        }
+                        unresolved = true;
+                        continue;
+                    };
+                    try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
+                    width = try std.math.add(usize, width, 1);
+                }
             }
+            if (previous_count == observations.items.len) break;
         }
     }
     for (local_choices.items) |binding| {
@@ -4420,6 +4438,23 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(4), &context, a));
 
+    // Copying a saved handle after a move out and back cannot renew it.
+    semantic.bindings.items[@intFromEnum(fresh)].initialization = @enumFromInt(11);
+    const copied_stale = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    try std.testing.expectEqual(.no, copied_stale.returns);
+    try std.testing.expectEqual(.yes, copied_stale.violates);
+
+    // Copying before any move reflects the source's entry observation.
+    semantic.node_refs.items[0] = declare;
+    semantic.node_refs.items[1] = @enumFromInt(8);
+    semantic.blocks.items[0].nodes.len = 2;
+    const copied_live = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    try std.testing.expectEqual(ready, try copied_live.returnDomain(&context));
+    semantic.node_refs.items[0] = @enumFromInt(2);
+    semantic.node_refs.items[1] = @enumFromInt(10);
+    semantic.blocks.items[0].nodes.len = 4;
+    semantic.bindings.items[@intFromEnum(fresh)].initialization = @enumFromInt(5);
+
     // Observing the same resident resource through a read-only handle
     // needs live custody but grants no authority to move the owner.
     const read_only: graph.GlobalTypeId = @enumFromInt(semantic.types.items.len);
@@ -4458,17 +4493,9 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqualDeep(rebound, observed_read_only);
 
     semantic.value_fields.items[ro_field].value = @enumFromInt(11);
-    const copied_observations: Evidence = .{
-        .extra_slots = 2,
-        .custody = both.custody,
-        .custody_observations = &.{
-            .{ .binding = saved, .target = source, .live = @enumFromInt(4) },
-            .{ .binding = fresh, .target = source, .live = @enumFromInt(5) },
-        },
-    };
-    const copied_stale = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved, fresh }, &.{}, copied_observations, &context, .{})).?;
-    try std.testing.expectEqual(.no, copied_stale.returns);
-    try std.testing.expectEqual(.yes, copied_stale.violates);
+    const copied_read_only = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
+    try std.testing.expectEqual(.no, copied_read_only.returns);
+    try std.testing.expectEqual(.yes, copied_read_only.violates);
 
     _ = semantic.functions.pop();
     _ = semantic.value_fields.pop();
