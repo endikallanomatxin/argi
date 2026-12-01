@@ -2269,6 +2269,8 @@ const Domain = struct {
         if (!types.equal(self.semantic, ty, try unsignedCellType(self.semantic, cell))) return error.UnsupportedTransformerNode;
         const allowed = if (cell.field == null and std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, cell.binding) != null)
             .yes
+        else if (cell.field != null and self.semantic.semanticType(self.semantic.binding(cell.binding).ty) == .pointer)
+            try self.enclosingAccess(cell.binding, false)
         else
             try self.access(try self.coordinate(cell.binding), false);
         var result: Unsigned = .{ .safe = allowed };
@@ -2365,11 +2367,8 @@ const Domain = struct {
                 const reference = self.semantic.semanticType(parameter.ty);
                 if (reference != .pointer or reference.pointer.mutability != .read_only or
                     parameter.mutability != .constant or parameter.deferred_initialization) break :blk null;
-                const backing = self.findObservedBacking(binding, null) catch break :blk null;
-                const initialized = try self.evidenceBit(backing.initialized);
-                const live = try self.context.variable(backing.live);
-                const readable = try self.access(try self.coordinate(binding), false);
-                break :blk try self.context.select(live, try self.context.select(initialized, readable, .no), .no);
+                _ = self.findObservedBacking(binding, null) catch break :blk null;
+                break :blk try self.enclosingAccess(binding, false);
             },
             .binary_operation => |op| switch (op.operator) {
                 .addition, .subtraction, .multiplication => blk: {
@@ -3329,15 +3328,19 @@ const Domain = struct {
         return null;
     }
 
-    fn lifecycleAccess(self: Domain, pointer: graph.GlobalNodeId, backing: Evidence.ObservedBacking, write: bool) !decision.Formula {
-        const base = try self.coordinate(backing.binding);
+    fn enclosingAccess(self: Domain, binding: graph.GlobalBindingId, write: bool) !decision.Formula {
+        const base = try self.coordinate(binding);
         var permission = try self.access(base, false);
         if (write) permission = try self.context.select(permission, try self.access(base, true), .no);
-        // The enclosing reference and the value observed in its field have
-        // independent lifetimes. Updating the field requires the former.
-        if (self.findObservedBacking(backing.binding, null) catch null) |enclosing| {
+        if (self.findObservedBacking(binding, null) catch null) |enclosing| {
+            permission = try self.context.select(try self.evidenceBit(enclosing.initialized), permission, .no);
             permission = try self.context.select(try self.evidenceBit(enclosing.live), permission, .no);
         }
+        return permission;
+    }
+
+    fn lifecycleAccess(self: Domain, pointer: graph.GlobalNodeId, backing: Evidence.ObservedBacking, write: bool) !decision.Formula {
+        var permission = try self.enclosingAccess(backing.binding, write);
         const operand = self.semantic.node(pointer).content;
         if (operand == .binding_use) {
             if (self.coordinate(operand.binding_use) catch null) |handle|
@@ -3605,9 +3608,7 @@ const Domain = struct {
                             return error.UnsupportedTransformerNode;
                         const cell: Evidence.UnsignedCell = .{ .binding = field.binding, .field = field.field };
                         if (unsignedCellIndex(self.unsigned_cells, cell) == null) return error.UnresolvedReferenceTarget;
-                        const root = try self.coordinate(field.binding);
-                        const permission = try self.context.select(try self.access(root, false), try self.access(root, true), .no);
-                        return try self.storeUnsigned(state, cell, assign.value, permission);
+                        return try self.storeUnsigned(state, cell, assign.value, try self.enclosingAccess(field.binding, true));
                     }
                     if (try self.indirectCustodyTarget(assign.pointer, .read_write)) |target|
                         return try self.custodyMove(state, target, assign.value);
