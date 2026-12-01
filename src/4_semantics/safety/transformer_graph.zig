@@ -311,8 +311,21 @@ pub const ProcedureSummaries = struct {
         const outer = self.evaluating;
         self.evaluating = id;
         defer self.evaluating = outer;
-        const summary = try inferReadOnlyProcedure(self, id);
+        const summary = if (self.semantic.function(id).output.len == 0)
+            try inferReadOnlyProcedure(self, id)
+        else
+            try self.inferResult(id);
         self.entries.getPtr(id).?.* = .{ .complete = summary };
+        return summary;
+    }
+
+    fn inferResult(self: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
+        var frame = std.heap.ArenaAllocator.init(self.context.allocator);
+        defer frame.deinit();
+        const member = (try GroupMember.fromFunction(self.semantic, id, frame.allocator())) orelse return null;
+        var summary: ResolvedCall = undefined;
+        var product: [1]Product = undefined;
+        try inferProductGroupWithSession(self, &.{}, &.{member}, &product, self.arena, &summary);
         return summary;
     }
 };
@@ -1016,6 +1029,29 @@ pub fn inferProductGroup(
     arena: std.mem.Allocator,
     cancellation: Cancellation,
 ) !void {
+    var workspace = std.heap.ArenaAllocator.init(context.allocator);
+    defer workspace.deinit();
+    var procedures: ProcedureSummaries = .{
+        .semantic = semantic,
+        .context = context,
+        .arena = workspace.allocator(),
+        .cancellation = cancellation,
+    };
+    defer procedures.deinit();
+    try inferProductGroupWithSession(&procedures, bindings, members, results, arena, null);
+}
+
+fn inferProductGroupWithSession(
+    procedures: *ProcedureSummaries,
+    bindings: []const graph.GlobalBindingId,
+    members: []const GroupMember,
+    results: []Product,
+    arena: std.mem.Allocator,
+    single_summary: ?*ResolvedCall,
+) !void {
+    const semantic = procedures.semantic;
+    const context = procedures.context;
+    const cancellation = procedures.cancellation;
     if (members.len != results.len) return error.InvalidRecursiveGroup;
     const allocator = context.allocator;
     const Lists = std.ArrayList(usize);
@@ -1068,18 +1104,12 @@ pub fn inferProductGroup(
     var workspace = std.heap.ArenaAllocator.init(allocator);
     defer workspace.deinit();
     const work = workspace.allocator();
-    var procedures: ProcedureSummaries = .{
-        .semantic = semantic,
-        .context = context,
-        .arena = work,
-        .cancellation = cancellation,
-    };
-    defer procedures.deinit();
     const recipes = try work.alloc(ResolvedCall, members.len);
+    const recipe_storage = if (single_summary != null) arena else work;
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
         const arity = formals.len - @intFromBool(member.result != null);
-        const owning = try work.alloc(usize, member.custody.len);
+        const owning = try recipe_storage.alloc(usize, member.custody.len);
         for (member.custody, owning, 0..) |binding, *ordinal, index| {
             ordinal.* = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], binding) orelse return error.InvalidRecursiveGroup;
             if (std.mem.indexOfScalar(usize, owning[0..index], ordinal.*) != null) return error.InvalidRecursiveGroup;
@@ -1090,8 +1120,8 @@ pub fn inferProductGroup(
             if (std.mem.indexOfScalar(usize, owning, index) != null) continue;
             const scalar = scalarParameter(semantic, semantic.binding(binding).ty) orelse continue;
             switch (scalar) {
-                .boolean => try boolean_arguments.append(work, index),
-                .opaque_unsigned => try untracked_scalar_arguments.append(work, index),
+                .boolean => try boolean_arguments.append(recipe_storage, index),
+                .opaque_unsigned => try untracked_scalar_arguments.append(recipe_storage, index),
             }
         }
         recipe.* = .{
@@ -1224,11 +1254,16 @@ pub fn inferProductGroup(
         .token = cancellation,
         .candidates = &candidates,
         .summaries = summaries,
-        .procedures = &procedures,
+        .procedures = procedures,
         .initial = initial,
     });
     for (members, current, results) |member, product, *result| {
         result.* = try product.project(member.publishedWidth(semantic, bindings), context, arena);
+    }
+    if (single_summary) |summary| {
+        std.debug.assert(members.len == 1);
+        summary.* = recipes[0];
+        summary.factored_effect = results[0];
     }
 }
 
