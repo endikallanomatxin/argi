@@ -2673,19 +2673,7 @@ const Domain = struct {
                     const read_only = for (resolved.observations) |observation| {
                         if (observation.argument == argument_index and observation.read_only) break true;
                     } else false;
-                    if (read_only) {
-                        const ty = self.semantic.semanticType(self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode);
-                        if (ty != .pointer or ty.pointer.mutability != .read_only) return error.UnsupportedTransformerNode;
-                        const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                        if (try product.referencesCell(@enumFromInt(argument_index), self.context, allocator))
-                            return error.UnsupportedTransformerNode;
-                        const observation = try self.receiptObservation(field.value);
-                        if (observation.handle) |handle|
-                            authority = try self.context.select(authority, try self.access(handle, false), .no);
-                        authority = try self.context.select(authority, try self.access(observation.storage, false), .no);
-                        authority = try self.context.select(authority, try self.evidenceBit(observation.initialized), .no);
-                        continue;
-                    }
+                    if (read_only) continue; // Bound with its observation coordinate below.
                     const temporal_only = for (resolved.observations) |observation| {
                         if (observation.argument == argument_index and observation.field != null) break true;
                     } else false;
@@ -2750,18 +2738,25 @@ const Domain = struct {
                     const actual = self.semantic.value_fields.items[fields.start + observation.argument].value;
                     const argument = self.semantic.node(actual).content;
                     const product = resolved.factored_effect orelse return error.UnsupportedTransformerNode;
-                    if (!try product.cannotRenewCell(@enumFromInt(observation_index), self.context))
-                        return error.InvalidEvidenceCoordinate;
+                    const formal: Slot = @enumFromInt(observation_index);
                     if (observation.read_only) {
                         if (observation.field != null or observation.initialized or
-                            !try product.preservesCell(@enumFromInt(observation_index), self.context))
+                            try product.referencesCell(@enumFromInt(observation.argument), self.context, allocator) or
+                            !try product.preservesCell(formal, self.context))
                             return error.InvalidEvidenceCoordinate;
-                        const live = (try self.receiptObservation(actual)).live;
-                        const formal: Slot = @enumFromInt(observation_index);
-                        mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, live);
+                        const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
+                        if (ty != .pointer or ty.pointer.mutability != .read_only) return error.UnsupportedTransformerNode;
+                        const receipt = try self.receiptObservation(actual);
+                        if (receipt.handle) |handle|
+                            authority = try self.context.select(authority, try self.access(handle, false), .no);
+                        authority = try self.context.select(authority, try self.access(receipt.storage, false), .no);
+                        authority = try self.context.select(authority, try self.evidenceBit(receipt.initialized), .no);
+                        mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
                         observation_index += 1;
                         continue;
                     }
+                    if (!try product.cannotRenewCell(formal, self.context))
+                        return error.InvalidEvidenceCoordinate;
                     const backing = if (borrowedField(self.semantic, actual)) |projection| blk: {
                         if (observation.field != null) return error.UnsupportedTransformerNode;
                         break :blk try self.findObservedBacking(projection.binding, projection.field);
