@@ -339,10 +339,17 @@ pub const ProcedureSummaries = struct {
     const ComponentDiscovery = struct {
         session: *ProcedureSummaries,
         active: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, usize) = .empty,
-        stack: std.ArrayList(GroupMember) = .empty,
+        stack: std.ArrayList(PendingMember) = .empty,
+
+        const Call = @FieldType(graph.Node.Content, "function_call");
+        const PendingMember = struct {
+            member: GroupMember,
+            calls: std.ArrayList(Call) = .empty,
+        };
 
         fn deinit(self: *ComponentDiscovery) void {
             self.active.deinit(self.session.context.allocator);
+            for (self.stack.items) |*pending| pending.calls.deinit(self.session.context.allocator);
             self.stack.deinit(self.session.context.allocator);
         }
 
@@ -360,55 +367,46 @@ pub const ProcedureSummaries = struct {
             };
 
             const index = self.stack.items.len;
-            try self.stack.append(allocator, member);
+            try self.stack.append(allocator, .{ .member = member });
             try self.active.put(allocator, id, index);
             var earliest = index;
             const flow = try flow_mod.Flow.lower(allocator, session.semantic, member.body);
             defer flow.deinit(allocator);
             for (flow.blocks) |block| {
-                const callee = statementCallee(session.semantic, block.action) orelse continue;
-                if (try self.visit(callee)) |dependency| earliest = @min(earliest, dependency);
+                const call = statementCall(session.semantic, block.action) orelse continue;
+                if (member.observed_referents.len != 0)
+                    try self.stack.items[index].calls.append(allocator, call);
+                if (try self.visit(call.callee)) |dependency| earliest = @min(earliest, dependency);
             }
             if (earliest != index) return earliest;
 
             const suffix = self.stack.items[index..];
             try session.components.ensureUnusedCapacity(allocator, @intCast(suffix.len));
-            const component = try session.arena.dupe(GroupMember, suffix);
-            try self.propagateStoredObservations(component);
+            const component = try session.arena.alloc(GroupMember, suffix.len);
+            for (component, suffix) |*item, pending| item.* = pending.member;
+            try self.propagateStoredObservations(component, suffix);
             for (component) |item| {
                 session.components.putAssumeCapacityNoClobber(item.function, component);
                 _ = self.active.remove(item.function);
             }
+            for (suffix) |*pending| pending.calls.deinit(allocator);
             self.stack.shrinkRetainingCapacity(index);
             return null;
         }
-        fn propagateStoredObservations(self: *ComponentDiscovery, component: []GroupMember) !void {
+        fn propagateStoredObservations(self: *ComponentDiscovery, component: []GroupMember, pending_members: []const PendingMember) !void {
             const session = self.session;
             const semantic = session.semantic;
             const scratch = session.context.allocator;
-            for (component) |member| {
-                if (member.observed_referents.len != 0) break;
-            } else return;
-            const flows = try scratch.alloc(flow_mod.Flow, component.len);
-            defer scratch.free(flows);
-            var lowered: usize = 0;
-            defer for (flows[0..lowered]) |flow| flow.deinit(scratch);
-            for (component, flows) |member, *flow| {
-                flow.* = try flow_mod.Flow.lower(scratch, semantic, member.body);
-                lowered += 1;
-            }
-
             var changed = true;
             while (changed) {
                 try session.cancellation.check();
                 changed = false;
-                for (component, flows) |*member, flow| {
+                for (component, pending_members) |*member, pending| {
                     if (member.observed_referents.len == 0) continue;
                     var fields: std.ArrayList(BorrowedField) = .empty;
                     defer fields.deinit(scratch);
                     try fields.appendSlice(scratch, member.observed_fields);
-                    for (flow.blocks) |block| {
-                        const call = statementCall(semantic, block.action) orelse continue;
+                    for (pending.calls.items) |call| {
                         const callee_group = session.components.get(call.callee) orelse component;
                         const callee = for (callee_group) |candidate| {
                             if (candidate.function == call.callee) break candidate;
