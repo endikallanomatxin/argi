@@ -5517,6 +5517,18 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     const inferred = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?;
     try std.testing.expectEqual(@as(usize, 5), inferred.width);
     try std.testing.expectEqualSlices(ReservationCheck, &.{.{ .statement = call, .operands = .{ first, second }, .separated = separated }}, inferred.reservation_checks);
+    // The consumer resolves the same symbolic backing pair even if it
+    // visits the destination before the source.
+    semantic.nodes.items[@intFromEnum(first)].ty = reference;
+    var consumer: Domain = undefined;
+    consumer.semantic = &semantic;
+    consumer.context = &context;
+    consumer.reservation_checks = inferred.reservation_checks;
+    const proof = try context.variable(separated);
+    try std.testing.expectEqual(proof, try consumer.checkedBackingSeparation(.{ bindings[0], bindings[1] }, first));
+    try std.testing.expectEqual(proof, try consumer.checkedBackingSeparation(.{ bindings[1], bindings[0] }, first));
+    try std.testing.expectError(error.UnprovedSeparation, consumer.checkedBackingSeparation(.{ bindings[0], bindings[0] }, first));
+
     const effect = inferred.effect;
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
     const right = try context.variable(decision.Relation.coordinate(right_live, .input));
