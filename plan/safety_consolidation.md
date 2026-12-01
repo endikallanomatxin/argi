@@ -3882,3 +3882,25 @@ checked path and verify in native and VM lowering that the trusted
 producer emits no check. Then run the same real collection through
 inferred provider and consumer summaries to measure proof coverage,
 compile time and peak memory.
+
+The initial core-private pair shares one registry fact for authenticated
+allocation receipts and one graph transfer. The trusted declaration has
+an empty body and no memory access footprint. The checked declaration
+reads the receipt metadata to enforce the same proposition. The shared
+transfer retains the requirement that both receipts be live. This
+prototype keeps the existing provider call sites on the checked path.
+
+Use one assumption operation in the target design. A checked helper is
+an ordinary function that validates its operands, aborts on failure and
+ends its successful path with the assumption. Infer the postcondition
+through the same normal-return composition that applies to any other
+function body. The caller should receive the fact using the evaluated
+receipt observations, without seeing the validation arithmetic or
+repeating the check. The helper's read footprint and failure path remain
+ordinary effects of its body.
+
+The existing registered guard is a transition boundary. Remove its
+registration once an ordinary function summary can export the receipt
+pair and instantiate it on a caller's snapshots. A callee-local proof
+bit alone cannot identify that pair. Test the transition with an
+unregistered wrapper and a caller that consumes its inferred guarantee.

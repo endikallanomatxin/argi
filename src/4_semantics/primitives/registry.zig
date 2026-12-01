@@ -39,6 +39,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .require_storage_capability, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_require_storage_capability", .signatures = &.{"(.address: UIntNative) -> ()"} },
     .{ .primitive = .establish_inherited_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_establish_inherited_storage", .signatures = &.{"(.address: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
     .{ .primitive = .require_disjoint_allocations, .path = "core/memory/heap_allocation/Allocator.rg", .name = "_require_disjoint_allocations", .signatures = &.{"(.first: &Allocation, .second: &Allocation) -> ()"} },
+    .{ .primitive = .trust_disjoint_allocations, .path = "core/memory/heap_allocation/Allocator.rg", .name = "_trust_disjoint_allocations", .signatures = &.{"(.first: &Allocation, .second: &Allocation) -> ()"} },
     .{ .primitive = .require_disjoint_byte_ranges, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_require_disjoint_byte_ranges", .signatures = &.{"(.first: UIntNative, .first_size: UIntNative, .second: UIntNative, .second_size: UIntNative) -> ()"} },
     .{ .primitive = .reference_offset, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reference_offset", .signatures = &.{"#(.t: Type)(.base: &t, .elements: UIntNative) -> (.reference: &t)"} },
     .{ .primitive = .mutable_reference_offset, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_mutable_reference_offset", .signatures = &.{"#(.t: Type)(.base: $&t, .elements: UIntNative) -> (.reference: $&t)"} },
@@ -209,9 +210,9 @@ pub const Transfer = struct {
     requires_storage_input: ?u32 = null,
     input: Input = .none,
     opaque_state: Opaque = .none,
-    normal_return_check: ?NormalReturnCheck = null,
+    normal_return_fact: ?NormalReturnFact = null,
 
-    pub const NormalReturnCheck = union(enum) {
+    pub const NormalReturnFact = union(enum) {
         disjoint_byte_ranges: [2]ByteRange,
         /// Each receipt covers the union of its storage and declared
         /// release ranges. Provider effects beyond these ranges are separate.
@@ -271,8 +272,8 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
         .establish_allocation => .{ .value = .allocation, .consumes_storage_input = AllocationTransfer.origin_input },
         .establish_allocation_slot => .{ .value = .allocation_slot },
-        .require_disjoint_allocations => .{ .value = .empty, .normal_return_check = .{ .disjoint_allocations = .{ 0, 1 } } },
-        .require_disjoint_byte_ranges => .{ .value = .empty, .normal_return_check = .{ .disjoint_byte_ranges = .{
+        .require_disjoint_allocations, .trust_disjoint_allocations => .{ .value = .empty, .normal_return_fact = .{ .disjoint_allocations = .{ 0, 1 } } },
+        .require_disjoint_byte_ranges => .{ .value = .empty, .normal_return_fact = .{ .disjoint_byte_ranges = .{
             .{ .address_input = 0, .length_input = 1 },
             .{ .address_input = 2, .length_input = 3 },
         } } },
@@ -335,6 +336,7 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
         .bind_task_output,
         .trusted_opaque_mark_empty,
         .require_disjoint_byte_ranges,
+        .trust_disjoint_allocations,
         => &.{},
         // Both native page acquisition adapters select fresh OS storage.
         // Their scalar inputs cannot designate a range owned by the caller.

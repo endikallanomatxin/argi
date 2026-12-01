@@ -1046,8 +1046,8 @@ pub const CheckedOperands = union(enum) {
     allocations: [2]graph.GlobalNodeId,
 };
 
-/// Describe the evaluated operands of a registered check. The call's
-/// normal edge is the only edge on which these operands are certified.
+/// Describe the evaluated operands of a registered normal-return fact.
+/// Checked and assumed facts use the same operand binding.
 pub fn checkedOperands(semantic: *const graph.GlobalSemanticGraph, statement: graph.GlobalNodeId) ?CheckedOperands {
     const node = semantic.node(statement).content;
     if (node != .function_call or node.function_call.callee_value != null) return null;
@@ -1055,7 +1055,7 @@ pub fn checkedOperands(semantic: *const graph.GlobalSemanticGraph, statement: gr
     if (@intFromEnum(call.callee) >= semantic.functions.items.len) return null;
     const callee = semantic.function(call.callee);
     const registry = @import("../primitives/registry.zig");
-    const check = registry.forPrimitive(callee.safety_primitive).normal_return_check orelse return null;
+    const check = registry.forPrimitive(callee.safety_primitive).normal_return_fact orelse return null;
     const input = semantic.node(call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
     const fields = input.struct_value_literal.fields;
@@ -3356,7 +3356,7 @@ const Domain = struct {
                     if (call.callee_value == null and @intFromEnum(call.callee) < self.semantic.functions.items.len) {
                         const callee = self.semantic.function(call.callee);
                         const semantics = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
-                        if (semantics.normal_return_check) |check| switch (check) {
+                        if (semantics.normal_return_fact) |check| switch (check) {
                             .disjoint_byte_ranges => return try self.checkedRangeReturn(state, id),
                             .disjoint_allocations => return try self.checkedReservationReturn(state, id),
                         };
@@ -5532,6 +5532,10 @@ test "safety registered allocation separation resolves both evaluated receipts" 
     try std.testing.expectError(error.UnprovedSeparation, consumer.checkedBackingSeparation(.{ bindings[0], bindings[0] }, first));
 
     const effect = inferred.effect;
+    semantic.functions.items[0].safety_primitive = .trust_disjoint_allocations;
+    const trusted = (try inferCallEffect(&semantic, @enumFromInt(0), call, bindings, &.{}, evidence, &context, arena.allocator())).?;
+    try std.testing.expectEqualSlices(ReservationCheck, inferred.reservation_checks, trusted.reservation_checks);
+    try std.testing.expectEqualDeep(effect, trusted.effect);
     const left = try context.variable(decision.Relation.coordinate(left_live, .input));
     const right = try context.variable(decision.Relation.coordinate(right_live, .input));
     const ready = try context.select(left, right, .no);

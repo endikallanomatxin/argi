@@ -191,6 +191,7 @@ pub const SafetyPrimitive = enum {
     bind_task_output,
     require_disjoint_byte_ranges,
     require_disjoint_allocations,
+    trust_disjoint_allocations,
 };
 
 pub const FunctionFlags = packed struct(u32) {

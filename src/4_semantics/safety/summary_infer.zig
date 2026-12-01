@@ -307,7 +307,7 @@ pub const Infer = struct {
             }
             if (function.safety_primitive != .none) {
                 const primitive = primitive_transfer.forPrimitive(function.safety_primitive);
-                if (primitive.normal_return_check) |check| switch (check) {
+                if (primitive.normal_return_fact) |check| switch (check) {
                     .disjoint_byte_ranges => {},
                     .disjoint_allocations => |roles| {
                         const summary = self.engine.summaries.getPtr(id).?;
