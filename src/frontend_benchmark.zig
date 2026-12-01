@@ -318,6 +318,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
             if (!pending.isSet(index)) continue;
             pending.unset(index);
             const id: graph_mod.GlobalFunctionId = @enumFromInt(index);
+            const name = semantic.text(semantic.declarationSourceName(function.declaration));
             const body = function.body.?;
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
@@ -336,10 +337,12 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                             shapes[@intFromEnum(shape)] += 1;
                         }
                     }
+                    std.debug.print("finite_graph_unsupported function={d} name={s} phase=signature\n", .{ index, name });
                     counts.unsupported_signature += 1;
                     continue;
                 },
                 error.UnsupportedFiniteGraphAction => {
+                    std.debug.print("finite_graph_unsupported function={d} name={s} phase=frame\n", .{ index, name });
                     counts.unsupported_frame += 1;
                     continue;
                 },
@@ -368,7 +371,7 @@ fn measureFiniteGraph(io: std.Io, allocator: std.mem.Allocator, pipeline: *const
                         else => null,
                     };
                     const shape = if (node) |value| @tagName(semantic.node(value).content) else @tagName(action);
-                    std.debug.print("finite_graph_unsupported function={d} action={s} error={s}\n", .{ index, shape, @errorName(err) });
+                    std.debug.print("finite_graph_unsupported function={d} name={s} action={s} error={s}\n", .{ index, name, shape, @errorName(err) });
                 }
                 switch (err) {
                     error.UnsupportedFiniteGraphAction => counts.unsupported_action += 1,

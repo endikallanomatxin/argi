@@ -3949,3 +3949,10 @@ and reservation provenance as separate facts. Prefer an abstract
 partition of resident and vacant storage over bit-blasting cursor
 arithmetic. Local trusted facts can justify operations inside a helper;
 its summary exports the ordinary safety effects.
+
+Named coverage diagnostics confirm that all three collection controls
+exclude the entry point, the specialized growth procedure and its
+allocation providers at signature construction. Those bodies never
+reach the finite edge solver. Treat that boundary as the first coverage
+gap in the whole-program comparison; fragment results measure a separate
+path and cannot establish coverage of these bodies.
