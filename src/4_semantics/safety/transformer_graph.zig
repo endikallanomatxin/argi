@@ -656,7 +656,7 @@ fn inferProductFlow(
         footprint
     else
         try interleaveUnsigned(semantic, evidence.unsigned_cells, unsigned_locals.items, unsigned_start, unsigned_end, unsigned_local_start, footprint, scratch);
-    const domain: Domain = .{
+    var domain: Domain = .{
         .arena = scratch,
         .semantic = semantic,
         .body = body,
@@ -697,6 +697,15 @@ fn inferProductFlow(
         .virtual_methods = evidence.virtual_methods,
     };
     try domain.validateEvidence();
+    if (observations.items.len != 0) {
+        const supplied = domain.value_observations;
+        const resolved = try scratch.alloc(Evidence.ValueObservation, supplied.len + observations.items.len);
+        @memcpy(resolved[0..supplied.len], supplied);
+        for (observations.items, resolved[supplied.len..]) |observation, *target| {
+            target.* = .{ .storage = try domain.coordinate(observation.target), .live = observation.live };
+        }
+        domain.value_observations = resolved;
+    }
     if (evidence.custody_origins.len != 0 and
         (evidence.virtual_methods.len != 0 or evidence.opaque_retention.len != 0 or
             evidence.relocations.len != 0))
@@ -1824,12 +1833,6 @@ const Domain = struct {
     fn retireCustodyObservations(self: Domain, state: State, source: graph.GlobalBindingId, destination: graph.GlobalBindingId, when: decision.Formula) !State {
         var retired: std.ArrayList(decision.Write) = .empty;
         defer retired.deinit(self.context.allocator);
-        for (self.custody_observations) |observation| {
-            if (observation.target == source or observation.target == destination) {
-                const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(observation.live));
-                try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
-            }
-        }
         if (self.value_observations.len != 0)
             try self.collectRetiredValueObservations(&retired, .{ try self.coordinate(source), try self.coordinate(destination) }, when);
         try self.collectRetiredReservations(&retired, .{ .move = .{ source, destination } }, when);
@@ -3045,7 +3048,8 @@ const Domain = struct {
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
         for (self.value_observations) |observation| {
-            try self.validateIndependentEvidenceSlot(observation.live, &coordinates);
+            if (std.mem.indexOfScalar(Slot, &coordinates, observation.live) != null)
+                return error.InvalidEvidenceCoordinate;
             for (evidence.dependencies) |dependency| {
                 if (observation.live == dependency.value or observation.live == dependency.domain)
                     return error.InvalidEvidenceCoordinate;
