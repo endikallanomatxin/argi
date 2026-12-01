@@ -2287,8 +2287,11 @@ const Domain = struct {
 
     fn choicePredicate(self: Domain, test_node: @FieldType(flow_mod.Flow.Block.Action, "condition")) !Expression {
         const test_info = test_node.choice_test orelse return self.expression(test_node.expression);
-        const value = try self.choiceValue(test_info.choice_value, test_info.choice_type);
-        const variant = try variantBit(try self.binaryChoice(test_info.choice_type), test_info.variant);
+        const actual_type = self.semantic.node(test_info.choice_value).ty orelse return error.UnsupportedTransformerNode;
+        if (!types.equal(self.semantic, actual_type, test_info.choice_type)) return error.UnsupportedTransformerNode;
+        const choice = try self.matchChoice(test_info.choice_value);
+        const value = choice.tag;
+        const variant = try variantBit(choice.variants, test_info.variant);
         const predicate = if ((variant == .yes) == test_info.then_has_variant)
             value.value
         else
@@ -5607,6 +5610,40 @@ test "safety graph moves a selected choice payload and retires the scrutinee" {
     const expected = try check.then(match_effect, &context, arena.allocator());
     try std.testing.expect(try expected.covers(inferred.effect, &context));
     try std.testing.expect(try inferred.effect.covers(expected, &context));
+
+    // Inspecting the discriminant must require the envelope to remain
+    // initialized and must not consume the selected owner.
+    {
+        const node_count = semantic.nodes.items.len;
+        const refs_count = semantic.node_refs.items.len;
+        const block_count = semantic.blocks.items.len;
+        defer {
+            semantic.nodes.items.len = node_count;
+            semantic.node_refs.items.len = refs_count;
+            semantic.blocks.items.len = block_count;
+        }
+        try semantic.nodes.appendSlice(a, &.{
+            .{ .source = source, .ty = null, .content = .abort_statement },
+            .{ .source = source, .ty = null, .content = .{ .if_statement = .{
+                .condition = @enumFromInt(0),
+                .then_block = @enumFromInt(block_count),
+                .else_block = null,
+                .choice_test = .{ .choice_value = @enumFromInt(0), .choice_type = choice_type, .variant = @enumFromInt(0), .then_has_variant = true },
+            } } },
+        });
+        try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(node_count), @enumFromInt(node_count + 1) });
+        const start_refs: u32 = @intCast(refs_count);
+        try semantic.blocks.appendSlice(a, &.{
+            .{ .nodes = .{ .start = start_refs, .len = 1 } },
+            .{ .nodes = .{ .start = start_refs + 1, .len = 1 } },
+        });
+        const inspected = (try inferProduct(&semantic, @enumFromInt(block_count + 1), &.{ choice, owner }, &.{}, evidence, &context, arena.allocator(), .{})).?.effect;
+        const entry_initialized = try context.variable(decision.Relation.coordinate(scope[2], .input));
+        const owner_tag = try context.variable(decision.Relation.coordinate(scope[0], .input));
+        try std.testing.expectEqual(try context.select(entry_initialized, owner_tag, .no), try inspected.returnDomain(&context));
+        try std.testing.expectEqual(try context.select(entry_initialized, .no, .yes), inspected.violates);
+        try std.testing.expect(try inspected.preservesCell(scope[3], &context));
+    }
 
     semantic.blocks.items[0].nodes.len = 2;
     const twice = (try inferProduct(&semantic, @enumFromInt(0), &.{ choice, owner }, &.{}, evidence, &context, arena.allocator(), .{})).?;
