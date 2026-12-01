@@ -1123,22 +1123,29 @@ fn forwardedReferenceOperand(semantic: *const graph.GlobalSemanticGraph, value: 
     return operand;
 }
 
-fn projectedCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
+const CallResult = struct {
+    call: DirectCall,
+    field: ?u32 = null,
+};
+
+fn callResult(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?CallResult {
     const node = semantic.node(rhs).content;
-    if (node == .struct_field_access) {
-        const base = semantic.node(node.struct_field_access.value).content;
-        if (base == .function_call) return base.function_call;
-    }
-    return resultCall(semantic, rhs);
+    if (node == .function_call) return .{ .call = node.function_call };
+    if (node != .struct_field_access) return null;
+    const field = node.struct_field_access;
+    const base = semantic.node(field.value).content;
+    if (base != .function_call) return null;
+    return .{ .call = base.function_call, .field = field.field_index };
 }
 
-fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
-    const value = semantic.node(rhs).content;
-    const call = switch (value) {
-        .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,
-        else => value,
-    };
-    return if (call == .function_call) call.function_call else null;
+fn projectedCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?DirectCall {
+    return (callResult(semantic, rhs) orelse return null).call;
+}
+
+fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?DirectCall {
+    const selected = callResult(semantic, rhs) orelse return null;
+    if (selected.field) |field| if (field != 0) return null;
+    return selected.call;
 }
 
 const StorageAuthorization = struct {
@@ -1710,17 +1717,11 @@ pub fn slotAcquisition(
     consumer: graph.GlobalNodeId,
     pointer: graph.GlobalNodeId,
 ) ?EstablishedSlot {
-    const value = semantic.node(slotInitializer(semantic, body, consumer, pointer)).content;
-    const call = switch (value) {
-        .function_call => value,
-        .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,
-        else => return null,
-    };
-    if (call != .function_call or call.function_call.callee_value != null or
-        @intFromEnum(call.function_call.callee) >= semantic.functions.items.len) return null;
-    const callee = semantic.function(call.function_call.callee);
+    const call = resultCall(semantic, slotInitializer(semantic, body, consumer, pointer)) orelse return null;
+    if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return null;
+    const callee = semantic.function(call.callee);
     if (callee.safety_primitive != .establish_allocation_slot or callee.output.len != 1) return null;
-    const input = semantic.node(call.function_call.input).content;
+    const input = semantic.node(call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
     const fields = input.struct_value_literal.fields;
     const roles = @import("../primitives/registry.zig").AllocationSlotTransfer;
@@ -3052,10 +3053,11 @@ const Domain = struct {
             if (authorization.binding == binding) return error.UnrepresentedStorageCapability;
         }
         const slot = try self.coordinate(binding);
-        if (projectedCall(self.semantic, rhs)) |call| {
+        if (callResult(self.semantic, rhs)) |selected| {
+            const call = selected.call;
             const ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
             if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
-            if (resultCall(self.semantic, rhs) != null and
+            if ((selected.field orelse 0) == 0 and
                 (@intFromEnum(call.callee) >= self.semantic.functions.items.len or self.semantic.function(call.callee).output.len == 1))
                 return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
             const evaluated = try self.directCall(state, call, null, true);
