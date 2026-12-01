@@ -87,6 +87,7 @@ pub fn inferWithStorage(
 }
 
 pub const Evidence = struct {
+    procedure_summaries: ?*ProcedureSummaries = null,
     extra_slots: usize = 0,
     /// Initialized scalar cells use exact bits appended after extra_slots.
     /// Coordinates are interleaved by significance across inputs.
@@ -273,16 +274,42 @@ pub const InferredProduct = struct {
     reservation_checks: []const ReservationCheck = &.{},
 };
 
-/// Infer a read-only procedure over scalar inputs and reference observations.
-/// The frame carries no authority to update referenced storage.
-pub fn inferReadOnlyProcedure(
+/// Demand-driven summaries share the decision context and keep their
+/// published factors in the session arena.
+pub const ProcedureSummaries = struct {
     semantic: *const graph.GlobalSemanticGraph,
-    id: graph.GlobalFunctionId,
-    calls: []const ResolvedCall,
     context: *decision.Context,
     arena: std.mem.Allocator,
-    cancellation: Cancellation,
-) !?ResolvedCall {
+    cancellation: Cancellation = .{},
+    entries: std.AutoHashMapUnmanaged(graph.GlobalFunctionId, Entry) = .empty,
+
+    const Entry = union(enum) { active, complete: ?ResolvedCall };
+
+    pub fn deinit(self: *ProcedureSummaries) void {
+        self.entries.deinit(self.context.allocator);
+    }
+
+    pub fn infer(self: *ProcedureSummaries, id: graph.GlobalFunctionId) anyerror!?ResolvedCall {
+        try self.cancellation.check();
+        const entry = try self.entries.getOrPut(self.context.allocator, id);
+        if (entry.found_existing) return switch (entry.value_ptr.*) {
+            .active => error.MissingCallTransformer,
+            .complete => |summary| summary,
+        };
+        entry.value_ptr.* = .active;
+        errdefer _ = self.entries.remove(id);
+        const summary = try inferReadOnlyProcedure(self, id);
+        self.entries.getPtr(id).?.* = .{ .complete = summary };
+        return summary;
+    }
+};
+
+/// Infer a read-only procedure over scalar inputs and reference observations.
+/// The frame carries no authority to update referenced storage.
+fn inferReadOnlyProcedure(session: *ProcedureSummaries, id: graph.GlobalFunctionId) !?ResolvedCall {
+    const semantic = session.semantic;
+    const context = session.context;
+    const arena = session.arena;
     const function = semantic.function(id);
     const body = function.body orelse return null;
     if (function.safety_primitive != .none or function.flags.is_once or function.flags.is_c_abi or
@@ -320,12 +347,13 @@ pub fn inferReadOnlyProcedure(
         });
         try observations.append(scratch, .{ .argument = ordinal, .read_only = true });
     }
-    const inferred = (try inferProduct(semantic, body, formals, calls, .{
+    const inferred = (try inferProduct(semantic, body, formals, &.{}, .{
+        .procedure_summaries = session,
         .extra_slots = backings.items.len,
         .opaque_unsigned_inputs = opaque_inputs.items,
         .opaque_unsigned_reads = true,
         .observed_backings = backings.items,
-    }, context, arena, cancellation)) orelse return null;
+    }, context, arena, session.cancellation)) orelse return null;
     for (backings.items, observations.items) |backing, observation| {
         if (try inferred.effect.referencesCell(@enumFromInt(observation.argument), context, scratch) or
             !try inferred.effect.preservesCell(backing.live, context))
@@ -710,6 +738,7 @@ fn inferProductFlow(
         .unsigned_locals = unsigned_locals.items,
         .unsigned_local_start = unsigned_local_start,
         .calls = calls,
+        .procedure_summaries = evidence.procedure_summaries,
         .references = evidence.references,
         .exact_referents = evidence.exact_referents,
         .custody = custody.items,
@@ -1521,6 +1550,7 @@ const Domain = struct {
     unsigned_locals: []const graph.GlobalBindingId,
     unsigned_local_start: usize,
     calls: []const ResolvedCall,
+    procedure_summaries: ?*ProcedureSummaries,
     references: []const ReferenceInput,
     exact_referents: []const graph.GlobalBindingId,
     custody: []const graph.GlobalBindingId,
@@ -2593,8 +2623,14 @@ const Domain = struct {
         if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
             return error.UnsupportedTransformerNode;
         const fields = arguments.struct_value_literal.fields;
-        for (self.calls) |resolved| {
-            if (resolved.callee != call.callee) continue;
+        const explicit = for (self.calls) |candidate| {
+            if (candidate.callee == call.callee) break candidate;
+        } else null;
+        const resolved = explicit orelse if (self.procedure_summaries) |session|
+            (try session.infer(call.callee)) orelse return error.MissingCallTransformer
+        else
+            return error.MissingCallTransformer;
+        {
             if ((result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
@@ -2928,7 +2964,6 @@ const Domain = struct {
             const returned = try state.then(effect, self.context, self.arena);
             return self.retireReservationChecks(returned, .shared_call);
         }
-        return error.MissingCallTransformer;
     }
 
     const ReservationChange = union(enum) {

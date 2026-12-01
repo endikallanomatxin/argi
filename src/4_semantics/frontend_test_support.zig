@@ -251,6 +251,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    capacity = capacity + 1
         \\    if capacity < allocation&._release_size { abort }
         \\}
+        \\proof_test_write := (.value: $&Bool) -> () {
+        \\    value&= true
+        \\}
         \\proof_test_capacity_forward := (.allocation: $&Allocation) -> () {
         \\    proof_test_capacity(.allocation = allocation)
         \\}
@@ -287,6 +290,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_shared_flag(.flag = first.size != 0)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_capacity_forward(.allocation = $&first)
+        \\    flag :: Bool = false
+        \\    proof_test_write(.value = $&flag)
         \\}
         }},
         .check_graph = struct {
@@ -303,30 +308,29 @@ test "safety projects local trust while preserving compiled procedure obligation
                 defer storage.deinit();
                 var context: decision.Context = .{ .allocator = std.testing.allocator };
                 defer context.deinit();
+                var summaries: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = storage.allocator() };
+                defer summaries.deinit();
                 const guard_id = try find(graph, "_require_disjoint_allocations");
                 try std.testing.expect(graph.function(guard_id).safety_primitive == .none);
-                const guard = (try inference.inferReadOnlyProcedure(graph, guard_id, &.{}, &context, storage.allocator(), .{})).?;
-                const gate = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_gate"), &.{guard}, &context, storage.allocator(), .{})).?;
-                const forward = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_forward"), &.{gate}, &context, storage.allocator(), .{})).?;
-                const shared = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_shared"), &.{guard}, &context, storage.allocator(), .{})).?;
+                const forward = (try summaries.infer(try find(graph, "proof_test_forward"))).?;
+                const shared = (try summaries.infer(try find(graph, "proof_test_shared"))).?;
                 const shared_relation = shared.factored_effect.?;
                 const shared_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(try context.select(shared_live, .no, .yes), shared_relation.violates);
                 // The runtime arithmetic is opaque here. The abstract
                 // normal edge retains only the shared liveness requirement.
                 try std.testing.expectEqual(shared_live, try shared_relation.returnDomain(&context));
-                const same_flag = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_same_flag"), &.{}, &context, storage.allocator(), .{})).?;
-                const shared_flag = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_shared_flag"), &.{same_flag}, &context, storage.allocator(), .{})).?;
+                const shared_flag = (try summaries.infer(try find(graph, "proof_test_shared_flag"))).?;
                 try std.testing.expectEqual(decision.Formula.yes, try shared_flag.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, shared_flag.factored_effect.?.violates);
-                const loop = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_loop"), &.{guard}, &context, storage.allocator(), .{})).?;
+                const loop = (try summaries.infer(try find(graph, "proof_test_loop"))).?;
                 const enabled = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 const loop_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
                 const safe = try context.select(enabled, loop_live, .yes);
                 try std.testing.expectEqual(safe, try loop.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(safe, .no, .yes), loop.factored_effect.?.violates);
-                const capacity = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_capacity"), &.{}, &context, storage.allocator(), .{})).?;
-                const capacity_forward = (try inference.inferReadOnlyProcedure(graph, try find(graph, "proof_test_capacity_forward"), &.{capacity}, &context, storage.allocator(), .{})).?;
+                try std.testing.expectError(error.UnresolvedReferenceTarget, summaries.infer(try find(graph, "proof_test_write")));
+                const capacity_forward = (try summaries.infer(try find(graph, "proof_test_capacity_forward"))).?;
                 const capacity_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(capacity_live, try capacity_forward.factored_effect.?.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(capacity_live, .no, .yes), capacity_forward.factored_effect.?.violates);
@@ -388,7 +392,9 @@ test "safety relocation consumes local trust and publishes custody" {
                 if (std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_require_disjoint_allocations"))
                     break @enumFromInt(index);
             } else return error.MissingRelocationGuard;
-            const guard = (try inference.inferReadOnlyProcedure(graph, guard_id, &.{}, &context, arena, .{})).?;
+            var summaries: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = arena };
+            defer summaries.deinit();
+            const guard = (try summaries.infer(guard_id)).?;
             for (graph.functions.items) |function| {
                 if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_trusted_uninit_relocate")) continue;
                 const body = function.body orelse continue;
