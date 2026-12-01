@@ -263,8 +263,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    result = proof_test_snapshot(.before = flag, .target = $&flag, .copy = flag)
         \\    if flag { abort }
         \\}
-        \\proof_test_number := (.target: $&Bool) -> (.result: UIntNative) {
+        \\proof_test_number := (.target: $&Bool) -> (.other: UIntNative, .result: UIntNative) {
         \\    target& = false
+        \\    other = 0
         \\    result = 1
         \\}
         \\proof_test_call_condition := (.initial: Bool) -> (.result: (..accepted, ..skipped)) {

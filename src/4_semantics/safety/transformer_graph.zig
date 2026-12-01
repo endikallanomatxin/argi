@@ -36,6 +36,7 @@ pub const ResolvedCall = struct {
 
     /// The result tag follows the argument, observation and field cells.
     result_type: ?graph.GlobalTypeId = null,
+    opaque_outputs: []const graph.GlobalBindingId = &.{},
     result_storage: ResultStorage = .plain,
     /// Provenance coordinates follow the ordinary result payload cells.
     result_origin_count: usize = 0,
@@ -81,7 +82,7 @@ pub const ResolvedCall = struct {
         const result_width = if (self.result_type != null)
             try std.math.add(usize, 1 + self.result_storage.metadataWidth(), self.result_origin_count)
         else
-            0;
+            self.opaque_outputs.len;
         const origins_start = try std.math.add(usize, result_start, result_width);
         const offsets = self.argument_origin_offsets;
         if (offsets.len != 0 and offsets.len != self.owning_arguments.len + 1) return error.InvalidEvidenceCoordinate;
@@ -159,6 +160,7 @@ pub const Evidence = struct {
     fresh_result: ?graph.GlobalBindingId = null,
     fresh_owner_result: ?graph.GlobalBindingId = null,
     fresh_unsigned_result: ?graph.GlobalBindingId = null,
+    opaque_outputs: []const graph.GlobalBindingId = &.{},
     consumed_formals: []const graph.GlobalBindingId = &.{},
     opaque_retention: []const OpaqueRetention = &.{},
     relocations: []const Relocation = &.{},
@@ -799,6 +801,7 @@ fn inferProductFlow(
         .opaque_unsigned_inputs = evidence.opaque_unsigned_inputs,
         .opaque_unsigned_reads = evidence.opaque_unsigned_reads,
         .fresh_unsigned_result = evidence.fresh_unsigned_result,
+        .opaque_outputs = evidence.opaque_outputs,
         .unsigned_start = unsigned_start,
         .unsigned_order = unsigned_order,
         .unsigned_locals = unsigned_locals.items,
@@ -885,6 +888,9 @@ fn inferProductFlow(
         entry = try domain.apply(entry, .yes, &.{.{ .slot = slot, .value = .no }});
         break :blk slot;
     } else null;
+    for (evidence.opaque_outputs) |binding| {
+        entry = try domain.apply(entry, .yes, &.{.{ .slot = try domain.coordinate(binding), .value = .no }});
+    }
     // Published guarantees describe this invocation's checks.
     for (reservation_checks.items) |check| {
         entry = try domain.apply(entry, .yes, &.{.{ .slot = check.separated, .value = .no }});
@@ -899,6 +905,9 @@ fn inferProductFlow(
     if (fresh_result) |payload| exit_ready = try domain.choiceResultReady(payload);
     if (owner_result_slot) |slot| exit_ready = try context.select(try context.variable(slot), exit_ready, .no);
     if (unsigned_result_slot) |slot| exit_ready = try context.select(try context.variable(slot), exit_ready, .no);
+    for (evidence.opaque_outputs) |binding| {
+        exit_ready = try context.select(try context.variable(try domain.coordinate(binding)), exit_ready, .no);
+    }
     for (evidence.consumed_formals) |binding| {
         if (std.mem.indexOfScalar(graph.GlobalBindingId, evidence.custody, binding) == null)
             return error.InvalidEvidenceCoordinate;
@@ -953,6 +962,7 @@ const GroupMember = struct {
     formals: ?[]const graph.GlobalBindingId = null,
     // When present, this is the last cell of the local frame.
     result: ?graph.GlobalBindingId = null,
+    opaque_outputs: []const graph.GlobalBindingId = &.{},
     copied_bit_arguments: []const usize = &.{},
     exact_referents: []const graph.GlobalBindingId = &.{},
     custody: []const graph.GlobalBindingId = &.{},
@@ -972,7 +982,11 @@ const GroupMember = struct {
         if (function.flags.is_once or function.flags.is_c_abi or function.safety_primitive != .none) return null;
         const inputs = function.input_bindings;
         const outputs = function.output_bindings;
-        if (inputs.len != function.input.len or outputs.len != function.output.len or outputs.len > 1) return null;
+        if (inputs.len != function.input.len or outputs.len != function.output.len) return null;
+        const opaque_outputs = if (outputs.len > 1) semantic.binding_refs.items[outputs.start..][0..outputs.len] else &.{};
+        for (opaque_outputs) |binding| {
+            if (!untrackedUnsigned(semantic, semantic.binding(binding).ty)) return null;
+        }
         const result = if (outputs.len == 1) semantic.binding_refs.items[outputs.start] else null;
         const result_ty = if (result) |binding| semantic.binding(binding).ty else null;
         const owns = if (result_ty) |ty| value_shape.owningChoiceVariant(semantic, ty) != null or isWholeOwner(semantic, ty) else false;
@@ -1017,11 +1031,18 @@ const GroupMember = struct {
             if (!isWholeOwner(semantic, ty) and !(owns and types.hasDestructor(semantic, ty))) return null;
             try custody.append(arena, binding);
         }
+        // This frame places opaque outputs directly after the input
+        // bindings. Observed referents require an intervening region.
+        if (opaque_outputs.len != 0 and observed.items.len != 0) return null;
         return .{
             .function = id,
             .body = body,
-            .formals = if (result) |binding| try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{binding} }) else incoming,
+            .formals = if (result) |binding| try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{binding} }) else if (opaque_outputs.len != 0)
+                try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, opaque_outputs })
+            else
+                incoming,
             .result = result,
+            .opaque_outputs = opaque_outputs,
             .copied_bit_arguments = copied_bit_arguments.items,
             .exact_referents = referents.items,
             .custody = custody.items,
@@ -1083,6 +1104,15 @@ fn isSingleBit(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeI
 fn isWholeOwner(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return types.hasDestructor(semantic, ty) and types.variants(semantic, ty) == null and
         value_shape.describe(semantic, ty) != .reference;
+}
+
+fn projectedCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
+    const node = semantic.node(rhs).content;
+    if (node == .struct_field_access) {
+        const base = semantic.node(node.struct_field_access.value).content;
+        if (base == .function_call) return base.function_call;
+    }
+    return resultCall(semantic, rhs);
 }
 
 fn resultCall(semantic: *const graph.GlobalSemanticGraph, rhs: graph.GlobalNodeId) ?@FieldType(graph.Node.Content, "function_call") {
@@ -1252,7 +1282,7 @@ fn inferSummaryGroupWithSession(
     const recipes = results;
     for (members, recipes) |member, *recipe| {
         const formals = member.formals orelse &.{};
-        const arity = formals.len - @intFromBool(member.result != null);
+        const arity = formals.len - @intFromBool(member.result != null) - member.opaque_outputs.len;
         if (member.observationCount() != 0 and member.formals == null) return error.InvalidRecursiveGroup;
         const observations = try arena.alloc(ResolvedCall.Observation, member.observationCount());
         for (member.observed_referents, observations[0..member.observed_referents.len]) |binding, *observation| {
@@ -1289,6 +1319,7 @@ fn inferSummaryGroupWithSession(
             .formal_count = if (member.formals != null) arity else null,
             .result_type = if (member.result) |result| semantic.binding(result).ty else null,
             .result_storage = member.resultStorage(semantic),
+            .opaque_outputs = member.opaque_outputs,
             .result_origin_count = member.resultOriginWidth(semantic),
             .argument_origin_offsets = offsets,
         };
@@ -1371,6 +1402,7 @@ fn inferSummaryGroupWithSession(
                 .track_owner_fields = true,
                 .consumed_formals = member.custody,
                 .opaque_unsigned_inputs = opaque_inputs,
+                .opaque_outputs = recipe.opaque_outputs,
                 .opaque_unsigned_reads = opaque_inputs.len != 0 or backings.len != 0 or member.custody.len != 0 or
                     (member.formals != null and member.result == null),
                 .fresh_unsigned_result = if (self.recipes[index].result_type) |ty|
@@ -1863,6 +1895,7 @@ const Domain = struct {
     opaque_unsigned_inputs: []const graph.GlobalBindingId,
     opaque_unsigned_reads: bool,
     fresh_unsigned_result: ?graph.GlobalBindingId = null,
+    opaque_outputs: []const graph.GlobalBindingId = &.{},
     unsigned_start: usize,
     unsigned_order: []const Slot,
     unsigned_locals: []const graph.GlobalBindingId,
@@ -2827,7 +2860,7 @@ const Domain = struct {
     }
 
     fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
-        if (self.fresh_unsigned_result == binding) return true;
+        if (self.fresh_unsigned_result == binding or std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_outputs, binding) != null) return true;
         return self.opaque_unsigned_reads and
             std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null and
             untrackedUnsigned(self.semantic, self.semantic.binding(binding).ty);
@@ -2965,7 +2998,7 @@ const Domain = struct {
         }
         const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
         if (self.storageAuthorization(rhs) != null and
-            (self.fresh_unsigned_result == binding or self.semantic.binding(binding).mutability != .constant))
+            (self.fresh_unsigned_result == binding or std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_outputs, binding) != null or self.semantic.binding(binding).mutability != .constant))
             return error.UnrepresentedStorageCapability;
         const safe = try self.context.select(readable, permission, .no);
         return self.apply(state, safe, &.{.{ .slot = slot, .value = .yes }});
@@ -3056,8 +3089,8 @@ const Domain = struct {
         const node = self.semantic.node(id).content;
         if (node != .comparison) return null;
         const op = node.comparison;
-        const left_call = resultCall(self.semantic, op.left);
-        const right_call = resultCall(self.semantic, op.right);
+        const left_call = projectedCall(self.semantic, op.left);
+        const right_call = projectedCall(self.semantic, op.right);
         if (left_call == null and right_call == null) return null;
         var next = state;
         for ([_]graph.GlobalNodeId{ op.left, op.right }, [_]?@FieldType(graph.Node.Content, "function_call"){ left_call, right_call }) |operand, call| {
@@ -3301,9 +3334,10 @@ const Domain = struct {
         {
             if (discard_opaque_result) {
                 if (result != null or resolved.formal_count == null or resolved.result_storage != .plain or
-                    !untrackedUnsigned(self.semantic, resolved.result_type orelse return error.UnsupportedTransformerNode))
+                    (resolved.opaque_outputs.len == 0 and
+                        !untrackedUnsigned(self.semantic, resolved.result_type orelse return error.UnsupportedTransformerNode)))
                     return error.UnsupportedTransformerNode;
-            } else if ((result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
+            } else if (resolved.opaque_outputs.len != 0 or (result == null) != (resolved.result_type == null)) return error.UnsupportedTransformerNode;
             if (resolved.formal_count) |count| {
                 if (fields.len != count) return error.UnsupportedTransformerNode;
                 const allocator = self.context.allocator;
@@ -3569,13 +3603,14 @@ const Domain = struct {
                     }
                 } else if (resolved.result_storage != .plain) return error.UnsupportedTransformerNode;
                 if (discard_opaque_result) {
-                    const result_slot: Slot = @enumFromInt(layout.result_start);
-                    if (try effect.readsEntry(result_slot, self.context, allocator))
-                        return error.UnsupportedTransformerNode;
                     const projected = try allocator.alloc(?Slot, layout.width);
                     defer allocator.free(projected);
                     for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
-                    projected[layout.result_start] = null;
+                    for (layout.result_start..layout.origins_start) |index| {
+                        if (try effect.readsEntry(@enumFromInt(index), self.context, allocator))
+                            return error.UnsupportedTransformerNode;
+                        projected[index] = null;
+                    }
                     effect = try effect.projectCoordinates(projected, self.context, self.arena);
                 }
                 if (scalar_snapshots.items.len != 0) {
