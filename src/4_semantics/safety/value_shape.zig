@@ -69,7 +69,7 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
         .definition => if (use == .execution) return false,
         .builtin => |builtin| {
             if (use == .execution) return builtin != .Any and builtin != .Type;
-            if (isPlainScalar(shape)) return true;
+            if (builtin == .Void or isPlainScalar(shape)) return true;
         },
         else => {},
     }
@@ -126,15 +126,17 @@ pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph
     return owner;
 }
 
-/// A tag can describe the entire value only when neither alternative
-/// carries a payload and the envelope has no destruction obligation.
-pub fn tagOnlyChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {
+/// A binary choice can keep only its tag when payloads carry no
+/// safety state. Consumers still have to evaluate payload expressions.
+pub fn plainBinaryChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {
     const shape = describe(semantic, ty);
     if (shape != .choice or types.hasDestructor(semantic, ty)) return null;
     const variants = shape.choice;
     if (variants.len != 2) return null;
     for (semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
-        if (alternative.payload_type != null) return null;
+        if (alternative.payload_type) |payload| {
+            if (!isPlainValue(semantic, payload)) return null;
+        }
     }
     return variants;
 }

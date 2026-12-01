@@ -293,6 +293,9 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_write_tag(.target = $&tag)
         \\    result = proof_test_read_tag(.target = $&tag).result
         \\}
+        \\proof_test_plain_error := (.flag: Bool) -> (.result: Errable#(Void, (..failed))) {
+        \\    if flag { result = ..error(.reason = ..failed) } else { result = ..ok Void() }
+        \\}
         \\proof_test_observed_outcome := (.allocation: &Allocation) -> (.result: (..accepted, ..skipped)) {
         \\    if allocation&._storage_size == 0 { abort }
         \\    result = ..accepted
@@ -496,6 +499,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_snapshot_alias(.initial = first.size != 0)
         \\    proof_test_flip_literal()
         \\    proof_test_forward_tag()
+        \\    proof_test_plain_error(.flag = first.size != 0)
         \\    proof_test_flip_count(.count = first.size)
         \\    proof_test_forward_count(.count = first.size)
         \\    proof_test_forward_outcome(.flag = first.size != 0)
@@ -569,6 +573,11 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(decision.Formula.yes, try written_tag.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.no, written_tag.violates);
                 try std.testing.expect(try written_tag.establishes(.yes, allowed, &context));
+                const plain_error = (try summaries.infer(try find(graph, "proof_test_plain_error"))).?.effect;
+                try std.testing.expectEqual(decision.Formula.yes, try plain_error.returnDomain(&context));
+                try std.testing.expectEqual(decision.Formula.no, plain_error.violates);
+                try std.testing.expect(try plain_error.establishes(allowed, tag, &context));
+                try std.testing.expect(try plain_error.establishes(try context.select(allowed, .no, .yes), try context.select(tag, .no, .yes), &context));
                 const observed_id = try find(graph, "proof_test_observed_outcome");
                 const observed = (try summaries.infer(observed_id)).?.effect;
                 const forwarded_observation_id = try find(graph, "proof_test_forward_observation");

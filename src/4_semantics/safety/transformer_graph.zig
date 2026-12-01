@@ -604,7 +604,7 @@ fn inferProductFlow(
             const local = semantic.binding(id);
             if (local.deferred_initialization) continue;
             const local_type = semantic.semanticType(local.ty);
-            if ((local_type == .builtin and local_type.builtin == .Bool) or value_shape.tagOnlyChoice(semantic, local.ty) != null) {
+            if ((local_type == .builtin and local_type.builtin == .Bool) or value_shape.plainBinaryChoice(semantic, local.ty) != null) {
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
                     try scalar_locals.append(allocator, id);
                 continue;
@@ -978,7 +978,7 @@ const GroupMember = struct {
         const owns = if (result_ty) |ty| value_shape.owningChoiceVariant(semantic, ty) != null or isWholeOwner(semantic, ty) else false;
         const unsigned_result = if (result_ty) |ty| untrackedUnsigned(semantic, ty) else false;
         if (result_ty) |ty| {
-            if (!owns and !unsigned_result and value_shape.tagOnlyChoice(semantic, ty) == null) return null;
+            if (!owns and !unsigned_result and value_shape.plainBinaryChoice(semantic, ty) == null) return null;
         }
         const incoming = semantic.binding_refs.items[inputs.start..][0..inputs.len];
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
@@ -1072,7 +1072,12 @@ fn originCells(allocator: std.mem.Allocator, start: usize, count: usize) ![]Slot
 }
 
 fn isSingleBit(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return types.isBuiltin(semantic, ty, .Bool) or value_shape.tagOnlyChoice(semantic, ty) != null;
+    if (types.isBuiltin(semantic, ty, .Bool)) return true;
+    const variants = value_shape.plainBinaryChoice(semantic, ty) orelse return false;
+    for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
+        if (variant.payload_type != null) return false;
+    }
+    return true;
 }
 
 fn isWholeOwner(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
@@ -2382,7 +2387,7 @@ const Domain = struct {
     const Expression = struct { value: decision.Formula, safe: decision.Formula = .yes };
 
     fn binaryChoice(self: Domain, ty: graph.GlobalTypeId) !graph.VariantRange {
-        return value_shape.tagOnlyChoice(self.semantic, ty) orelse error.UnsupportedTransformerNode;
+        return value_shape.plainBinaryChoice(self.semantic, ty) orelse error.UnsupportedTransformerNode;
     }
 
     fn storeChoice(self: Domain, state: State, destination: Slot, ty: graph.GlobalTypeId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
@@ -2391,6 +2396,15 @@ const Domain = struct {
             if (!types.equal(self.semantic, ty, rhs_ty)) return error.UnsupportedTransformerNode;
             _ = try self.binaryChoice(ty);
             return self.directCall(state, call, .{ .slot = destination, .ty = ty, .permission = permission });
+        }
+        const node = self.semantic.node(rhs).content;
+        if (node == .choice_literal) {
+            const literal = node.choice_literal;
+            if (!types.equal(self.semantic, ty, literal.choice_type)) return error.UnsupportedTransformerNode;
+            const variants = try self.binaryChoice(ty);
+            const tag = try variantBit(variants, literal.variant);
+            const evaluated = if (literal.payload) |payload| try self.evaluatePlainPayload(state, payload) else state;
+            return self.apply(evaluated, permission, &.{.{ .slot = destination, .value = tag }});
         }
         const value = try self.choiceValue(rhs, ty);
         const safe = try self.context.select(value.safe, permission, .no);
@@ -4458,7 +4472,7 @@ const Domain = struct {
                         for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
                             if (choice.binding == binding) return try self.packChoice(state, choice, initializer, .yes);
                         }
-                        if (value_shape.tagOnlyChoice(self.semantic, declaration.ty) != null)
+                        if (value_shape.plainBinaryChoice(self.semantic, declaration.ty) != null)
                             return try self.storeChoice(state, try self.coordinate(binding), declaration.ty, initializer, .yes);
                         const value = try self.expression(initializer);
                         return try self.apply(state, value.safe, &.{.{ .slot = try self.coordinate(binding), .value = value.value }});
