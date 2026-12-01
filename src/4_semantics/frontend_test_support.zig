@@ -289,6 +289,16 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    copy := address
         \\    trusted_establish_inherited_storage(.address = copy, .root = erase_reference#(Allocation)(.base = root).reference)
         \\}
+        \\proof_test_acquisition_loop := (.ffi: $&ForeignFunctionInterface, .root: &Allocation, .count: UIntNative) -> () {
+        \\    remaining :: UIntNative = count
+        \\    while remaining != 0 {
+        \\        remaining = remaining - 1
+        \\        address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\        if address == 0 { continue }
+        \\        copy := address
+        \\        trusted_establish_inherited_storage(.address = copy, .root = erase_reference#(Allocation)(.base = root).reference)
+        \\    }
+        \\}
         \\proof_test_consume_receipt := (.receipt: AcquiredStorage, .root: &Any) -> (.result: AcquiredStorage) {
         \\    trusted_establish_inherited_storage(.address = receipt._address, .root = root)
         \\    result = ~receipt
@@ -426,6 +436,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
         \\    proof_test_publish_address_twice(.ffi = system.ffi)
         \\    proof_test_spend_receipt(.ffi = system.ffi, .root = erase_reference#(Allocation)(.base = &first).reference)
+        \\    proof_test_acquisition_loop(.ffi = system.ffi, .root = &first, .count = 3)
         \\    proof_test_consume_address(.ffi = system.ffi, .root = &first)
         \\    proof_test_reuse_packed_address(.ffi = system.ffi)
         \\    proof_test_native_authorization(.ffi = system.ffi)
@@ -531,6 +542,12 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(consume_ffi_live, try consumed.returnDomain(&context));
                 const consume_inputs_live = try context.select(consume_ffi_live, consume_root_live, .no);
                 try std.testing.expectEqual(try context.select(consume_inputs_live, .no, .yes), consumed.violates);
+                const acquisition_loop = (try summaries.infer(try find(graph, "proof_test_acquisition_loop"))).?.factored_effect.?;
+                const loop_ffi = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                const loop_root = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+                const loop_safe = try context.select(loop_ffi, loop_root, .no);
+                try std.testing.expectEqual(decision.Formula.yes, try acquisition_loop.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(loop_safe, .no, .yes), acquisition_loop.violates);
                 const spent = (try summaries.infer(try find(graph, "proof_test_spend_receipt"))).?.factored_effect.?;
                 const spent_error_tag = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
                 const spent_success = try spent.selectOutcome(try context.select(spent_error_tag, .no, .yes), &context, storage.allocator());
