@@ -289,6 +289,20 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    copy := address
         \\    trusted_establish_inherited_storage(.address = copy, .root = root)
         \\}
+        \\proof_test_consume_receipt := (.receipt: AcquiredStorage, .root: &Any) -> (.result: AcquiredStorage) {
+        \\    trusted_establish_inherited_storage(.address = receipt._address, .root = root)
+        \\    result = ~receipt
+        \\}
+        \\proof_test_spend_receipt := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> (.result: ProofTestAuthorization) {
+        \\    acquired ::= proof_test_native_authorization(.ffi = ffi)
+        \\    match acquired {
+        \\        ..error _ { result = ..error(.reason = ..out_of_memory) }
+        \\        ..ok ~receipt {
+        \\            spent ::= proof_test_consume_receipt(.receipt = ~receipt, .root = root).result
+        \\            result = ..ok ~spent
+        \\        }
+        \\    }
+        \\}
         \\ProofTestHolder := (.ffi: $&ForeignFunctionInterface)
         \\proof_test_projected_authorization := (.holder: $&ProofTestHolder) -> (.result: ProofTestAuthorization) {
         \\    assume ffi := holder&.ffi
@@ -391,6 +405,7 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_forward_observation(.allocation = $&first)
         \\    proof_test_short_circuit(.first = &first, .second = &second, .size = 1)
         \\    proof_test_publish_address_twice(.ffi = system.ffi)
+        \\    proof_test_spend_receipt(.ffi = system.ffi, .root = erase_reference#(Allocation)(.base = &first).reference)
         \\    proof_test_consume_address(.ffi = system.ffi, .root = erase_reference#(Allocation)(.base = &first).reference)
         \\    proof_test_reuse_packed_address(.ffi = system.ffi)
         \\    proof_test_native_authorization(.ffi = system.ffi)
@@ -492,6 +507,12 @@ test "safety projects local trust while preserving compiled procedure obligation
                 try std.testing.expectEqual(consume_ffi_live, try consumed.returnDomain(&context));
                 const consume_inputs_live = try context.select(consume_ffi_live, consume_root_live, .no);
                 try std.testing.expectEqual(try context.select(consume_inputs_live, .no, .yes), consumed.violates);
+                const spent = (try summaries.infer(try find(graph, "proof_test_spend_receipt"))).?.factored_effect.?;
+                const spent_error_tag = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .input));
+                const spent_success = try spent.selectOutcome(try context.select(spent_error_tag, .no, .yes), &context, storage.allocator());
+                const spent_address = try context.variable(decision.Relation.coordinate(@enumFromInt(8), .input));
+                try std.testing.expectEqual(consume_inputs_live, try spent_success.returnDomain(&context));
+                try std.testing.expect(try spent_success.establishes(consume_inputs_live, try context.select(spent_address, .no, .yes), &context));
                 const repeated_publication = (try summaries.infer(try find(graph, "proof_test_publish_address_twice"))).?.factored_effect.?;
                 try std.testing.expectEqual(decision.Formula.no, try repeated_publication.returnDomain(&context));
                 try std.testing.expectEqual(decision.Formula.yes, repeated_publication.violates);

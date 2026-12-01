@@ -4024,7 +4024,10 @@ implementation and of the choice used to report allocation failure.
 The current transformer makes receipt publication linear while preserving a
 separate live observation for lexical copies of the address. A check through
 one of those copies after publication now agrees with the reference checker.
-The discarded-result form of inherited storage establishment can consume an
-unpublished lexical authorization and retire its shared live observation.
-Consuming a published receipt still requires identity shared across calls.
+The discarded-result form of inherited storage establishment can consume
+authorization from a lexical address or a represented receipt field.
+Consumption through a field and calls that take custody of an owner
+conservatively retire local scalar observations of published acquisitions.
+This can lose a check on an independent reservation. Exact preservation
+requires a shared identity across the scalar, the receipt and call frames.
 Retaining the result also requires modeling its lifetime dependencies.

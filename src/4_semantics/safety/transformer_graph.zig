@@ -2795,15 +2795,28 @@ const Domain = struct {
         const readable = (try self.opaqueUnsignedAccess(address)) orelse return error.UnsupportedTransformerNode;
         const available = self.storageAuthorization(address, .transfer) orelse return error.UnrepresentedStorageCapability;
         const live = self.storageAuthorization(address, .check) orelse return error.UnrepresentedStorageCapability;
-        // A published receipt can have observers outside this frame. For
-        // now only a still-unpublished lexical acquisition can be spent here.
-        for (self.storage_authorizations) |authorization| {
-            if (authorization.available == available) break;
-        } else return error.UnrepresentedStorageCapability;
+        // A receipt field carries the authorization directly. When a
+        // lexical acquisition was published, its former scalar observers
+        // must be retired before they can check it again.
         const ready = try self.context.select(readable, try self.liveReceiptAccess(root), .no);
         const prepared = try self.apply(state, ready, &.{});
         const consume = try Product.useAuthorization(&.{.{ .selected = .yes, .available = available }}, .consume, self.context, self.arena);
-        return self.apply(try prepared.then(consume, self.context, self.arena), .yes, &.{.{ .slot = live, .value = .no }});
+        const spent = try prepared.then(consume, self.context, self.arena);
+        if (live == available) return self.retirePublishedAddressObservers(spent);
+        return self.apply(spent, .yes, &.{.{ .slot = live, .value = .no }});
+    }
+
+    fn retirePublishedAddressObservers(self: Domain, state: State) !State {
+        var next = state;
+        for (self.storage_authorizations) |authorization| {
+            const available = try self.context.variable(authorization.available);
+            const live = try self.context.variable(authorization.live);
+            next = try self.apply(next, .yes, &.{.{
+                .slot = authorization.live,
+                .value = try self.context.select(available, live, .no),
+            }});
+        }
+        return next;
     }
 
     fn acquireStorage(self: Domain, state: State, binding: graph.GlobalBindingId, call: @FieldType(graph.Node.Content, "function_call")) !State {
@@ -3469,6 +3482,8 @@ const Domain = struct {
                     break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
                 };
                 var completed = try self.retireReservationChecks(returned, .{ .sparse_call = mapping });
+                if (resolved.owning_arguments.len != 0)
+                    completed = try self.retirePublishedAddressObservers(completed);
                 for (resolved.owning_arguments) |index| {
                     if (index >= count) return error.InvalidEvidenceCoordinate;
                     const moved = self.semantic.node(self.semantic.value_fields.items[fields.start + index].value).content.move_value;
