@@ -394,7 +394,6 @@ test "safety relocation consumes local trust and publishes custody" {
             } else return error.MissingRelocationGuard;
             var summaries: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = arena };
             defer summaries.deinit();
-            const guard = (try summaries.infer(guard_id)).?;
             for (graph.functions.items) |function| {
                 if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_trusted_uninit_relocate")) continue;
                 const body = function.body orelse continue;
@@ -414,6 +413,7 @@ test "safety relocation consumes local trust and publishes custody" {
                     }
                     const evidence: inference.Evidence = .{
                         .extra_slots = 9,
+                        .procedure_summaries = &summaries,
                         .observed_backings = &backings,
                         .value_observations = &.{
                             .{ .storage = @enumFromInt(4), .live = @enumFromInt(8) },
@@ -428,7 +428,8 @@ test "safety relocation consumes local trust and publishes custody" {
                         }},
                     };
                     if (ordinal < 2) return error.MissingRelocationGuard;
-                    const resolved = (try inference.inferStatementSequence(graph, body, statements[ordinal - 2 .. ordinal + 1], &bindings, &.{guard}, evidence, &context, arena)).?;
+                    const resolved = (try inference.inferStatementSequence(graph, body, statements[ordinal - 2 .. ordinal + 1], &bindings, &.{}, evidence, &context, arena)).?;
+                    try std.testing.expect(summaries.entries.contains(guard_id));
                     try std.testing.expectEqual(@as(usize, 0), resolved.reservation_checks.len);
                     try std.testing.expectEqual(@as(usize, 11), resolved.width);
                     const effect = resolved.effect;

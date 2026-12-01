@@ -480,6 +480,10 @@ fn inferProductFlow(
     cancellation: Cancellation,
     exits: ?*ExitProducts,
 ) !?InferredProduct {
+    if (evidence.procedure_summaries) |session| {
+        if (session.semantic != semantic or session.context != context)
+            return error.InvalidEvidenceCoordinate;
+    }
     const allocator = context.allocator;
     const headers = try allocator.alloc(?Product, flow.blocks.len);
     defer allocator.free(headers);
