@@ -93,6 +93,32 @@ pub const ResolvedCall = struct {
             .width = try std.math.add(usize, origins_start, origins_width),
         };
     }
+
+    fn projectCopiedArguments(self: ResolvedCall, effect: Product, semantic: *const graph.GlobalSemanticGraph, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        if (self.boolean_arguments.len == 0 and self.unsigned_fields.len == 0) return effect;
+        var copied: std.ArrayList(Slot) = .empty;
+        defer copied.deinit(context.allocator);
+        for (self.boolean_arguments) |argument| try copied.append(context.allocator, @enumFromInt(argument));
+        if (self.unsigned_fields.len != 0) {
+            var cursor = (try self.layout(semantic, 0)).scalar_start;
+            var bit: usize = 0;
+            while (true) : (bit += 1) {
+                const previous = cursor;
+                for (self.unsigned_fields) |field| {
+                    if (bit >= try unsignedWidth(semantic, field.ty)) continue;
+                    if (field.by_value) {
+                        if (bit == 0 and std.mem.indexOfScalar(Slot, copied.items, @enumFromInt(field.argument)) == null)
+                            try copied.append(context.allocator, @enumFromInt(field.argument));
+                        try copied.append(context.allocator, @enumFromInt(cursor));
+                    }
+                    cursor += 1;
+                }
+                if (previous == cursor) break;
+            }
+        }
+        if (copied.items.len == 0) return effect;
+        return effect.frameCopiedOutputs(copied.items, context, arena);
+    }
 };
 
 /// Exact targets supplied for an initialized reference input. Its coordinate
@@ -433,14 +459,6 @@ pub const ProcedureSummaries = struct {
         }
     };
 };
-
-const ScalarParameter = enum { boolean, opaque_unsigned };
-
-fn scalarParameter(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?ScalarParameter {
-    if (types.isBuiltin(semantic, ty, .Bool)) return .boolean;
-    if (untrackedUnsigned(semantic, ty)) return .opaque_unsigned;
-    return null;
-}
 
 /// Infer in callee coordinates. The caller's arena owns the factors and
 /// their footprints, so the result can be used as a modular call effect.
@@ -935,6 +953,7 @@ const GroupMember = struct {
     formals: ?[]const graph.GlobalBindingId = null,
     // When present, this is the last cell of the local frame.
     result: ?graph.GlobalBindingId = null,
+    boolean_arguments: []const usize = &.{},
     exact_referents: []const graph.GlobalBindingId = &.{},
     custody: []const graph.GlobalBindingId = &.{},
     observed_referents: []const graph.GlobalBindingId = &.{},
@@ -965,13 +984,16 @@ const GroupMember = struct {
         var referents: std.ArrayList(graph.GlobalBindingId) = .empty;
         var observed: std.ArrayList(graph.GlobalBindingId) = .empty;
         var custody: std.ArrayList(graph.GlobalBindingId) = .empty;
-        for (incoming) |binding| {
+        var boolean_arguments: std.ArrayList(usize) = .empty;
+        for (incoming, 0..) |binding, ordinal| {
             const parameter = semantic.binding(binding);
             if (result == null and (parameter.mutability != .constant or parameter.deferred_initialization)) return null;
             const ty = parameter.ty;
-            if (scalarParameter(semantic, ty)) |scalar| {
-                if (scalar == .boolean or owns or unsigned_result or result == null) continue;
+            if (types.isBuiltin(semantic, ty, .Bool)) {
+                try boolean_arguments.append(arena, ordinal);
+                continue;
             }
+            if (untrackedUnsigned(semantic, ty) and (owns or unsigned_result or result == null)) continue;
             const shape = value_shape.describe(semantic, ty);
             if (shape == .reference) {
                 if (semantic.binding(binding).mutability != .constant or semantic.binding(binding).deferred_initialization)
@@ -997,6 +1019,7 @@ const GroupMember = struct {
             .body = body,
             .formals = if (result) |binding| try std.mem.concat(arena, graph.GlobalBindingId, &.{ incoming, &.{binding} }) else incoming,
             .result = result,
+            .boolean_arguments = boolean_arguments.items,
             .exact_referents = referents.items,
             .custody = custody.items,
             .observed_referents = observed.items,
@@ -1238,20 +1261,16 @@ fn inferSummaryGroupWithSession(
         for (member.custody, 0..) |binding, index| {
             offsets[index + 1] = offsets[index] + ownerOriginWidth(semantic, semantic.binding(binding).ty);
         }
-        var boolean_arguments: std.ArrayList(usize) = .empty;
         var untracked_scalar_arguments: std.ArrayList(usize) = .empty;
         for (formals[0..arity], 0..) |binding, index| {
             if (std.mem.indexOfScalar(usize, owning, index) != null) continue;
-            const scalar = scalarParameter(semantic, semantic.binding(binding).ty) orelse continue;
-            switch (scalar) {
-                .boolean => try boolean_arguments.append(arena, index),
-                .opaque_unsigned => try untracked_scalar_arguments.append(arena, index),
-            }
+            if (untrackedUnsigned(semantic, semantic.binding(binding).ty))
+                try untracked_scalar_arguments.append(arena, index);
         }
         recipe.* = .{
             .callee = member.function,
             .effect = .{},
-            .boolean_arguments = boolean_arguments.items,
+            .boolean_arguments = member.boolean_arguments,
             .untracked_scalar_arguments = untracked_scalar_arguments.items,
             .owning_arguments = owning,
             .observations = observations,
@@ -1397,7 +1416,7 @@ fn inferSummaryGroupWithSession(
                 self.candidates.allocator(),
                 self.token,
             )) orelse return self.initial;
-            return inferred.effect;
+            return recipe.projectCopiedArguments(inferred.effect, self.graph_ref, self.decision_context, self.candidates.allocator());
         }
     };
     const current = try work.alloc(Product, members.len);
@@ -3486,12 +3505,6 @@ const Domain = struct {
                             return error.UnsupportedTransformerNode;
                     }
                 } else if (resolved.result_storage != .plain) return error.UnsupportedTransformerNode;
-                const copied_effect = if (scalar_snapshots.items.len == 0) effect else blk: {
-                    const copied = try allocator.alloc(Slot, scalar_snapshots.items.len);
-                    defer allocator.free(copied);
-                    for (scalar_snapshots.items, copied) |snapshot, *slot| slot.* = @enumFromInt(snapshot.formal);
-                    break :blk try effect.frameCopiedOutputs(copied, self.context, self.arena);
-                };
                 if (scalar_snapshots.items.len != 0) {
                     // Prefer live storage as the coordinate for the entry
                     // value. Copies observe it before the callee writes.
@@ -3509,9 +3522,9 @@ const Domain = struct {
                 }
                 // The successful result is stored only after the callee runs.
                 const authorized_entry = try self.apply(state, authority, &.{});
-                const specialized = if (constants.items.len == 0) copied_effect else blk: {
+                const specialized = if (constants.items.len == 0) effect else blk: {
                     const initialize = try Product.fromTransformer(.{ .writes = constants.items }, self.context, self.arena);
-                    const initialized = try initialize.then(copied_effect, self.context, self.arena);
+                    const initialized = try initialize.then(effect, self.context, self.arena);
                     const projected = try allocator.alloc(?Slot, mapping.len);
                     defer allocator.free(projected);
                     for (projected, 0..) |*slot, index| slot.* = @enumFromInt(index);
@@ -6201,7 +6214,8 @@ test "safety graph unsigned range guards constrain all normal returns" {
         .slot = @enumFromInt(2),
         .value = try wide_context.variable(@enumFromInt(3)),
     }} }, &wide_context, arena.allocator());
-    local_write.effect = try mutate_copy.then(publish_value, &wide_context, arena.allocator());
+    const mutated = try mutate_copy.then(publish_value, &wide_context, arena.allocator());
+    local_write.effect = try local_write.projectCopiedArguments(mutated, &semantic, &wide_context, arena.allocator());
     const copied_write = (try inferWithEvidence(
         &semantic,
         caller_body,
