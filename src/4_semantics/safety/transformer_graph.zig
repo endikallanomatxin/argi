@@ -3263,7 +3263,7 @@ const Domain = struct {
             return error.UnsupportedTransformerNode;
 
         const allocator = self.context.allocator;
-        const mapping = try allocator.alloc(Slot, method.arity);
+        const mapping = try allocator.alloc(?Slot, method.arity);
         defer allocator.free(mapping);
         for (receiver.regions, mapping[0..receiver.regions.len]) |region, *cell| cell.* = try self.bindingSlot(region);
         var next = receiver.regions.len;
@@ -3286,9 +3286,13 @@ const Domain = struct {
             .no,
         );
         const with_receiver = try self.apply(state, ready, &.{});
-        const effect = try method.effect.rebase(mapping, self.footprint.len, self.context, self.arena);
-        const returned = try with_receiver.then(effect, self.context, self.arena);
-        return self.retireReservationChecks(returned, .{ .dense_call = mapping });
+        return self.composeBoundCall(with_receiver, method.effect, mapping);
+    }
+
+    fn composeBoundCall(self: Domain, state: State, effect: Product, mapping: []const ?Slot) !State {
+        const bound = try effect.rebaseSparse(mapping, self.footprint.len, self.context, self.arena);
+        const returned = try state.then(bound, self.context, self.arena);
+        return self.retireReservationChecks(returned, .{ .sparse_call = mapping });
     }
 
     const ResultTarget = struct {
@@ -3648,15 +3652,15 @@ const Domain = struct {
                         for (constants.items) |constant| projected[@intFromEnum(constant.slot)] = null;
                         break :specialization try initialized.projectCoordinates(projected, self.context, self.arena);
                     };
-                    const rebased = try specialized.rebaseSparse(mapping, self.footprint.len, self.context, self.arena);
-                    break :blk try authorized_entry.then(rebased, self.context, self.arena);
+                    break :blk try self.composeBoundCall(authorized_entry, specialized, mapping);
                 } else blk: {
                     const dense = try allocator.alloc(Slot, mapping.len);
                     defer allocator.free(dense);
                     for (mapping, dense) |actual, *slot| slot.* = actual orelse return error.MissingCoordinate;
-                    break :blk try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
+                    const composed = try self.composeRelation(authorized_entry, try resolved.effect.instantiate(dense, self.footprint, self.context), self.footprint);
+                    break :blk try self.retireReservationChecks(composed, .{ .sparse_call = mapping });
                 };
-                var completed = try self.retireReservationChecks(returned, .{ .sparse_call = mapping });
+                var completed = returned;
                 if (resolved.owning_arguments.len != 0)
                     completed = try self.retirePublishedAddressObservers(completed);
                 for (resolved.owning_arguments) |index| {
@@ -3707,7 +3711,6 @@ const Domain = struct {
         move: [2]graph.GlobalBindingId,
         generation: Slot,
         shared_call,
-        dense_call: []const Slot,
         sparse_call: []const ?Slot,
     };
 
@@ -3725,7 +3728,6 @@ const Domain = struct {
                 const changed = switch (change) {
                     .generation => unreachable,
                     .shared_call => true,
-                    .dense_call => |slots| std.mem.indexOfScalar(Slot, slots, observation.storage) != null,
                     .sparse_call => |slots| std.mem.indexOfScalar(?Slot, slots, observation.storage) != null,
                     .move => |bindings| try self.coordinate(bindings[0]) == observation.storage or
                         try self.coordinate(bindings[1]) == observation.storage,
