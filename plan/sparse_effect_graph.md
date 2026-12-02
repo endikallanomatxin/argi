@@ -1290,3 +1290,10 @@ three ports. Both groupings must agree with direct execution on the
 first diagnostic or all output values across all five alias partitions
 and eight initial valuations. This covers the currently implemented
 Boolean effects and provides a baseline for changing their storage.
+
+Both arms of an alias decision now use term identities. Evaluation
+follows either edge in the same indexed graph. The publisher still
+emits constant write values, and the importer explicitly requires
+that invariant until it can translate both edges under their
+respective path assumptions. The exhaustive Boolean oracle covers
+the storage change.

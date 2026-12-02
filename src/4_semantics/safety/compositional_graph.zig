@@ -3746,10 +3746,10 @@ const AliasEffect = struct {
     const Node = union(enum) {
         constant: bool,
         input: u32,
-        select: struct { read: u32, write: u32, value: bool, fallback: Id },
+        select: struct { read: u32, write: u32, value: Id, fallback: Id },
     };
     const Check = struct { operand: Id, expected: bool, origin: DiagnosticId };
-    const Write = struct { port: u32, value: bool };
+    const Write = struct { port: u32, value: Id };
     const Builder = struct {
         effect: AliasEffect = .{},
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
@@ -3803,15 +3803,14 @@ const AliasEffect = struct {
                 index -= 1;
                 const write = self.writes.items[index];
                 if (write.port != port) continue;
-                fallback = if (write.value) .yes else .no;
+                fallback = write.value;
                 start = index + 1;
                 break;
             }
             var value = fallback orelse try self.intern(allocator, .{ .input = port });
             for (self.writes.items[start..]) |write| {
                 if (ports[port].kind != ports[write.port].kind) continue;
-                const constant: Id = if (write.value) .yes else .no;
-                if (value == constant) continue;
+                if (value == write.value) continue;
                 value = try self.intern(allocator, .{ .select = .{
                     .read = port,
                     .write = write.port,
@@ -3895,7 +3894,7 @@ const AliasEffect = struct {
                         _ = builder.writes.orderedRemove(index);
                         break;
                     }
-                    try builder.writes.append(allocator, .{ .port = port, .value = value });
+                    try builder.writes.append(allocator, .{ .port = port, .value = if (value) .yes else .no });
                 },
                 .require => |expected| {
                     if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
@@ -3977,8 +3976,9 @@ const AliasEffect = struct {
             };
             while (self.pending.pop()) |item| {
                 var select = item.source.effect.nodes.items[@intFromEnum(item.id)].select;
-                const constant: Id = if (select.value) .yes else .no;
-                if (result != constant) {
+                // The current publisher only emits constant selected arms.
+                std.debug.assert(select.value == .yes or select.value == .no);
+                if (result != select.value) {
                     select.fallback = result;
                     result = try builder.intern(allocator, .{ .select = select });
                 }
@@ -4038,9 +4038,10 @@ const AliasEffect = struct {
             .constant => |value| return value,
             .input => |port| return input[port],
             .select => |select| {
-                if (mapping[select.read] == mapping[select.write])
-                    return select.value;
-                current = select.fallback;
+                current = if (mapping[select.read] == mapping[select.write])
+                    select.value
+                else
+                    select.fallback;
             },
         };
     }
@@ -4299,7 +4300,7 @@ test "sparse compositional graph imports a deep alias chain without recursive tr
         try prefix.nodes.append(allocator, .{ .select = .{
             .read = 0,
             .write = @intCast(index),
-            .value = index % 2 == 0,
+            .value = if (index % 2 == 0) .yes else .no,
             .fallback = chain,
         } });
         chain = next;
@@ -4437,7 +4438,7 @@ test "sparse compositional graph imports a shared boundary producer once" {
         try left.nodes.append(allocator, .{ .select = .{
             .read = 0,
             .write = @intCast(port),
-            .value = port % 2 == 0,
+            .value = if (port % 2 == 0) .yes else .no,
             .fallback = chain,
         } });
         chain = next;
