@@ -3896,10 +3896,15 @@ const AliasEffect = struct {
     checks: std.ArrayList(Check) = .empty,
     outputs: std.ArrayList(Id) = .empty,
     owner: ?*Owner = null,
+    node_owner: ?*Owner = null,
     identity: bool = false,
     checks_only: bool = false,
 
     fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
+        if (self.node_owner == null) {
+            self.node_owner = try allocator.create(Owner);
+            self.node_owner.?.* = .{ .allocator = allocator };
+        }
         self.owner = try allocator.create(Owner);
         self.owner.?.* = .{ .allocator = allocator };
         self.identity = self.checks.items.len == 0 and self.outputs.items.len == self.ports.len;
@@ -3928,7 +3933,13 @@ const AliasEffect = struct {
             break :blk original;
         } else allocator;
         storage_allocator.free(self.ports);
-        self.nodes.deinit(storage_allocator);
+        if (self.node_owner) |owner| {
+            owner.references -= 1;
+            if (owner.references == 0) {
+                self.nodes.deinit(owner.allocator);
+                owner.allocator.destroy(owner);
+            }
+        } else self.nodes.deinit(storage_allocator);
         self.checks.deinit(storage_allocator);
         self.outputs.deinit(storage_allocator);
     }
@@ -4109,6 +4120,36 @@ const AliasEffect = struct {
         return true;
     }
 
+    fn thenChecks(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !?AliasEffect {
+        const node_owner = first.node_owner orelse return null;
+        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
+        defer builder.passed.deinit(allocator);
+        var published = false;
+        defer if (!published) builder.effect.deinit(allocator);
+
+        for (first.checks.items) |check| {
+            if (!try builder.recordCheck(allocator, check)) unreachable;
+        }
+        for (second.checks.items) |check| {
+            const input = second.nodes.items[@intFromEnum(check.operand)].input;
+            var bound = check;
+            bound.operand = first.outputs.items[input];
+            // If continuation is cut off, some prefix roots may die.
+            if (!try builder.recordCheck(allocator, bound)) return null;
+        }
+        for (first.outputs.items) |output| try builder.appendOutput(allocator, output);
+
+        // Each old exit either survives or becomes a checked term.
+        // Old diagnostics survive, so every node in this pool stays live.
+        node_owner.references += 1;
+        builder.effect.node_owner = node_owner;
+        builder.effect.nodes = first.nodes;
+        builder.effect.checks_only = first.checks_only;
+        const result = try builder.effect.seal(allocator);
+        published = true;
+        return result;
+    }
+
     // The positional interface and its alias predicates are shared by
     // both operands. All suffix reads see the same prefix output vector.
     fn then(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
@@ -4120,6 +4161,9 @@ const AliasEffect = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = first.outputs.items.len != first.ports.len;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
+        if (second.checks_only) {
+            if (try first.thenChecks(allocator, second)) |result| return result;
+        }
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -4800,4 +4844,37 @@ test "sparse compositional graph shares a prefix that proves a nonidentity suffi
     var output: [2]bool = undefined;
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), general.apply(&.{ 0, 1 }, &.{ false, false }, &output));
     try std.testing.expectEqual(null, general.apply(&.{ 0, 0 }, &.{ false, false }, &output));
+}
+
+test "sparse compositional graph shares live terms with a residual suffix diagnostic" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var result = blk: {
+        var write: Block = .{};
+        defer write.deinit(allocator);
+        try write.emit(allocator, a, .{ .set = true });
+        var prefix = try AliasEffect.publish(allocator, &write, &ports);
+        defer prefix.deinit(allocator);
+
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, b, .{ .require = true });
+        check.operations.items[0].diagnostic = @enumFromInt(17);
+        var suffix = try AliasEffect.publish(allocator, &check, &ports);
+        defer suffix.deinit(allocator);
+        var composed = try prefix.then(allocator, &suffix);
+        errdefer composed.deinit(allocator);
+        try std.testing.expectEqual(prefix.nodes.items.ptr, composed.nodes.items.ptr);
+        try std.testing.expect(prefix.outputs.items.ptr != composed.outputs.items.ptr);
+        try std.testing.expectEqual(@as(usize, 1), composed.checks.items.len);
+        break :blk composed;
+    };
+    defer result.deinit(allocator);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), result.apply(&.{ 0, 1 }, &.{ false, false }, &output));
+    try std.testing.expectEqual(null, result.apply(&.{ 0, 0 }, &.{ false, false }, &output));
+    try std.testing.expectEqual([2]bool{ true, true }, output);
 }

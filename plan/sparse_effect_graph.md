@@ -1352,3 +1352,15 @@ test verifies zero allocations across a write and a nonidentity
 check-only summary, and retains an unproved diagnostic on a port
 that may or may not alias the write. The fast path currently uses
 constant exit roots and certificates from direct block publication.
+
+A check-only suffix with residual obligations can now share the
+prefix term pool independently of its interface and root arrays.
+On successful composition each prefix exit either remains an exit
+or becomes a diagnostic operand, certifying that the entire pool
+is still live. The result points directly to that immutable pool
+and uses new roots. If the combined checks remove normal reachability,
+the ordinary live-root path handles reclamation instead. The regression
+retains a prefix write and an alias-dependent suffix diagnostic after
+both operands are released. This path copies boundary and diagnostic
+arrays and applies only when successful suffix execution preserves
+storage.
