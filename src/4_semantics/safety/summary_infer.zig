@@ -311,16 +311,19 @@ pub const Infer = struct {
                         summary.required_live_inputs = live;
                     },
                 };
-                if (self.primitiveReferenceRelation(function)) |relation| {
-                    const summary = self.engine.summaries.getPtr(id).?;
-                    if (summary.outputs.len == 1) {
+                const summary = self.engine.summaries.getPtr(id).?;
+                if (summary.outputs.len == 1) {
+                    if (primitive.value == .allocation_slot) {
+                        // Slot establishment has no call-local fresh result.
+                        // Publish the same input-relative effect as direct calls.
+                        summary.outputs = &.{primitive_transfer.AllocationSlotTransfer.effect};
+                    } else if (self.primitiveReferenceRelation(function)) |relation| {
                         const outputs = try self.allocator.dupe(facts.ValueEffect, summary.outputs);
                         outputs[0].reference_relation = relation;
                         summary.outputs = outputs;
                     }
                 }
                 if (primitive_transfer.memoryAccesses(function.safety_primitive)) |accesses| {
-                    const summary = self.engine.summaries.getPtr(id).?;
                     const inputs = try self.allocator.alloc(facts.InputAccess, accesses.len);
                     for (accesses, inputs) |access, *target| target.* = .{
                         .target = .{
