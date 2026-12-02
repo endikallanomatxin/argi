@@ -746,6 +746,40 @@ const ControlGraph = struct {
         repeat: struct { loop: CheckedWrites.Closure, next: Id },
     };
 
+    const Builder = struct {
+        const ChoiceKey = struct { left: Id, right: Id };
+
+        nodes: std.ArrayList(Node) = .empty,
+        choices: std.AutoHashMapUnmanaged(ChoiceKey, Id) = .empty,
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            self.nodes.deinit(allocator);
+            self.choices.deinit(allocator);
+        }
+
+        fn append(self: *@This(), allocator: std.mem.Allocator, node: Node) !Id {
+            const id = std.math.cast(u32, self.nodes.items.len) orelse return error.TooManyControlNodes;
+            try self.nodes.append(allocator, node);
+            return @enumFromInt(id);
+        }
+
+        fn choose(self: *@This(), allocator: std.mem.Allocator, a: Id, b: Id) !Id {
+            std.debug.assert(@intFromEnum(a) < self.nodes.items.len);
+            std.debug.assert(@intFromEnum(b) < self.nodes.items.len);
+            if (a == b) return a;
+
+            const low: Id = @enumFromInt(@min(@intFromEnum(a), @intFromEnum(b)));
+            const high: Id = @enumFromInt(@max(@intFromEnum(a), @intFromEnum(b)));
+            const key: ChoiceKey = .{ .left = low, .right = high };
+            if (self.choices.get(key)) |existing| return existing;
+
+            try self.choices.ensureUnusedCapacity(allocator, 1);
+            const id = try self.append(allocator, .{ .choice = .{ .left = low, .right = high } });
+            self.choices.putAssumeCapacityNoClobber(key, id);
+            return id;
+        }
+    };
+
     // Each successor is an earlier node, allowing immutable shared tails.
     nodes: []const Node,
 
@@ -876,4 +910,45 @@ test "safety effect graph shares nested choice tails without mixing branch write
     var events: Events = .{};
     try graph.run(@enumFromInt(3), &storage, &events);
     try std.testing.expectEqual(Events{ .vacant = 2, .occupied = 1 }, events);
+}
+
+test "safety effect graph interns identical alternatives without expanding repeated choices" {
+    const allocator = std.testing.allocator;
+    var builder: ControlGraph.Builder = .{};
+    defer builder.deinit(allocator);
+    const exit = try builder.append(allocator, .exit);
+    var writer: CheckedWrites = .{};
+    defer writer.deinit(allocator);
+    try writer.tail.write(allocator, @enumFromInt(0), .occupied);
+    const write = try builder.append(allocator, .{ .linear = .{ .body = &writer, .next = exit } });
+
+    const union_node = try builder.choose(allocator, exit, write);
+    var root = union_node;
+    for (0..10000) |_| {
+        const swapped = try builder.choose(allocator, write, exit);
+        root = try builder.choose(allocator, root, swapped);
+    }
+    try std.testing.expectEqual(union_node, root);
+    try std.testing.expectEqual(@as(usize, 3), builder.nodes.items.len);
+
+    const Events = struct {
+        states: std.EnumSet(State) = .{},
+        visits: usize = 0,
+
+        fn violation(_: *@This(), _: Region) !void {
+            return error.UnexpectedViolation;
+        }
+
+        fn normal(self: *@This(), storage: *const CheckedWrites.Overlay) !void {
+            self.states.insert(storage.read(@enumFromInt(0)));
+            self.visits += 1;
+        }
+    };
+    var storage: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &.{.vacant} };
+    defer storage.writes.deinit(allocator);
+    var events: Events = .{};
+    const graph: ControlGraph = .{ .nodes = builder.nodes.items };
+    try graph.run(root, &storage, &events);
+    try std.testing.expectEqual(std.EnumSet(State).initFull(), events.states);
+    try std.testing.expectEqual(@as(usize, 2), events.visits);
 }

@@ -272,3 +272,13 @@ Control sharing bounds the representation of common tails. Interpretation
 still enumerates paths and each overlay read may search its parent chain.
 This establishes a compact graph representation for the experiment,
 without claiming that evaluating arbitrary branching graphs is cheap.
+
+Choice is set union on observable outcomes, so a builder can fold identical
+successor IDs and intern unordered pairs of successor IDs. This is safe
+for unguarded choice with no branch-specific effect on the edge. It
+preserves the set of normal and violation outcomes, not path count.
+After 10,000 repeated unions with the same pair in reverse order, the
+test retains three control nodes and visits two terminal outcomes.
+The hash index is builder data. The graph only needs the nodes.
+This is structural sharing; distinct subgraphs with overlapping outcome
+sets can still force repeated visits.
