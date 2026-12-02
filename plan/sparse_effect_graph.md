@@ -1098,3 +1098,12 @@ after compaction. The concrete test also evaluates both blocks and
 reports the same original check under a failing entry. These IDs
 remain block-local; lowering from the compiler still needs to attach
 semantic source locations to them.
+
+Constant writes and fresh definitions no longer register uses of the
+value they overwrite. The separate previous-definition chain still
+locates them when exact aliasing requires reconstructing write order.
+Alias repair only patches operands that read data. In the 4,097-port
+seam experiment this reduces the visit count from four nodes and
+four links to three nodes and three links, with the same two discharged
+checks. The boundary still records input coordinates for overwrite-only
+ports, so pruning seams to such ports remains possible.

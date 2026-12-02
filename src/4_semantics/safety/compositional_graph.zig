@@ -33,6 +33,13 @@ const Block = struct {
         require_same,
     };
 
+    fn readsOperand(action: Action) bool {
+        return switch (action) {
+            .copy, .require, .require_same => true,
+            .set, .fresh => false,
+        };
+    }
+
     const Operation = struct {
         action: Action,
         input: ValueId,
@@ -123,7 +130,7 @@ const Block = struct {
             .previous_definition = port.output,
             .known_copy = if (action == .copy) self.known(operand) else null,
         });
-        self.linkUse(operand, producer, 0);
+        if (readsOperand(action)) self.linkUse(operand, producer, 0);
         if (other_value) |value| self.linkUse(value, producer, 1);
         self.boundary.putAssumeCapacity(property, .{ .input = port.input, .output = result });
     }
@@ -398,7 +405,7 @@ const Composition = struct {
         for (incident) |id| {
             const operation = right.operations.items[@intFromEnum(id)];
             const write = instantiate(right.propertyOf(operation.result), substitution);
-            for ([_]?ValueId{ operation.input, operation.other }, 0..) |maybe_input, index| {
+            for ([_]?ValueId{ if (Block.readsOperand(operation.action)) operation.input else null, operation.other }, 0..) |maybe_input, index| {
                 const input = maybe_input orelse continue;
                 const read = instantiate(right.propertyOf(input), substitution);
                 if (collided.contains(read)) {
@@ -1121,7 +1128,7 @@ test "sparse compositional graph visits only the shared property and its consume
     defer composed.deinit(allocator);
     _ = try composed.append(allocator, &left);
     const stats = try composed.append(allocator, &right);
-    try std.testing.expectEqual(Composition.Stats{ .ports = 4097, .nodes = 4, .links = 4 }, stats);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 4097, .nodes = 3, .links = 3 }, stats);
     try std.testing.expectEqual(@as(usize, 1), composed.connections.count());
     try std.testing.expectEqual(@as(usize, 2), composed.bypass.count());
     try std.testing.expect(composed.bypass.contains(.{ .instance = @enumFromInt(1), .local = @enumFromInt(4096) }));
@@ -3133,7 +3140,6 @@ const SymbolicTransfer = struct {
         for (block.boundary.keys(), block.boundary.values()) |property, port|
             terms[@intFromEnum(port.input)] = .{ .input = property };
         for (block.operations.items) |operation| {
-            const input = terms[@intFromEnum(operation.input)];
             const value: Term = switch (operation.action) {
                 .set => |value| .{ .boolean = value },
                 .fresh => blk: {
@@ -3141,8 +3147,9 @@ const SymbolicTransfer = struct {
                     result.fresh_extent += 1;
                     break :blk .{ .fresh = identity };
                 },
-                .copy => input,
+                .copy => terms[@intFromEnum(operation.input)],
                 .require, .require_same => blk: {
+                    const input = terms[@intFromEnum(operation.input)];
                     const expected: Term = if (operation.action == .require)
                         .{ .boolean = operation.action.require }
                     else
@@ -3426,4 +3433,21 @@ test "sparse compositional graph compacts overwritten copies but retains diagnos
     defer graph.deinit(allocator);
     try std.testing.expectError(error.AliasRequiresOriginalBlock, graph.appendSpecializing(allocator, &compact, &substitution));
     try std.testing.expectEqual(@as(usize, 0), graph.blocks.items.len);
+}
+
+test "sparse compositional graph indexes overwrites as definitions without input uses" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    const port = renew.boundary.get(generation).?;
+    const input = renew.values.items[@intFromEnum(port.input)];
+    const output = renew.values.items[@intFromEnum(port.output)];
+    try std.testing.expectEqual(UseId.none, input.uses);
+    try std.testing.expectEqual(@as(?ValueId, port.input), output.previous_definition);
+    var incident: std.ArrayList(OperationId) = .empty;
+    defer incident.deinit(allocator);
+    try renew.appendPropertyUsers(allocator, port, &incident);
+    try std.testing.expectEqualSlices(OperationId, &.{@enumFromInt(0)}, incident.items);
 }
