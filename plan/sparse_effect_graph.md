@@ -738,3 +738,13 @@ straight-line leaves. It leaves nested compiled substitutions, captured
 authority, generation renewal and arbitrary control to future graph
 lowering. It uses the original relocation inference as input, rather than
 replacing the production checker.
+
+Compiled relocation lowering now follows nested direct calls under
+composed substitutions. It publishes each distinct function plus
+exact mapping once, and shares one elementary move block across all
+instantiated moves. An identity forwarding wrapper reuses the child
+graph directly. The compiled four-region fixture now enters through
+that wrapper and verifies the two moves, two retired observations,
+and the denied-authority case. The adapter has a compilation arena
+and distinct cache entries for distinct exact mappings; it does not
+yet bound the number of such mappings or infer recursive summaries.

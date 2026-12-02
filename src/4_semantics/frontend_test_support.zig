@@ -1348,17 +1348,19 @@ test "sparse compositional graph shares compiled relocation operations across ca
             const effects = @import("safety/effect_graph.zig");
             const common = @import("safety/compositional_graph.zig");
             for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_pair"))
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
                     continue;
 
                 var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
                 var compiled = try common.CompiledRelocations.init(allocator, summary);
-                defer compiled.deinit(allocator);
-                try std.testing.expectEqual(@as(usize, 1), compiled.blocks.count());
-                try std.testing.expectEqual(@as(usize, 2), compiled.graph.blocks.items.len);
-                try std.testing.expectEqual(compiled.graph.blocks.items[0], compiled.graph.blocks.items[1]);
+                defer compiled.deinit();
+                try std.testing.expectEqual(@as(usize, 2), compiled.moves.count());
+                try std.testing.expectEqual(@as(usize, 4), compiled.functions.count());
+                var instances = compiled.moves.valueIterator();
+                while (instances.next()) |instance|
+                    try std.testing.expectEqual(compiled.elementary, instance.leaf.blocks.items[0]);
 
                 var occupancy = [4]bool{ true, true, false, false };
                 var observed = [4]bool{ true, true, true, true };
