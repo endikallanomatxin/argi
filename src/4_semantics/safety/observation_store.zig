@@ -342,10 +342,28 @@ const MoveEffect = struct {
         };
     }
 
+    fn then(self: MoveEffect, next: MoveEffect) !MoveEffect {
+        if (next.entry_owner != self.exit_owner) return error.Vacant;
+        return .{
+            .entry_owner = self.entry_owner,
+            .exit_owner = next.exit_owner,
+            .retired = self.retired.unionWith(next.retired),
+        };
+    }
+
+    fn swapped(self: MoveEffect) MoveEffect {
+        var retired = std.EnumSet(Operand).initEmpty();
+        if (self.retired.contains(.first)) retired.insert(.second);
+        if (self.retired.contains(.second)) retired.insert(.first);
+        return .{
+            .entry_owner = 1 - self.entry_owner,
+            .exit_owner = 1 - self.exit_owner,
+            .retired = retired,
+        };
+    }
+
     fn append(self: *MoveEffect, source: Operand) !void {
-        if (@intFromEnum(source) != self.exit_owner) return error.Vacant;
-        self.retired.insert(source);
-        self.exit_owner = 1 - self.exit_owner;
+        self.* = try self.then(start(source));
     }
 
     fn apply(self: MoveEffect, state: *Store, operands: [2]Place) !void {
@@ -381,6 +399,29 @@ test "safety sparse store reduced effect preserves retirement and alias obligati
             const summary_result: anyerror!void = effect.apply(&summarized, operands);
             try std.testing.expectEqual(direct_result, summary_result);
             try std.testing.expectEqualDeep(direct.cells.items, summarized.cells.items);
+        }
+    }
+}
+
+test "safety sparse store composes reduced effects in caller operand order" {
+    const forward = MoveEffect.start(.first);
+    const backward = forward.swapped();
+    try std.testing.expectError(error.Vacant, forward.then(forward));
+    try std.testing.expectEqualDeep(forward, backward.swapped());
+    const round_trip = try forward.then(backward);
+    try std.testing.expectEqualDeep(round_trip, try round_trip.then(round_trip));
+    try std.testing.expectEqualDeep(try (try forward.then(backward)).then(forward), try forward.then(try backward.then(forward)));
+
+    for (2..17) |length| {
+        var direct = forward;
+        for (1..length) |step| try direct.append(if (step % 2 == 0) .first else .second);
+        for (1..length) |split| {
+            var prefix = forward;
+            for (1..split) |step| try prefix.append(if (step % 2 == 0) .first else .second);
+            var suffix = forward;
+            for (1..length - split) |step| try suffix.append(if (step % 2 == 0) .first else .second);
+            const composed = try prefix.then(if (split % 2 == 0) suffix else suffix.swapped());
+            try std.testing.expectEqualDeep(direct, composed);
         }
     }
 }
