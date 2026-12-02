@@ -723,7 +723,7 @@ fn inferProductFlow(
                 try observations.append(allocator, .{ .binding = binding, .target = target, .live = @enumFromInt(width) });
                 width = try std.math.add(usize, width, 1);
             } else {
-                const value = semantic.node(readReferenceBase(semantic, receiver) orelse receiver).content;
+                const value = semantic.node(forwardedReferenceOperand(semantic, receiver)).content;
                 if (value != .binding_use) continue;
                 const head = try uses.getOrPut(allocator, value.binding_use);
                 const next = if (head.found_existing) head.value_ptr.* else null;
@@ -1123,7 +1123,8 @@ fn isWholeOwner(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalType
 fn forwardedReferenceOperand(semantic: *const graph.GlobalSemanticGraph, value: graph.GlobalNodeId) graph.GlobalNodeId {
     var operand = value;
     while (resultCall(semantic, operand)) |call| {
-        operand = @import("../global/lexical_storage.zig").unaryForwardedArgument(semantic, call) orelse break;
+        operand = readReferenceBase(semantic, operand) orelse
+            @import("../global/lexical_storage.zig").unaryForwardedArgument(semantic, call) orelse break;
     }
     return operand;
 }
@@ -1840,20 +1841,12 @@ fn localVirtualReceiver(semantic: *const graph.GlobalSemanticGraph, initializer:
 /// Read-only conversion preserves the observation of its evaluated
 /// argument. Match the registered operation and its sole result field.
 pub fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression: graph.GlobalNodeId) ?graph.GlobalNodeId {
-    const value = semantic.node(expression).content;
-    const call = switch (value) {
-        .function_call => value,
-        .struct_field_access => |field| if (field.field_index == 0) semantic.node(field.value).content else return null,
-        else => return null,
-    };
-    if (call != .function_call or call.function_call.callee_value != null or
-        @intFromEnum(call.function_call.callee) >= semantic.functions.items.len or
-        semantic.function(call.function_call.callee).safety_primitive != .read_reference or
-        semantic.function(call.function_call.callee).output.len != 1) return null;
-    const input = semantic.node(call.function_call.input).content;
-    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0 or
-        input.struct_value_literal.fields.len != 1) return null;
-    const argument = semantic.value_fields.items[input.struct_value_literal.fields.start].value;
+    const call = resultCall(semantic, expression) orelse return null;
+    if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return null;
+    const callee = semantic.function(call.callee);
+    if (callee.safety_primitive != .read_reference or callee.output.len != 1 or callee.input.len != 1) return null;
+    const arguments = explicitCallArguments(semantic, call, callee.input.len) orelse return null;
+    const argument = arguments[0].value;
     const result_type = semantic.semanticType(semantic.node(expression).ty orelse return null);
     const argument_type = semantic.semanticType(semantic.node(argument).ty orelse return null);
     if (result_type != .pointer or result_type.pointer.mutability != .read_only or
@@ -1865,7 +1858,7 @@ pub fn readReferenceBase(semantic: *const graph.GlobalSemanticGraph, expression:
 /// A fresh address has no saved observation to revalidate. Stored
 /// reference values need separate temporal evidence before use here.
 fn freshCustodyTarget(semantic: *const graph.GlobalSemanticGraph, custody: []const graph.GlobalBindingId, pointer: graph.GlobalNodeId) ?graph.GlobalBindingId {
-    const node = semantic.node(readReferenceBase(semantic, pointer) orelse pointer);
+    const node = semantic.node(forwardedReferenceOperand(semantic, pointer));
     const ty = semantic.semanticType(node.ty orelse return null);
     if (ty != .pointer or node.content != .address_of) return null;
     const addressed = semantic.node(node.content.address_of).content;
@@ -2301,7 +2294,7 @@ const Domain = struct {
         const ty = self.semantic.semanticType(self.semantic.node(pointer).ty orelse return null);
         if (ty != .pointer or !required.accepts(ty.pointer.mutability)) return null;
         if (freshCustodyTarget(self.semantic, self.custody, pointer)) |binding| return .{ .binding = binding };
-        const node = self.semantic.node(readReferenceBase(self.semantic, pointer) orelse pointer).content;
+        const node = self.semantic.node(forwardedReferenceOperand(self.semantic, pointer)).content;
         if (node != .binding_use) return null;
         for (self.custody_observations) |observation| {
             if (observation.binding != node.binding_use) continue;
@@ -4110,8 +4103,7 @@ const Domain = struct {
     }
 
     fn receiptObservation(self: Domain, value: graph.GlobalNodeId) !ReceiptObservation {
-        const forwarded = forwardedReferenceOperand(self.semantic, value);
-        const operand = readReferenceBase(self.semantic, forwarded) orelse forwarded;
+        const operand = forwardedReferenceOperand(self.semantic, value);
         const node = self.semantic.node(operand).content;
         if (node == .binding_use) {
             const binding = node.binding_use;
@@ -4270,8 +4262,8 @@ const Domain = struct {
         var separated: decision.Formula = .no;
         var represented = false;
         for (self.reservation_checks) |check| {
-            const left = self.semantic.node(readReferenceBase(self.semantic, check.operands[0]) orelse check.operands[0]).content;
-            const right = self.semantic.node(readReferenceBase(self.semantic, check.operands[1]) orelse check.operands[1]).content;
+            const left = self.semantic.node(forwardedReferenceOperand(self.semantic, check.operands[0])).content;
+            const right = self.semantic.node(forwardedReferenceOperand(self.semantic, check.operands[1])).content;
             if (left != .binding_use or right != .binding_use) continue;
             if (!((left.binding_use == bindings[0] and right.binding_use == bindings[1]) or
                 (left.binding_use == bindings[1] and right.binding_use == bindings[0]))) continue;

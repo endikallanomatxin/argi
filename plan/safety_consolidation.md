@@ -4221,3 +4221,47 @@ before completing the subsequent opaque move, and remained at 21 of
 for consumers that can resolve the slot. General transport of the
 observation through assignment and calls still requires representation
 in the transformer.
+
+### Review of Evidence and Domain
+
+`Evidence` currently mixes interface facts, representation choices and test
+premises. `Domain` mirrors most of those inputs and adds coordinate management,
+graph evaluation and effect application. This lets experiments choose a small
+state but also makes operation semantics depend on which table happened to
+provide a coordinate.
+
+| Keep distinct | Replace |
+|---|---|
+| A place identifies storage. A reference observes a target and a generation. Loading a stored reference yields its own observation. | Separate lookup paths for exact referents, stored reference fields, custody observations and virtual receivers. Use typed projection and a common observation result. |
+| Reservation origin identifies backing. Acquisition permission is consumable. Custody determines who destroys the current value. | Representations of provenance tied to a binding category. Value transport should preserve the relevant components and change custody only for moves. |
+| Initialization belongs to a place or active payload. A generation belongs to an observation. Authority gates each access. | Boolean slots whose meaning changes by lowering path. Allocate solver coordinates from the queried facts and their dependencies. |
+| A choice tag selects a payload. A virtual handle captures a receiver and selects a checked contract. | Movement and retirement paths specialized for those value shapes. A move of the active payload or captured handle uses the same value transfer as a record field. |
+| Opaque storage can require an abstract region and occupancy predicate. | Statement-specific retention and relocation descriptors as semantic inputs. Resolve operands first, then apply occupancy, authority, transfer and dependency updates in program order. |
+
+Use `value_shape.projectedType` and the existing projection vocabulary for
+demand-driven expansion. Keep caller-independent input paths and observation
+relations from `safety_facts.zig` at function boundaries. A resolved operand
+should carry the evaluated value or storage selection and the obligations of
+its traversal. The effect consumes that result. For example, checked slot
+establishment evaluates a backing reference, raw address, anchor and index.
+Its normal return establishes containment and produces an observation.
+A later move separately requires authority and vacancy, transfers custody,
+and retires observations of overwritten storage. The ability to recover a
+slot from syntax is insufficient to transport that observation across a call.
+
+A dense relation is useful as a bounded oracle. A sparse value and place
+model can keep independent effects factored and reserve decision formulas
+for joins and outcome correlations. A full shared representation of
+production `ValueFacts` would also inherit its materialization and lifetime
+bookkeeping. Reuse its semantic distinctions and validate the smaller
+representation against it before replacing either storage layout.
+
+The first replacement removes separate resolution of read-only conversions
+and ordinary unary reference forwarders. Further replacement should be
+measured on a fragment with both direct and forwarded operands, a stored
+reference load and a stale observation after replacement. Then transport
+the same fragment through a call and a checked virtual contract. Include
+aliasing and choice joins before deleting the corresponding Evidence
+tables. Compare verdicts, retained coordinates and peak live allocations
+at equal coverage. Use real collections and allocators as external gates
+for the resulting model.
