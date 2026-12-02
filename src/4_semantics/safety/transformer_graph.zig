@@ -3461,6 +3461,16 @@ const Domain = struct {
             try effect.rebaseSparse(coordinates, self.footprint.len, self.context, self.arena)
         else
             effect;
+        // A call can end caller snapshots. Publication of a new value must
+        // never revive a snapshot captured before the call.
+        for (self.value_observations) |observation| {
+            if (!try bound.cannotRenewCell(observation.live, self.context))
+                return error.InvalidEvidenceCoordinate;
+        }
+        for (self.custody_observations) |observation| {
+            if (!try bound.cannotRenewCell(observation.live, self.context))
+                return error.InvalidEvidenceCoordinate;
+        }
         const returned = try state.then(bound, self.context, self.arena);
         return self.retireReservationChecks(returned, .{ .call = mapping });
     }
@@ -7524,6 +7534,22 @@ test "safety registered allocation separation resolves both evaluated receipts" 
         .callee = retire,
         .effect = renewal,
     }}, lexical, &context, arena.allocator(), .{}));
+
+    const captured_value: Evidence = .{
+        .extra_slots = 1,
+        .custody = bindings[1..],
+        .value_observations = &.{.{ .storage = @enumFromInt(1), .live = left_live }},
+    };
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferCallEffect(
+        &semantic,
+        @enumFromInt(3),
+        @enumFromInt(10),
+        bindings,
+        &.{.{ .callee = retire, .effect = renewal }},
+        captured_value,
+        &context,
+        arena.allocator(),
+    ));
 
     const record: graph.GlobalTypeId = @enumFromInt(3);
     const record_ref: graph.GlobalTypeId = @enumFromInt(4);
