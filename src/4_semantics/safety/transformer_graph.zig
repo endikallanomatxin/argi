@@ -850,15 +850,6 @@ fn inferProductFlow(
         .virtual_methods = evidence.virtual_methods,
     };
     try domain.validateEvidence();
-    if (observations.items.len != 0) {
-        const supplied = domain.value_observations;
-        const resolved = try scratch.alloc(Evidence.ValueObservation, supplied.len + observations.items.len);
-        @memcpy(resolved[0..supplied.len], supplied);
-        for (observations.items, resolved[supplied.len..]) |observation, *target| {
-            target.* = .{ .storage = try domain.coordinate(observation.target), .live = observation.live };
-        }
-        domain.value_observations = resolved;
-    }
     if (evidence.custody_origins.len != 0 and
         (evidence.virtual_methods.len != 0 or evidence.opaque_retention.len != 0 or
             evidence.relocations.len != 0))
@@ -2380,7 +2371,7 @@ const Domain = struct {
     }
 
     fn retireCustodyObservations(self: Domain, state: State, source: graph.GlobalBindingId, destination: graph.GlobalBindingId, when: decision.Formula) !State {
-        const storage: ?[2]Slot = if (self.value_observations.len == 0)
+        const storage: ?[2]Slot = if (self.value_observations.len == 0 and self.custody_observations.len == 0)
             null
         else
             .{ try self.coordinate(source), try self.coordinate(destination) };
@@ -2397,10 +2388,30 @@ const Domain = struct {
 
     fn collectRetiredValueObservations(self: Domain, retired: *std.ArrayList(decision.Write), storage: [2]Slot, when: decision.Formula) !void {
         for (self.value_observations) |observation| {
-            if (observation.storage != storage[0] and observation.storage != storage[1]) continue;
-            const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(observation.live));
-            try retired.append(self.context.allocator, .{ .slot = observation.live, .value = value });
+            if (observation.storage == storage[0] or observation.storage == storage[1])
+                try self.retireValueObservation(retired, observation.live, when);
         }
+        if (self.custody_observations.len == 0) return;
+        const bindings = [2]?graph.GlobalBindingId{
+            self.storageBinding(storage[0]),
+            self.storageBinding(storage[1]),
+        };
+        for (self.custody_observations) |observation| {
+            if (observation.target == bindings[0] or observation.target == bindings[1])
+                try self.retireValueObservation(retired, observation.live, when);
+        }
+    }
+
+    fn storageBinding(self: Domain, slot: Slot) ?graph.GlobalBindingId {
+        const index = @intFromEnum(slot);
+        if (index >= self.local_start and index < self.scalar_start)
+            return self.local_owners[index - self.local_start];
+        return self.bindingAt(index);
+    }
+
+    fn retireValueObservation(self: Domain, retired: *std.ArrayList(decision.Write), live: Slot, when: decision.Formula) !void {
+        const value = if (when == .yes) .no else try self.context.select(when, .no, try self.context.variable(live));
+        try retired.append(self.context.allocator, .{ .slot = live, .value = value });
     }
 
     fn applyRetirements(self: Domain, state: State, retired: []decision.Write) !State {
