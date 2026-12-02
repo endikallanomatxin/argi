@@ -828,3 +828,13 @@ invocation also produces a distinct fresh token. This exercises the
 boundary substitution directly. It still enumerates reachable outcomes
 for a given entry partition, and invocation IDs are supplied by the
 test rather than allocated by a published loop node.
+
+Loop continuation evaluation now checks its generation interface and
+allocates invocation identities through a shared namespace. It reports
+failures from the loop itself and evaluates the continuation on every
+correlated normal exit. Each continuation evaluation also gets its own
+fresh-definition scope so its local graph coordinates cannot collide
+with generations retained from elsewhere. The test observes one normal
+exit and two failures, one inside the loop and one in the continuation.
+This is composition for a previously closed entry partition. It still
+enumerates its normal exits and has no compiler lowering for loop nodes.

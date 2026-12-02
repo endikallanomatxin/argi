@@ -1356,6 +1356,7 @@ const Generation = union(enum) {
     definition: StitchedCompositions.Value,
     boundary: u32,
     loop: struct { invocation: u64, class: u32 },
+    scoped_definition: struct { invocation: u64, value: StitchedCompositions.Value },
 };
 
 const Interpreter = struct {
@@ -1366,6 +1367,7 @@ const Interpreter = struct {
 
     root: StitchedCompositions.Ref,
     allocator: std.mem.Allocator,
+    invocation: ?u64 = null,
     values: std.AutoHashMapUnmanaged(StitchedCompositions.Value, Payload) = .empty,
 
     fn deinit(self: *Interpreter) void {
@@ -1452,7 +1454,10 @@ const Interpreter = struct {
                         const output: StitchedCompositions.Value = .{ .instance = coordinate.instance, .local = operation.result };
                         const result: Payload = switch (operation.action) {
                             .set => |value| .{ .boolean = value },
-                            .fresh => .{ .generation = .{ .definition = output } },
+                            .fresh => .{ .generation = if (self.invocation) |invocation|
+                                .{ .scoped_definition = .{ .invocation = invocation, .value = output } }
+                            else
+                                .{ .definition = output } },
                             .require_same => blk: {
                                 const scoped: Composition.Operation = .{ .instance = @enumFromInt(instance), .local = local };
                                 const input = leaf.operandAt(scoped, 0);
@@ -1909,13 +1914,25 @@ test "sparse compositional graph repairs the second operand of a generation chec
 
 // For a fixed generation-only interface, token equality is invariant under
 // renaming. Canonical labels retain the partition of the live boundary.
+const LoopFailure = struct { arm: usize, operation: StitchedCompositions.Operation };
+
+const LoopInvocations = struct {
+    next: u64 = 0,
+
+    fn reserve(self: *LoopInvocations) !u64 {
+        const id = self.next;
+        self.next = std.math.add(u64, id, 1) catch return error.GenerationNamespaceExhausted;
+        return id;
+    }
+};
+
 fn GenerationClosure(comptime width: usize) type {
     return struct {
         const Self = @This();
         const Labels = [width]u32;
         const Tokens = [width]Generation;
 
-        const Failure = struct { arm: usize, operation: StitchedCompositions.Operation };
+        const Failure = LoopFailure;
 
         entry: Labels,
         anchor_count: u32,
@@ -1963,6 +1980,62 @@ fn GenerationClosure(comptime width: usize) type {
                     .{ .loop = .{ .invocation = invocation, .class = label - self.anchor_count } };
             }
             return result;
+        }
+
+        // Compose the loop relation with a continuation over its boundary.
+        // Caller tokens must come from the same invocation namespace.
+        fn continueWith(
+            self: *const Self,
+            allocator: std.mem.Allocator,
+            invocations: *LoopInvocations,
+            input: Tokens,
+            continuation: StitchedCompositions.Ref,
+            ports: [width]Property,
+            captured: []const struct { property: Property, token: Generation },
+            visitor: anytype,
+        ) !void {
+            if (!std.meta.eql(normalize(input, 0).labels, self.entry)) return error.InvalidInterface;
+            var count: usize = 0;
+            for (ports, 0..) |property, index| {
+                if (property.kind != .generation) return error.InvalidInterface;
+                for (ports[0..index]) |previous| {
+                    if (std.meta.eql(property, previous)) return error.InvalidInterface;
+                }
+                if (continuation.port(property) != null) count += 1;
+            }
+            for (captured, 0..) |capture, index| {
+                if (capture.property.kind != .generation or continuation.port(capture.property) == null)
+                    return error.InvalidInterface;
+                for (ports) |property| {
+                    if (std.meta.eql(property, capture.property)) return error.InvalidInterface;
+                }
+                for (captured[0..index]) |previous| {
+                    if (std.meta.eql(previous.property, capture.property)) return error.InvalidInterface;
+                }
+                count += 1;
+            }
+            if (count != continuation.frontier()) return error.InvalidInterface;
+            const invocation = try invocations.reserve();
+            var evaluation: Interpreter = .{ .root = continuation, .allocator = allocator };
+            defer evaluation.deinit();
+            var failures = self.failures.keyIterator();
+            while (failures.next()) |failure| try visitor.loopFailure(failure.*);
+            for (self.normal.keys()) |output| {
+                const tokens = try self.instantiate(output, input, invocation);
+                evaluation.invocation = try invocations.reserve();
+                evaluation.values.clearRetainingCapacity();
+                for (ports, tokens) |property, token| {
+                    if (continuation.port(property) != null)
+                        try evaluation.setGenerationInput(property, token);
+                }
+                for (captured) |capture|
+                    try evaluation.setGenerationInput(capture.property, capture.token);
+                if (try evaluation.run(continuation, 0)) |failure| {
+                    try visitor.continuationFailure(failure);
+                } else {
+                    try visitor.normal(&evaluation);
+                }
+            }
         }
 
         fn close(allocator: std.mem.Allocator, arms: []const StitchedCompositions.Ref, ports: [width]Property, entry: Labels) !Self {
@@ -2120,23 +2193,46 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
     _ = try continuation.append(allocator, &compare);
     const graph: StitchedCompositions.Ref = .{ .leaf = &continuation };
     const original: Generation = .{ .definition = .{ .instance = 0, .local = @enumFromInt(0) } };
-    var normal: usize = 0;
-    var failures: usize = 0;
-    for (closure.normal.keys()) |output| {
-        const instantiated = try closure.instantiate(output, .{original}, 12);
-        var evaluation: Interpreter = .{ .root = graph, .allocator = allocator };
-        defer evaluation.deinit();
-        try evaluation.setGenerationInput(generation, instantiated[0]);
-        try evaluation.setGenerationInput(saved, original);
-        if (try evaluation.run(graph, 0) != null) {
-            failures += 1;
-        } else {
-            normal += 1;
+    const Visitor = struct {
+        normal_count: usize = 0,
+        continuation_failures: usize = 0,
+        loop_failures: usize = 0,
+
+        fn normal(self: *@This(), evaluation: *const Interpreter) !void {
+            try std.testing.expectEqualDeep(original, evaluation.readValue(evaluation.root.port(generation).?.output).generation);
+            self.normal_count += 1;
         }
-    }
-    try std.testing.expectEqual(@as(usize, 1), normal);
-    try std.testing.expectEqual(@as(usize, 1), failures);
-    const once = try closure.instantiate(.{1}, .{original}, 12);
-    const twice = try closure.instantiate(.{1}, once, 13);
-    try std.testing.expect(!std.meta.eql(once[0], twice[0]));
+
+        fn continuationFailure(self: *@This(), failure: StitchedCompositions.Operation) !void {
+            try std.testing.expectEqual(@as(u64, 0), failure.instance);
+            self.continuation_failures += 1;
+        }
+
+        fn loopFailure(self: *@This(), _: LoopFailure) !void {
+            self.loop_failures += 1;
+        }
+    };
+    var visitor: Visitor = .{};
+    var invocations: LoopInvocations = .{};
+    try closure.continueWith(allocator, &invocations, .{original}, graph, .{generation}, &.{.{ .property = saved, .token = original }}, &visitor);
+    try std.testing.expectEqual(Visitor{ .normal_count = 1, .continuation_failures = 1 }, visitor);
+    try std.testing.expectEqual(@as(u64, 3), invocations.next);
+
+    var checked_body: Block = .{};
+    defer checked_body.deinit(allocator);
+    try checked_body.emitOperands(allocator, generation, generation, saved, .require_same);
+    try checked_body.emit(allocator, generation, .fresh);
+    var checked_graph: Composition = .{};
+    defer checked_graph.deinit(allocator);
+    _ = try checked_graph.append(allocator, &checked_body);
+    var checked_loop = try GenerationClosure(2).close(
+        allocator,
+        &.{.{ .leaf = &checked_graph }},
+        .{ generation, saved },
+        .{ 0, 0 },
+    );
+    defer checked_loop.deinit(allocator);
+    visitor = .{};
+    try checked_loop.continueWith(allocator, &invocations, .{ original, original }, graph, .{ generation, saved }, &.{}, &visitor);
+    try std.testing.expectEqual(Visitor{ .normal_count = 1, .continuation_failures = 1, .loop_failures = 1 }, visitor);
 }
