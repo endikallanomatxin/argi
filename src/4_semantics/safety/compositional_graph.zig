@@ -14,6 +14,7 @@ const UseId = enum(u32) { none = std.math.maxInt(u32), _ };
 const Certificate = enum {
     empty,
     overwrite,
+    fresh_overwrite,
     checks,
     none,
 
@@ -115,7 +116,8 @@ const Block = struct {
         });
         const certificate: Certificate = switch (action) {
             .set => .overwrite,
-            .copy, .fresh, .require_same => .none,
+            .fresh => .fresh_overwrite,
+            .copy, .require_same => .none,
             .require => |expected| if (property.region == source.region and property.kind == source.kind and
                 (self.known(operand) orelse expected) == expected) .checks else .none,
         };
@@ -999,7 +1001,28 @@ const StitchedCompositions = struct {
             };
             if (redundant) return .{ .shared = left };
         }
+        if (dropsPrefix(left, right)) return .{ .shared = right };
         return .{ .stitched = try init(allocator, left, right) };
+    }
+
+    fn writesOnly(graph: Ref) bool {
+        return graph.certificate() == .overwrite or graph.certificate() == .fresh_overwrite;
+    }
+
+    fn dropsPrefix(left: Ref, right: Ref) bool {
+        if (!writesOnly(left) or !writesOnly(right) or left.frontier() > right.frontier()) return false;
+        switch (left) {
+            .leaf => |leaf| for (leaf.boundary.keys()) |key| {
+                if (right.port(key) == null) return false;
+            },
+            .stitch => |stitch| {
+                var entries = stitch.ports.iterator();
+                while (entries.next()) |entry| {
+                    if (right.port(entry.key) == null) return false;
+                }
+            },
+        }
+        return true;
     }
 
     fn sameOutput(left: Ref, right: Ref, key: Property) bool {
@@ -3528,4 +3551,26 @@ test "sparse compositional graph compacts long overwrite histories from boundary
     try std.testing.expectEqual(@as(usize, 1), compact.operations.items.len);
     try std.testing.expectEqual(@as(usize, 2), compact.values.items.len);
     try std.testing.expectEqual(@as(usize, 0), compact.uses.items.len);
+}
+
+test "sparse compositional graph publishes repeated unobserved renewals without history" {
+    const allocator = std.testing.allocator;
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    try block.emit(allocator, generation, .fresh);
+    var graph: Composition = .{};
+    defer graph.deinit(allocator);
+    _ = try graph.append(allocator, &block);
+    const body: StitchedCompositions.Ref = .{ .leaf = &graph };
+    var input = body;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    for (0..10000) |_| {
+        var next = try StitchedCompositions.publish(failing.allocator(), input, body);
+        defer next.deinit(allocator);
+        try std.testing.expect(next == .shared);
+        input = next.ref();
+    }
+    try std.testing.expectEqual(@as(u64, 1), input.count());
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }

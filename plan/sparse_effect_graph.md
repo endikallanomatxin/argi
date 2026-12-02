@@ -1126,3 +1126,39 @@ one property to a single definition and zero read links. The pass
 still scans the frontier and rebuilds the retained operations. Its
 cost grows with that live slice, including any diagnostics that
 still depend on overwritten definitions.
+
+## Publication without composition history
+
+An overwrite-only prefix can be discarded when an overwrite-only suffix
+covers its whole footprint. This includes fresh generations: in this
+fragment the suffix never observes a generation allocated by the prefix.
+Publication returns the existing suffix by reference, with no links,
+bypasses, allocations, or ownership of the discarded prefix. The test
+repeats renewal 10,000 times and retains one instance. This reduction
+uses an existing graph certificate and scans only the prefix frontier.
+It assumes exact coordinates. A mixed fragment with checks or copies
+uses the general path, since an overwritten definition may still
+determine a diagnostic or an output.
+
+GPG's blocking rule postpones producer-consumer reduction across a
+potential intervening alias. Its dead-update elimination also retains
+producers needed by postponed compositions. Argi can apply that idea
+by treating unresolved interference as an explicit dependency of the
+reduced effect. For the write/check/write example, the check needs a
+conditional operand selected by overlap. It does not need the entire
+original call tree. [Gharat, Khedker and Mycroft, sections 4.6 and 5.1](https://pritammg.github.io/toplas-2020.pdf)
+
+Conditional micro-transformers pair compact effects with conditions
+over the input and compose through substitution. The useful analogue
+for Argi is to publish normal outputs and reachable violation conditions
+over the same symbolic values. Argi still needs its own semantics for
+freshness, authority and control, and its own finite abstraction for
+fixed points. [Yorsh, Yahav and Chandra](https://gretay.github.io/papers/summaries.pdf)
+
+This experiment does not choose a persistent layout for mixed effects.
+Compare independently owned reduced fragments against shared arenas
+using retained bytes as well as visited nodes. A useful next test is
+retaining a conditional alias operand as a root, then discharging its
+condition at a caller without retaining historical layers. A reduction
+that relies on separation must either carry that premise in its interface
+or preserve the relevant alternative until the premise is known.
