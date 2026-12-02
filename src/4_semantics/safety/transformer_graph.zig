@@ -51,6 +51,10 @@ pub const ResolvedCall = struct {
         initialized: bool = false,
         read_only: bool = false,
         stored_reference: bool = false,
+
+        fn width(self: Observation) usize {
+            return 1 + @as(usize, @intFromBool(self.initialized));
+        }
     };
 
     pub const UnsignedField = struct { argument: usize, field: u32, ty: graph.GlobalTypeId, by_value: bool = false };
@@ -72,7 +76,7 @@ pub const ResolvedCall = struct {
         var scalar_start = count;
         for (self.observations) |observation| {
             if (observation.argument >= count) return error.InvalidEvidenceCoordinate;
-            scalar_start = try std.math.add(usize, scalar_start, 1 + @as(usize, @intFromBool(observation.initialized)));
+            scalar_start = try std.math.add(usize, scalar_start, observation.width());
         }
         var result_start = scalar_start;
         for (self.unsigned_fields) |field| {
@@ -1429,18 +1433,22 @@ fn inferSummaryGroupWithSession(
             const layout = try recipe.layout(self.graph_ref, self.ordered_bindings.len);
             const backings = try frame_allocator.alloc(Evidence.ObservedBacking, recipe.observations.len);
             const arity = recipe.formal_count orelse 0;
-            for (recipe.observations, backings, arity..) |observation, *backing, cell| {
+            var cell = arity;
+            for (recipe.observations, backings) |observation, *backing| {
                 backing.* = .{
                     .binding = formals[observation.argument],
                     .live = @enumFromInt(cell),
                     .field = observation.field,
+                    .initialized = if (observation.initialized) @enumFromInt(cell + 1) else null,
                     .stored_reference = observation.stored_reference,
                 };
+                cell += observation.width();
             }
+            const observation_width = cell - arity;
             var evidence: Evidence = .{
                 .procedure_summaries = self.procedures,
-                .result_prefix_slots = if (member.result != null) backings.len else 0,
-                .extra_slots = backings.len,
+                .result_prefix_slots = if (member.result != null) observation_width else 0,
+                .extra_slots = observation_width,
                 .observed_backings = backings,
                 .exact_referents = member.exact_referents,
                 .custody = member.custody,
@@ -1528,10 +1536,13 @@ fn inferSummaryGroupWithSession(
     for (current, results) |product, *summary| {
         const layout = try summary.layout(semantic, bindings.len);
         const effect = try product.project(layout.width, context, arena);
-        for (summary.observations, summary.formal_count orelse 0..) |observation, cell| {
+        var cell = summary.formal_count orelse 0;
+        for (summary.observations) |observation| {
             if (try effect.referencesCell(@enumFromInt(observation.argument), context, allocator) or
-                !try effect.preservesCell(@enumFromInt(cell), context))
+                !try effect.preservesCell(@enumFromInt(cell), context) or
+                (observation.initialized and !try effect.preservesCell(@enumFromInt(cell + 1), context)))
                 return error.UnresolvedReferenceTarget;
+            cell += observation.width();
         }
         summary.effect = effect;
     }
