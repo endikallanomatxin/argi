@@ -2194,25 +2194,72 @@ fn GenerationClosure(comptime width: usize) type {
                 return violation;
             }
 
+            fn join(self: *Product, allocator: std.mem.Allocator, left: usize, right: usize) !void {
+                const a = self.factors.items[left];
+                const b = self.factors.items[right];
+                const stride = a.columns.len + b.columns.len;
+                const count = std.math.mul(usize, a.active / a.columns.len, b.active / b.columns.len) catch return error.GraphTooLarge;
+                const size = std.math.mul(usize, count, stride) catch return error.GraphTooLarge;
+                const columns = try allocator.alloc(usize, stride);
+                errdefer allocator.free(columns);
+                const rows = try allocator.alloc(u32, size);
+                @memcpy(columns[0..a.columns.len], a.columns);
+                @memcpy(columns[a.columns.len..], b.columns);
+
+                var offset: usize = 0;
+                var outer: usize = 0;
+                while (outer < a.active) : (outer += a.columns.len) {
+                    var inner: usize = 0;
+                    while (inner < b.active) : (inner += b.columns.len) {
+                        const row = rows[offset..][0..stride];
+                        @memcpy(row[0..a.columns.len], a.rows[outer..][0..a.columns.len]);
+                        for (row[a.columns.len..], b.rows[inner..][0..b.columns.len]) |*out, label| {
+                            // Reserve the first anonymous labels for the
+                            // left factor, even when it uses fewer classes.
+                            out.* = if (label < self.anchor_count) label else label + @as(u32, @intCast(a.columns.len));
+                        }
+                        offset += stride;
+                    }
+                }
+                for (columns, 0..) |global, column|
+                    self.locations[global] = .{ .factor = left, .column = column };
+                self.factors.items[left] = .{ .columns = columns, .rows = rows, .active = rows.len };
+                self.factors.items[right] = .{ .columns = &.{}, .rows = &.{}, .active = 0 };
+                allocator.free(a.columns);
+                allocator.free(a.rows);
+                allocator.free(b.columns);
+                allocator.free(b.rows);
+            }
+
             // Copy each correlated source value along the normal
-            // relation. Cross-factor copies need a factor join first.
+            // relation, joining only the two factors it connects.
             fn copy(self: *Product, allocator: std.mem.Allocator, destination: usize, source: usize) !void {
                 if (!self.has_normal_exit or destination == source) return;
                 const from = self.locations[source];
-                const to = self.locations[destination];
-                if (from.factor != to.factor) return error.RequiresFactorJoin;
-                const factor = &self.factors.items[from.factor];
-                const stride = factor.columns.len;
+                const original_to = self.locations[destination];
+                const source_factor = self.factors.items[from.factor];
+                var stride = source_factor.columns.len;
+                var row_count = source_factor.active / stride;
+                if (from.factor != original_to.factor) {
+                    const destination_factor = self.factors.items[original_to.factor];
+                    stride += destination_factor.columns.len;
+                    row_count = std.math.mul(usize, row_count, destination_factor.active / destination_factor.columns.len) catch return error.GraphTooLarge;
+                }
                 var classes: Classes = .empty;
                 defer classes.deinit(allocator);
                 try classes.ensureTotalCapacity(allocator, @intCast(stride));
                 var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
                 defer seen.deinit(allocator);
-                try seen.ensureTotalCapacity(allocator, factor.active / stride);
+                try seen.ensureTotalCapacity(allocator, row_count);
                 const tokens = try allocator.alloc(Generation, stride);
                 defer allocator.free(tokens);
                 const normalized = try allocator.alloc(u32, stride);
                 defer allocator.free(normalized);
+
+                if (from.factor != original_to.factor)
+                    try self.join(allocator, from.factor, original_to.factor);
+                const to = self.locations[destination];
+                const factor = &self.factors.items[from.factor];
 
                 var read: usize = 0;
                 var write: usize = 0;
@@ -2696,9 +2743,11 @@ test "sparse compositional graph separates independent loop arms and joins corre
     try std.testing.expect(!cross.may_equal and cross.may_differ);
     try std.testing.expectEqual(@as(usize, 0), cross.rows_visited);
 
-    try std.testing.expectError(error.RequiresFactorJoin, product.copy(allocator, count - 1, 0));
-    try std.testing.expectEqual(cross, product.equality(0, count - 1));
-    try std.testing.expect(product.requireEqual(0, count - 1));
+    try product.copy(allocator, count - 1, 0);
+    const copied = product.equality(0, count - 1);
+    try std.testing.expect(copied.may_equal and !copied.may_differ);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, count, count }, product.factors.items[0].rows[0..4]);
+    try std.testing.expect(product.requireEqual(0, count - 2));
     try std.testing.expect(!product.has_normal_exit);
     try std.testing.expect(!product.requireEqual(0, count - 1));
 

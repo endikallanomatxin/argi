@@ -943,3 +943,12 @@ before any mutation, along with scratch for one row. The regression
 checks that the refresh collapses duplicate outcomes while preserving
 the distinct entry and fresh-generation cases. Storage capacity
 remains available for the lifetime of the mutable factor.
+
+Cross-factor copies now join the two factors they connect. The join
+retains entry anchors and separates anonymous labels before running
+the ordinary copy and compaction. All fallible allocation completes
+before the join is committed. A test copies between two of 64
+independent factors, checks that their four pairings reduce to two
+outputs, and confirms that a third factor remains separate. Only the
+two interacting factors are enumerated. The temporary row slab still
+has product capacity even when the copy collapses most combinations.
