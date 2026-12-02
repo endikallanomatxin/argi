@@ -3633,11 +3633,45 @@ const ConditionalEffects = struct {
         return result;
     }
 
+    // Compose independently of the source blocks. A check proved in
+    // both partitions needs no diagnostic slot in the resulting effect.
+    fn then(first: ConditionalEffects, second: ConditionalEffects) !ConditionalEffects {
+        if (!std.meta.eql(first.ports, second.ports)) return error.InvalidInterface;
+        var result = first;
+        var pending: [2]?Term = .{ null, null };
+        if (second.check) |check| {
+            for (first.projections, second.projections, &pending) |prefix, suffix, *operand| {
+                const term = substitute(suffix.operand orelse continue, prefix.outputs);
+                if (term != .constant or term.constant != check.expected) operand.* = term;
+            }
+            if (pending[0] != null or pending[1] != null) {
+                if (result.check != null) return error.UnsupportedProjection;
+                result.check = check;
+                for (&result.projections, pending) |*projection, operand|
+                    projection.operand = operand;
+            }
+        }
+        for (&result.projections, first.projections, second.projections) |*projection, prefix, suffix| {
+            for (&projection.outputs, suffix.outputs) |*out, term|
+                out.* = substitute(term, prefix.outputs);
+        }
+        return result;
+    }
+
+    fn substitute(term: Term, outputs: [2]Term) Term {
+        return switch (term) {
+            .input => |port| outputs[port],
+            .constant => term,
+        };
+    }
+
     fn apply(self: ConditionalEffects, partition: Partition, input: [2]bool) Result {
         const projection = self.projections[@intFromEnum(partition)];
         if (self.check) |check| {
-            if (projection.operand.?.evaluate(input) != check.expected)
-                return .{ .violation = check.diagnostic };
+            if (projection.operand) |operand| {
+                if (operand.evaluate(input) != check.expected)
+                    return .{ .violation = check.diagnostic };
+            }
         }
         return .{ .normal = .{ projection.outputs[0].evaluate(input), projection.outputs[1].evaluate(input) } };
     }
@@ -3667,4 +3701,39 @@ test "sparse compositional graph publishes conditional operands without retainin
         }
         try std.testing.expectEqualDeep(ConditionalEffects.Result{ .normal = .{ false, false } }, effect.apply(.same, .{ first, first }));
     }
+}
+
+test "sparse compositional graph composes alias-conditional effects after releasing their blocks" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const prefix = prefix: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, a, .{ .set = true });
+        break :prefix try ConditionalEffects.publish(&block, .{ a, b });
+    };
+    const suffix = suffix: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, b, .{ .require = true });
+        try block.emit(allocator, a, .{ .set = false });
+        break :suffix try ConditionalEffects.publish(&block, .{ a, b });
+    };
+    const composed = try prefix.then(suffix);
+    try std.testing.expect(composed.projections[@intFromEnum(ConditionalEffects.Partition.same)].operand == null);
+    for ([_]ConditionalEffects.Partition{ .separate, .same }) |partition| {
+        for (0..4) |bits| {
+            const input = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+            if (partition == .same and input[0] != input[1]) continue;
+            const expected = suffix.apply(partition, prefix.apply(partition, input).normal);
+            try std.testing.expectEqualDeep(expected, composed.apply(partition, input));
+        }
+    }
+
+    // Repeating the overwrite prefix does not reserve fresh storage or
+    // retain intermediate summaries.
+    var repeated = prefix;
+    for (0..10000) |_| repeated = try repeated.then(prefix);
+    try std.testing.expectEqualDeep(prefix, repeated);
 }

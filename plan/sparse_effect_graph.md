@@ -1173,3 +1173,14 @@ retains its original ID. This is a bounded reference for the alias
 counterexample. Enumerating all alias partitions would not scale;
 the general representation should share conditions and retain only
 interference that changes an observable operand or exit.
+
+The two-port reference effects now compose after both source blocks have
+been released. Composition substitutes suffix inputs through the prefix
+outputs and physically drops an obligation's operand in a partition
+where it is proved. All consistent entries in both partitions agree
+with sequential application. Ten thousand repeated overwrite
+compositions retain the same by-value summary and allocate nothing.
+This reference representation can retain at most one diagnostic.
+Composition rejects a second residual obligation instead of dropping
+it. General ordered obligation storage and symbolic overlap conditions
+that avoid enumerating partitions remain open.
