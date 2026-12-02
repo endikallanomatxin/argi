@@ -415,8 +415,11 @@ summary, 25 in total, instead of expanding 2^25 move steps. Small graphs
 are checked against the established checked-write interpreter for every
 entry. These are counts, without wall-clock or memory measurements.
 
-This experiment relies on the small interface and currently duplicates
-the elementary move rule for comparison. Generalizing it by including
+The materializer and cached evaluator now share one elementary move
+definition. Both consume its ordered authority, occupancy and update
+steps. A second call that fails retains the first call's writes and
+snapshot retirement. The experiment relies on the small interface.
+Generalizing it by including
 all signature properties in the key would recreate the state product.
 The useful design question is which input facts an interacting component
 actually consults, and what representation can share the remaining cases.

@@ -545,18 +545,39 @@ fn recordRelocation(
     try effect.operations.append(allocator, .{ .move = .{ @enumFromInt(source), @enumFromInt(target) } });
 }
 
+const RelocationStep = struct {
+    port: u1,
+    action: union(enum) {
+        require_write,
+        require_occupancy: State,
+        update: struct { value: State, retires_entry: bool = false },
+    },
+};
+
+const relocation_steps = [_]RelocationStep{
+    .{ .port = 0, .action = .require_write },
+    .{ .port = 1, .action = .require_write },
+    .{ .port = 0, .action = .{ .require_occupancy = .occupied } },
+    .{ .port = 1, .action = .{ .require_occupancy = .vacant } },
+    .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } },
+    .{ .port = 1, .action = .{ .update = .{ .value = .occupied } } },
+};
+
 fn appendRelocation(
     allocator: std.mem.Allocator,
     effect: *CheckedWrites,
     source: Region,
     target: Region,
 ) !void {
-    try effect.requireState(allocator, source, null);
-    try effect.requireState(allocator, target, null);
-    try effect.requireState(allocator, source, .occupied);
-    try effect.requireState(allocator, target, .vacant);
-    try effect.tail.update(allocator, source, .vacant, true);
-    try effect.tail.write(allocator, target, .occupied);
+    const regions = [2]Region{ source, target };
+    for (relocation_steps) |step| {
+        const region = regions[step.port];
+        switch (step.action) {
+            .require_write => try effect.requireState(allocator, region, null),
+            .require_occupancy => |expected| try effect.requireState(allocator, region, expected),
+            .update => |update| try effect.tail.update(allocator, region, update.value, update.retires_entry),
+        }
+    }
 }
 
 fn resolveCallRegions(
@@ -1594,17 +1615,25 @@ const RelocationEvaluation = struct {
 
     fn transfer(entry: Entry) Result {
         var result: Result = .{ .occupancy = entry.occupancy };
-        if (!entry.writable[0]) {
-            result.failure = 0;
-        } else if (!entry.writable[1]) {
-            result.failure = 1;
-        } else if (entry.occupancy[0] != .occupied) {
-            result.failure = 0;
-        } else if (entry.aliased or entry.occupancy[1] != .vacant) {
-            result.failure = 1;
-        } else {
-            result.occupancy = .{ .vacant, .occupied };
-            result.retired[0] = true;
+        for (relocation_steps) |step| {
+            const port = step.port;
+            const permitted = switch (step.action) {
+                .require_write => entry.writable[port],
+                .require_occupancy => |expected| result.occupancy[port] == expected,
+                .update => |update| blk: {
+                    result.occupancy[port] = update.value;
+                    result.retired[port] = result.retired[port] or update.retires_entry;
+                    if (entry.aliased) {
+                        result.occupancy[1 - port] = update.value;
+                        result.retired[1 - port] = result.retired[port];
+                    }
+                    break :blk true;
+                },
+            };
+            if (!permitted) {
+                result.failure = port;
+                break;
+            }
         }
         return result;
     }
@@ -1666,4 +1695,29 @@ test "safety effect graph caches shared relocation evaluations across expanding 
             try std.testing.expectEqual(retired[@intFromEnum(mapping[1])], actual.retired[1]);
         }
     }
+}
+
+test "safety effect graph retains updates preceding a failed cached call" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var callee: RelocationSummary = .{};
+    defer callee.operations.deinit(allocator);
+    try callee.operations.append(allocator, .{ .move = .{ a, b } });
+    var caller: RelocationSummary = .{};
+    defer caller.operations.deinit(allocator);
+    const call: RelocationSummary.Operation = .{ .call = .{ .summary = &callee, .mapping = .{ a, b } } };
+    try caller.operations.appendSlice(allocator, &.{ call, call });
+    var evaluator: RelocationEvaluation = .{ .allocator = allocator };
+    defer evaluator.deinit();
+    const actual = try evaluator.evaluate(&caller, .{
+        .occupancy = .{ .occupied, .vacant },
+        .writable = .{ true, true },
+        .aliased = false,
+    });
+    try std.testing.expectEqualDeep(RelocationEvaluation.Result{
+        .occupancy = .{ .vacant, .occupied },
+        .retired = .{ true, false },
+        .failure = 0,
+    }, actual);
 }
