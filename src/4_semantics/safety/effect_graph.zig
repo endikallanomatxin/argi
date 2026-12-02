@@ -1526,3 +1526,144 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
         try std.testing.expectEqualDeep(expected, actual);
     }
 }
+
+// Cache only the local entry properties the fragment can observe. The
+// outgoing retirement mask is a delta and never participates in the key.
+const RelocationEvaluation = struct {
+    const Entry = struct {
+        occupancy: [2]State,
+        writable: [2]bool,
+        aliased: bool,
+    };
+
+    const Result = struct {
+        occupancy: [2]State,
+        retired: [2]bool = .{ false, false },
+        failure: ?u1 = null,
+    };
+
+    const Key = struct { summary: *const RelocationSummary, entry: Entry };
+
+    allocator: std.mem.Allocator,
+    outcomes: std.AutoHashMapUnmanaged(Key, Result) = .empty,
+
+    fn deinit(self: *RelocationEvaluation) void {
+        self.outcomes.deinit(self.allocator);
+    }
+
+    fn evaluate(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) std.mem.Allocator.Error!Result {
+        std.debug.assert(!entry.aliased or (entry.occupancy[0] == entry.occupancy[1] and
+            entry.writable[0] == entry.writable[1]));
+        const key: Key = .{ .summary = summary, .entry = entry };
+        if (self.outcomes.get(key)) |result| return result;
+        const result = try self.compute(summary, entry);
+        try self.outcomes.put(self.allocator, key, result);
+        return result;
+    }
+
+    fn compute(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) !Result {
+        var result: Result = .{ .occupancy = entry.occupancy };
+        for (summary.operations.items) |operation| {
+            const ports = switch (operation) {
+                .move => |ports| ports,
+                .call => |call| call.mapping,
+            };
+            const a: u1 = @intCast(@intFromEnum(ports[0]));
+            const b: u1 = @intCast(@intFromEnum(ports[1]));
+            const local: Entry = .{
+                .occupancy = .{ result.occupancy[a], result.occupancy[b] },
+                .writable = .{ entry.writable[a], entry.writable[b] },
+                .aliased = entry.aliased or a == b,
+            };
+            const next = switch (operation) {
+                .move => transfer(local),
+                .call => |call| try self.evaluate(call.summary, local),
+            };
+
+            result.occupancy[a] = next.occupancy[0];
+            result.occupancy[b] = next.occupancy[1];
+            result.retired[a] = result.retired[a] or next.retired[0];
+            result.retired[b] = result.retired[b] or next.retired[1];
+            if (next.failure) |port| {
+                result.failure = if (entry.aliased) 0 else if (port == 0) a else b;
+                break;
+            }
+        }
+        return result;
+    }
+
+    fn transfer(entry: Entry) Result {
+        var result: Result = .{ .occupancy = entry.occupancy };
+        if (!entry.writable[0]) {
+            result.failure = 0;
+        } else if (!entry.writable[1]) {
+            result.failure = 1;
+        } else if (entry.occupancy[0] != .occupied) {
+            result.failure = 0;
+        } else if (entry.aliased or entry.occupancy[1] != .vacant) {
+            result.failure = 1;
+        } else {
+            result.occupancy = .{ .vacant, .occupied };
+            result.retired[0] = true;
+        }
+        return result;
+    }
+};
+
+test "safety effect graph caches shared relocation evaluations across expanding call paths" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var summaries = [_]RelocationSummary{.{}} ** 25;
+    defer for (&summaries) |*summary| summary.operations.deinit(allocator);
+    try summaries[0].operations.append(allocator, .{ .move = .{ a, b } });
+    try summaries[0].operations.append(allocator, .{ .move = .{ b, a } });
+    for (1..summaries.len) |index| {
+        const call: RelocationSummary.Operation = .{ .call = .{
+            .summary = &summaries[index - 1],
+            .mapping = .{ a, b },
+        } };
+        try summaries[index].operations.appendSlice(allocator, &.{ call, call });
+    }
+
+    var evaluation: RelocationEvaluation = .{ .allocator = allocator };
+    defer evaluation.deinit();
+    const entry: RelocationEvaluation.Entry = .{
+        .occupancy = .{ .occupied, .vacant },
+        .writable = .{ true, true },
+        .aliased = false,
+    };
+    const result = try evaluation.evaluate(&summaries[summaries.len - 1], entry);
+    try std.testing.expectEqual(summaries.len, evaluation.outcomes.count());
+    try std.testing.expectEqualDeep(RelocationEvaluation.Result{
+        .occupancy = entry.occupancy,
+        .retired = .{ true, true },
+    }, result);
+
+    // Check every distinct and aliased entry against ordered stitching
+    // on a smaller subgraph whose expansion is affordable.
+    const small = &summaries[3];
+    for ([_][2]Region{ .{ a, b }, .{ a, a } }) |mapping| {
+        var stitched: CheckedWrites = .{};
+        defer stitched.deinit(allocator);
+        try small.stitch(allocator, &stitched, mapping);
+        for (0..16) |bits| {
+            var occupancy = [2]State{ @enumFromInt(bits & 1), @enumFromInt((bits >> 1) & 1) };
+            const writable = [2]bool{ bits & 4 != 0, bits & 8 != 0 };
+            const aliased = mapping[0] == mapping[1];
+            const local: RelocationEvaluation.Entry = .{
+                .occupancy = .{ occupancy[0], occupancy[@intFromEnum(mapping[1])] },
+                .writable = .{ writable[0], writable[@intFromEnum(mapping[1])] },
+                .aliased = aliased,
+            };
+            const actual = try evaluation.evaluate(small, local);
+            var retired = [2]bool{ false, false };
+            const failure = stitched.applyWithAccess(&occupancy, &retired, &writable);
+            try std.testing.expectEqual(failure, if (actual.failure) |port| mapping[port] else null);
+            try std.testing.expectEqual(occupancy[0], actual.occupancy[0]);
+            try std.testing.expectEqual(occupancy[@intFromEnum(mapping[1])], actual.occupancy[1]);
+            try std.testing.expectEqual(retired[0], actual.retired[0]);
+            try std.testing.expectEqual(retired[@intFromEnum(mapping[1])], actual.retired[1]);
+        }
+    }
+}

@@ -401,3 +401,22 @@ The result describes the declared move, not the entire Virtual call:
 receiver validity, captured dependencies, latent access and early
 termination still need modelling. The production checker verifies
 contract conformance before the test inspects the graph.
+
+## Evaluation by local entry state
+
+A query cache for the two-port graph keys results by summary identity,
+entry occupancy, immutable write permission and exact alias pattern.
+It stores the resulting occupancy, a retirement delta and the first
+failure. Call edges map those outcomes back to the caller's coordinates,
+including mutations that precede failure. The two-port fragment admits
+16 separated entries and four aliased entries. A successful synthetic
+graph with 24 levels of doubled calls uses one cached evaluation per
+summary, 25 in total, instead of expanding 2^25 move steps. Small graphs
+are checked against the established checked-write interpreter for every
+entry. These are counts, without wall-clock or memory measurements.
+
+This experiment relies on the small interface and currently duplicates
+the elementary move rule for comparison. Generalizing it by including
+all signature properties in the key would recreate the state product.
+The useful design question is which input facts an interacting component
+actually consults, and what representation can share the remaining cases.
