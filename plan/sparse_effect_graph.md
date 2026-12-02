@@ -454,3 +454,14 @@ across successive helper calls. This experiment uses independent pairs
 to exercise variable-width boundaries; it does not resolve that
 production limitation. The cached evaluator remains a two-port
 experiment, separate from variable-width materialization.
+
+The compiled four-region wrapper now runs through a mixed evaluator.
+Wide summaries traverse their local operations and map call boundaries.
+Two-port subgraphs with only two-port descendants reuse the demand
+cache. Both independent helper calls in the fixture use the same local
+entry and therefore one cached outcome. The aliasing test then identifies
+the second helper's ports and compares the failure and the already
+completed first move with materialized evaluation. The cache currently
+selects components by summary width and call structure. Discovering
+components inside a wide body and bounding work across wide calls
+remain open.

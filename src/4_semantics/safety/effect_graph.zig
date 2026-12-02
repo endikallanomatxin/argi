@@ -412,6 +412,7 @@ pub const RelocationSummary = struct {
     };
 
     formals: []const Graph.GlobalBindingId = &.{},
+    can_memoize: bool = true,
     operations: std.ArrayList(Operation) = .empty,
 
     pub fn stitch(
@@ -502,7 +503,11 @@ fn inferRelocationBody(
     }
     const block = graph.blocks.items[@intFromEnum(body)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    var result: RelocationSummary = .{ .formals = try formals.toOwnedSlice(allocator) };
+    const can_memoize = formals.items.len == 2;
+    var result: RelocationSummary = .{
+        .formals = try formals.toOwnedSlice(allocator),
+        .can_memoize = can_memoize,
+    };
     errdefer result.deinitOwned(allocator);
     for (statements) |statement|
         try lowerRelocation(summaries, &result, statement, result.formals);
@@ -553,6 +558,7 @@ fn lowerRelocation(
             const callee = try summaries.infer(call.callee);
             const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals);
             errdefer allocator.free(mapping);
+            effect.can_memoize = effect.can_memoize and callee.can_memoize;
             return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping } });
         }
     }
@@ -1582,7 +1588,7 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
 
 // Cache only the local entry properties the fragment can observe. The
 // outgoing retirement mask is a delta and never participates in the key.
-const RelocationEvaluation = struct {
+pub const RelocationEvaluation = struct {
     const Entry = struct {
         occupancy: [2]State,
         writable: [2]bool,
@@ -1606,10 +1612,66 @@ const RelocationEvaluation = struct {
     allocator: std.mem.Allocator,
     outcomes: std.AutoHashMapUnmanaged(*const RelocationSummary, std.ArrayList(Row)) = .empty,
 
-    fn deinit(self: *RelocationEvaluation) void {
+    pub fn deinit(self: *RelocationEvaluation) void {
         var lists = self.outcomes.valueIterator();
         while (lists.next()) |list| list.deinit(self.allocator);
         self.outcomes.deinit(self.allocator);
+    }
+
+    pub fn apply(
+        self: *RelocationEvaluation,
+        summary: *const RelocationSummary,
+        mapping: []const Region,
+        occupancy: []State,
+        writable: []const bool,
+        retired: []bool,
+    ) std.mem.Allocator.Error!?Region {
+        if (summary.can_memoize) {
+            const ports = mapping[0..2].*;
+            const result = try self.evaluate(summary, project(ports, occupancy, writable));
+            return applyResult(result, ports, occupancy, retired);
+        }
+
+        for (summary.operations.items) |operation| {
+            const failure = switch (operation) {
+                .move => |local| blk: {
+                    const ports = [2]Region{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] };
+                    const trace = transfer(project(ports, occupancy, writable));
+                    break :blk applyResult(trace.result, ports, occupancy, retired);
+                },
+                .call => |call| blk: {
+                    var small: [2]Region = undefined;
+                    const composed = if (call.mapping.len <= small.len)
+                        small[0..call.mapping.len]
+                    else
+                        try self.allocator.alloc(Region, call.mapping.len);
+                    defer if (call.mapping.len > small.len) self.allocator.free(composed);
+                    for (composed, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
+                    break :blk try self.apply(call.summary, composed, occupancy, writable, retired);
+                },
+            };
+            if (failure != null) return failure;
+        }
+        return null;
+    }
+
+    fn project(ports: [2]Region, occupancy: []const State, writable: []const bool) Entry {
+        const a = @intFromEnum(ports[0]);
+        const b = @intFromEnum(ports[1]);
+        return .{
+            .occupancy = .{ occupancy[a], occupancy[b] },
+            .writable = .{ writable[a], writable[b] },
+            .aliased = a == b,
+        };
+    }
+
+    fn applyResult(result: Result, ports: [2]Region, occupancy: []State, retired: []bool) ?Region {
+        for (ports, 0..) |region, port| {
+            const index = @intFromEnum(region);
+            occupancy[index] = result.occupancy[port];
+            retired[index] = retired[index] or result.retired[port];
+        }
+        return if (result.failure) |port| ports[port] else null;
     }
 
     fn evaluate(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) !Result {

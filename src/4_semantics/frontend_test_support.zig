@@ -1305,14 +1305,32 @@ test "safety effect graph derives a four-region interface from compiled calls" {
                 try std.testing.expectEqual(@as(usize, 4), summary.formals.len);
                 try std.testing.expectEqual(@as(usize, 3), summaries.entries.count());
 
-                var effect: effects.CheckedWrites = .{};
-                defer effect.deinit(allocator);
-                try summary.stitch(allocator, &effect, &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) });
+                var evaluator: effects.RelocationEvaluation = .{ .allocator = allocator };
+                defer evaluator.deinit();
+                const mapping = [4]effects.Region{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
                 var storage = [4]effects.State{ .occupied, .occupied, .vacant, .vacant };
                 var retired = [4]bool{ false, false, false, false };
-                try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true, true, true }));
+                try std.testing.expectEqual(null, try evaluator.apply(summary, &mapping, &storage, &.{ true, true, true, true }, &retired));
                 try std.testing.expectEqual([4]effects.State{ .vacant, .vacant, .occupied, .occupied }, storage);
                 try std.testing.expectEqual([4]bool{ true, true, false, false }, retired);
+                try std.testing.expectEqual(@as(usize, 1), evaluator.outcomes.count());
+                var cached = evaluator.outcomes.valueIterator();
+                try std.testing.expectEqual(@as(usize, 1), cached.next().?.items.len);
+                var stitched: effects.CheckedWrites = .{};
+                defer stitched.deinit(allocator);
+                var alias_mapping = mapping;
+                alias_mapping[3] = mapping[1];
+                try summary.stitch(allocator, &stitched, &alias_mapping);
+                storage = .{ .occupied, .occupied, .vacant, .vacant };
+                retired = .{ false, false, false, false };
+                var expected = storage;
+                var expected_retired = retired;
+                const writable = [4]bool{ true, true, true, true };
+                const failure = stitched.applyWithAccess(&expected, &expected_retired, &writable);
+                try std.testing.expectEqual(@as(?effects.Region, mapping[1]), failure);
+                try std.testing.expectEqual(failure, try evaluator.apply(summary, &alias_mapping, &storage, &writable, &retired));
+                try std.testing.expectEqual(expected, storage);
+                try std.testing.expectEqual(expected_retired, retired);
                 return;
             }
             return error.MissingRelocationPair;
