@@ -412,16 +412,31 @@ pub fn inferRelocation(
     graph: *const Graph.GlobalSemanticGraph,
     function: Graph.GlobalFunctionId,
 ) !CheckedWrites {
+    var active: ActiveFunctions = .empty;
+    defer active.deinit(allocator);
+    return inferRelocationBody(allocator, graph, function, &active);
+}
+
+const ActiveFunctions = std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, void);
+
+fn inferRelocationBody(
+    allocator: std.mem.Allocator,
+    graph: *const Graph.GlobalSemanticGraph,
+    function: Graph.GlobalFunctionId,
+    active: *ActiveFunctions,
+) !CheckedWrites {
+    if ((try active.getOrPut(allocator, function)).found_existing) return error.RecursiveEffect;
+    defer _ = active.remove(function);
     const interface = try move_lowering.moveFunctionInterface(graph, function);
     const block = graph.blocks.items[@intFromEnum(interface.body)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     var result: CheckedWrites = .{};
     errdefer result.deinit(allocator);
     for (statements) |statement|
-        try lowerRelocation(allocator, &result, graph, statement, interface.formals);
+        try lowerRelocation(allocator, &result, graph, statement, interface.formals, active);
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
-            try lowerRelocation(allocator, &result, graph, result_node, interface.formals);
+            try lowerRelocation(allocator, &result, graph, result_node, interface.formals, active);
     }
     return result;
 }
@@ -432,7 +447,21 @@ fn lowerRelocation(
     graph: *const Graph.GlobalSemanticGraph,
     statement: Graph.GlobalNodeId,
     formals: [2]Graph.GlobalBindingId,
-) !void {
+    active: *ActiveFunctions,
+) anyerror!void {
+    const node = graph.node(statement).content;
+    if (node == .function_call) {
+        const call = node.function_call;
+        if (call.callee_value != null) return error.UnsupportedBody;
+        if (graph.function(call.callee).safety_primitive == .none) {
+            const interface = try move_lowering.moveFunctionInterface(graph, call.callee);
+            const mapping = try resolveCallRegions(graph, call.input, interface.formals, formals);
+            var callee = try inferRelocationBody(allocator, graph, call.callee, active);
+            defer callee.deinit(allocator);
+            return effect.stitch(allocator, &callee, &mapping);
+        }
+    }
+
     const operands = try move_lowering.moveOperands(graph, statement);
     const source = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
     const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
@@ -442,6 +471,30 @@ fn lowerRelocation(
     try effect.requireState(allocator, @enumFromInt(target), .vacant);
     try effect.tail.update(allocator, @enumFromInt(source), .vacant, true);
     try effect.tail.write(allocator, @enumFromInt(target), .occupied);
+}
+
+fn resolveCallRegions(
+    graph: *const Graph.GlobalSemanticGraph,
+    input: Graph.GlobalNodeId,
+    callee: [2]Graph.GlobalBindingId,
+    caller: [2]Graph.GlobalBindingId,
+) ![2]Region {
+    const node = graph.node(input).content;
+    if (node != .struct_value_literal or node.struct_value_literal.assumed_fields.len != 0)
+        return error.UnsupportedBody;
+    const fields = node.struct_value_literal.fields;
+    const arguments = graph.value_fields.items[fields.start..][0..fields.len];
+    var mapping: [2]?Region = .{ null, null };
+    for (arguments) |argument| {
+        const value = graph.node(argument.value).content;
+        if (value != .binding_use) return error.UnsupportedBody;
+        for (callee, &mapping) |binding, *region| {
+            if (!std.mem.eql(u8, graph.text(graph.binding(binding).name), graph.text(argument.name))) continue;
+            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, &caller, value.binding_use) orelse return error.UnsupportedBody;
+            region.* = @enumFromInt(index);
+        }
+    }
+    return .{ mapping[0] orelse return error.UnsupportedBody, mapping[1] orelse return error.UnsupportedBody };
 }
 
 pub const CheckedWrites = struct {

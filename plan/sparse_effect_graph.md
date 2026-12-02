@@ -367,3 +367,13 @@ caller's occupancy and authority. The test compares direct evaluation and
 replay across all relevant concrete assignments, including denial before
 any write or retirement. These facts still describe immutable entry
 authority; they do not model executions that acquire or return it.
+
+Ordinary direct calls within the relocation fragment now lower through
+the same stitch operation used by the experiments. The compiled Virtual
+implementation calls a helper with reversed formal order. The caller's
+substitution derives from the semantic argument fields and their binding
+identities; the experimental test supplies no mapping for that internal
+call. The helper is reduced in its own coordinates before stitching.
+Only direct calls with resolved, effect-free binding arguments and the
+existing two-region interface are handled. Active-function tracking
+rejects recursion, and repeated calls currently rebuild their summaries.

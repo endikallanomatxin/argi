@@ -1182,11 +1182,11 @@ test "safety sparse store infers the real relocation implementation" {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const MoveEffect = @import("safety/observation_store.zig").MoveEffect;
             for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_impl_transfer_Manager"))
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_helper"))
                     continue;
                 const effect = (try MoveEffect.inferFunction(graph, @enumFromInt(index))) orelse return error.MissingRelocation;
-                try std.testing.expectEqual(@as(u1, 0), effect.entry_owner);
-                try std.testing.expectEqual(@as(u1, 1), effect.exit_owner);
+                try std.testing.expectEqual(@as(u1, 1), effect.entry_owner);
+                try std.testing.expectEqual(@as(u1, 0), effect.exit_owner);
                 return;
             }
             return error.MissingRelocation;

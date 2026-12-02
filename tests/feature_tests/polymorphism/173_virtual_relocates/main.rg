@@ -17,8 +17,12 @@ implement Deinit#(Resource) (
 
 drops :: Int32 = 0
 
-_impl_transfer_Manager := (.self: &Manager, .source: $&Resource, .destination: $&Resource) -> () {
+relocate_helper := (.destination: $&Resource, .source: $&Resource) -> () {
     relocate(source, destination)
+}
+
+_impl_transfer_Manager := (.self: &Manager, .source: $&Resource, .destination: $&Resource) -> () {
+    relocate_helper(destination, source)
 }
 
 transfer_owned := (.mover: &Virtual#(Mover), .source: $&Resource, .destination: $&Resource) -> (
