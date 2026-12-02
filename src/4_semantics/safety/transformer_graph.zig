@@ -2387,11 +2387,18 @@ const Domain = struct {
     }
 
     fn retireCustodyObservations(self: Domain, state: State, source: graph.GlobalBindingId, destination: graph.GlobalBindingId, when: decision.Formula) !State {
+        const storage: ?[2]Slot = if (self.value_observations.len == 0)
+            null
+        else
+            .{ try self.coordinate(source), try self.coordinate(destination) };
+        return self.retireMovedStorage(state, storage, .{ source, destination }, when);
+    }
+
+    fn retireMovedStorage(self: Domain, state: State, storage: ?[2]Slot, bindings: [2]graph.GlobalBindingId, when: decision.Formula) !State {
         var retired: std.ArrayList(decision.Write) = .empty;
         defer retired.deinit(self.context.allocator);
-        if (self.value_observations.len != 0)
-            try self.collectRetiredValueObservations(&retired, .{ try self.coordinate(source), try self.coordinate(destination) }, when);
-        try self.collectRetiredReservations(&retired, .{ .move = .{ source, destination } }, when);
+        if (storage) |slots| try self.collectRetiredValueObservations(&retired, slots, when);
+        try self.collectRetiredReservations(&retired, .{ .move = bindings }, when);
         return self.applyRetirements(state, retired.items);
     }
 
@@ -4386,11 +4393,7 @@ const Domain = struct {
             var writes: [2]decision.Write = undefined;
             const move = try decision.Relation.custodyMoveEffect(source_slot, resident.?, authority, &writes, self.context);
             const transferred = try self.applyEffect(matching, move);
-            var retired: std.ArrayList(decision.Write) = .empty;
-            defer retired.deinit(self.context.allocator);
-            try self.collectRetiredValueObservations(&retired, .{ source_slot, resident.? }, .yes);
-            try self.collectRetiredReservations(&retired, .{ .move = .{ source, source } }, .yes);
-            break :blk try self.applyRetirements(transferred, retired.items);
+            break :blk try self.retireMovedStorage(transferred, .{ source_slot, resident.? }, .{ source, source }, .yes);
         };
 
         const separate = try self.applyEffect(checked, .{ .returns = try self.context.select(comparison_result.value, .no, .yes) });
@@ -4399,7 +4402,7 @@ const Domain = struct {
             .{ .slot = source_slot, .value = .no },
             .{ .slot = other_vacant, .value = .no },
         });
-        const retired = try self.retireCustodyObservations(consumed, source, source, .yes);
+        const retired = try self.retireMovedStorage(consumed, .{ source_slot, other_vacant }, .{ source, source }, .yes);
         return into_slot.join(retired, self.context, self.arena);
     }
 
@@ -6073,6 +6076,30 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(.no, materialized.returns);
     try std.testing.expectEqual(.yes, materialized.violates);
     try std.testing.expect(!try indexed_move.effect.establishes(.yes, .yes, &context));
+
+    // An insertion outside the tracked point retires an observation of
+    // the abstract destination just as an insertion into a lexical slot does.
+    var outside_evidence = indexed;
+    outside_evidence.extra_slots += 1;
+    const outside_live: Slot = @enumFromInt(6);
+    outside_evidence.value_observations = &.{
+        .{ .storage = @enumFromInt(4), .live = outside_live },
+    };
+    semantic.nodes.items[@intFromEnum(query)].content = .{ .int_literal = 1 };
+    const outside_move = (try inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target, queried },
+        &.{},
+        outside_evidence,
+        &context,
+        published_arena.allocator(),
+        .{},
+    )).?;
+    const previously_live = try context.variable(decision.Relation.coordinate(outside_live, .input));
+    const valid_entry = try context.select(vacant_entry, previously_live, .no);
+    try std.testing.expect(try outside_move.effect.establishes(valid_entry, try context.select(previously_live, .no, .yes), &context));
+    semantic.nodes.items[@intFromEnum(query)].content = .{ .binding_use = queried };
 
     try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
         &semantic,
