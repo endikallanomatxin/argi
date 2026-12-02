@@ -192,3 +192,26 @@ then insert an intervening write and verify that the retained obligation
 fails precisely when the two ports coalesce. These rules bound that repeated
 composition pattern. They do not establish a finite transformer domain for
 arbitrary interleaved checks and writes.
+
+## Finite closure oracle
+
+For a fixed finite interface, a row of the reference relation contains
+normal outcomes and reachable terminal events for one entry state.
+Composition forwards only normal outcomes into the next relation.
+Terminal events remain visible even if subsequent composition removes
+all normal exits. Join is set union and coverage is row-wise inclusion.
+
+Iteration starts at identity and adds one-step extensions until the
+current relation covers its extension. Strict growth adds at least one
+entry/outcome pair, so the interface bounds the number of such steps.
+Monotonicity then ensures coverage of every later iteration. The Zig test
+enumerates all 1,024 binary-state body relations and checks the result
+against direct graph reachability. It also checks a violation discovered
+only after the second iteration and propagated through an empty
+continuation.
+
+The relation is an oracle. Materializing it across disjoint regions would
+take the product of their states. A graph solver needs to retain those
+components separately where the effect's choice and reachability
+dependencies permit it, and bound the interface of the components it
+cannot separate.

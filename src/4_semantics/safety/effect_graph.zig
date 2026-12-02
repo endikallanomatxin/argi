@@ -522,3 +522,81 @@ test "safety effect graph reduces checks under further alias substitution" {
         try std.testing.expectEqual(expected_failure, specialized.apply(&storage));
     }
 }
+
+// Finite reference semantics for one connected component. Each row relates
+// an entry to both normal states and terminal events.
+const Relation = struct {
+    const Set = std.EnumSet(Outcome);
+    const identity: Relation = .{ .rows = .{ Set.initOne(.vacant), Set.initOne(.occupied) } };
+    rows: [2]Set,
+
+    fn then(first: Relation, second: Relation) Relation {
+        var result = first;
+        for (&result.rows) |*output| {
+            const middle = output.*;
+            output.remove(.vacant);
+            output.remove(.occupied);
+            if (middle.contains(.vacant)) output.setUnion(second.rows[0]);
+            if (middle.contains(.occupied)) output.setUnion(second.rows[1]);
+        }
+        return result;
+    }
+
+    fn join(first: Relation, second: Relation) Relation {
+        return .{ .rows = .{
+            first.rows[0].unionWith(second.rows[0]),
+            first.rows[1].unionWith(second.rows[1]),
+        } };
+    }
+
+    fn covers(self: Relation, other: Relation) bool {
+        return other.rows[0].subsetOf(self.rows[0]) and other.rows[1].subsetOf(self.rows[1]);
+    }
+
+    fn repeat(body: Relation) Relation {
+        var current = identity;
+        while (true) {
+            const extended = current.then(body);
+            if (current.covers(extended)) return current;
+            current = current.join(extended);
+        }
+    }
+};
+
+test "safety effect graph loop transformer covers all later iterations and terminal events" {
+    const Set = Relation.Set;
+    const outcomes = std.enums.values(Outcome);
+    const count = 1 << outcomes.len;
+    for (0..count) |left| for (0..count) |right| {
+        var body: Relation = .{ .rows = .{ Set.initEmpty(), Set.initEmpty() } };
+        for ([_]usize{ left, right }, &body.rows) |bits, *row| {
+            for (outcomes, 0..) |outcome, index| {
+                if (bits & (@as(usize, 1) << @intCast(index)) != 0) row.insert(outcome);
+            }
+        }
+
+        const closure = body.repeat();
+        try std.testing.expect(closure.covers(closure.then(body)));
+        // Independent reachability oracle. Every reachable event has a
+        // simple path with at most two edges, since only two vertices have
+        // successors. Cycles cannot add events beyond those paths.
+        for (0..2) |entry| {
+            const start = if (entry == 0) left else right;
+            const expected = (@as(usize, 1) << @intCast(entry)) | start |
+                (if (start & 1 != 0) left else 0) |
+                (if (start & 2 != 0) right else 0);
+            for (outcomes, 0..) |outcome, index| {
+                try std.testing.expectEqual(
+                    expected & (@as(usize, 1) << @intCast(index)) != 0,
+                    closure.rows[entry].contains(outcome),
+                );
+            }
+        }
+    };
+
+    const delayed: Relation = .{ .rows = .{ Set.initOne(.occupied), Set.initOne(.invalid_read) } };
+    try std.testing.expect(!delayed.rows[0].contains(.invalid_read));
+    try std.testing.expect(delayed.repeat().rows[0].contains(.invalid_read));
+    const no_return: Relation = .{ .rows = .{ Set.initEmpty(), Set.initEmpty() } };
+    try std.testing.expectEqual(Set.initOne(.invalid_read), delayed.repeat().then(no_return).rows[0]);
+}
