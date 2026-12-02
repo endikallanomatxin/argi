@@ -3883,6 +3883,7 @@ const AliasEffect = struct {
         effect: *const AliasEffect,
         memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
         inputs: ?*Import = null,
+        pending: std.ArrayList(Term) = .empty,
 
         const Term = struct {
             source: *Import,
@@ -3897,36 +3898,57 @@ const AliasEffect = struct {
             }
         };
 
-        fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
-            if (id == .no or id == .yes) return id;
-            if (self.memo.get(id)) |existing| return existing;
-            const result = switch (self.effect.nodes.items[@intFromEnum(id)]) {
-                .constant => |value| if (value) Id.yes else Id.no,
-                .input => |port| if (self.inputs) |prefix|
-                    try prefix.term(builder, allocator, prefix.effect.outputs.items[port])
-                else
-                    try builder.intern(allocator, .{ .input = port }),
-                .select => |select| blk: {
-                    var reduced = select;
-                    var fallback = (Term{ .source = self, .id = select.fallback }).resolve();
-                    while (true) {
-                        const previous = switch (fallback.source.effect.nodes.items[@intFromEnum(fallback.id)]) {
-                            .select => |candidate| candidate,
-                            else => break,
-                        };
-                        const same = previous.read == select.read and previous.write == select.write;
-                        const reversed = previous.read == select.write and previous.write == select.read;
-                        if (!same and !reversed) break;
-                        // The fallback is only reached when this alias test is false.
-                        fallback = (Term{ .source = fallback.source, .id = previous.fallback }).resolve();
-                    }
-                    reduced.fallback = try fallback.source.term(builder, allocator, fallback.id);
-                    const constant: Id = if (select.value) .yes else .no;
-                    if (reduced.fallback == constant) break :blk constant;
-                    break :blk try builder.intern(allocator, .{ .select = reduced });
-                },
+        fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) !Id {
+            self.pending.clearRetainingCapacity();
+            var current: Term = .{ .source = self, .id = id };
+            var result: Id = while (true) {
+                if (current.id == .no or current.id == .yes) break current.id;
+                if (current.source.memo.get(current.id)) |existing| break existing;
+                const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
+                switch (node) {
+                    .constant => unreachable,
+                    .input => {
+                        const resolved = current.resolve();
+                        if (resolved.source == current.source) {
+                            const entry = try builder.intern(allocator, node);
+                            try current.source.memo.put(allocator, current.id, entry);
+                            break entry;
+                        }
+                        try self.pending.append(allocator, current);
+                        current = resolved;
+                    },
+                    .select => |select| {
+                        try self.pending.append(allocator, current);
+                        current = (Term{ .source = current.source, .id = select.fallback }).resolve();
+                        while (true) {
+                            const previous = switch (current.source.effect.nodes.items[@intFromEnum(current.id)]) {
+                                .select => |candidate| candidate,
+                                else => break,
+                            };
+                            const same = previous.read == select.read and previous.write == select.write;
+                            const reversed = previous.read == select.write and previous.write == select.read;
+                            if (!same and !reversed) break;
+                            // The fallback is only reached when this alias test is false.
+                            current = (Term{ .source = current.source, .id = previous.fallback }).resolve();
+                        }
+                    },
+                }
             };
-            try self.memo.put(allocator, id, result);
+            while (self.pending.pop()) |item| {
+                switch (item.source.effect.nodes.items[@intFromEnum(item.id)]) {
+                    .select => |select| {
+                        const constant: Id = if (select.value) .yes else .no;
+                        if (result != constant) {
+                            var reduced = select;
+                            reduced.fallback = result;
+                            result = try builder.intern(allocator, .{ .select = reduced });
+                        }
+                    },
+                    .input => {},
+                    .constant => unreachable,
+                }
+                try item.source.memo.put(allocator, item.id, result);
+            }
             return result;
         }
 
@@ -3958,9 +3980,11 @@ const AliasEffect = struct {
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
+        defer prefix.pending.deinit(allocator);
         if (!try prefix.checks(&builder, allocator)) return builder.effect;
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.memo.deinit(allocator);
+        defer suffix.pending.deinit(allocator);
         if (!try suffix.checks(&builder, allocator)) return builder.effect;
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
@@ -4217,4 +4241,48 @@ test "sparse compositional graph projects checked values only on normal exits" {
     try std.testing.expectEqual(AliasEffect.Id.yes, composed.outputs.items[1]);
     var output: [2]bool = undefined;
     try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(23)), composed.apply(&.{ 0, 0 }, &.{ true, true }, &output).?);
+}
+
+test "sparse compositional graph imports a deep alias chain without recursive traversal" {
+    const allocator = std.testing.allocator;
+    const count = 32_768;
+    const ports = try allocator.alloc(Property, count + 1);
+    var prefix: AliasEffect = .{ .ports = ports };
+    defer prefix.deinit(allocator);
+    try prefix.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true }, .{ .input = 0 } });
+    var chain: AliasEffect.Id = @enumFromInt(2);
+    for (ports, 0..) |*port, index| {
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+        if (index == 0) continue;
+        const next: AliasEffect.Id = @enumFromInt(prefix.nodes.items.len);
+        try prefix.nodes.append(allocator, .{ .select = .{
+            .read = 0,
+            .write = @intCast(index),
+            .value = index % 2 == 0,
+            .fallback = chain,
+        } });
+        chain = next;
+    }
+    try prefix.outputs.resize(allocator, ports.len);
+    @memset(prefix.outputs.items, .no);
+    prefix.outputs.items[0] = chain;
+
+    // The suffix observes the deep term via an entry leaf and returns
+    // the prefix outputs unchanged.
+    var empty: Block = .{};
+    defer empty.deinit(allocator);
+    var identity = try AliasEffect.publish(allocator, &empty, ports);
+    defer identity.deinit(allocator);
+    var result = try prefix.then(allocator, &identity);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(prefix.nodes.items.len, result.nodes.items.len);
+    const mapping = try allocator.alloc(u32, ports.len);
+    defer allocator.free(mapping);
+    for (mapping, 0..) |*entry, index| entry.* = @intCast(index);
+    const input = try allocator.alloc(bool, ports.len);
+    defer allocator.free(input);
+    @memset(input, false);
+    try std.testing.expect(!result.evaluate(result.outputs.items[0], mapping, input));
+    mapping[count] = 0;
+    try std.testing.expect(result.evaluate(result.outputs.items[0], mapping, input));
 }

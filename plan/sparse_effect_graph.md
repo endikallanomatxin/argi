@@ -1241,3 +1241,10 @@ constant and the diagnostic keeps the original term. Composition
 can consume that constant at the seam. A later write through a
 potentially aliased port builds a new value and a later check can
 still fail with its own diagnostic.
+
+Translation follows reachable terms with a reusable explicit stack.
+This bounds native stack use independently of alias decision depth.
+A synthetic chain of 32,768 distinct predicates crosses an identity
+boundary and preserves its depth and evaluated results. Its pending
+work and memo remain proportional to reached terms. This test isolates
+translation from the cost of constructing a large write block.
