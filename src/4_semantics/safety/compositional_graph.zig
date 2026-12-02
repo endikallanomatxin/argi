@@ -4009,7 +4009,9 @@ const AliasEffect = struct {
             if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
         }
         if (first.identity and second.owner != null) return second.share();
-        if (second.identity and first.owner != null) return first.share();
+        // Sealed publications have either a complete exit vector or no normal exit.
+        const terminal = first.outputs.items.len != first.ports.len;
+        if ((second.identity or terminal) and first.owner != null) return first.share();
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -4350,4 +4352,35 @@ test "sparse compositional graph shares a reduced identity composition without a
     var output: [1]bool = undefined;
     try std.testing.expect(result.apply(&.{0}, &.{false}, &output) != null);
     try std.testing.expectEqual(null, result.apply(&.{0}, &.{true}, &output));
+}
+
+test "sparse compositional graph releases the suffix after a terminal prefix" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var prefix_block: Block = .{};
+    defer prefix_block.deinit(allocator);
+    try prefix_block.emit(allocator, port, .{ .require = true });
+    try prefix_block.emit(allocator, port, .{ .require = false });
+    prefix_block.operations.items[0].diagnostic = @enumFromInt(17);
+    prefix_block.operations.items[1].diagnostic = @enumFromInt(23);
+    var prefix = try AliasEffect.publish(allocator, &prefix_block, &.{port});
+    defer prefix.deinit(allocator);
+
+    var suffix_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var result = blk: {
+        var suffix_block: Block = .{};
+        defer suffix_block.deinit(allocator);
+        try suffix_block.emit(allocator, port, .{ .set = true });
+        var suffix = try AliasEffect.publish(suffix_alloc.allocator(), &suffix_block, &.{port});
+        defer suffix.deinit(suffix_alloc.allocator());
+        break :blk try prefix.then(no_alloc.allocator(), &suffix);
+    };
+    defer result.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(suffix_alloc.allocated_bytes, suffix_alloc.freed_bytes);
+    try std.testing.expectEqual(prefix.checks.items.ptr, result.checks.items.ptr);
+    try std.testing.expectEqual(@as(usize, 0), result.outputs.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), result.apply(&.{0}, &.{false}, &output));
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(23)), result.apply(&.{0}, &.{true}, &output));
 }

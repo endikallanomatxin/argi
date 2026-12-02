@@ -1257,3 +1257,9 @@ release. A failing allocator verifies zero composition allocations
 and the result is evaluated after releasing both original operands.
 Interface validation still compares port coordinates, and this
 experiment shares whole identity compositions only.
+
+A publication with no normal exit also absorbs a compatible suffix.
+Composition shares the reduced prefix directly, retaining its
+ordered diagnostic roots. Allocation accounting confirms that all
+suffix storage can be freed while the composed summary remains live,
+and a failing allocator verifies that composition reserves no memory.
