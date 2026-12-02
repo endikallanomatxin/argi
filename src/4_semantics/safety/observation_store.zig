@@ -11,7 +11,7 @@ const Value = union(enum) {
 const Store = struct {
     cells: std.ArrayList(Cell) = .empty,
 
-    const Cell = struct { place: Place, value: Value };
+    const Cell = struct { place: Place, value: Value, definite: bool = true };
 
     fn get(self: Store, place: Place) ?usize {
         for (self.cells.items, 0..) |cell, index| {
@@ -28,12 +28,15 @@ const Store = struct {
     }
 
     fn observe(self: *Store, allocator: std.mem.Allocator, target: Place, into: Place) !void {
-        if (self.get(target) == null) return error.Vacant;
+        const index = self.get(target) orelse return error.Vacant;
+        if (!self.cells.items[index].definite) return error.MaybeVacant;
         try self.initialize(allocator, into, .{ .reference = .{ .target = target } });
     }
 
     fn copyReference(self: *Store, allocator: std.mem.Allocator, from: Place, into: Place) !void {
-        const value = self.cells.items[self.get(from) orelse return error.Vacant].value;
+        const cell = self.cells.items[self.get(from) orelse return error.Vacant];
+        if (!cell.definite) return error.MaybeVacant;
+        const value = cell.value;
         if (value != .reference) return error.ExpectedReference;
         try self.initialize(allocator, into, value);
     }
@@ -48,6 +51,7 @@ const Store = struct {
     fn move(self: *Store, source: Place, destination: Place) !void {
         if (source.mayOverlap(destination)) return error.UnresolvedOverlap;
         const index = self.get(source) orelse return error.Vacant;
+        if (!self.cells.items[index].definite) return error.MaybeVacant;
         for (self.cells.items) |cell| {
             if (cell.place.mayOverlap(destination)) return error.Occupied;
         }
@@ -55,25 +59,41 @@ const Store = struct {
         self.cells.items[index].place = destination;
     }
 
-    /// Join a fragment whose initialized places and reference targets agree.
-    /// The caller needs a richer domain when either can vary across branches.
-    fn joinValidity(self: *Store, other: Store) !void {
-        if (self.cells.items.len != other.cells.items.len) return error.DifferentStorageShape;
-        for (self.cells.items) |cell| {
-            const peer = other.cells.items[other.get(cell.place) orelse return error.DifferentStorageShape].value;
-            if (std.meta.activeTag(cell.value) != std.meta.activeTag(peer)) return error.DifferentStorageShape;
-            if (peer == .reference and !peer.reference.target.eql(cell.value.reference.target))
+    /// Keep a cell if either branch can occupy it. A reference is usable
+    /// only when present and live on every incoming path.
+    fn join(self: *Store, allocator: std.mem.Allocator, other: Store) !void {
+        var merged: Store = .{ .cells = try self.cells.clone(allocator) };
+        errdefer merged.cells.deinit(allocator);
+        for (merged.cells.items) |*cell| {
+            const peer = other.cells.items[
+                other.get(cell.place) orelse {
+                    cell.definite = false;
+                    continue;
+                }
+            ];
+            cell.definite = cell.definite and peer.definite;
+            if (std.meta.activeTag(cell.value) != std.meta.activeTag(peer.value))
                 return error.DifferentStorageShape;
+            if (cell.value == .reference) {
+                if (!cell.value.reference.target.eql(peer.value.reference.target))
+                    return error.DifferentStorageShape;
+                cell.value.reference.live = cell.value.reference.live and peer.value.reference.live;
+            }
         }
-        for (self.cells.items) |*cell| {
-            if (cell.value != .reference) continue;
-            const peer = other.cells.items[other.get(cell.place).?].value;
-            cell.value.reference.live = cell.value.reference.live and peer.reference.live;
+        for (other.cells.items) |cell| {
+            if (self.get(cell.place) != null) continue;
+            var optional = cell;
+            optional.definite = false;
+            try merged.cells.append(allocator, optional);
         }
+        self.cells.deinit(allocator);
+        self.* = merged;
     }
 
     fn read(self: Store, handle: Place) !Place {
-        const value = self.cells.items[self.get(handle) orelse return error.Vacant].value;
+        const cell = self.cells.items[self.get(handle) orelse return error.Vacant];
+        if (!cell.definite) return error.MaybeVacant;
+        const value = cell.value;
         if (value != .reference) return error.ExpectedReference;
         if (!value.reference.live) return error.NotDefinitelyLive;
         return value.reference.target;
@@ -201,12 +221,18 @@ test "safety sparse store joins conditional retirement without reviving observat
     var replaced: Store = .{ .cells = try unchanged.cells.clone(allocator) };
     defer replaced.cells.deinit(allocator);
     try replaced.move(source, temporary);
-    try std.testing.expectError(error.DifferentStorageShape, unchanged.joinValidity(replaced));
+    var conditional: Store = .{ .cells = try unchanged.cells.clone(allocator) };
+    defer conditional.cells.deinit(allocator);
+    try conditional.join(allocator, replaced);
+    try std.testing.expectError(error.MaybeVacant, conditional.observe(allocator, source, fresh));
+    try std.testing.expectError(error.MaybeVacant, conditional.move(source, fresh));
+    try std.testing.expectError(error.Occupied, conditional.initialize(allocator, temporary, .owner));
+    try std.testing.expectError(error.NotDefinitelyLive, conditional.read(saved));
     try std.testing.expect(source.eql(try unchanged.read(saved)));
     try replaced.move(temporary, source);
 
-    try unchanged.joinValidity(replaced);
-    try unchanged.joinValidity(unchanged);
+    try unchanged.join(allocator, replaced);
+    try unchanged.join(allocator, unchanged);
     try std.testing.expectError(error.NotDefinitelyLive, unchanged.read(saved));
     try unchanged.observe(allocator, source, fresh);
     try std.testing.expect(source.eql(try unchanged.read(fresh)));
