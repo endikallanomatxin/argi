@@ -2122,9 +2122,43 @@ fn GenerationClosure(comptime width: usize) type {
             // Labels below anchor_count name entry tokens. Other labels
             // are local to the factor and must never alias across factors.
             const Factor = struct { columns: []usize, rows: []u32 };
+            const Location = struct { factor: usize, column: usize };
+            const Equality = struct {
+                may_equal: bool,
+                may_differ: bool,
+                rows_visited: usize,
+            };
+
+            locations: [width]Location = undefined,
             anchor_count: u32,
             factors: std.ArrayList(Factor) = .empty,
             failures: std.AutoHashMapUnmanaged(Failure, void) = .empty,
+
+            // The component partition includes all equal entry anchors.
+            // New generations are globally fresh and no arm can copy
+            // across components, so different factors cannot share a token.
+            fn equality(self: *const Product, left: usize, right: usize) Equality {
+                const a = self.locations[left];
+                const b = self.locations[right];
+                if (a.factor != b.factor)
+                    return .{ .may_equal = false, .may_differ = true, .rows_visited = 0 };
+                if (a.column == b.column)
+                    return .{ .may_equal = true, .may_differ = false, .rows_visited = 0 };
+
+                const factor = self.factors.items[a.factor];
+                var result: Equality = .{ .may_equal = false, .may_differ = false, .rows_visited = 0 };
+                var offset: usize = 0;
+                while (offset < factor.rows.len) : (offset += factor.columns.len) {
+                    result.rows_visited += 1;
+                    if (factor.rows[offset + a.column] == factor.rows[offset + b.column]) {
+                        result.may_equal = true;
+                    } else {
+                        result.may_differ = true;
+                    }
+                    if (result.may_equal and result.may_differ) break;
+                }
+                return result;
+            }
 
             fn deinit(self: *Product, allocator: std.mem.Allocator) void {
                 for (self.factors.items) |factor| {
@@ -2228,6 +2262,8 @@ fn GenerationClosure(comptime width: usize) type {
                         .operation = failure.operation,
                     }, {});
                 }
+                for (columns, 0..) |global, local|
+                    result.locations[global] = .{ .factor = result.factors.items.len, .column = local };
                 try result.factors.append(allocator, .{ .columns = columns, .rows = rows });
             }
             return result;
@@ -2414,6 +2450,13 @@ test "sparse compositional graph closes alternatives without mixing their genera
         }));
     }
 
+    var product = try GenerationClosure(3).closeFactored(allocator, &arms, .{ generation, left, right }, .{ 0, 0, 0 });
+    defer product.deinit(allocator);
+    const validity = product.equality(0, 1);
+    try std.testing.expect(validity.may_equal and validity.may_differ);
+    try std.testing.expect(validity.rows_visited <= closure.normal.count());
+    try std.testing.expectEqual(closure.failures.count(), product.failures.count());
+
     // A read arm guarded by that same equality is disabled on stale
     // inputs. The renewal arms and their correlated exits are unchanged.
     arms[2].guard = .{ .left = 0, .right = 1, .equal = true };
@@ -2562,6 +2605,10 @@ test "sparse compositional graph separates independent loop arms and joins corre
         try std.testing.expectEqualSlices(usize, &.{index}, factor.columns);
         try std.testing.expectEqualSlices(u32, &.{ @intCast(index), count }, factor.rows);
     }
+
+    const cross = product.equality(0, count - 1);
+    try std.testing.expect(!cross.may_equal and cross.may_differ);
+    try std.testing.expectEqual(@as(usize, 0), cross.rows_visited);
 
     const Small = GenerationClosure(2);
     const small_arms = [_]Small.Arm{ .{ .graph = arms[0].graph }, .{ .graph = arms[1].graph } };

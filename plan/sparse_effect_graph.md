@@ -905,3 +905,14 @@ indexed lists that preserve source order. Closing a factor no longer
 scans all global ports and arms to find its members. The solver
 still builds per-arm bindings against the local width and can
 enumerate many states within a connected component.
+
+Factored results now answer a generation equality obligation directly.
+An index maps each boundary port to its factor and local column.
+Cross-factor comparisons need no rows because the partition includes
+shared entry identities, and fresh tokens cannot bridge factors. A
+comparison within one factor checks its correlated rows and stops
+as soon as both outcomes are witnessed. Tests exercise a condition
+that can pass or fail within one factor and a cross-factor condition
+that needs zero row visits across 64 independent components. This
+supports equality obligations; applying arbitrary continuations still
+requires a dependency-aware relational transfer.
