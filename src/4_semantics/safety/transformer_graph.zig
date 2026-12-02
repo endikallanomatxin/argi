@@ -2582,8 +2582,12 @@ const Domain = struct {
     /// needs ordinary graph lowering.
     fn evaluatePlainPayload(self: Domain, state: State, id: graph.GlobalNodeId) !State {
         const node = self.semantic.node(id);
-        if (!value_shape.isPlainValue(self.semantic, node.ty orelse return error.UnsupportedTransformerNode))
-            return error.UnsupportedTransformerNode;
+        const ty = node.ty orelse return error.UnsupportedTransformerNode;
+        if (!value_shape.isPlainValue(self.semantic, ty)) return error.UnsupportedTransformerNode;
+        if (untrackedUnsigned(self.semantic, ty)) {
+            if (self.storageAuthorization(id) != null) return error.UnrepresentedStorageCapability;
+            if (try self.opaqueUnsignedAccess(id)) |ready| return self.apply(state, ready, &.{});
+        }
         switch (node.content) {
             .int_literal, .float_literal, .bool_literal, .char_literal => return state,
             .choice_literal => |choice| return if (choice.payload) |payload| self.evaluatePlainPayload(state, payload) else state,
@@ -7450,6 +7454,10 @@ test "safety choice payload reads and moves require source authority" {
     domain.result_prefix_slots = 0;
     domain.fresh_unsigned_result = null;
     domain.storage_authorizations = &.{};
+    domain.scalar_locals = &.{};
+    domain.opaque_outputs = &.{};
+    domain.opaque_unsigned_inputs = &.{};
+    domain.opaque_unsigned_reads = false;
     domain.track_owner_fields = false;
     domain.semantic = &semantic;
     domain.context = &context;
