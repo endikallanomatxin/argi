@@ -2040,7 +2040,12 @@ fn GenerationClosure(comptime width: usize) type {
             }
         }
 
-        fn close(allocator: std.mem.Allocator, arms: []const StitchedCompositions.Ref, ports: [width]Property, entry: Labels) !Self {
+        const Arm = struct {
+            graph: StitchedCompositions.Ref,
+            guard: ?struct { left: usize, right: usize, equal: bool } = null,
+        };
+
+        fn close(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) !Self {
             for (ports, 0..) |property, index| {
                 if (property.kind != .generation) return error.InvalidInterface;
                 for (ports[0..index]) |previous| {
@@ -2050,12 +2055,15 @@ fn GenerationClosure(comptime width: usize) type {
             const boundaries = try allocator.alloc([width]?StitchedCompositions.Port, arms.len);
             defer allocator.free(boundaries);
             for (arms, boundaries) |arm, *boundary| {
+                if (arm.guard) |guard| {
+                    if (guard.left >= width or guard.right >= width) return error.InvalidInterface;
+                }
                 var count: usize = 0;
                 for (ports, boundary) |property, *port| {
-                    port.* = arm.port(property);
+                    port.* = arm.graph.port(property);
                     if (port.* != null) count += 1;
                 }
-                if (arm.frontier() != count) return error.InvalidInterface;
+                if (arm.graph.frontier() != count) return error.InvalidInterface;
             }
 
             var tokens: Tokens = undefined;
@@ -2067,19 +2075,22 @@ fn GenerationClosure(comptime width: usize) type {
             errdefer result.deinit(allocator);
             try result.normal.put(allocator, result.entry, {});
             if (arms.len == 0) return result;
-            var evaluation: Interpreter = .{ .root = arms[0], .allocator = allocator };
+            var evaluation: Interpreter = .{ .root = arms[0].graph, .allocator = allocator };
             defer evaluation.deinit();
             var cursor: usize = 0;
             while (cursor < result.normal.count()) : (cursor += 1) {
                 const state = result.normal.keys()[cursor];
                 for (arms, boundaries, 0..) |arm, boundary, index| {
-                    evaluation.root = arm;
+                    if (arm.guard) |guard| {
+                        if ((state[guard.left] == state[guard.right]) != guard.equal) continue;
+                    }
+                    evaluation.root = arm.graph;
                     evaluation.values.clearRetainingCapacity();
                     for (boundary, state) |port, label| {
                         if (port) |used|
                             try evaluation.values.put(allocator, used.input, .{ .generation = .{ .boundary = label } });
                     }
-                    if (try evaluation.run(arm, 0)) |failure| {
+                    if (try evaluation.run(arm.graph, 0)) |failure| {
                         try result.failures.put(allocator, .{ .arm = index, .operation = failure }, {});
                         continue;
                     }
@@ -2112,7 +2123,7 @@ test "sparse compositional graph closes generation loops by boundary equality" {
 
     const Closure = GenerationClosure(2);
     const root: StitchedCompositions.Ref = .{ .leaf = &graph };
-    var stale = try Closure.close(allocator, &.{root}, .{ generation, snapshot }, .{ 7, 7 });
+    var stale = try Closure.close(allocator, &.{.{ .graph = root }}, .{ generation, snapshot }, .{ 7, 7 });
     defer stale.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), stale.normal.count());
     try std.testing.expect(stale.normal.contains(.{ 0, 0 }));
@@ -2130,7 +2141,7 @@ test "sparse compositional graph closes generation loops by boundary equality" {
     var refreshed_graph: Composition = .{};
     defer refreshed_graph.deinit(allocator);
     _ = try refreshed_graph.append(allocator, &refreshed);
-    var live = try Closure.close(allocator, &.{.{ .leaf = &refreshed_graph }}, .{ generation, snapshot }, .{ 7, 7 });
+    var live = try Closure.close(allocator, &.{.{ .graph = .{ .leaf = &refreshed_graph } }}, .{ generation, snapshot }, .{ 7, 7 });
     defer live.deinit(allocator);
     try std.testing.expectEqual(@as(u32, 1), live.anchor_count);
     try std.testing.expectEqual(@as(usize, 2), live.normal.count());
@@ -2153,10 +2164,10 @@ test "sparse compositional graph closes alternatives without mixing their genera
     }
     var graphs = [_]Composition{.{}} ** 4;
     defer for (&graphs) |*graph| graph.deinit(allocator);
-    var arms: [4]StitchedCompositions.Ref = undefined;
+    var arms: [4]GenerationClosure(3).Arm = undefined;
     for (&graphs, &blocks, &arms) |*graph, *block, *arm| {
         _ = try graph.append(allocator, block);
-        arm.* = .{ .leaf = graph };
+        arm.* = .{ .graph = .{ .leaf = graph } };
     }
 
     var closure = try GenerationClosure(3).close(allocator, &arms, .{ generation, left, right }, .{ 0, 0, 0 });
@@ -2174,6 +2185,26 @@ test "sparse compositional graph closes alternatives without mixing their genera
             .operation = .{ .instance = 0, .local = @enumFromInt(0) },
         }));
     }
+
+    // A read arm guarded by that same equality is disabled on stale
+    // inputs. The renewal arms and their correlated exits are unchanged.
+    arms[2].guard = .{ .left = 0, .right = 1, .equal = true };
+    arms[3].guard = .{ .left = 0, .right = 2, .equal = true };
+    var guarded = try GenerationClosure(3).close(allocator, &arms, .{ generation, left, right }, .{ 0, 0, 0 });
+    defer guarded.deinit(allocator);
+    try std.testing.expectEqual(closure.normal.count(), guarded.normal.count());
+    for (closure.normal.keys()) |state| try std.testing.expect(guarded.normal.contains(state));
+    try std.testing.expectEqual(@as(usize, 0), guarded.failures.count());
+
+    // Negating one guard enables its check precisely when it can fail.
+    arms[3].guard.?.equal = false;
+    var negated = try GenerationClosure(3).close(allocator, &arms, .{ generation, left, right }, .{ 0, 0, 0 });
+    defer negated.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), negated.failures.count());
+    try std.testing.expect(negated.failures.contains(.{
+        .arm = 3,
+        .operation = .{ .instance = 0, .local = @enumFromInt(0) },
+    }));
 }
 
 test "sparse compositional graph instantiates loop outputs against a retained caller snapshot" {
@@ -2187,7 +2218,7 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
     defer body.deinit(allocator);
     _ = try body.append(allocator, &renew);
     const Closure = GenerationClosure(1);
-    var closure = try Closure.close(allocator, &.{.{ .leaf = &body }}, .{generation}, .{0});
+    var closure = try Closure.close(allocator, &.{.{ .graph = .{ .leaf = &body } }}, .{generation}, .{0});
     defer closure.deinit(allocator);
 
     var compare: Block = .{};
@@ -2232,7 +2263,7 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
     _ = try checked_graph.append(allocator, &checked_body);
     var checked_loop = try GenerationClosure(2).close(
         allocator,
-        &.{.{ .leaf = &checked_graph }},
+        &.{.{ .graph = .{ .leaf = &checked_graph } }},
         .{ generation, saved },
         .{ 0, 0 },
     );

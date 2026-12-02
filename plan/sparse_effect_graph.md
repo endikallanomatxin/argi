@@ -854,3 +854,12 @@ solver reuses the index capacity between transfers. A 4,096-port test
 normalizes distinct inputs and then a mix of retained anchors and
 shared fresh classes without any further allocations. This improves
 the cost per state. It does not reduce the number of reachable states.
+
+Generation loop alternatives can now be guarded by equality or inequality
+of two entry ports. The condition is evaluated on each reachable
+partition, before the arm executes. A disabled arm contributes neither
+normal exits nor violations. Guarding both snapshot reads by their
+validity preserves all five correlated states and removes both stale
+read diagnostics. Negating one guard recovers only that arm's diagnostic.
+These are boundary guards for the finite oracle. Lowering nested control
+from the Semantic Graph still requires shared control and value joins.
