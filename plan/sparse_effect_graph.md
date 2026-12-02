@@ -1225,3 +1225,12 @@ it. This applies to the symmetric ordering of the pair and needs no
 separation assumption. Alternating writes composed 4,096 times keep
 four published terms, including the two constants. The regression
 checks the aliased and disjoint interpretations after every step.
+
+Publication and composition share a rule for ordered obligations.
+The successful continuation of a check fixes the expected value of
+its symbolic operand. A later check of that same term can disappear
+if it expects the same value. If it expects the opposite value, the
+later diagnostic survives and the summary has no normal exits. These
+facts are keyed by term identity after substitution, so a write that
+changes the operand does not reuse an earlier check of a different
+term. Repeating one check 4,096 times retains a single diagnostic.

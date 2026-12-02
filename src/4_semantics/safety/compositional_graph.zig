@@ -3755,6 +3755,26 @@ const AliasEffect = struct {
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
         writes: std.ArrayList(Write) = .empty,
 
+        passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
+
+        // Earlier checks constrain only paths that reach this check.
+        fn recordCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
+            if (check.operand == (if (check.expected) Id.yes else Id.no)) return true;
+            if (check.operand == (if (check.expected) Id.no else Id.yes)) {
+                try self.effect.checks.append(allocator, check);
+                return false;
+            }
+            const entry = try self.passed.getOrPut(allocator, check.operand);
+            if (entry.found_existing) {
+                if (entry.value_ptr.* == check.expected) return true;
+                try self.effect.checks.append(allocator, check);
+                return false;
+            }
+            entry.value_ptr.* = check.expected;
+            try self.effect.checks.append(allocator, check);
+            return true;
+        }
+
         fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             const result = try self.interned.getOrPut(allocator, node);
             if (!result.found_existing) {
@@ -3812,6 +3832,7 @@ const AliasEffect = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
+        defer builder.passed.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
@@ -3836,9 +3857,11 @@ const AliasEffect = struct {
                 .require => |expected| {
                     if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
                     const operand = try builder.read(allocator, port, ports);
-                    if (operand == (if (expected) Id.yes else Id.no)) continue;
-                    try builder.effect.checks.append(allocator, .{ .operand = operand, .expected = expected, .origin = operation.diagnostic.? });
-                    if (operand == (if (expected) Id.no else Id.yes)) return builder.effect;
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = operand,
+                        .expected = expected,
+                        .origin = operation.diagnostic.?,
+                    })) return builder.effect;
                 },
                 else => return error.UnsupportedProjection,
             }
@@ -3903,13 +3926,11 @@ const AliasEffect = struct {
         fn checks(self: *Import, builder: *Builder, allocator: std.mem.Allocator) !bool {
             for (self.effect.checks.items) |check| {
                 const operand = try self.term(builder, allocator, check.operand);
-                if (operand == (if (check.expected) Id.yes else Id.no)) continue;
-                try builder.effect.checks.append(allocator, .{
+                if (!try builder.recordCheck(allocator, .{
                     .operand = operand,
                     .expected = check.expected,
                     .origin = check.origin,
-                });
-                if (operand == (if (check.expected) Id.no else Id.yes)) return false;
+                })) return false;
             }
             return true;
         }
@@ -3925,6 +3946,7 @@ const AliasEffect = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
+        defer builder.passed.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
@@ -4110,4 +4132,40 @@ test "sparse compositional graph removes repeated alias predicates at the seam" 
             }
         }
     }
+}
+
+test "sparse compositional graph reduces obligations on paths that passed earlier checks" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, port, .{ .require = true });
+    block.operations.items[0].diagnostic = @enumFromInt(17);
+    var first = try AliasEffect.publish(allocator, &block, &.{port});
+    defer first.deinit(allocator);
+
+    block.operations.items[0].diagnostic = @enumFromInt(23);
+    var later = try AliasEffect.publish(allocator, &block, &.{port});
+    defer later.deinit(allocator);
+    var result = try first.then(allocator, &later);
+    defer result.deinit(allocator);
+    for (0..4096) |_| {
+        const next = try result.then(allocator, &later);
+        result.deinit(allocator);
+        result = next;
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.checks.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), result.apply(&.{0}, &.{false}, &output).?);
+    try std.testing.expectEqual(null, result.apply(&.{0}, &.{true}, &output));
+    try std.testing.expect(output[0]);
+
+    block.operations.items[0].action = .{ .require = false };
+    var opposite = try AliasEffect.publish(allocator, &block, &.{port});
+    defer opposite.deinit(allocator);
+    var terminal = try result.then(allocator, &opposite);
+    defer terminal.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), terminal.outputs.items.len);
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), terminal.apply(&.{0}, &.{false}, &output).?);
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(23)), terminal.apply(&.{0}, &.{true}, &output).?);
 }
