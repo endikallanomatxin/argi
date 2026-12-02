@@ -2851,6 +2851,66 @@ const SymbolicTransfer = struct {
         };
     }
 
+    fn bindEquivalent(left: Term, right: Term, forward: []?u64, reverse: []?u64) bool {
+        if (left != .fresh or right != .fresh) return std.meta.eql(left, right);
+        const a = left.fresh;
+        const b = right.fresh;
+        if (forward[a]) |bound| return bound == b;
+        if (reverse[b] != null) return false;
+        forward[a] = b;
+        reverse[b] = a;
+        return true;
+    }
+
+    fn equivalent(self: *const SymbolicTransfer, allocator: std.mem.Allocator, other: *const SymbolicTransfer) !bool {
+        if (self.has_normal_exit != other.has_normal_exit or self.fresh_extent != other.fresh_extent or
+            self.outputs.count() != other.outputs.count() or self.checks.items.len != other.checks.items.len) return false;
+        const forward = try allocator.alloc(?u64, @intCast(self.fresh_extent));
+        defer allocator.free(forward);
+        const reverse = try allocator.alloc(?u64, forward.len);
+        defer allocator.free(reverse);
+        @memset(forward, null);
+        @memset(reverse, null);
+        for (self.checks.items, other.checks.items) |a, b| {
+            if (a.operation != b.operation or !bindEquivalent(a.left, b.left, forward, reverse) or
+                !bindEquivalent(a.right, b.right, forward, reverse)) return false;
+        }
+        for (self.outputs.keys(), self.outputs.values()) |property, left| {
+            const right = other.outputs.get(property) orelse return false;
+            if (!bindEquivalent(left, right, forward, reverse)) return false;
+        }
+        return true;
+    }
+
+    const Orbit = struct {
+        transfers: std.ArrayList(SymbolicTransfer) = .empty,
+
+        fn deinit(self: *Orbit, allocator: std.mem.Allocator) void {
+            for (self.transfers.items) |*transfer| transfer.deinit(allocator);
+            self.transfers.deinit(allocator);
+        }
+    };
+
+    // Each row describes exactly one iteration count over symbolic entry.
+    // Once a row repeats modulo fresh names, its future repeats as well.
+    fn repeat(self: *const SymbolicTransfer, allocator: std.mem.Allocator) !Orbit {
+        var result: Orbit = .{};
+        errdefer result.deinit(allocator);
+        try result.transfers.append(allocator, .{});
+        while (result.transfers.getLast().has_normal_exit) {
+            var next = try result.transfers.getLast().then(allocator, self);
+            errdefer next.deinit(allocator);
+            for (result.transfers.items) |*prior| {
+                if (try prior.equivalent(allocator, &next)) {
+                    next.deinit(allocator);
+                    return result;
+                }
+            }
+            try result.transfers.append(allocator, next);
+        }
+        return result;
+    }
+
     fn renameFresh(term: *Term, allocator: std.mem.Allocator, names: *std.AutoHashMapUnmanaged(u64, u64)) !void {
         if (term.* != .fresh) return;
         const entry = try names.getOrPut(allocator, term.fresh);
@@ -3091,4 +3151,33 @@ test "sparse compositional graph propagates equality only on normal continuation
     try std.testing.expectEqualDeep(first.checks.items[0], composed.checks.items[0]);
     try std.testing.expectEqualDeep(first.checks.items[1], composed.checks.items[1]);
     try std.testing.expectEqual(@as(u32, 2), @intFromEnum(composed.checks.items[2].operation));
+}
+
+test "sparse compositional graph closes symbolic transfers over all entries" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    var body: Block = .{};
+    defer body.deinit(allocator);
+    try body.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try body.emit(allocator, generation, .fresh);
+    var transfer = try SymbolicTransfer.summarize(allocator, &body);
+    defer transfer.deinit(allocator);
+    var orbit = try transfer.repeat(allocator);
+    defer orbit.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), orbit.transfers.items.len);
+    try std.testing.expectEqual(@as(usize, 0), orbit.transfers.items[0].checks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), orbit.transfers.items[1].checks.items.len);
+    try std.testing.expect(!orbit.transfers.items[2].has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 2), orbit.transfers.items[2].checks.items.len);
+
+    try body.emitFrom(allocator, snapshot, generation, .copy);
+    var refreshed = try SymbolicTransfer.summarize(allocator, &body);
+    defer refreshed.deinit(allocator);
+    var stable = try refreshed.repeat(allocator);
+    defer stable.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), stable.transfers.items.len);
+    try std.testing.expect(stable.transfers.items[1].has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 1), stable.transfers.items[1].checks.items.len);
+    try std.testing.expectEqualDeep(stable.transfers.items[1].output(generation), stable.transfers.items[1].output(snapshot));
 }

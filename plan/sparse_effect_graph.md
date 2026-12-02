@@ -1016,3 +1016,18 @@ cannot inherit equality proved for an earlier generation. The test
 eliminates the transitive check following two input equalities and
 retains a check after renewal. The equality index is temporary; the
 ordered residual obligations still provide its source for composition.
+
+The straight-line symbolic transfer now computes a loop relation as
+the union of powers starting at identity. It stops on an empty normal
+relation or when a power matches an earlier one up to a bijection of
+live fresh names. Composition respects that bijection, so later
+powers add no outcomes. In this fragment every retained unresolved
+check merges classes among the fixed entry terms and Boolean constants.
+A definite failure ends normal execution. Together with the bounded
+output interface and fresh-name projection, this gives a finite orbit,
+though not necessarily a small one. The test retains the second-iteration
+failure for a stale snapshot and reaches a repeat after one positive
+transfer when the loop refreshes the snapshot. Entry equalities remain
+symbolic, so the same relation describes equal and unequal entries.
+This solver handles one straight-line body and uses linear search over
+prior powers. Guarded symbolic joins and factored recurrence remain open.
