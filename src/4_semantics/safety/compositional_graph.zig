@@ -2815,10 +2815,30 @@ const SymbolicTransfer = struct {
         };
     }
 
+    fn renameFresh(term: *Term, allocator: std.mem.Allocator, names: *std.AutoHashMapUnmanaged(u64, u64)) !void {
+        if (term.* != .fresh) return;
+        const entry = try names.getOrPut(allocator, term.fresh);
+        if (!entry.found_existing) entry.value_ptr.* = names.count() - 1;
+        term.fresh = entry.value_ptr.*;
+    }
+
+    fn compactFresh(self: *SymbolicTransfer, allocator: std.mem.Allocator) !void {
+        if (self.fresh_extent == 0) return;
+        var names: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        defer names.deinit(allocator);
+        // Diagnostics are roots even when no path can return normally.
+        for (self.checks.items) |*check| {
+            try renameFresh(&check.left, allocator, &names);
+            try renameFresh(&check.right, allocator, &names);
+        }
+        for (self.outputs.values()) |*term| try renameFresh(term, allocator, &names);
+        self.fresh_extent = names.count();
+    }
+
     // Both summaries use the same exact property coordinates. Read every
     // suffix input from the unchanged prefix interface simultaneously.
     fn then(prefix: *const SymbolicTransfer, allocator: std.mem.Allocator, suffix: *const SymbolicTransfer) !SymbolicTransfer {
-        var result: SymbolicTransfer = .{ .has_normal_exit = prefix.has_normal_exit };
+        var result: SymbolicTransfer = .{ .has_normal_exit = prefix.has_normal_exit, .fresh_extent = prefix.fresh_extent };
         errdefer result.deinit(allocator);
         try result.checks.appendSlice(allocator, prefix.checks.items);
         if (!prefix.has_normal_exit) return result;
@@ -2831,11 +2851,15 @@ const SymbolicTransfer = struct {
                 try result.checks.append(allocator, .{ .operation = check.operation, .left = left, .right = right });
             if (relation == .distinct) {
                 result.has_normal_exit = false;
+                try result.compactFresh(allocator);
                 return result;
             }
         }
         result.has_normal_exit = suffix.has_normal_exit;
-        if (!result.has_normal_exit) return result;
+        if (!result.has_normal_exit) {
+            try result.compactFresh(allocator);
+            return result;
+        }
         result.outputs = try prefix.outputs.clone(allocator);
         for (suffix.outputs.keys(), suffix.outputs.values()) |property, term| {
             const value = prefix.resolve(term);
@@ -2845,6 +2869,7 @@ const SymbolicTransfer = struct {
                 try result.outputs.put(allocator, property, value);
             }
         }
+        try result.compactFresh(allocator);
         return result;
     }
 
@@ -2877,6 +2902,7 @@ const SymbolicTransfer = struct {
                         try result.checks.append(allocator, .{ .operation = @enumFromInt(ordinal), .left = input, .right = expected });
                     if (comparison == .distinct) {
                         result.has_normal_exit = false;
+                        try result.compactFresh(allocator);
                         return result;
                     }
                     break :blk if (operation.action == .require) expected else input;
@@ -2889,6 +2915,7 @@ const SymbolicTransfer = struct {
             if (!std.meta.eql(term, Term{ .input = property }))
                 try result.outputs.put(allocator, property, term);
         }
+        try result.compactFresh(allocator);
         return result;
     }
 };
@@ -2973,4 +3000,24 @@ test "sparse compositional graph composes symbolic snapshot checks across renewa
     defer regrouped.deinit(allocator);
     try std.testing.expectEqual(stale.has_normal_exit, regrouped.has_normal_exit);
     try std.testing.expectEqualDeep(stale.checks.items[0], regrouped.checks.items[0]);
+}
+
+test "sparse compositional graph projects discarded generations after repeated composition" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    var renewal = try SymbolicTransfer.summarize(allocator, &block);
+    defer renewal.deinit(allocator);
+    var current: SymbolicTransfer = .{};
+    defer current.deinit(allocator);
+    for (0..1000) |_| {
+        const next = try current.then(allocator, &renewal);
+        current.deinit(allocator);
+        current = next;
+        try std.testing.expectEqual(@as(u64, 1), current.fresh_extent);
+        try std.testing.expectEqual(@as(usize, 1), current.outputs.count());
+    }
+    try std.testing.expectEqualDeep(SymbolicTransfer.Term{ .fresh = 0 }, current.output(generation));
 }

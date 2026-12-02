@@ -997,3 +997,12 @@ This experiment still clones the prefix output index, preserves
 block-local diagnostic ordinals, and uses an increasing fresh extent.
 It is an exact-coordinate semantic baseline for integration with
 persistent frontiers and live-term projection.
+
+Publication now renumbers fresh terms from the roots of the symbolic
+transfer: the ordered obligations and normal outputs. Repeated renewal
+of a single region preserves one output and one name across 1,000
+compositions. A term referenced by a pending or definitely failing
+obligation remains available even when the graph has no normal exit.
+The renaming preserves equality; it is not a canonical comparison of
+arbitrary transfers, because output iteration order can differ.
+The current pass scans the live boundary and checks at publication.
