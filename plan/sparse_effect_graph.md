@@ -312,3 +312,14 @@ original input after that location is overwritten. The view is
 borrowed for the duration of the visit. The graph still needs a
 persistent sparse representation of the outcome conditions to reuse
 them across separate evaluations.
+
+For comparison with the shared graph, an owned outcome table now records
+sparse input predicates and either a violation or the final writes. The
+collector takes the latest write for each region across all overlay layers.
+It can replay concrete inputs after discarding the construction overlays.
+The test compares the table with direct control-graph interpretation for
+all entries of a two-region graph. Publication assumes exact alias
+coordinates and replay assumes a concrete entry over the relevant
+locations. The table materializes one clause per visited outcome and can
+grow exponentially; its role is to expose the semantic interface and
+provide a comparison point for a shared representation.

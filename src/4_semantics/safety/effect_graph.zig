@@ -1136,3 +1136,130 @@ test "safety effect graph reports failure entry conditions across intervening wr
     try graph.run(@enumFromInt(2), &storage, &events);
     try std.testing.expectEqual(Events{ .exits = 2, .failures = 1 }, events);
 }
+
+// A reusable materialization of the outcome relation for fixed alias
+// coordinates. Different clauses may overlap when control is nondeterministic.
+const PublishedOutcomes = struct {
+    const Binding = struct { region: Region, value: State };
+    const Clause = struct {
+        first: usize,
+        effects: usize,
+        end: usize,
+        violation: ?Region,
+    };
+
+    allocator: std.mem.Allocator,
+    bindings: std.ArrayList(Binding) = .empty,
+    clauses: std.ArrayList(Clause) = .empty,
+
+    fn deinit(self: *PublishedOutcomes) void {
+        self.bindings.deinit(self.allocator);
+        self.clauses.deinit(self.allocator);
+    }
+
+    fn normal(self: *PublishedOutcomes, path: *const CheckedWrites.Overlay) !void {
+        try self.capture(path, null);
+    }
+
+    fn violation(self: *PublishedOutcomes, region: Region, path: *const CheckedWrites.Overlay) !void {
+        try self.capture(path, region);
+    }
+
+    fn capture(self: *PublishedOutcomes, path: *const CheckedWrites.Overlay, failure: ?Region) !void {
+        // Publication starts from wholly symbolic entry. Fixed inputs would
+        // also have to appear in the clause predicates.
+        std.debug.assert(path.input.len == 0);
+        const first = self.bindings.items.len;
+        errdefer self.bindings.shrinkRetainingCapacity(first);
+        var layer: ?*const CheckedWrites.Overlay = path;
+        while (layer) |current| : (layer = current.parent) {
+            var facts = current.facts.iterator();
+            while (facts.next()) |fact|
+                try self.bindings.append(self.allocator, .{ .region = fact.key_ptr.*, .value = fact.value_ptr.* });
+        }
+        const effects = self.bindings.items.len;
+        if (failure == null) {
+            var seen: std.AutoHashMapUnmanaged(Region, void) = .empty;
+            defer seen.deinit(self.allocator);
+            layer = path;
+            while (layer) |current| : (layer = current.parent) {
+                var writes = current.writes.iterator();
+                while (writes.next()) |write| {
+                    if ((try seen.getOrPut(self.allocator, write.key_ptr.*)).found_existing) continue;
+                    try self.bindings.append(self.allocator, .{ .region = write.key_ptr.*, .value = write.value_ptr.* });
+                }
+            }
+        }
+        try self.clauses.append(self.allocator, .{
+            .first = first,
+            .effects = effects,
+            .end = self.bindings.items.len,
+            .violation = failure,
+        });
+    }
+
+    fn apply(self: *const PublishedOutcomes, input: []const State, visitor: anytype) !void {
+        var path: CheckedWrites.Overlay = .{ .allocator = self.allocator, .input = input };
+        defer path.deinit();
+        clauses: for (self.clauses.items) |clause| {
+            for (self.bindings.items[clause.first..clause.effects]) |fact| {
+                if (path.entryFact(fact.region) != fact.value) continue :clauses;
+            }
+            if (clause.violation) |region| {
+                try visitor.violation(region, &path);
+            } else {
+                for (self.bindings.items[clause.effects..clause.end]) |write|
+                    try path.write(write.region, write.value);
+                try visitor.normal(&path);
+                path.writes.clearRetainingCapacity();
+            }
+        }
+    }
+};
+
+test "safety effect graph publishes reusable sparse outcome clauses" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var body: CheckedWrites = .{};
+    defer body.deinit(allocator);
+    try body.tail.write(allocator, a, .occupied);
+    try body.requireOccupied(allocator, b);
+    const graph: ControlGraph = .{ .nodes = &.{
+        .exit,
+        .{ .linear = .{ .body = &body, .next = @enumFromInt(0) } },
+        .{ .guard = .{ .region = a, .vacant = @enumFromInt(1), .occupied = @enumFromInt(0) } },
+    } };
+    var published: PublishedOutcomes = .{ .allocator = allocator };
+    defer published.deinit();
+    {
+        var symbolic: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &.{} };
+        defer symbolic.deinit();
+        try graph.run(@enumFromInt(2), &symbolic, &published);
+    }
+    try std.testing.expectEqual(@as(usize, 3), published.clauses.items.len);
+
+    const Events = struct {
+        output: ?[2]State = null,
+        failed: bool = false,
+
+        fn normal(self: *@This(), path: *const CheckedWrites.Overlay) !void {
+            self.output = .{ path.read(a).?, path.read(b).? };
+        }
+
+        fn violation(self: *@This(), region: Region, _: *const CheckedWrites.Overlay) !void {
+            try std.testing.expectEqual(b, region);
+            self.failed = true;
+        }
+    };
+    for (0..4) |entry| {
+        const input = [2]State{ @enumFromInt(entry & 1), @enumFromInt(entry >> 1) };
+        var concrete: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &input };
+        defer concrete.deinit();
+        var expected: Events = .{};
+        try graph.run(@enumFromInt(2), &concrete, &expected);
+        var actual: Events = .{};
+        try published.apply(&input, &actual);
+        try std.testing.expectEqualDeep(expected, actual);
+    }
+}
