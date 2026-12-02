@@ -1344,3 +1344,11 @@ a write leaves allocated bytes, term layout and exit roots equal
 to publication of the write alone. This only applies to the Boolean
 snapshot copy operation, whose semantics have no separate access
 obligation.
+
+Publications of check-only blocks certify that successful execution
+preserves storage. If the prefix exit vector proves every input
+check, composition can share the reduced prefix directly. The
+test verifies zero allocations across a write and a nonidentity
+check-only summary, and retains an unproved diagnostic on a port
+that may or may not alias the write. The fast path currently uses
+constant exit roots and certificates from direct block publication.

@@ -3897,6 +3897,7 @@ const AliasEffect = struct {
     outputs: std.ArrayList(Id) = .empty,
     owner: ?*Owner = null,
     identity: bool = false,
+    checks_only: bool = false,
 
     fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
         self.owner = try allocator.create(Owner);
@@ -3985,6 +3986,7 @@ const AliasEffect = struct {
         }
         for (ports, 0..) |_, port|
             try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
+        builder.effect.checks_only = builder.writes.items.len == 0;
         return builder.seal(allocator);
     }
 
@@ -4098,6 +4100,15 @@ const AliasEffect = struct {
         }
     };
 
+    fn provesChecks(self: *const AliasEffect, suffix: *const AliasEffect) bool {
+        if (!suffix.checks_only) return false;
+        for (suffix.checks.items) |check| {
+            const input = suffix.nodes.items[@intFromEnum(check.operand)].input;
+            if (self.outputs.items[input] != (if (check.expected) Id.yes else Id.no)) return false;
+        }
+        return true;
+    }
+
     // The positional interface and its alias predicates are shared by
     // both operands. All suffix reads see the same prefix output vector.
     fn then(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
@@ -4108,7 +4119,7 @@ const AliasEffect = struct {
         if (first.identity and second.owner != null) return second.share();
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = first.outputs.items.len != first.ports.len;
-        if ((second.identity or terminal) and first.owner != null) return first.share();
+        if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -4753,4 +4764,40 @@ test "sparse compositional graph self copies preserve an existing effect under a
         try std.testing.expectEqual(null, effect.apply(&mapping, &.{ false, false }, &output));
         try std.testing.expectEqual([2]bool{ true, mapping[1] == 0 }, output);
     }
+}
+
+test "sparse compositional graph shares a prefix that proves a nonidentity suffix" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, a, .{ .set = true });
+    var prefix = try AliasEffect.publish(allocator, &write, &ports);
+    defer prefix.deinit(allocator);
+
+    var checks: Block = .{};
+    defer checks.deinit(allocator);
+    try checks.emit(allocator, a, .{ .require = true });
+    var suffix = try AliasEffect.publish(allocator, &checks, &ports);
+    defer suffix.deinit(allocator);
+    try std.testing.expect(!suffix.identity);
+
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var result = try prefix.then(no_alloc.allocator(), &suffix);
+    defer result.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+
+    // Requiring the potentially aliased b retains its obligation.
+    try checks.emit(allocator, b, .{ .require = true });
+    checks.operations.items[1].diagnostic = @enumFromInt(17);
+    var conditional = try AliasEffect.publish(allocator, &checks, &ports);
+    defer conditional.deinit(allocator);
+    var general = try prefix.then(allocator, &conditional);
+    defer general.deinit(allocator);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), general.apply(&.{ 0, 1 }, &.{ false, false }, &output));
+    try std.testing.expectEqual(null, general.apply(&.{ 0, 0 }, &.{ false, false }, &output));
 }
