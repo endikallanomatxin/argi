@@ -139,11 +139,12 @@ const Composition = struct {
     const Value = struct { instance: InstanceId, local: ValueId };
     const Operation = struct { instance: InstanceId, local: OperationId };
     const Port = struct { input: Value, output: Value };
-    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, rebuilt_nodes: usize = 0, alias_incident_nodes: usize = 0 };
+    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, alias_incident_nodes: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
     blocks: std.ArrayList(*const Block) = .empty,
-    specialized_blocks: std.ArrayList(*Block) = .empty,
+    repaired_instances: std.AutoHashMapUnmanaged(InstanceId, void) = .empty,
+    repaired_operands: std.AutoHashMapUnmanaged(Operation, ValueId) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Port) = .empty,
     connections: std.AutoArrayHashMapUnmanaged(Value, Value) = .empty,
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
@@ -153,11 +154,8 @@ const Composition = struct {
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
         self.blocks.deinit(allocator);
-        for (self.specialized_blocks.items) |block| {
-            block.deinit(allocator);
-            allocator.destroy(block);
-        }
-        self.specialized_blocks.deinit(allocator);
+        self.repaired_instances.deinit(allocator);
+        self.repaired_operands.deinit(allocator);
         self.boundary.deinit(allocator);
         self.connections.deinit(allocator);
         self.bypass.deinit(allocator);
@@ -192,7 +190,7 @@ const Composition = struct {
         substitution: *const Substitution,
     ) !Stats {
         return self.appendMapped(allocator, right, substitution) catch |err| switch (err) {
-            error.AliasRequiresSpecialization => self.rebuildAliased(allocator, right, substitution),
+            error.AliasRequiresSpecialization => self.repairAliased(allocator, right, substitution),
             else => err,
         };
     }
@@ -235,7 +233,14 @@ const Composition = struct {
         return operations.toOwnedSlice(allocator);
     }
 
-    fn rebuildAliased(
+    const LocalBoundary = std.AutoArrayHashMapUnmanaged(Property, Block.Boundary);
+
+    fn operand(self: *const Composition, operation: Operation) ValueId {
+        return self.repaired_operands.get(operation) orelse
+            self.blocks.items[@intFromEnum(operation.instance)].operations.items[@intFromEnum(operation.local)].input;
+    }
+
+    fn repairAliased(
         self: *Composition,
         allocator: std.mem.Allocator,
         right: *const Block,
@@ -243,23 +248,44 @@ const Composition = struct {
     ) !Stats {
         const incident = try aliasIncidence(allocator, right, substitution);
         defer allocator.free(incident);
-        const specialized = try allocator.create(Block);
-        errdefer allocator.destroy(specialized);
-        specialized.* = .{};
-        errdefer specialized.deinit(allocator);
-        for (right.operations.items) |operation| {
-            try specialized.emitFrom(
-                allocator,
-                instantiate(right.propertyOf(operation.result), substitution),
-                instantiate(right.propertyOf(operation.input), substitution),
-                operation.action,
-            );
+        var ports: LocalBoundary = .empty;
+        defer ports.deinit(allocator);
+        var collided: std.AutoHashMapUnmanaged(Property, void) = .empty;
+        defer collided.deinit(allocator);
+        for (right.boundary.keys(), right.boundary.values()) |local, port| {
+            const property = instantiate(local, substitution);
+            const entry = try ports.getOrPut(allocator, property);
+            if (entry.found_existing) {
+                try collided.put(allocator, property, {});
+                entry.value_ptr.output = entry.value_ptr.input;
+            } else {
+                entry.value_ptr.* = port;
+            }
         }
-        try self.specialized_blocks.ensureUnusedCapacity(allocator, 1);
-        var stats = try self.append(allocator, specialized);
-        stats.rebuilt_nodes = right.operations.items.len;
+
+        var repairs: std.ArrayList(struct { operation: OperationId, operand: ValueId }) = .empty;
+        defer repairs.deinit(allocator);
+        for (incident) |id| {
+            const operation = right.operations.items[@intFromEnum(id)];
+            const read = instantiate(right.propertyOf(operation.input), substitution);
+            const write = instantiate(right.propertyOf(operation.result), substitution);
+            if (collided.contains(read)) {
+                const producer = ports.get(read).?.output;
+                if (producer != operation.input)
+                    try repairs.append(allocator, .{ .operation = id, .operand = producer });
+            }
+            if (collided.contains(write))
+                ports.getPtr(write).?.output = operation.result;
+        }
+
+        const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
+        try self.repaired_instances.ensureUnusedCapacity(allocator, 1);
+        try self.repaired_operands.ensureUnusedCapacity(allocator, @intCast(repairs.items.len));
+        var stats = try self.appendWithBoundary(allocator, right, &ports, null, false);
         stats.alias_incident_nodes = incident.len;
-        self.specialized_blocks.appendAssumeCapacity(specialized);
+        self.repaired_instances.putAssumeCapacityNoClobber(instance, {});
+        for (repairs.items) |repair|
+            self.repaired_operands.putAssumeCapacityNoClobber(.{ .instance = instance, .local = repair.operation }, repair.operand);
         return stats;
     }
 
@@ -270,6 +296,17 @@ const Composition = struct {
         allocator: std.mem.Allocator,
         right: *const Block,
         substitution: ?*const Substitution,
+    ) !Stats {
+        return self.appendWithBoundary(allocator, right, &right.boundary, substitution, true);
+    }
+
+    fn appendWithBoundary(
+        self: *Composition,
+        allocator: std.mem.Allocator,
+        right: *const Block,
+        incoming: *const LocalBoundary,
+        substitution: ?*const Substitution,
+        propagate: bool,
     ) !Stats {
         const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
         var stats: Stats = .{};
@@ -284,7 +321,7 @@ const Composition = struct {
 
         var instantiated: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer instantiated.deinit(allocator);
-        for (right.boundary.keys(), right.boundary.values()) |local, destination| {
+        for (incoming.keys(), incoming.values()) |local, destination| {
             stats.ports += 1;
             const property = instantiate(local, substitution);
             if (substitution != null) {
@@ -294,9 +331,15 @@ const Composition = struct {
             const source = (self.boundary.get(property) orelse continue).output;
             try connections.append(allocator, .{ .input = destination.input, .output = source });
             stats.links += 1;
+            if (!propagate) continue;
             const left = self.blocks.items[@intFromEnum(source.instance)];
-            if (left.values.items[@intFromEnum(source.local)].producer != null)
+            if (left.values.items[@intFromEnum(source.local)].producer) |producer| {
                 stats.nodes += 1;
+                // The shared consumer lists and derived copies are in
+                // original coordinates. Avoid using them after repair.
+                if (self.repaired_instances.contains(source.instance) and
+                    left.operations.items[@intFromEnum(producer)].action == .copy) continue;
+            }
             if (self.known_copies.get(source) orelse left.known(source.local)) |known|
                 try work.append(allocator, .{ .value = destination.input, .known = known });
         }
@@ -324,7 +367,7 @@ const Composition = struct {
             }
         }
         try self.blocks.ensureUnusedCapacity(allocator, 1);
-        try self.boundary.ensureUnusedCapacity(allocator, right.boundary.count() - connections.items.len);
+        try self.boundary.ensureUnusedCapacity(allocator, incoming.count() - connections.items.len);
         try self.connections.ensureUnusedCapacity(allocator, connections.items.len);
         try self.bypass.ensureUnusedCapacity(allocator, @intCast(bypass.items.len));
         try self.known_copies.ensureUnusedCapacity(allocator, @intCast(known_copies.items.len));
@@ -346,7 +389,7 @@ const Composition = struct {
             self.connections.putAssumeCapacityNoClobber(.{ .instance = instance, .local = link.input }, link.output);
         for (bypass.items) |operation|
             self.bypass.putAssumeCapacity(.{ .instance = instance, .local = operation }, {});
-        for (right.boundary.keys(), right.boundary.values()) |local, destination| {
+        for (incoming.keys(), incoming.values()) |local, destination| {
             const port = self.boundary.getOrPutAssumeCapacity(instantiate(local, substitution));
             if (!port.found_existing) port.value_ptr.input = .{ .instance = instance, .local = destination.input };
             if (!port.found_existing or destination.output != destination.input)
@@ -543,11 +586,12 @@ test "sparse compositional graph substitutes boundaries before committing rewrit
     var specialized: Composition = .{};
     defer specialized.deinit(allocator);
     _ = try specialized.append(allocator, &left);
-    const rebuilt = try specialized.appendSpecializing(allocator, &right, &substitution);
-    try std.testing.expectEqual(@as(usize, 2), rebuilt.rebuilt_nodes);
-    const block = specialized.blocks.items[1];
-    try std.testing.expectEqual(block.operations.items[0].result, block.operations.items[1].input);
-    try std.testing.expectEqual(@as(?bool, true), block.known(block.operations.items[1].input));
+    const repaired = try specialized.appendSpecializing(allocator, &right, &substitution);
+    try std.testing.expectEqual(@as(usize, 2), repaired.alias_incident_nodes);
+    try std.testing.expectEqual(&right, specialized.blocks.items[1]);
+    const input = specialized.operand(.{ .instance = @enumFromInt(1), .local = @enumFromInt(1) });
+    try std.testing.expectEqual(right.operations.items[0].result, input);
+    try std.testing.expectEqual(@as(?bool, true), right.known(input));
     try std.testing.expectEqual(@as(usize, 0), specialized.bypass.count());
 
     try substitution.put(allocator, 9, 2);
@@ -573,9 +617,44 @@ test "sparse compositional graph indexes alias incidence through copy definition
     var mapping: Composition.Substitution = .empty;
     defer mapping.deinit(allocator);
     try mapping.put(allocator, b.region, a.region);
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    const stats = try composed.appendSpecializing(allocator, &block, &mapping);
+    try std.testing.expectEqual(@as(usize, 4), stats.alias_incident_nodes);
+    try std.testing.expectEqual(&block, composed.blocks.items[0]);
+    try std.testing.expectEqual(
+        block.operations.items[4097].result,
+        composed.operand(.{ .instance = @enumFromInt(0), .local = @enumFromInt(4098) }),
+    );
     const incident = try Composition.aliasIncidence(allocator, &block, &mapping);
     defer allocator.free(incident);
     try std.testing.expectEqualSlices(OperationId, &.{
         @enumFromInt(4096), @enumFromInt(4097), @enumFromInt(4098), @enumFromInt(4099),
     }, incident);
+}
+
+test "sparse compositional graph does not publish copy facts invalidated by alias repair" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const c: Property = .{ .region = 3, .kind = .occupancy };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, b, .{ .set = true });
+    try writer.emit(allocator, a, .{ .set = false });
+    try writer.emitFrom(allocator, c, b, .copy);
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, c, .{ .require = true });
+    var mapping: Composition.Substitution = .empty;
+    defer mapping.deinit(allocator);
+    try mapping.put(allocator, b.region, a.region);
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.appendSpecializing(allocator, &writer, &mapping);
+    const copy = Composition.Operation{ .instance = @enumFromInt(0), .local = @enumFromInt(2) };
+    try std.testing.expectEqual(@as(?bool, true), writer.known(writer.operations.items[2].result));
+    try std.testing.expectEqual(@as(?bool, false), writer.known(composed.operand(copy)));
+    _ = try composed.append(allocator, &reader);
+    try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
 }

@@ -575,3 +575,16 @@ still be affected transitively. Exact specialization currently reports
 both the incidence count and the full replay count. This separates
 the size of the initial repair from the cost of the correctness
 baseline, without assuming that repair stops at the initial seeds.
+
+Exact alias specialization now replaces full replay with operand patches
+on shared operation arrays. It constructs the merged boundary and
+visits the indexed incidence in execution order, tracking the current
+definition of each merged property. At scale it touches four of
+4,101 operation nodes and copies no operation arrays. It still scans
+the boundary to group ports. Reverse links and cached copy facts are
+in original coordinates, so the reducer conservatively skips fact
+propagation into repaired instances and does not use their cached
+copy facts to reduce subsequent blocks. A regression checks that an
+invalidated copy fact cannot bypass a check across the next seam.
+Rebuilding affected reverse links and propagating through them would
+recover precision while retaining the shared interiors.
