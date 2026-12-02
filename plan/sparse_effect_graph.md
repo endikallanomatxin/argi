@@ -817,3 +817,14 @@ unanchored partitions. This is the information another summary would
 need to compare the loop output against a caller's retained input
 snapshot. A reusable loop node still needs to instantiate the
 anchored classes and their fresh counterparts into the caller.
+
+Anchored loop outcomes can now supply generation inputs to a continuation.
+Instantiation checks the entry equality partition, maps anchored classes
+back to the caller's tokens, and assigns fresh classes a loop invocation
+namespace. Distinct invocations must use distinct IDs. The test compares
+the post-loop generation with a caller snapshot: zero iterations preserve
+the snapshot, and a positive renewal makes the check fail. A second
+invocation also produces a distinct fresh token. This exercises the
+boundary substitution directly. It still enumerates reachable outcomes
+for a given entry partition, and invocation IDs are supplied by the
+test rather than allocated by a published loop node.

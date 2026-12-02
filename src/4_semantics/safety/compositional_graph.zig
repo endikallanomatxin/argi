@@ -1352,10 +1352,16 @@ test "sparse compositional graph stitches two published composites without copyi
 
 // Sequential reference interpreter for a published graph. It evaluates
 // the represented operations and is intentionally outside seam reduction.
+const Generation = union(enum) {
+    definition: StitchedCompositions.Value,
+    boundary: u32,
+    loop: struct { invocation: u64, class: u32 },
+};
+
 const Interpreter = struct {
     const Payload = union(enum) {
         boolean: bool,
-        generation: StitchedCompositions.Value,
+        generation: Generation,
     };
 
     root: StitchedCompositions.Ref,
@@ -1369,6 +1375,11 @@ const Interpreter = struct {
     fn setInput(self: *Interpreter, property: Property, value: bool) !void {
         const port = self.root.port(property) orelse return error.UnknownProperty;
         try self.values.put(self.allocator, port.input, .{ .boolean = value });
+    }
+
+    fn setGenerationInput(self: *Interpreter, property: Property, value: Generation) !void {
+        const port = self.root.port(property) orelse return error.UnknownProperty;
+        try self.values.put(self.allocator, port.input, .{ .generation = value });
     }
 
     fn read(self: *const Interpreter, coordinate: StitchedCompositions.Value) bool {
@@ -1441,7 +1452,7 @@ const Interpreter = struct {
                         const output: StitchedCompositions.Value = .{ .instance = coordinate.instance, .local = operation.result };
                         const result: Payload = switch (operation.action) {
                             .set => |value| .{ .boolean = value },
-                            .fresh => .{ .generation = output },
+                            .fresh => .{ .generation = .{ .definition = output } },
                             .require_same => blk: {
                                 const scoped: Composition.Operation = .{ .instance = @enumFromInt(instance), .local = local };
                                 const input = leaf.operandAt(scoped, 0);
@@ -1846,8 +1857,8 @@ test "sparse compositional graph snapshots keep their generation across fresh sh
     var interpreter: Interpreter = .{ .root = root, .allocator = allocator };
     defer interpreter.deinit();
     try std.testing.expectEqual(null, try interpreter.run(root, 0));
-    const earlier = interpreter.readValue(root.port(snapshot).?.output).generation;
-    const current = interpreter.readValue(root.port(generation).?.output).generation;
+    const earlier = interpreter.readValue(root.port(snapshot).?.output).generation.definition;
+    const current = interpreter.readValue(root.port(generation).?.output).generation.definition;
     try std.testing.expectEqual(@as(u64, 0), earlier.instance);
     try std.testing.expectEqual(@as(u64, 2), current.instance);
     try std.testing.expectEqual(earlier.local, current.local);
@@ -1902,7 +1913,7 @@ fn GenerationClosure(comptime width: usize) type {
     return struct {
         const Self = @This();
         const Labels = [width]u32;
-        const Coordinate = StitchedCompositions.Value;
+        const Tokens = [width]Generation;
 
         const Failure = struct { arm: usize, operation: StitchedCompositions.Operation };
 
@@ -1916,13 +1927,12 @@ fn GenerationClosure(comptime width: usize) type {
             self.failures.deinit(allocator);
         }
 
-        fn normalize(tokens: [width]Coordinate, anchors: u32) struct { labels: Labels, next: u32 } {
+        fn normalize(tokens: Tokens, anchors: u32) struct { labels: Labels, next: u32 } {
             var labels: Labels = undefined;
             var count = anchors;
             for (tokens, 0..) |token, index| {
-                const label = @intFromEnum(token.local);
-                if (token.instance == std.math.maxInt(u64) and label < anchors) {
-                    labels[index] = label;
+                if (token == .boundary and token.boundary < anchors) {
+                    labels[index] = token.boundary;
                     continue;
                 }
                 for (tokens[0..index], 0..) |previous, prior| {
@@ -1938,9 +1948,21 @@ fn GenerationClosure(comptime width: usize) type {
             return .{ .labels = labels, .next = count };
         }
 
-        fn external(label: u32) Coordinate {
-            // Real instances are strictly less than the graph's u64 count.
-            return .{ .instance = std.math.maxInt(u64), .local = @enumFromInt(label) };
+        // A distinct invocation ID is required for separate loop uses.
+        // Alternatives within one invocation reuse their symbolic classes.
+        fn instantiate(self: *const Self, output: Labels, input: Tokens, invocation: u64) !Tokens {
+            if (!self.normal.contains(output) or !std.meta.eql(normalize(input, 0).labels, self.entry))
+                return error.InvalidInterface;
+            var anchors: Tokens = undefined;
+            for (input, self.entry) |token, label| anchors[label] = token;
+            var result: Tokens = undefined;
+            for (output, &result) |label, *token| {
+                token.* = if (label < self.anchor_count)
+                    anchors[label]
+                else
+                    .{ .loop = .{ .invocation = invocation, .class = label - self.anchor_count } };
+            }
+            return result;
         }
 
         fn close(allocator: std.mem.Allocator, arms: []const StitchedCompositions.Ref, ports: [width]Property, entry: Labels) !Self {
@@ -1961,8 +1983,8 @@ fn GenerationClosure(comptime width: usize) type {
                 if (arm.frontier() != count) return error.InvalidInterface;
             }
 
-            var tokens: [width]Coordinate = undefined;
-            for (entry, &tokens) |label, *token| token.* = external(label);
+            var tokens: Tokens = undefined;
+            for (entry, &tokens) |label, *token| token.* = .{ .boundary = label };
             const canonical = normalize(tokens, 0);
             var result: Self = .{ .entry = canonical.labels, .anchor_count = canonical.next };
             errdefer result.deinit(allocator);
@@ -1978,7 +2000,7 @@ fn GenerationClosure(comptime width: usize) type {
                     evaluation.values.clearRetainingCapacity();
                     for (boundary, state) |port, label| {
                         if (port) |used|
-                            try evaluation.values.put(allocator, used.input, .{ .generation = external(label) });
+                            try evaluation.values.put(allocator, used.input, .{ .generation = .{ .boundary = label } });
                     }
                     if (try evaluation.run(arm, 0)) |failure| {
                         try result.failures.put(allocator, .{ .arm = index, .operation = failure }, {});
@@ -1988,7 +2010,7 @@ fn GenerationClosure(comptime width: usize) type {
                         token.* = if (port) |used|
                             evaluation.readValue(used.output).generation
                         else
-                            external(label);
+                            .{ .boundary = label };
                     }
                     try result.normal.put(allocator, normalize(tokens, result.anchor_count).labels, {});
                 }
@@ -2074,4 +2096,47 @@ test "sparse compositional graph closes alternatives without mixing their genera
             .operation = .{ .instance = 0, .local = @enumFromInt(0) },
         }));
     }
+}
+
+test "sparse compositional graph instantiates loop outputs against a retained caller snapshot" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const saved: Property = .{ .region = 2, .kind = .generation };
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var body: Composition = .{};
+    defer body.deinit(allocator);
+    _ = try body.append(allocator, &renew);
+    const Closure = GenerationClosure(1);
+    var closure = try Closure.close(allocator, &.{.{ .leaf = &body }}, .{generation}, .{0});
+    defer closure.deinit(allocator);
+
+    var compare: Block = .{};
+    defer compare.deinit(allocator);
+    try compare.emitOperands(allocator, generation, generation, saved, .require_same);
+    var continuation: Composition = .{};
+    defer continuation.deinit(allocator);
+    _ = try continuation.append(allocator, &compare);
+    const graph: StitchedCompositions.Ref = .{ .leaf = &continuation };
+    const original: Generation = .{ .definition = .{ .instance = 0, .local = @enumFromInt(0) } };
+    var normal: usize = 0;
+    var failures: usize = 0;
+    for (closure.normal.keys()) |output| {
+        const instantiated = try closure.instantiate(output, .{original}, 12);
+        var evaluation: Interpreter = .{ .root = graph, .allocator = allocator };
+        defer evaluation.deinit();
+        try evaluation.setGenerationInput(generation, instantiated[0]);
+        try evaluation.setGenerationInput(saved, original);
+        if (try evaluation.run(graph, 0) != null) {
+            failures += 1;
+        } else {
+            normal += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), normal);
+    try std.testing.expectEqual(@as(usize, 1), failures);
+    const once = try closure.instantiate(.{1}, .{original}, 12);
+    const twice = try closure.instantiate(.{1}, once, 13);
+    try std.testing.expect(!std.meta.eql(once[0], twice[0]));
 }
