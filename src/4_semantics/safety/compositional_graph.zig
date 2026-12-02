@@ -590,8 +590,19 @@ const Composition = struct {
 const StitchedCompositions = struct {
     const Value = struct { instance: u64, local: ValueId };
     const Operation = struct { instance: u64, local: OperationId };
-    const Port = struct { input: Value, output: Value, known: ?bool };
-    const Fact = struct { value: Value, known: bool };
+    const Known = union(enum) {
+        boolean: bool,
+        generation: Value,
+
+        fn shifted(self: Known, base: u64) Known {
+            return switch (self) {
+                .boolean => self,
+                .generation => |value| .{ .generation = shift(value, base) },
+            };
+        }
+    };
+    const Port = struct { input: Value, output: Value, known: ?Known };
+    const Fact = struct { value: Value, known: Known };
     const Ports = struct {
         const Entry = struct { key: Property, port: Port };
         const Node = union(enum) {
@@ -732,7 +743,7 @@ const StitchedCompositions = struct {
         fn port(self: Ref, property: Property) ?Port {
             return switch (self) {
                 .leaf => |leaf| if (leaf.boundary.get(property)) |entry|
-                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0), .known = leaf.knownValue(entry.output) }
+                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0), .known = knownOutput(leaf, entry.output) }
                 else
                     null,
                 .stitch => |stitch| stitch.ports.get(property),
@@ -760,7 +771,7 @@ const StitchedCompositions = struct {
     connections: std.AutoHashMapUnmanaged(Value, Value) = .empty,
     reverse: std.AutoHashMapUnmanaged(Value, Value) = .empty,
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
-    facts: std.AutoHashMapUnmanaged(Value, bool) = .empty,
+    facts: std.AutoHashMapUnmanaged(Value, Known) = .empty,
     first_check: ?Operation = null,
     last_check: ?Operation = null,
     control_seam: ?struct { previous: Operation, next: Operation } = null,
@@ -772,6 +783,15 @@ const StitchedCompositions = struct {
         self.reverse.deinit(allocator);
         self.bypass.deinit(allocator);
         self.facts.deinit(allocator);
+    }
+
+    fn knownOutput(leaf: *const Composition, value: Composition.Value) ?Known {
+        if (leaf.knownValue(value)) |boolean| return .{ .boolean = boolean };
+        const block = leaf.blocks.items[@intFromEnum(value.instance)];
+        const producer = block.values.items[@intFromEnum(value.local)].producer orelse return null;
+        if (block.operations.items[@intFromEnum(producer)].action == .fresh)
+            return .{ .generation = lift(value, 0) };
+        return null;
     }
 
     fn lift(value: Composition.Value, base: u64) Value {
@@ -815,7 +835,7 @@ const StitchedCompositions = struct {
         return .{ .key = key, .port = .{
             .input = if (previous) |old| old.input else shift(port.input, base),
             .output = output,
-            .known = self.facts.get(output) orelse port.known,
+            .known = self.facts.get(output) orelse if (port.known) |known| known.shifted(base) else null,
         } };
     }
 
@@ -865,7 +885,7 @@ const StitchedCompositions = struct {
         const lhs = left.port(key) orelse return false;
         const rhs = right.port(key) orelse unreachable;
         const expected = rhs.known orelse return false;
-        return lhs.known == expected;
+        return lhs.known != null and std.meta.eql(lhs.known.?, expected);
     }
 
     fn init(allocator: std.mem.Allocator, left: Ref, right: Ref) !StitchedCompositions {
@@ -908,7 +928,7 @@ const StitchedCompositions = struct {
         self.stats.ports += 1;
         const source = self.left.port(key) orelse return;
         const destination = self.right.port(key) orelse return;
-        if (self.certificate == .checks and source.known != destination.known)
+        if (self.certificate == .checks and !std.meta.eql(source.known, destination.known))
             self.certificate = .none;
         const target = shift(destination.input, self.split);
         try self.connections.put(allocator, target, source.output);
@@ -921,7 +941,7 @@ const StitchedCompositions = struct {
     fn propagate(self: *StitchedCompositions, allocator: std.mem.Allocator, fact: Fact, work: *std.ArrayList(Fact)) !void {
         const entry = try self.facts.getOrPut(allocator, fact.value);
         if (entry.found_existing) {
-            std.debug.assert(entry.value_ptr.* == fact.known);
+            std.debug.assert(std.meta.eql(entry.value_ptr.*, fact.known));
             return;
         }
         entry.value_ptr.* = fact.known;
@@ -951,7 +971,7 @@ const StitchedCompositions = struct {
                     const use = block.uses.items[@intFromEnum(use_id)];
                     self.stats.links += 1;
                     if (patch == null or !patch.?.operands.contains(.{ .operation = use.consumer, .slot = use.slot }))
-                        try self.visit(allocator, block, fact, use.consumer, work);
+                        try self.visit(allocator, leaf, instance, fact, use.consumer, work);
                     use_id = use.next;
                 }
                 if (patch) |repair| {
@@ -959,7 +979,7 @@ const StitchedCompositions = struct {
                     while (head) |index| {
                         const edge = repair.edges.items[index];
                         self.stats.links += 1;
-                        try self.visit(allocator, block, fact, edge.operation, work);
+                        try self.visit(allocator, leaf, instance, fact, edge.operation, work);
                         head = edge.next;
                     }
                 }
@@ -975,12 +995,26 @@ const StitchedCompositions = struct {
         };
     }
 
-    fn visit(self: *StitchedCompositions, allocator: std.mem.Allocator, block: *const Block, fact: Fact, id: OperationId, work: *std.ArrayList(Fact)) !void {
+    fn visit(self: *StitchedCompositions, allocator: std.mem.Allocator, leaf: *const Composition, instance: Composition.InstanceId, fact: Fact, id: OperationId, work: *std.ArrayList(Fact)) !void {
         self.stats.nodes += 1;
+        const block = leaf.blocks.items[@intFromEnum(instance)];
         const operation = block.operations.items[@intFromEnum(id)];
-        if (!Composition.forwards(operation.action, fact.known)) return;
+        switch (operation.action) {
+            .require_same => {
+                const scoped: Composition.Operation = .{ .instance = instance, .local = id };
+                const left: Value = .{ .instance = fact.value.instance, .local = leaf.operandAt(scoped, 0) };
+                const right: Value = .{ .instance = fact.value.instance, .local = leaf.operandAt(scoped, 1) };
+                const a = self.facts.get(left) orelse return;
+                const b = self.facts.get(right) orelse return;
+                if (!std.meta.eql(a, b)) return;
+            },
+            .copy => {},
+            .require => |expected| if (fact.known != .boolean or fact.known.boolean != expected) return,
+            .set, .fresh => return,
+        }
         const output: Value = .{ .instance = fact.value.instance, .local = operation.result };
-        if (operation.action == .require) try self.bypass.put(allocator, .{ .instance = output.instance, .local = id }, {});
+        if (operation.action == .require or operation.action == .require_same)
+            try self.bypass.put(allocator, .{ .instance = output.instance, .local = id }, {});
         try work.append(allocator, .{ .value = output, .known = fact.known });
     }
 };
@@ -1464,7 +1498,7 @@ const Interpreter = struct {
                                 const other = leaf.operandAt(scoped, 1);
                                 const actual = self.readValue(.{ .instance = coordinate.instance, .local = input });
                                 const expected = self.readValue(.{ .instance = coordinate.instance, .local = other });
-                                if (!std.meta.eql(actual.generation, expected.generation)) return coordinate;
+                                if (!std.meta.eql(actual.generation, expected.generation) and !self.isBypassed(coordinate)) return coordinate;
                                 break :blk actual;
                             },
                             .copy, .require => blk: {
@@ -1616,7 +1650,7 @@ test "sparse compositional graph physically drops redundant total writes on publ
     var result = try StitchedCompositions.publish(allocator, current, .{ .leaf = &update });
     defer result.deinit(allocator);
     try std.testing.expect(result == .stitched);
-    try std.testing.expectEqual(@as(?bool, true), result.ref().port(occupancy).?.known);
+    try std.testing.expectEqual(true, result.ref().port(occupancy).?.known.?.boolean);
 }
 
 test "sparse compositional graph physically drops proved checks and keeps contradictions" {
@@ -1673,7 +1707,7 @@ test "sparse compositional graph shares a large frontier when one port changes" 
     try std.testing.expectEqual(@as(usize, 8191), published.stats.frontier_nodes);
     for (0..4096) |index| {
         const key: Property = .{ .region = @intCast(index), .kind = .occupancy };
-        try std.testing.expectEqual(@as(?bool, false), published.ports.get(key).?.known);
+        try std.testing.expectEqual(false, published.ports.get(key).?.known.?.boolean);
     }
 
     const changed: Property = .{ .region = 2048, .kind = .occupancy };
@@ -1688,8 +1722,8 @@ test "sparse compositional graph shares a large frontier when one port changes" 
     try std.testing.expectEqual(@as(usize, 4096), updated.ports.count());
     try std.testing.expectEqual(@as(usize, 1), updated.stats.boundary_entries);
     try std.testing.expectEqual(@as(usize, 13), updated.stats.frontier_nodes);
-    try std.testing.expectEqual(@as(?bool, false), published.ports.get(changed).?.known);
-    try std.testing.expectEqual(@as(?bool, true), updated.ports.get(changed).?.known);
+    try std.testing.expectEqual(false, published.ports.get(changed).?.known.?.boolean);
+    try std.testing.expectEqual(true, updated.ports.get(changed).?.known.?.boolean);
     const before = published.ports.root.?.branch.children[0];
     try std.testing.expectEqual(before, updated.ports.root.?.branch.children[0]);
 }
@@ -1882,6 +1916,7 @@ test "sparse compositional graph snapshots keep their generation across fresh sh
         defer evaluation.deinit();
         const violation = try evaluation.run(graph, 0);
         if (index == 0) {
+            try std.testing.expectEqual(@as(usize, 1), checked.stitched.bypass.count());
             try std.testing.expectEqual(null, violation);
         } else {
             try std.testing.expectEqual(@as(u64, 3), violation.?.instance);

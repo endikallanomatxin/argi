@@ -1047,3 +1047,22 @@ An unsatisfied guard disables its arm without reporting a violation
 or erasing earlier obligations. Guarding the read arm by the equality
 it requires removes the cross-iteration diagnostics, while the
 unguarded version still exposes them.
+
+## Unifying symbolic terms and graph values
+
+The common stitch worklist now carries Boolean constants and generation
+definitions. A fresh identity is the graph's scoped definition coordinate.
+Copies forward that coordinate, and a binary obligation consults both
+effective operand slots. When both refer to the same generation, the
+worklist records a bypass and forwards the identity. Generation terms
+in a borrowed frontier shift with the instance range. This preserves
+freshness when the same graph is instantiated twice.
+
+The snapshot test now exercises this reduction directly on graph seams:
+the check against the captured generation is bypassed, while a later
+renewal leaves the stale check active. No separate symbolic output map
+is built for this path. This worklist currently derives only exact facts
+available at seams, and bypasses remain metadata. The symbolic path
+transfer and generation closure remain reference experiments. The
+next shared representation needs live constraint roots and branch
+reachability before it can replace their symbolic fixed-point behavior.
