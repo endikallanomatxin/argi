@@ -4209,3 +4209,15 @@ analysis. The missing result must carry the allocation observation,
 anchor dependency and logical index. The move must still check its own
 access and occupancy obligations. In particular, successful slot
 establishment grants no proof that an element has been initialized.
+
+The compositional declaration transfer now evaluates the registered slot
+primitive's four arguments in call order. It retains the access and
+liveness obligations on the allocation and anchor, evaluates the raw
+address record and index without materializing their numeric values, and
+leaves occupancy to the consumer. A serial trace on fixture 28 passed
+that declaration in `_trusted_uninit_write`. Inference still stopped
+before completing the subsequent opaque move, and remained at 21 of
+64 eligible bodies. The declaration uses the existing lexical proof
+for consumers that can resolve the slot. General transport of the
+observation through assignment and calls still requires representation
+in the transformer.

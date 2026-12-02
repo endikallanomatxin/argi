@@ -1746,6 +1746,16 @@ fn explicitCallArguments(semantic: *const graph.GlobalSemanticGraph, call: Direc
     return semantic.value_fields.items[fields.start..][0..fields.len];
 }
 
+fn allocationSlotArguments(semantic: *const graph.GlobalSemanticGraph, initializer: graph.GlobalNodeId) ?[]const graph.ValueField {
+    const call = resultCall(semantic, initializer) orelse return null;
+    if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return null;
+    const callee = semantic.function(call.callee);
+    const registry = @import("../primitives/registry.zig");
+    if (registry.forPrimitive(callee.safety_primitive).value != .allocation_slot or callee.output.len != 1) return null;
+    const arguments = explicitCallArguments(semantic, call, callee.input.len) orelse return null;
+    return if (arguments.len > registry.AllocationSlotTransfer.index_input) arguments else null;
+}
+
 /// Identify the allocation and index operands of the checked primitive.
 pub fn slotAcquisition(
     semantic: *const graph.GlobalSemanticGraph,
@@ -1755,14 +1765,8 @@ pub fn slotAcquisition(
 ) ?EstablishedSlot {
     const operand = forwardedReferenceOperand(semantic, pointer);
     const initializer = slotInitializer(semantic, body, consumer, operand);
-    const call = resultCall(semantic, forwardedReferenceOperand(semantic, initializer)) orelse return null;
-    if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return null;
-    const callee = semantic.function(call.callee);
-    const registry = @import("../primitives/registry.zig");
-    if (registry.forPrimitive(callee.safety_primitive).value != .allocation_slot or callee.output.len != 1) return null;
-    const arguments = explicitCallArguments(semantic, call, callee.input.len) orelse return null;
-    const roles = registry.AllocationSlotTransfer;
-    if (arguments.len <= roles.index_input) return null;
+    const arguments = allocationSlotArguments(semantic, forwardedReferenceOperand(semantic, initializer)) orelse return null;
+    const roles = @import("../primitives/registry.zig").AllocationSlotTransfer;
     const allocation = arguments[roles.backing_input].value;
     const index = arguments[roles.index_input].value;
     const evaluation = evaluationAnchor(semantic, body, consumer, operand) orelse return null;
@@ -2984,6 +2988,15 @@ const Domain = struct {
                 return evaluated;
             },
             .binding_use => |binding| return self.apply(state, (try self.opaqueRecordBindingAccess(binding)) orelse return error.UnsupportedTransformerNode, &.{}),
+            .struct_field_access => |field| {
+                const parent_type = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
+                if (!opaqueUnsignedRecord(self.semantic, parent_type) or types.isCUnion(self.semantic, parent_type))
+                    return error.UnsupportedTransformerNode;
+                const field_type = value_shape.projectedType(self.semantic, parent_type, .{ .field = field.field_index }) orelse
+                    return error.UnsupportedTransformerNode;
+                if (!types.equal(self.semantic, field_type, ty)) return error.UnsupportedTransformerNode;
+                return self.evaluateOpaqueRecord(state, field.value);
+            },
             else => return error.UnsupportedTransformerNode,
         }
     }
@@ -3969,6 +3982,33 @@ const Domain = struct {
         return self.context.select(try self.context.variable(observation.live), try self.receiptAccess(observation), .no);
     }
 
+    fn establishSlotReference(self: Domain, state: State, arguments: []const graph.ValueField) !State {
+        const shape = @import("../primitives/registry.zig").AllocationSlotTransfer;
+        var next = state;
+        for (arguments, 0..) |argument, index| {
+            const value = argument.value;
+            switch (index) {
+                shape.backing_input, shape.anchor_input => {
+                    next = try self.apply(next, try self.liveReceiptAccess(value), &.{});
+                },
+                shape.raw_slot_input => next = try self.evaluateOpaqueRecord(next, value),
+                shape.index_input => {
+                    const node = self.semantic.node(value);
+                    if (node.content == .binding_use and
+                        std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, node.content.binding_use) != null)
+                    {
+                        const choice = try self.choiceValue(value, node.ty orelse return error.UnsupportedTransformerNode);
+                        next = try self.apply(next, choice.safe, &.{});
+                    } else next = try self.evaluatePlainPayload(next, value);
+                },
+                else => return error.UnsupportedTransformerNode,
+            }
+        }
+        // The primitive can abort on bad bounds. Only returning executions
+        // produce a slot, and establishment proves no occupant is initialized.
+        return next;
+    }
+
     fn captureVirtual(self: Domain, state: State, id: graph.GlobalVirtualizeId, ty: graph.GlobalTypeId) !State {
         const capture = self.semantic.virtualizes.items[@intFromEnum(id)];
         if (!types.equal(self.semantic, capture.virtual_type, ty) or capture.domains.len != 0)
@@ -4748,6 +4788,15 @@ const Domain = struct {
                     for (self.custody_observations) |observation| {
                         if (observation.binding == binding)
                             return try self.bindCustodyObservation(state, observation, initializer, .yes);
+                    }
+                    if (self.semantic.semanticType(declaration.ty) == .pointer) {
+                        if (allocationSlotArguments(self.semantic, initializer)) |arguments| {
+                            // Existing tracked reference cells require a value
+                            // write. Lexical consumers resolve this separate
+                            // untracked binding through its initialization.
+                            if ((self.coordinate(binding) catch null) != null) return error.UnrepresentedObservation;
+                            return try self.establishSlotReference(state, arguments);
+                        }
                     }
                     if (declaration.mutability == .constant) {
                         if (storedReferenceField(self.semantic, initializer)) |projection| {
@@ -7098,6 +7147,57 @@ test "safety checked indices prove separation only within the same backing snaps
     interrupted.uninterrupted = false;
     second.uninterrupted = false;
     try std.testing.expectError(error.UnprovedSeparation, domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ interrupted, second }));
+}
+
+test "safety checked reference establishment requires both live input observations" {
+    const a = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(a);
+    const location: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const name: @FieldType(graph.ValueField, "name") = .{ .start = 0, .len = 0 };
+    const uint: graph.GlobalTypeId = @enumFromInt(0);
+    const reference: graph.GlobalTypeId = @enumFromInt(1);
+    try semantic.types.appendSlice(a, &.{
+        .{ .builtin = .UIntNative },
+        .{ .pointer = .{ .child = uint, .mutability = .read_write } },
+    });
+    try semantic.functions.append(a, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 4 },
+        .output = .{ .start = 4, .len = 1 },
+        .safety_primitive = .establish_allocation_slot,
+    });
+    for (0..2) |_| try semantic.bindings.append(a, .{ .name = name, .source = location, .ty = reference, .mutability = .constant });
+    try semantic.bindings.append(a, .{ .name = name, .source = location, .ty = reference, .mutability = .variable, .initialization = @enumFromInt(4) });
+    for ([_]u32{ 0, 2, 1, 2 }) |index|
+        try semantic.value_fields.append(a, .{ .name = name, .value = @enumFromInt(index) });
+    try semantic.nodes.appendSlice(a, &.{
+        .{ .source = location, .ty = reference, .content = .{ .binding_use = @enumFromInt(0) } },
+        .{ .source = location, .ty = reference, .content = .{ .binding_use = @enumFromInt(1) } },
+        .{ .source = location, .ty = uint, .content = .{ .int_literal = 0 } },
+        .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 4 } } } },
+        .{ .source = location, .ty = reference, .content = .{ .function_call = .{ .callee = @enumFromInt(0), .input = @enumFromInt(3) } } },
+        .{ .source = location, .ty = null, .content = .{ .binding_declaration = @enumFromInt(2) } },
+    });
+    const statement: graph.GlobalNodeId = @enumFromInt(5);
+    try semantic.node_refs.append(a, statement);
+    try semantic.blocks.append(a, .{ .nodes = .{ .start = 0, .len = 1 } });
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const first: Slot = @enumFromInt(2);
+    const second: Slot = @enumFromInt(3);
+    const evidence: Evidence = .{
+        .extra_slots = 2,
+        .observed_backings = &.{ .{ .binding = @enumFromInt(0), .live = first }, .{ .binding = @enumFromInt(1), .live = second } },
+    };
+    const inferred = (try inferStatementSequence(&semantic, @enumFromInt(0), &.{statement}, &.{ @enumFromInt(0), @enumFromInt(1) }, &.{}, evidence, &context, arena.allocator())).?;
+    const left = try context.variable(decision.Relation.coordinate(first, .input));
+    const right = try context.variable(decision.Relation.coordinate(second, .input));
+    const live = try context.select(left, right, .no);
+    try std.testing.expectEqual(live, try inferred.effect.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(live, .no, .yes), inferred.effect.violates);
 }
 
 test "safety registered allocation separation resolves both evaluated receipts" {
