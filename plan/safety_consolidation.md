@@ -4186,3 +4186,14 @@ owner creation and retention even when the collection backing need not
 grow. The same run inferred 18 of 59 eligible bodies and did not infer
 the entry point. Keep fixture 41 as a positive convergence gate alongside
 fixture 49X, which requires rejection after the arena generation ends.
+
+The PageAllocator trace reaches the whole-owner assignment in
+`establish_allocation`. It fails in direct call composition at
+`trusted_establish_allocation`, whose registered transfer consumes a
+storage authorization. The wrapper already checks the address receipt
+before the call. Its summary still needs an ordered transfer from that
+receipt to the result owner, with the supplied anchor and deallocator
+dependencies kept separately. A new owner alone would neither account
+for the spent receipt nor preserve the borrowed cleanup dependencies.
+This is the same transfer required for any caller of the registered
+operation, regardless of which allocator acquired the storage.
