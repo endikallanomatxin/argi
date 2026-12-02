@@ -2441,10 +2441,8 @@ const Domain = struct {
         const scalar: Evidence.UnsignedCell = .{ .binding = binding };
         if (unsignedCellIndex(self.unsigned_cells, scalar) != null)
             return self.storeUnsigned(state, scalar, rhs, permission);
-        if (self.isOpaqueUnsignedRecordLocal(binding))
-            return self.storeOpaqueRecord(state, binding, rhs, permission);
-        if (self.isOpaqueUnsignedLocal(binding))
-            return self.storeOpaqueUnsigned(state, binding, rhs, permission);
+        if (self.isOpaqueUnsignedRecordLocal(binding) or self.isOpaqueUnsignedLocal(binding))
+            return self.storeOpaqueValue(state, binding, rhs, permission);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
             return self.custodyMove(state, .{ .binding = binding }, rhs);
         for (self.choice_payloads) |payload| {
@@ -3003,20 +3001,6 @@ const Domain = struct {
         return next;
     }
 
-    fn storeOpaqueRecord(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
-        const slot = try self.coordinate(binding);
-        if (resultCall(self.semantic, rhs)) |call| {
-            const ty = self.semantic.binding(binding).ty;
-            if (@intFromEnum(call.callee) < self.semantic.functions.items.len and
-                self.semantic.function(call.callee).output.len == 1)
-                return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
-            const evaluated = try self.directCall(state, call, null, true);
-            return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
-        }
-        const evaluated = try self.evaluateOpaqueRecord(state, rhs);
-        return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
-    }
-
     fn isOpaqueUnsignedLocal(self: Domain, binding: graph.GlobalBindingId) bool {
         if (self.fresh_unsigned_result == binding or std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_outputs, binding) != null) return true;
         return self.opaque_unsigned_reads and
@@ -3150,27 +3134,33 @@ const Domain = struct {
         });
     }
 
-    fn storeOpaqueUnsigned(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
+    fn storeOpaqueValue(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
         for (self.storage_authorizations) |authorization| {
             if (authorization.binding == binding) return error.UnrepresentedStorageCapability;
         }
+        const ty = self.semantic.binding(binding).ty;
+        const rhs_type = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
+        if (!types.equal(self.semantic, ty, rhs_type)) return error.UnsupportedTransformerNode;
         const slot = try self.coordinate(binding);
-        if (callResult(self.semantic, rhs)) |selected| {
+        const scalar = untrackedUnsigned(self.semantic, ty);
+        const evaluated = if (callResult(self.semantic, rhs)) |selected| blk: {
             const call = selected.call;
-            const ty = self.semantic.node(rhs).ty orelse return error.UnsupportedTransformerNode;
-            if (!untrackedUnsigned(self.semantic, ty)) return error.UnsupportedTransformerNode;
             if ((selected.field orelse 0) == 0 and
-                (@intFromEnum(call.callee) >= self.semantic.functions.items.len or self.semantic.function(call.callee).output.len == 1))
+                if (@intFromEnum(call.callee) < self.semantic.functions.items.len)
+                    self.semantic.function(call.callee).output.len == 1
+                else
+                    scalar)
                 return self.directCall(state, call, .{ .slot = slot, .ty = ty, .permission = permission }, false);
-            const evaluated = try self.directCall(state, call, null, true);
-            return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
-        }
-        const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
-        if (self.storageAuthorization(rhs) != null and
-            (self.fresh_unsigned_result == binding or std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_outputs, binding) != null or self.semantic.binding(binding).mutability != .constant))
-            return error.UnrepresentedStorageCapability;
-        const safe = try self.context.select(readable, permission, .no);
-        return self.apply(state, safe, &.{.{ .slot = slot, .value = .yes }});
+            break :blk try self.directCall(state, call, null, true);
+        } else if (scalar) {
+            const readable = (try self.opaqueUnsignedAccess(rhs)) orelse return error.UnsupportedTransformerNode;
+            if (self.storageAuthorization(rhs) != null and
+                (self.fresh_unsigned_result == binding or std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_outputs, binding) != null or self.semantic.binding(binding).mutability != .constant))
+                return error.UnrepresentedStorageCapability;
+            const safe = try self.context.select(readable, permission, .no);
+            return self.apply(state, safe, &.{.{ .slot = slot, .value = .yes }});
+        } else try self.evaluateOpaqueRecord(state, rhs);
+        return self.apply(evaluated, permission, &.{.{ .slot = slot, .value = .yes }});
     }
 
     /// Compute the safety of evaluating an integer without constructing its
@@ -4764,13 +4754,13 @@ const Domain = struct {
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.unsigned_locals, binding) != null)
                         return try self.storeUnsigned(state, .{ .binding = binding }, initializer, .yes);
                     if (self.isOpaqueUnsignedRecordLocal(binding))
-                        return try self.storeOpaqueRecord(state, binding, initializer, .yes);
+                        return try self.storeOpaqueValue(state, binding, initializer, .yes);
                     if (self.isOpaqueUnsignedLocal(binding)) {
                         if (resultCall(self.semantic, initializer)) |call| {
                             if (producesStorageAuthorization(self.semantic, call))
                                 return try self.acquireStorage(state, binding, call);
                         }
-                        return try self.storeOpaqueUnsigned(state, binding, initializer, .yes);
+                        return try self.storeOpaqueValue(state, binding, initializer, .yes);
                     }
                     if (std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) {
                         for (self.choice_payloads[self.explicit_choice_payloads..]) |choice| {
