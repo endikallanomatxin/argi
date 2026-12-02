@@ -3717,11 +3717,10 @@ const Domain = struct {
                             .virtual => try self.virtualReceipt(actual),
                             else => return error.UnsupportedTransformerNode,
                         };
-                        const readable = try self.receiptAccess(receipt);
                         const ready = if (ty == .virtual)
-                            try self.context.select(try self.context.variable(receipt.live), readable, .no)
+                            try self.liveObservationAccess(receipt)
                         else
-                            readable;
+                            try self.receiptAccess(receipt);
                         authority = try self.context.select(authority, ready, .no);
                         mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
                         observation_index += 1;
@@ -3985,11 +3984,14 @@ const Domain = struct {
         return self.context.select(try self.evidenceBit(observation.initialized), ready, .no);
     }
 
+    fn liveObservationAccess(self: Domain, observation: ReceiptObservation) !decision.Formula {
+        return self.context.select(try self.context.variable(observation.live), try self.receiptAccess(observation), .no);
+    }
+
     fn liveReceiptAccess(self: Domain, value: graph.GlobalNodeId) !decision.Formula {
         var operand = value;
         while (self.reinterpretedObservationBase(operand)) |base| operand = base;
-        const observation = try self.receiptObservation(operand);
-        return self.context.select(try self.context.variable(observation.live), try self.receiptAccess(observation), .no);
+        return self.liveObservationAccess(try self.receiptObservation(operand));
     }
 
     fn establishSlotReference(self: Domain, state: State, arguments: []const graph.ValueField) !State {
@@ -4160,9 +4162,7 @@ const Domain = struct {
         var ready: decision.Formula = .yes;
         for (proof.operands) |operand| {
             const observation = try self.receiptObservation(operand);
-            const readable = try self.receiptAccess(observation);
-            const live = try self.context.variable(observation.live);
-            ready = try self.context.select(live, try self.context.select(readable, ready, .no), .no);
+            ready = try self.context.select(try self.liveObservationAccess(observation), ready, .no);
         }
         // Physical overlap aborts at runtime. Only the abstract normal
         // outcome publishes this predicate on the evaluated observations.
@@ -4223,8 +4223,13 @@ const Domain = struct {
                 return error.UnresolvedReferenceTarget;
             slot.* = acquisition;
             binding.* = allocation.binding_use;
-            _ = try self.findObservedBacking(binding.*, null);
-            ready = try self.context.select(ready, try self.enclosingAccess(binding.*, false), .no);
+            const backing = try self.findObservedBacking(binding.*, null);
+            const receipt: ReceiptObservation = .{
+                .storage = try self.coordinate(binding.*),
+                .live = backing.live,
+                .initialized = backing.initialized,
+            };
+            ready = try self.context.select(ready, try self.liveObservationAccess(receipt), .no);
         }
         const separation = switch (evidence.separation) {
             .obligation => |cell| blk: {
