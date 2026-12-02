@@ -2194,6 +2194,20 @@ fn GenerationClosure(comptime width: usize) type {
                 return violation;
             }
 
+            // Copy each correlated source value along the normal
+            // relation. Cross-factor copies need a factor join first.
+            fn copy(self: *Product, destination: usize, source: usize) !void {
+                if (!self.has_normal_exit or destination == source) return;
+                const from = self.locations[source];
+                const to = self.locations[destination];
+                if (from.factor != to.factor) return error.RequiresFactorJoin;
+                const factor = &self.factors.items[from.factor];
+                const stride = factor.columns.len;
+                var offset: usize = 0;
+                while (offset < factor.active) : (offset += stride)
+                    factor.rows[offset + to.column] = factor.rows[offset + from.column];
+            }
+
             fn deinit(self: *Product, allocator: std.mem.Allocator) void {
                 for (self.factors.items) |factor| {
                     allocator.free(factor.columns);
@@ -2498,6 +2512,12 @@ test "sparse compositional graph closes alternatives without mixing their genera
     try std.testing.expect(!product.requireEqual(0, 1));
     try std.testing.expectEqual(closure.failures.count(), product.failures.count());
 
+    // Refresh the other observation on every remaining normal exit.
+    try product.copy(2, 0);
+    const refreshed = product.equality(0, 2);
+    try std.testing.expect(refreshed.may_equal and !refreshed.may_differ);
+    try std.testing.expect(!product.requireEqual(1, 2));
+
     // A read arm guarded by that same equality is disabled on stale
     // inputs. The renewal arms and their correlated exits are unchanged.
     arms[2].guard = .{ .left = 0, .right = 1, .equal = true };
@@ -2651,6 +2671,8 @@ test "sparse compositional graph separates independent loop arms and joins corre
     try std.testing.expect(!cross.may_equal and cross.may_differ);
     try std.testing.expectEqual(@as(usize, 0), cross.rows_visited);
 
+    try std.testing.expectError(error.RequiresFactorJoin, product.copy(count - 1, 0));
+    try std.testing.expectEqual(cross, product.equality(0, count - 1));
     try std.testing.expect(product.requireEqual(0, count - 1));
     try std.testing.expect(!product.has_normal_exit);
     try std.testing.expect(!product.requireEqual(0, count - 1));

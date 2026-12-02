@@ -926,3 +926,12 @@ verify that a repeated check does not report a second failure after
 a successful refinement, and that no check is reached after normal
 continuation becomes empty. Filtering retains the original row
 allocation for the lifetime of the mutable result.
+
+A generation copy can update correlated columns within one factor.
+Refreshing a snapshot after a preceding check retains the surviving
+correlations, and subsequent equality obligations see the copied
+generation. A copy across independent factors explicitly requires a
+join and leaves the relation unchanged. This transfer updates rows in
+place. It can leave duplicate rows after overwriting the distinguishing
+column, so reduction of the resulting factor is still needed before
+using this transfer in a fixed point.
