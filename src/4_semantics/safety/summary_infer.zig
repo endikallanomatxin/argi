@@ -17,6 +17,15 @@ pub const allocation_slot_relation: facts.ReferenceRelation = .{
     .grade = .checked_backing,
 };
 
+pub const allocation_slot_effect: facts.ValueEffect = .{
+    .input_dependencies = &.{
+        .{ .path = .{ .input_index = primitive_transfer.AllocationSlotTransfer.anchor_input }, .validity_only = true },
+        .{ .path = .{ .input_index = primitive_transfer.AllocationSlotTransfer.backing_input, .projections = &.{.dereference} }, .validity_only = true },
+    },
+    .input_owned_roots = &.{.{ .input_index = primitive_transfer.AllocationSlotTransfer.backing_input }},
+    .reference_relation = allocation_slot_relation,
+};
+
 /// Symbolic SafetySummary inference over the compact GlobalSG.
 ///
 /// This is the indexed counterpart of the old checker's `inferBlock` /
@@ -9109,16 +9118,7 @@ pub const Infer = struct {
                 if (callee) |id| result.reference_relation = self.primitiveReferenceRelation(self.graph.function(id));
                 break :blk result;
             },
-            .allocation_slot => blk: {
-                const roles = primitive_transfer.AllocationSlotTransfer;
-                var result = try self.mergeValueEffects(
-                    try self.validityOnlyEffect(try self.inputValueEffect(roles.anchor_input, &.{})),
-                    try self.validityOnlyEffect(try self.inputValueEffect(roles.backing_input, &.{.dereference})),
-                );
-                result.input_owned_roots = try self.oneInputPath(roles.backing_input, &.{});
-                result.reference_relation = allocation_slot_relation;
-                break :blk result;
-            },
+            .allocation_slot => allocation_slot_effect,
             .restrict_reference, .depend_on => |transfer| blk: {
                 var result = try self.mergeValueEffects(
                     if (transfer == .depend_on)

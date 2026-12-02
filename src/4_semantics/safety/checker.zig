@@ -3104,7 +3104,7 @@ pub const SafetyChecker = struct {
         return .{ .execution_receipts = try self.allocator.dupe(facts.ExecutionId, &.{id}) };
     }
 
-    fn collectAllocationDependencies(self: *SafetyChecker, pointer: facts.ValueFacts, projections: []const facts.Projection, state: *FunctionState, dependencies: *std.array_list.Managed(facts.ValidityDependency), include_borrowed: bool) !void {
+    fn collectInputOwnedDependencies(self: *SafetyChecker, pointer: facts.ValueFacts, projections: []const facts.Projection, state: *FunctionState, dependencies: *std.array_list.Managed(facts.ValidityDependency)) !void {
         var targets = std.array_list.Managed(facts.Place).init(self.allocator);
         defer targets.deinit();
         if (pointer.referenced_place) |place| try targets.append(place);
@@ -3114,13 +3114,19 @@ pub const SafetyChecker = struct {
             for (projections) |projection| place = try self.project(place, projection);
             const stored = self.valueAtPlace(state, place) orelse continue;
             const value = try self.reconstructPlaceValue(state, place, stored);
-            try appendCapturedDependencies(value, dependencies, include_borrowed);
+            try appendStructuralOwnedDependencies(value, dependencies);
         }
         for (pointer.symbolic_pointees) |identity| {
             const stored = try self.symbolicValueAt(state, identity) orelse continue;
             const contents = try self.reconstructSymbolicValue(state, identity, stored.value);
-            try appendCapturedDependencies(try self.projectValueFacts(contents, projections), dependencies, include_borrowed);
+            try appendStructuralOwnedDependencies(try self.projectValueFacts(contents, projections), dependencies);
         }
+    }
+
+    fn appendStructuralOwnedDependencies(value: facts.ValueFacts, dependencies: *std.array_list.Managed(facts.ValidityDependency)) !void {
+        try appendCapturedDependencies(value, dependencies, false);
+        var children = value.structuralChildren();
+        while (children.next()) |child| try appendStructuralOwnedDependencies(child.*, dependencies);
     }
 
     fn appendCapturedDependencies(value: facts.ValueFacts, dependencies: *std.array_list.Managed(facts.ValidityDependency), include_borrowed: bool) !void {
@@ -3752,17 +3758,7 @@ pub const SafetyChecker = struct {
                 }
                 break :blk result;
             },
-            .allocation_slot => blk: {
-                const roles = primitive_transfer.AllocationSlotTransfer;
-                if (values.len <= roles.anchor_input) break :blk .{};
-                var dependencies = std.array_list.Managed(facts.ValidityDependency).init(self.allocator);
-                // Every possible allocation contributes its backing lifetime, even
-                // when the caller supplies a longer-lived anchor.
-                try self.collectAllocationDependencies(values[roles.backing_input], &.{}, state, &dependencies, true);
-                for (values[roles.anchor_input].dependencies) |dependency| try appendDependencyFact(&dependencies, dependency);
-                const observation = try self.referenceObservationInput(summary_infer.allocation_slot_relation.source, values, state);
-                break :blk .{ .dependencies = try dependencies.toOwnedSlice(), .lexical_frame = executionPointerFrame(observation, state), .acquisition_origins = observation.acquisition_origins };
-            },
+            .allocation_slot => self.instantiateOutput(summary_infer.allocation_slot_effect, values, state),
             .restrict_reference, .depend_on => |transfer| try self.dependencyPrimitive(values, transfer),
             .relocate => try self.relocatePrimitive(source, values, state),
             .opaque_move => blk: {
@@ -3888,10 +3884,12 @@ pub const SafetyChecker = struct {
                 }
             }
             if (projection == .dereference) {
-                if (value.symbolic_pointees.len != 0 and (value.mutation_places.len != 0 or value.referenced_place != null or value.symbolic_pointees.len > 1)) {
+                if (value.symbolic_pointees.len > 1 or
+                    (value.symbolic_pointees.len != 0 and (value.mutation_places.len != 0 or value.referenced_place != null)) or
+                    (value.referenced_place != null and value.mutation_places.len != 0))
+                {
                     if (exact_for_completion) return .{};
-                    // A projected value may have both concrete and symbolic sources.
-                    // Load each before selecting fields from their joined contents.
+                    // Join every candidate before selecting fields from the pointee.
                     var combined: ?facts.ValueFacts = null;
                     var concrete = value;
                     concrete.symbolic_pointees = &.{};
@@ -6501,7 +6499,7 @@ pub const SafetyChecker = struct {
         }
         for (effect.input_owned_roots) |path| {
             if (path.input_index >= arguments.len) continue;
-            try self.collectAllocationDependencies(arguments[path.input_index], path.projections, state, &dependencies, false);
+            try self.collectInputOwnedDependencies(arguments[path.input_index], path.projections, state, &dependencies);
         }
         if (effect.domain_values.len != 0) {
             // Region identity does not pin call-entry generations. Ordered
@@ -6553,7 +6551,7 @@ pub const SafetyChecker = struct {
             }
             if (dependency.validity_only) {
                 var borrowed = std.array_list.Managed(facts.ValidityDependency).init(self.allocator);
-                try borrowed.appendSlice(input.dependencies);
+                try collectValidityDependencies(input, &borrowed);
                 if (input.referenced_place) |storage| if (self.valueAtPlace(state, storage)) |stored| {
                     const contents = try self.reconstructPlaceValue(state, storage, stored);
                     try appendCapturedDependencies(contents, &borrowed, true);
@@ -17608,7 +17606,14 @@ test "allocation slot retains borrowed backing independently of its explicit anc
     const alternative = try state.tracker.establish(.fresh);
     const owned = try state.tracker.establish(.fresh);
     const other: facts.Place = .{ .root = @enumFromInt(1) };
-    try state.setPlace(other, .initialized, .{ .dependencies = &.{.{ .root = alternative }}, .owned_roots = &.{owned} });
+    const nested_owner = try state.tracker.establish(.fresh);
+    const nested_dependency = try state.tracker.establish(.fresh);
+    const member: facts.ValueFacts = .{ .dependencies = &.{.{ .root = nested_dependency }}, .owned_roots = &.{nested_owner} };
+    try state.setPlace(other, .initialized, .{
+        .dependencies = &.{.{ .root = alternative }},
+        .owned_roots = &.{owned},
+        .fields = &.{.{ .index = 0, .value = &member }},
+    });
     const symbolic_backing = try state.tracker.establish(.fresh);
     const symbolic: facts.SymbolicPointeeId = @enumFromInt(9);
     try state.setSymbolicValue(.{ .identity = symbolic, .value = .{ .dependencies = &.{.{ .root = symbolic_backing }} } }, true, true);
@@ -17627,6 +17632,8 @@ test "allocation slot retains borrowed backing independently of its explicit anc
         try std.testing.expect(valueDependsOnRoot(value, symbolic_backing));
         try std.testing.expect(valueDependsOnRoot(value, alternative));
         try std.testing.expect(valueDependsOnRoot(value, owned));
+        try std.testing.expect(valueDependsOnRoot(value, nested_owner));
+        try std.testing.expect(valueDependsOnRoot(value, nested_dependency));
         try std.testing.expect(valueDependsOnRoot(value, backing));
         try std.testing.expect(valueDependsOnRoot(value, anchor));
         try std.testing.expectEqual(@as(usize, 0), value.owned_roots.len);
@@ -17634,6 +17641,12 @@ test "allocation slot retains borrowed backing independently of its explicit anc
         try std.testing.expectEqual(@as(usize, 0), value.symbolic_pointees.len);
         try std.testing.expect(value.referenced_place == null);
     }
+    var concrete = values;
+    concrete[0] = .{ .referenced_place = storage, .mutation_places = &.{other} };
+    const concrete_slot = try checker.instantiateOutput(effect, &concrete, &state);
+    try std.testing.expect(valueDependsOnRoot(concrete_slot, backing));
+    try std.testing.expect(valueDependsOnRoot(concrete_slot, alternative));
+    try std.testing.expect(valueDependsOnRoot(concrete_slot, nested_dependency));
     state.tracker.end(backing);
     try std.testing.expect(!state.tracker.dependenciesAreAlive(direct));
     try std.testing.expect(!state.tracker.dependenciesAreAlive(summarized));
