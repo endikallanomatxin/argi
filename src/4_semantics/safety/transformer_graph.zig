@@ -4327,7 +4327,6 @@ const Domain = struct {
             projection = item;
         }
         const retention = projection orelse return error.UnsupportedTransformerNode;
-        try self.validateRetention(retention.dependencies, &.{});
 
         const transferred = if (retention.index) |indices| blk: {
             if (indices.written != null and destination == null) return error.InvalidEvidenceCoordinate;
@@ -4345,16 +4344,16 @@ const Domain = struct {
             if ((destination == null) != (abstract != null)) return error.InvalidEvidenceCoordinate;
             if (abstract == indices.write or indices.write == indices.other_vacant or abstract == indices.other_vacant)
                 return error.InvalidEvidenceCoordinate;
-            for ([_]?Slot{ indices.write, abstract, indices.other_vacant }) |evidence_slot| {
-                const cell = evidence_slot orelse continue;
-                try self.validateIndependentEvidenceSlot(cell, &.{});
-                for (retention.dependencies) |dependency| {
-                    if (cell == dependency.value or cell == dependency.domain) return error.InvalidEvidenceCoordinate;
-                }
-            }
+            const coordinates = [3]Slot{ indices.write, indices.other_vacant, abstract orelse indices.write };
+            const reserved = coordinates[0..if (abstract == null) 2 else 3];
+            for (reserved) |slot| try self.validateIndependentEvidenceSlot(slot, &.{});
+            try self.validateRetention(retention.dependencies, reserved);
             const authorized_entry = try self.apply(ready, try self.evidenceBit(indices.write), &.{});
             break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, moved_value, source.binding_use, indices.queried, written, indices.other_vacant);
-        } else try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, moved_value);
+        } else blk: {
+            try self.validateRetention(retention.dependencies, &.{});
+            break :blk try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, moved_value);
+        };
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
         return transferred.then(retain, self.context, self.arena);
@@ -4415,11 +4414,20 @@ const Domain = struct {
     }
 
     fn validateRetention(self: Domain, dependencies: []const decision.Relation.Dependency, reserved: []const Slot) !void {
+        const Role = enum { value, domain };
+        const allocator = self.context.allocator;
+        var roles: std.AutoHashMapUnmanaged(Slot, Role) = .empty;
+        defer roles.deinit(allocator);
         for (dependencies) |dependency| {
-            try self.validateIndependentEvidenceSlot(dependency.value, reserved);
-            try self.validateIndependentEvidenceSlot(dependency.domain, reserved);
-            for (dependencies) |other| {
-                if (dependency.value == other.domain) return error.InvalidEvidenceCoordinate;
+            const slots = [_]Slot{ dependency.value, dependency.domain };
+            for (slots, [_]Role{ .value, .domain }) |slot, role| {
+                const entry = try roles.getOrPut(allocator, slot);
+                if (entry.found_existing) {
+                    if (entry.value_ptr.* != role) return error.InvalidEvidenceCoordinate;
+                } else {
+                    try self.validateIndependentEvidenceSlot(slot, reserved);
+                    entry.value_ptr.* = role;
+                }
             }
         }
     }
@@ -5935,6 +5943,23 @@ test "safety graph moves consume custody through the decision relation" {
         &.{ source, target },
         &.{},
         overlapping_evidence,
+        &context,
+        published_arena.allocator(),
+        .{},
+    ));
+    var overlapping_retention = dependent.opaque_retention[0];
+    overlapping_retention.dependencies = &.{
+        .{ .value = domain_cells[2], .domain = domain_cells[3] },
+        .{ .value = domain_cells[3], .domain = domain_cells[4] },
+    };
+    var conflicting_roles = dependent;
+    conflicting_roles.opaque_retention = &.{overlapping_retention};
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target },
+        &.{},
+        conflicting_roles,
         &context,
         published_arena.allocator(),
         .{},
