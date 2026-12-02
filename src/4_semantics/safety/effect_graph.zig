@@ -2,8 +2,8 @@
 //! Region IDs here must denote certified disjoint storage partitions.
 const std = @import("std");
 
-const Region = enum(u32) { _ };
-const State = enum(u1) { vacant, occupied };
+pub const Region = enum(u32) { _ };
+pub const State = enum(u1) { vacant, occupied };
 const Outcome = enum {
     vacant,
     occupied,
@@ -396,38 +396,83 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 // A potentially failing check observes the preceding writes and controls
 // reachability of the following writes. Keep it as an ordered boundary
 // between independently reducible write sets.
-const CheckedWrites = struct {
+const Graph = @import("../global/graph.zig");
+const move_lowering = @import("observation_store.zig");
+
+// Occupancy projection of relocation. This experiment checks entry
+// occupancy and exact aliasing; it does not model authority or retirement.
+pub fn inferRelocationOccupancy(
+    allocator: std.mem.Allocator,
+    graph: *const Graph.GlobalSemanticGraph,
+    function: Graph.GlobalFunctionId,
+) !CheckedWrites {
+    const interface = try move_lowering.moveFunctionInterface(graph, function);
+    const block = graph.blocks.items[@intFromEnum(interface.body)];
+    const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    var result: CheckedWrites = .{};
+    errdefer result.deinit(allocator);
+    for (statements) |statement|
+        try lowerRelocation(allocator, &result, graph, statement, interface.formals);
+    if (block.ret_val) |result_node| {
+        if (statements.len == 0 or statements[statements.len - 1] != result_node)
+            try lowerRelocation(allocator, &result, graph, result_node, interface.formals);
+    }
+    return result;
+}
+
+fn lowerRelocation(
+    allocator: std.mem.Allocator,
+    effect: *CheckedWrites,
+    graph: *const Graph.GlobalSemanticGraph,
+    statement: Graph.GlobalNodeId,
+    formals: [2]Graph.GlobalBindingId,
+) !void {
+    const operands = try move_lowering.moveOperands(graph, statement);
+    const source = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
+    const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
+    try effect.requireState(allocator, @enumFromInt(source), .occupied);
+    try effect.requireState(allocator, @enumFromInt(target), .vacant);
+    try effect.tail.write(allocator, @enumFromInt(source), .vacant);
+    try effect.tail.write(allocator, @enumFromInt(target), .occupied);
+}
+
+pub const CheckedWrites = struct {
     const Segment = struct {
         writes: OrderedWrites,
         check: Region,
+        expected: State,
     };
 
     segments: std.ArrayList(Segment) = .empty,
     tail: OrderedWrites = .{},
 
-    fn deinit(self: *CheckedWrites, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *CheckedWrites, allocator: std.mem.Allocator) void {
         for (self.segments.items) |*segment| segment.writes.deinit(allocator);
         self.segments.deinit(allocator);
         self.tail.deinit(allocator);
     }
 
     fn requireOccupied(self: *CheckedWrites, allocator: std.mem.Allocator, region: Region) !void {
+        try self.requireState(allocator, region, .occupied);
+    }
+
+    fn requireState(self: *CheckedWrites, allocator: std.mem.Allocator, region: Region, expected: State) !void {
         if (self.tail.last != .none) {
             // The final write is also final after any identification of
             // symbolic regions. An earlier write to this region would not
             // suffice: an intervening write could acquire an alias later.
             const last = self.tail.node(self.tail.last);
-            if (last.region == region and last.value == .occupied) return;
+            if (last.region == region and last.value == expected) return;
         } else if (self.segments.items.len != 0) {
             const previous = self.segments.items[self.segments.items.len - 1];
-            if (previous.check == region) return;
+            if (previous.check == region and previous.expected == expected) return;
         }
-        try self.segments.append(allocator, .{ .writes = self.tail, .check = region });
+        try self.segments.append(allocator, .{ .writes = self.tail, .check = region, .expected = expected });
         self.tail = .{};
     }
 
     // Incoming region IDs are local coordinates in the substitution.
-    fn stitch(
+    pub fn stitch(
         self: *CheckedWrites,
         allocator: std.mem.Allocator,
         incoming: *const CheckedWrites,
@@ -436,19 +481,19 @@ const CheckedWrites = struct {
         std.debug.assert(self != incoming);
         for (incoming.segments.items) |segment| {
             try self.tail.stitch(allocator, &segment.writes, substitution);
-            try self.requireOccupied(allocator, substitution[@intFromEnum(segment.check)]);
+            try self.requireState(allocator, substitution[@intFromEnum(segment.check)], segment.expected);
         }
         try self.tail.stitch(allocator, &incoming.tail, substitution);
     }
 
-    fn apply(self: *const CheckedWrites, storage: []State) ?Region {
+    pub fn apply(self: *const CheckedWrites, storage: []State) ?Region {
         return self.interpret(DenseStorage{ .values = storage }) catch unreachable;
     }
 
     fn interpret(self: *const CheckedWrites, storage: anytype) !?Region {
         for (self.segments.items) |segment| {
             try applyWrites(&segment.writes, storage);
-            if (storage.read(segment.check) == .vacant) return segment.check;
+            if (storage.read(segment.check) != segment.expected) return segment.check;
         }
         try applyWrites(&self.tail, storage);
         return null;
@@ -526,19 +571,20 @@ const CheckedWrites = struct {
     fn closure(self: *const CheckedWrites, allocator: std.mem.Allocator) !Closure {
         var final: std.AutoHashMapUnmanaged(Region, State) = .empty;
         defer final.deinit(allocator);
-        var entry_checks: std.ArrayList(Region) = .empty;
+        var entry_checks: std.ArrayList(struct { region: Region, expected: State }) = .empty;
         defer entry_checks.deinit(allocator);
         for (self.segments.items) |segment| {
             for (segment.writes.nodes.items) |entry|
                 try final.put(allocator, entry.region, entry.value);
             if (!final.contains(segment.check))
-                try entry_checks.append(allocator, segment.check);
+                try entry_checks.append(allocator, .{ .region = segment.check, .expected = segment.expected });
         }
         for (self.tail.nodes.items) |entry|
             try final.put(allocator, entry.region, entry.value);
-        for (entry_checks.items) |region| {
-            if (final.get(region) == .vacant)
-                return .{ .body = self, .repeated_violation = region };
+        for (entry_checks.items) |check| {
+            if (final.get(check.region)) |value| {
+                if (value != check.expected) return .{ .body = self, .repeated_violation = check.region };
+            }
         }
         return .{ .body = self, .repeated_violation = null };
     }
@@ -838,18 +884,17 @@ const ControlGraph = struct {
         for (body.segments.items) |segment| {
             try CheckedWrites.applyWrites(&segment.writes, storage);
             const state = storage.read(segment.check);
-            if (state == .occupied) continue;
-            if (state == .vacant) {
+            if (state == segment.expected) continue;
+            if (state != null) {
                 try visitor.violation(segment.check, storage);
                 return false;
             }
-            // The diagnostic's path is the vacant refinement. Continue
-            // only under the complementary occupied refinement.
+            // Report the opposite refinement, then continue on success.
             const fact = try storage.facts.getOrPut(storage.allocator, segment.check);
             std.debug.assert(!fact.found_existing);
-            fact.value_ptr.* = .vacant;
+            fact.value_ptr.* = if (segment.expected == .occupied) .vacant else .occupied;
             try visitor.violation(segment.check, storage);
-            fact.value_ptr.* = .occupied;
+            fact.value_ptr.* = segment.expected;
         }
         try CheckedWrites.applyWrites(&body.tail, storage);
         return true;

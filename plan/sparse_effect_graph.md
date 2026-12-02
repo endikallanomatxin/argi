@@ -323,3 +323,19 @@ coordinates and replay assumes a concrete entry over the relevant
 locations. The table materializes one clause per visited outcome and can
 grow exponentially; its role is to expose the semantic interface and
 provide a comparison point for a shared representation.
+
+## Semantic Graph input
+
+The real relocation implementation in the Virtual fixture now supplies
+the first compiler-derived effect graph input. Operand extraction is shared
+with the earlier observation-store experiment. The graph expresses the
+occupancy projection as source and destination requirements followed by
+two updates. Identifying both operands makes those requirements
+incompatible, so either initial state fails before any update. The test
+checks this as well as a successful move between distinct regions.
+
+This path analyzes the implementation body and validates its occupancy
+effects. It does not interpret Virtual dispatch or claim authority,
+generation retirement, or full move safety. Those effects must be
+represented explicitly before this projection can replace an existing
+safety proof.

@@ -420,21 +420,8 @@ pub const MoveEffect = struct {
     }
 
     pub fn inferFunction(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalFunctionId) !?MoveEffect {
-        const function = graph.function(id);
-        const body = function.body orelse return error.UnsupportedBody;
-        if (function.output.len != 0 or function.input.len != function.input_bindings.len) return error.UnsupportedBody;
-        var formals: [2]Graph.GlobalBindingId = undefined;
-        var count: usize = 0;
-        const inputs = graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
-        for (inputs) |binding| {
-            const ty = graph.semanticType(graph.binding(binding).ty);
-            if (ty != .pointer or ty.pointer.mutability != .read_write) continue;
-            if (count == formals.len) return error.UnsupportedBody;
-            formals[count] = binding;
-            count += 1;
-        }
-        if (count != formals.len) return error.UnsupportedBody;
-        return infer(graph, body, formals);
+        const input = try moveFunctionInterface(graph, id);
+        return infer(graph, input.body, input.formals);
     }
 
     fn infer(graph: *const Graph.GlobalSemanticGraph, body: Graph.GlobalBlockId, formals: [2]Graph.GlobalBindingId) !?MoveEffect {
@@ -448,32 +435,7 @@ pub const MoveEffect = struct {
         var result: ?MoveEffect = null;
         for (0..statements.len + @intFromBool(tail != null)) |ordinal| {
             const id = if (ordinal < statements.len) statements[ordinal] else tail.?;
-            const statement = graph.node(id).content;
-            const operands: [2]Graph.GlobalBindingId = switch (statement) {
-                .assignment => |assignment| blk: {
-                    const value = graph.node(assignment.value).content;
-                    if (value != .move_value) return error.UnsupportedBody;
-                    const source = graph.node(value.move_value).content;
-                    if (source != .binding_use) return error.UnsupportedBody;
-                    break :blk .{ source.binding_use, assignment.binding };
-                },
-                .function_call => |call| blk: {
-                    if (call.callee_value != null or graph.function(call.callee).safety_primitive != .relocate)
-                        return error.UnsupportedBody;
-                    const input = graph.node(call.input).content;
-                    if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or input.struct_value_literal.assumed_fields.len != 0)
-                        return error.UnsupportedBody;
-                    const start_index = input.struct_value_literal.fields.start;
-                    var bindings: [2]Graph.GlobalBindingId = undefined;
-                    for (graph.value_fields.items[start_index..][0..2], &bindings) |field, *binding| {
-                        const argument = graph.node(field.value).content;
-                        if (argument != .binding_use) return error.UnsupportedBody;
-                        binding.* = argument.binding_use;
-                    }
-                    break :blk bindings;
-                },
-                else => return error.UnsupportedBody,
-            };
+            const operands = try moveOperands(graph, id);
             const index = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
             if (operands[1] != formals[1 - index]) return error.UnsupportedBody;
             const move = start(@enumFromInt(index));
@@ -524,6 +486,53 @@ pub const MoveEffect = struct {
         state.cells.items[index].place = operands[self.exit_owner];
     }
 };
+
+pub fn moveFunctionInterface(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalFunctionId) !struct { body: Graph.GlobalBlockId, formals: [2]Graph.GlobalBindingId } {
+    const function = graph.function(id);
+    const body = function.body orelse return error.UnsupportedBody;
+    if (function.output.len != 0 or function.input.len != function.input_bindings.len) return error.UnsupportedBody;
+    var formals: [2]Graph.GlobalBindingId = undefined;
+    var count: usize = 0;
+    const inputs = graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+    for (inputs) |binding| {
+        const ty = graph.semanticType(graph.binding(binding).ty);
+        if (ty != .pointer or ty.pointer.mutability != .read_write) continue;
+        if (count == formals.len) return error.UnsupportedBody;
+        formals[count] = binding;
+        count += 1;
+    }
+    if (count != formals.len) return error.UnsupportedBody;
+    return .{ .body = body, .formals = formals };
+}
+
+pub fn moveOperands(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalNodeId) ![2]Graph.GlobalBindingId {
+    const statement = graph.node(id).content;
+    return switch (statement) {
+        .assignment => |assignment| blk: {
+            const value = graph.node(assignment.value).content;
+            if (value != .move_value) return error.UnsupportedBody;
+            const source = graph.node(value.move_value).content;
+            if (source != .binding_use) return error.UnsupportedBody;
+            break :blk .{ source.binding_use, assignment.binding };
+        },
+        .function_call => |call| blk: {
+            if (call.callee_value != null or graph.function(call.callee).safety_primitive != .relocate)
+                return error.UnsupportedBody;
+            const input = graph.node(call.input).content;
+            if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or input.struct_value_literal.assumed_fields.len != 0)
+                return error.UnsupportedBody;
+            const start_index = input.struct_value_literal.fields.start;
+            var bindings: [2]Graph.GlobalBindingId = undefined;
+            for (graph.value_fields.items[start_index..][0..2], &bindings) |field, *binding| {
+                const argument = graph.node(field.value).content;
+                if (argument != .binding_use) return error.UnsupportedBody;
+                binding.* = argument.binding_use;
+            }
+            break :blk bindings;
+        },
+        else => return error.UnsupportedBody,
+    };
+}
 
 test "safety sparse store reduced effect preserves retirement and alias obligations" {
     const allocator = std.testing.allocator;

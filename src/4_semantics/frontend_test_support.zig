@@ -1193,3 +1193,36 @@ test "safety sparse store infers the real relocation implementation" {
         }
     }.check);
 }
+
+test "safety effect graph infers occupancy from the real relocation implementation" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            const effects = @import("safety/effect_graph.zig");
+            for (graph.functions.items, 0..) |function, index| {
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_impl_transfer_Manager"))
+                    continue;
+
+                var effect = try effects.inferRelocationOccupancy(allocator, graph, @enumFromInt(index));
+                defer effect.deinit(allocator);
+                var input = [2]effects.State{ .occupied, .vacant };
+                try std.testing.expectEqual(null, effect.apply(&input));
+                try std.testing.expectEqual([2]effects.State{ .vacant, .occupied }, input);
+
+                var aliased: effects.CheckedWrites = .{};
+                defer aliased.deinit(allocator);
+                const same: effects.Region = @enumFromInt(0);
+                try aliased.stitch(allocator, &effect, &.{ same, same });
+                for ([_]effects.State{ .occupied, .vacant }) |state| {
+                    var storage = [1]effects.State{state};
+                    try std.testing.expectEqual(@as(?effects.Region, same), aliased.apply(&storage));
+                    try std.testing.expectEqual(state, storage[0]);
+                }
+                return;
+            }
+            return error.MissingRelocation;
+        }
+    }.check);
+}
