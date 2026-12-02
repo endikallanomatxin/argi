@@ -1248,3 +1248,12 @@ A synthetic chain of 32,768 distinct predicates crosses an identity
 boundary and preserves its depth and evaluated results. Its pending
 work and memo remain proportional to reached terms. This test isolates
 translation from the cost of constructing a large write block.
+
+Identity composition can share an already reduced publication in
+either order. The result retains the same arrays directly through
+one reference count, independent of how many identity boundaries it
+crosses. The original allocator must remain live until the last
+release. A failing allocator verifies zero composition allocations
+and the result is evaluated after releasing both original operands.
+Interface validation still compares port coordinates, and this
+experiment shares whole identity compositions only.

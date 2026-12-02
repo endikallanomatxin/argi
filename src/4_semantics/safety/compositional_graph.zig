@@ -3823,16 +3823,51 @@ const AliasEffect = struct {
         }
     };
 
+    // A shared summary retains its original allocator until the last release.
+    const Owner = struct {
+        allocator: std.mem.Allocator,
+        references: usize = 1,
+    };
+
     ports: []const Property = &.{},
     nodes: std.ArrayList(Node) = .empty,
     checks: std.ArrayList(Check) = .empty,
     outputs: std.ArrayList(Id) = .empty,
+    owner: ?*Owner = null,
+    identity: bool = false,
+
+    fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
+        self.owner = try allocator.create(Owner);
+        self.owner.?.* = .{ .allocator = allocator };
+        self.identity = self.checks.items.len == 0 and self.outputs.items.len == self.ports.len;
+        if (self.identity) for (self.outputs.items, 0..) |id, port| {
+            switch (self.nodes.items[@intFromEnum(id)]) {
+                .input => |input| if (input == port) continue,
+                else => {},
+            }
+            self.identity = false;
+            break;
+        };
+        return self.*;
+    }
+
+    fn share(self: *const AliasEffect) AliasEffect {
+        self.owner.?.references += 1;
+        return self.*;
+    }
 
     fn deinit(self: *AliasEffect, allocator: std.mem.Allocator) void {
-        allocator.free(self.ports);
-        self.nodes.deinit(allocator);
-        self.checks.deinit(allocator);
-        self.outputs.deinit(allocator);
+        const storage_allocator = if (self.owner) |owner| blk: {
+            owner.references -= 1;
+            if (owner.references != 0) return;
+            const original = owner.allocator;
+            original.destroy(owner);
+            break :blk original;
+        } else allocator;
+        storage_allocator.free(self.ports);
+        self.nodes.deinit(storage_allocator);
+        self.checks.deinit(storage_allocator);
+        self.outputs.deinit(storage_allocator);
     }
 
     fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !AliasEffect {
@@ -3869,14 +3904,14 @@ const AliasEffect = struct {
                         .operand = operand,
                         .expected = expected,
                         .origin = operation.diagnostic.?,
-                    })) return builder.effect;
+                    })) return builder.effect.seal(allocator);
                 },
                 else => return error.UnsupportedProjection,
             }
         }
         for (ports, 0..) |_, port|
             try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
-        return builder.effect;
+        return builder.effect.seal(allocator);
     }
 
     const Import = struct {
@@ -3973,6 +4008,8 @@ const AliasEffect = struct {
         for (first.ports, second.ports) |left_port, right_port| {
             if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
         }
+        if (first.identity and second.owner != null) return second.share();
+        if (second.identity and first.owner != null) return first.share();
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -3981,14 +4018,14 @@ const AliasEffect = struct {
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
         defer prefix.pending.deinit(allocator);
-        if (!try prefix.checks(&builder, allocator)) return builder.effect;
+        if (!try prefix.checks(&builder, allocator)) return builder.effect.seal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.memo.deinit(allocator);
         defer suffix.pending.deinit(allocator);
-        if (!try suffix.checks(&builder, allocator)) return builder.effect;
+        if (!try suffix.checks(&builder, allocator)) return builder.effect.seal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
-        return builder.effect;
+        return builder.effect.seal(allocator);
     }
 
     fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
@@ -4285,4 +4322,32 @@ test "sparse compositional graph imports a deep alias chain without recursive tr
     try std.testing.expect(!result.evaluate(result.outputs.items[0], mapping, input));
     mapping[count] = 0;
     try std.testing.expect(result.evaluate(result.outputs.items[0], mapping, input));
+}
+
+test "sparse compositional graph shares a reduced identity composition without allocating" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var effect_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var result = blk: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        var identity = try AliasEffect.publish(allocator, &block, &.{port});
+        defer identity.deinit(allocator);
+
+        try block.emit(allocator, port, .{ .require = true });
+        var effect = try AliasEffect.publish(effect_alloc.allocator(), &block, &.{port});
+        defer effect.deinit(effect_alloc.allocator());
+        var shared = try identity.then(no_alloc.allocator(), &effect);
+        defer shared.deinit(no_alloc.allocator());
+        var retained = try shared.then(no_alloc.allocator(), &identity);
+        errdefer retained.deinit(no_alloc.allocator());
+        try std.testing.expectEqual(effect.nodes.items.ptr, retained.nodes.items.ptr);
+        break :blk retained;
+    };
+    defer result.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(@as(usize, 0), no_alloc.allocations);
+    var output: [1]bool = undefined;
+    try std.testing.expect(result.apply(&.{0}, &.{false}, &output) != null);
+    try std.testing.expectEqual(null, result.apply(&.{0}, &.{true}, &output));
 }
