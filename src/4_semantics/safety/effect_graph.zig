@@ -507,6 +507,15 @@ const CheckedWrites = struct {
             return if (index < self.input.len) self.input[index] else null;
         }
 
+        fn entryFact(self: *const Overlay, region: Region) ?State {
+            var layer: ?*const Overlay = self;
+            while (layer) |current| : (layer = current.parent) {
+                if (current.facts.get(region)) |value| return value;
+            }
+            const index = @intFromEnum(region);
+            return if (index < self.input.len) self.input[index] else null;
+        }
+
         fn write(self: *Overlay, region: Region, value: State) !void {
             try self.writes.put(self.allocator, region, value);
         }
@@ -818,7 +827,7 @@ const ControlGraph = struct {
                     const next = successor(current, repeat.next);
                     try self.fork(next, storage, null, visitor);
                     if (!try interpret(repeat.loop.body, storage, visitor)) return;
-                    if (repeat.loop.repeated_violation) |region| try visitor.violation(region);
+                    if (repeat.loop.repeated_violation) |region| try visitor.violation(region, storage);
                     current = next;
                 },
             }
@@ -830,9 +839,17 @@ const ControlGraph = struct {
             try CheckedWrites.applyWrites(&segment.writes, storage);
             const state = storage.read(segment.check);
             if (state == .occupied) continue;
-            try visitor.violation(segment.check);
-            if (state == .vacant) return false;
-            try storage.facts.put(storage.allocator, segment.check, .occupied);
+            if (state == .vacant) {
+                try visitor.violation(segment.check, storage);
+                return false;
+            }
+            // The diagnostic's path is the vacant refinement. Continue
+            // only under the complementary occupied refinement.
+            const fact = try storage.facts.getOrPut(storage.allocator, segment.check);
+            std.debug.assert(!fact.found_existing);
+            fact.value_ptr.* = .vacant;
+            try visitor.violation(segment.check, storage);
+            fact.value_ptr.* = .occupied;
         }
         try CheckedWrites.applyWrites(&body.tail, storage);
         return true;
@@ -880,7 +897,7 @@ test "safety effect graph loop composition preserves normal exits and both sourc
         failures: u8 = 0,
         exits: usize = 0,
 
-        fn violation(self: *@This(), region: Region) !void {
+        fn violation(self: *@This(), region: Region, _: *const CheckedWrites.Overlay) !void {
             self.failures |= @as(u8, 1) << @intCast(@intFromEnum(region));
         }
 
@@ -931,7 +948,7 @@ test "safety effect graph shares nested choice tails without mixing branch write
         vacant: usize = 0,
         occupied: usize = 0,
 
-        fn violation(_: *@This(), _: Region) !void {
+        fn violation(_: *@This(), _: Region, _: *const CheckedWrites.Overlay) !void {
             return error.UnexpectedViolation;
         }
 
@@ -973,7 +990,7 @@ test "safety effect graph interns identical alternatives without expanding repea
         states: std.EnumSet(State) = .{},
         visits: usize = 0,
 
-        fn violation(_: *@This(), _: Region) !void {
+        fn violation(_: *@This(), _: Region, _: *const CheckedWrites.Overlay) !void {
             return error.UnexpectedViolation;
         }
 
@@ -1007,7 +1024,7 @@ test "safety effect graph guards share observed state across nested branches" {
         exits: usize = 0,
         failures: usize = 0,
 
-        fn violation(self: *@This(), region: Region) !void {
+        fn violation(self: *@This(), region: Region, _: *const CheckedWrites.Overlay) !void {
             try std.testing.expectEqual(a, region);
             self.failures += 1;
         }
@@ -1058,7 +1075,8 @@ test "safety effect graph refines symbolic entry regions only when observed" {
         exits: usize = 0,
         failures: usize = 0,
 
-        fn violation(self: *@This(), _: Region) !void {
+        fn violation(self: *@This(), _: Region, storage: *const CheckedWrites.Overlay) !void {
+            try std.testing.expectEqual(State.vacant, storage.entryFact(region));
             self.failures += 1;
         }
 
@@ -1079,4 +1097,42 @@ test "safety effect graph refines symbolic entry regions only when observed" {
     events = .{};
     try graph.run(@enumFromInt(1), &storage, &events);
     try std.testing.expectEqual(Events{ .exits = 1, .failures = 1 }, events);
+}
+
+test "safety effect graph reports failure entry conditions across intervening writes" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var body: CheckedWrites = .{};
+    defer body.deinit(allocator);
+    try body.tail.write(allocator, a, .occupied);
+    try body.requireOccupied(allocator, b);
+    const graph: ControlGraph = .{ .nodes = &.{
+        .exit,
+        .{ .linear = .{ .body = &body, .next = @enumFromInt(0) } },
+        .{ .guard = .{ .region = a, .vacant = @enumFromInt(1), .occupied = @enumFromInt(0) } },
+    } };
+    const Events = struct {
+        exits: usize = 0,
+        failures: usize = 0,
+
+        fn violation(self: *@This(), region: Region, path: *const CheckedWrites.Overlay) !void {
+            try std.testing.expectEqual(b, region);
+            try std.testing.expectEqual(State.vacant, path.entryFact(a));
+            try std.testing.expectEqual(State.vacant, path.entryFact(b));
+            try std.testing.expectEqual(State.occupied, path.read(a));
+            self.failures += 1;
+        }
+
+        fn normal(self: *@This(), path: *const CheckedWrites.Overlay) !void {
+            if (path.entryFact(a) == .vacant)
+                try std.testing.expectEqual(State.occupied, path.entryFact(b));
+            self.exits += 1;
+        }
+    };
+    var storage: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &.{} };
+    defer storage.deinit();
+    var events: Events = .{};
+    try graph.run(@enumFromInt(2), &storage, &events);
+    try std.testing.expectEqual(Events{ .exits = 2, .failures = 1 }, events);
 }

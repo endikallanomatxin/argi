@@ -303,3 +303,12 @@ reports a failure and still has a normal exit. Unknown occupancy is
 distinct from unresolved aliasing: this evaluator still requires exact
 region coordinates and reports reachable diagnostics without publishing
 their complete path conditions.
+
+Violation visitors now receive the path overlay, including a vacant
+entry refinement for a failed check of an unknown region. Normal
+continuation receives the occupied refinement. The overlay separates
+entry facts from writes, so a diagnostic can still query the guard's
+original input after that location is overwritten. The view is
+borrowed for the duration of the visit. The graph still needs a
+persistent sparse representation of the outcome conditions to reuse
+them across separate evaluations.
