@@ -4001,10 +4001,14 @@ const Domain = struct {
         var next = state;
         for (arguments, 0..) |argument, index| {
             const value = argument.value;
+            const requires_live = for (shape.required_live_inputs) |path| {
+                if (path.input_index == index) break true;
+            } else false;
+            if (requires_live) {
+                next = try self.apply(next, try self.liveReceiptAccess(value), &.{});
+                continue;
+            }
             switch (index) {
-                shape.backing_input, shape.anchor_input => {
-                    next = try self.apply(next, try self.liveReceiptAccess(value), &.{});
-                },
                 shape.raw_slot_input => next = try self.evaluateOpaqueRecord(next, value),
                 shape.index_input => {
                     const node = self.semantic.node(value);

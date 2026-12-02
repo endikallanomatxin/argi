@@ -317,6 +317,7 @@ pub const Infer = struct {
                         // Slot establishment has no call-local fresh result.
                         // Publish the same input-relative effect as direct calls.
                         summary.outputs = &.{primitive_transfer.AllocationSlotTransfer.effect};
+                        summary.required_live_inputs = primitive_transfer.AllocationSlotTransfer.required_live_inputs;
                     } else if (self.primitiveReferenceRelation(function)) |relation| {
                         const outputs = try self.allocator.dupe(facts.ValueEffect, summary.outputs);
                         outputs[0].reference_relation = relation;

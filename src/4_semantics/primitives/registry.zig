@@ -399,6 +399,13 @@ pub const AllocationSlotTransfer = struct {
     pub const anchor_input = 2;
     pub const index_input = 3;
 
+    // Entry observations must be live independently of which dependencies
+    // are retained by the resulting reference.
+    pub const required_live_inputs: []const safety.InputPath = &.{
+        .{ .input_index = backing_input },
+        .{ .input_index = anchor_input },
+    };
+
     pub const observation: safety.ReferenceRelation = .{
         .source = .{
             .input_index = backing_input,
