@@ -838,3 +838,11 @@ with generations retained from elsewhere. The test observes one normal
 exit and two failures, one inside the loop and one in the continuation.
 This is composition for a previously closed entry partition. It still
 enumerates its normal exits and has no compiler lowering for loop nodes.
+
+The closure now owns its ordered port interface. Continuation application
+cannot reinterpret the same positional rows using a reordered port list.
+It validates and binds entry generations once before emitting diagnostics
+or allocating invocation IDs, then instantiates each output in one pass.
+A regression rejects a mismatched entry partition without consuming an
+invocation ID. Normalization during fixed-point discovery still scans
+live tokens, and continuation evaluation still enumerates output rows.

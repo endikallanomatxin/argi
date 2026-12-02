@@ -1934,6 +1934,7 @@ fn GenerationClosure(comptime width: usize) type {
 
         const Failure = LoopFailure;
 
+        ports: [width]Property,
         entry: Labels,
         anchor_count: u32,
         normal: std.AutoArrayHashMapUnmanaged(Labels, void) = .empty,
@@ -1965,13 +1966,16 @@ fn GenerationClosure(comptime width: usize) type {
             return .{ .labels = labels, .next = count };
         }
 
-        // A distinct invocation ID is required for separate loop uses.
-        // Alternatives within one invocation reuse their symbolic classes.
-        fn instantiate(self: *const Self, output: Labels, input: Tokens, invocation: u64) !Tokens {
-            if (!self.normal.contains(output) or !std.meta.eql(normalize(input, 0).labels, self.entry))
-                return error.InvalidInterface;
+        fn anchorInputs(self: *const Self, input: Tokens) !Tokens {
+            if (!std.meta.eql(normalize(input, 0).labels, self.entry)) return error.InvalidInterface;
             var anchors: Tokens = undefined;
             for (input, self.entry) |token, label| anchors[label] = token;
+            return anchors;
+        }
+
+        // Output rows already belong to this closure. Resolve the common
+        // entry bindings before visiting the rows.
+        fn instantiate(self: *const Self, output: Labels, anchors: *const Tokens, invocation: u64) Tokens {
             var result: Tokens = undefined;
             for (output, &result) |label, *token| {
                 token.* = if (label < self.anchor_count)
@@ -1990,23 +1994,18 @@ fn GenerationClosure(comptime width: usize) type {
             invocations: *LoopInvocations,
             input: Tokens,
             continuation: StitchedCompositions.Ref,
-            ports: [width]Property,
             captured: []const struct { property: Property, token: Generation },
             visitor: anytype,
         ) !void {
-            if (!std.meta.eql(normalize(input, 0).labels, self.entry)) return error.InvalidInterface;
+            const anchors = try self.anchorInputs(input);
             var count: usize = 0;
-            for (ports, 0..) |property, index| {
-                if (property.kind != .generation) return error.InvalidInterface;
-                for (ports[0..index]) |previous| {
-                    if (std.meta.eql(property, previous)) return error.InvalidInterface;
-                }
+            for (self.ports) |property| {
                 if (continuation.port(property) != null) count += 1;
             }
             for (captured, 0..) |capture, index| {
                 if (capture.property.kind != .generation or continuation.port(capture.property) == null)
                     return error.InvalidInterface;
-                for (ports) |property| {
+                for (self.ports) |property| {
                     if (std.meta.eql(property, capture.property)) return error.InvalidInterface;
                 }
                 for (captured[0..index]) |previous| {
@@ -2021,10 +2020,10 @@ fn GenerationClosure(comptime width: usize) type {
             var failures = self.failures.keyIterator();
             while (failures.next()) |failure| try visitor.loopFailure(failure.*);
             for (self.normal.keys()) |output| {
-                const tokens = try self.instantiate(output, input, invocation);
+                const tokens = self.instantiate(output, &anchors, invocation);
                 evaluation.invocation = try invocations.reserve();
                 evaluation.values.clearRetainingCapacity();
-                for (ports, tokens) |property, token| {
+                for (self.ports, tokens) |property, token| {
                     if (continuation.port(property) != null)
                         try evaluation.setGenerationInput(property, token);
                 }
@@ -2059,7 +2058,7 @@ fn GenerationClosure(comptime width: usize) type {
             var tokens: Tokens = undefined;
             for (entry, &tokens) |label, *token| token.* = .{ .boundary = label };
             const canonical = normalize(tokens, 0);
-            var result: Self = .{ .entry = canonical.labels, .anchor_count = canonical.next };
+            var result: Self = .{ .ports = ports, .entry = canonical.labels, .anchor_count = canonical.next };
             errdefer result.deinit(allocator);
             try result.normal.put(allocator, result.entry, {});
             if (arms.len == 0) return result;
@@ -2214,7 +2213,7 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
     };
     var visitor: Visitor = .{};
     var invocations: LoopInvocations = .{};
-    try closure.continueWith(allocator, &invocations, .{original}, graph, .{generation}, &.{.{ .property = saved, .token = original }}, &visitor);
+    try closure.continueWith(allocator, &invocations, .{original}, graph, &.{.{ .property = saved, .token = original }}, &visitor);
     try std.testing.expectEqual(Visitor{ .normal_count = 1, .continuation_failures = 1 }, visitor);
     try std.testing.expectEqual(@as(u64, 3), invocations.next);
 
@@ -2232,7 +2231,18 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
         .{ 0, 0 },
     );
     defer checked_loop.deinit(allocator);
+    const unrelated: Generation = .{ .boundary = 50 };
+    const next = invocations.next;
+    try std.testing.expectError(error.InvalidInterface, checked_loop.continueWith(
+        allocator,
+        &invocations,
+        .{ original, unrelated },
+        graph,
+        &.{},
+        &visitor,
+    ));
+    try std.testing.expectEqual(next, invocations.next);
     visitor = .{};
-    try checked_loop.continueWith(allocator, &invocations, .{ original, original }, graph, .{ generation, saved }, &.{}, &visitor);
+    try checked_loop.continueWith(allocator, &invocations, .{ original, original }, graph, &.{}, &visitor);
     try std.testing.expectEqual(Visitor{ .normal_count = 1, .continuation_failures = 1, .loop_failures = 1 }, visitor);
 }
