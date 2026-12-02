@@ -475,3 +475,32 @@ but publishes four ports, with the unused input placed first to
 exercise remapping. This projection describes the relocation fragment,
 including the supported contract projection; it is not a claim that an
 unmodelled effect cannot access a removed parameter.
+
+## Shared operation and use arrays
+
+The new compositional graph core shares immutable blocks. Each operation
+names its input and result values, each value indexes its producer and
+first consumer link, and each indexed boundary entry identifies an
+input and output value by property. Composition stores cross-block
+links and bypass decisions in an overlay. A changed input seeds a
+worklist, which follows consumers and propagates through proved checks.
+An overwrite ends that propagation. A contradictory check stays
+observable and is never bypassed.
+
+The scaling test connects blocks with 4,097 and 4,100 operations and
+one common property. It probes 4,097 boundary keys, records one new
+cross-block link, visits one producer and three consumer nodes, and
+visits three consumer links. It bypasses two checks. No interior
+operations are copied. The exhaustive test compares 128 short sequences
+and checks that reduction preserves the first failing check and the
+value up to that point.
+
+This version takes already-instantiated exact property keys. It uses
+the existing operation order for control reachability. It needs
+explicit control edges before it can share arbitrary nested branches,
+and alias-sensitive operands need certificates or conservative
+dependencies before the same composition can cross a non-injective
+substitution. The pairwise overlay is a starting point for nested
+composition; it does not yet publish the next indexed boundary.
+The relocation-specific alias worklist was superseded by this generic
+producer-consumer experiment before publication.
