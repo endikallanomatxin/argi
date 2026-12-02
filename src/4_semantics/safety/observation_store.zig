@@ -3,9 +3,32 @@
 const std = @import("std");
 const Place = @import("facts.zig").Place;
 
+const Observation = struct {
+    region: ?Place,
+    exact: bool = true,
+    live: bool = true,
+
+    fn join(self: Observation, other: Observation) Observation {
+        const live = self.live and other.live;
+        const left = self.region orelse return .{ .region = null, .exact = false, .live = live };
+        const right = other.region orelse return .{ .region = null, .exact = false, .live = live };
+        if (left.root != right.root) return .{ .region = null, .exact = false, .live = live };
+        var common: usize = 0;
+        for (left.projections[0..@min(left.projections.len, right.projections.len)], right.projections[0..@min(left.projections.len, right.projections.len)]) |a, b| {
+            if (!a.eql(b)) break;
+            common += 1;
+        }
+        return .{
+            .region = .{ .root = left.root, .projections = left.projections[0..common] },
+            .exact = self.exact and other.exact and common == left.projections.len and common == right.projections.len,
+            .live = live,
+        };
+    }
+};
+
 const Value = union(enum) {
     owner,
-    reference: struct { target: ?Place, live: bool = true },
+    reference: Observation,
 };
 
 const Store = struct {
@@ -30,7 +53,7 @@ const Store = struct {
     fn observe(self: *Store, allocator: std.mem.Allocator, target: Place, into: Place) !void {
         const index = self.get(target) orelse return error.Vacant;
         if (!self.cells.items[index].definite) return error.MaybeVacant;
-        try self.initialize(allocator, into, .{ .reference = .{ .target = target } });
+        try self.initialize(allocator, into, .{ .reference = .{ .region = target } });
     }
 
     fn copyReference(self: *Store, allocator: std.mem.Allocator, from: Place, into: Place) !void {
@@ -45,7 +68,7 @@ const Store = struct {
         for (self.cells.items) |*cell| {
             if (cell.value != .reference) continue;
             const observation = &cell.value.reference;
-            if (observation.target) |target| {
+            if (observation.region) |target| {
                 if (!target.mayOverlap(place)) continue;
             }
             observation.live = false;
@@ -78,14 +101,8 @@ const Store = struct {
             cell.definite = cell.definite and peer.definite;
             if (std.meta.activeTag(cell.value) != std.meta.activeTag(peer.value))
                 return error.DifferentStorageShape;
-            if (cell.value == .reference) {
-                const observation = &cell.value.reference;
-                if (observation.target) |target| {
-                    if (peer.value.reference.target == null or !target.eql(peer.value.reference.target.?))
-                        observation.target = null;
-                }
-                observation.live = observation.live and peer.value.reference.live;
-            }
+            if (cell.value == .reference)
+                cell.value.reference = cell.value.reference.join(peer.value.reference);
         }
         for (other.cells.items) |cell| {
             if (self.get(cell.place) != null) continue;
@@ -103,7 +120,7 @@ const Store = struct {
         const value = cell.value;
         if (value != .reference) return error.ExpectedReference;
         if (!value.reference.live) return error.NotDefinitelyLive;
-        return value.reference.target;
+        return if (value.reference.exact) value.reference.region else null;
     }
 };
 
@@ -247,14 +264,16 @@ test "safety sparse store joins conditional retirement without reviving observat
 
 test "safety sparse store keeps validity independently of exact reference targets" {
     const allocator = std.testing.allocator;
-    const first: Place = .{ .root = @enumFromInt(0) };
-    const second: Place = .{ .root = @enumFromInt(1) };
+    const first: Place = .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 0 }} };
+    const second: Place = .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 1 }} };
+    const unrelated: Place = .{ .root = @enumFromInt(1) };
     const handle: Place = .{ .root = @enumFromInt(2) };
     const destination: Place = .{ .root = @enumFromInt(3) };
     var left: Store = .{};
     defer left.cells.deinit(allocator);
     try left.initialize(allocator, first, .owner);
     try left.initialize(allocator, second, .owner);
+    try left.initialize(allocator, unrelated, .owner);
     var right: Store = .{ .cells = try left.cells.clone(allocator) };
     defer right.cells.deinit(allocator);
     try left.observe(allocator, first, handle);
@@ -262,6 +281,8 @@ test "safety sparse store keeps validity independently of exact reference target
 
     try left.join(allocator, right);
     try std.testing.expectEqual(@as(?Place, null), try left.read(handle));
-    try left.move(first, destination);
+    try left.move(unrelated, destination);
+    try std.testing.expectEqual(@as(?Place, null), try left.read(handle));
+    try left.move(first, unrelated);
     try std.testing.expectError(error.NotDefinitelyLive, left.read(handle));
 }
