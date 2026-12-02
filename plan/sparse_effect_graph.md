@@ -1,0 +1,97 @@
+# Sparse compositional effect graph
+
+A summary denotes a pair (R, V). R relates entry states to normal exit
+states; V relates entry states to reachable safety violations. In execution
+order, composition gives R₁ ; R₂ and V₁ ∪ (R₁ ; V₂). Identity has the
+diagonal normal relation and an empty violation relation. Choice joins each
+relation separately, with branch guards carried in the state when needed to
+retain correlations. Divergence and ordinary abort have no normal exit, but a
+violation that precedes either must still be represented. This is a specification
+for the graph, independent of how any node is encoded.
+
+## What to represent
+
+Use typed storage projections for slots and region footprints for potential
+interference. Values held by slots can carry observations tied to a generation
+of a region. Custody determines destruction, while authority controls access
+and can be suspended independently of both custody and generation. Dependency
+edges retain links to observations or authority needed by derived values.
+An overlap query operates on the storage footprint, including layout overlap and
+opaque domains. A slot ID by itself conveys no separation guarantee.
+
+The first useful edges are versioned reads and updates of these properties,
+plus reachability dependencies for guards, checks and terminal exits. A move
+updates custody and the relevant observation validity even if a later move
+returns custody to its original position. A Virtual contract should expose
+the same boundary properties, so substitution can include captures and a
+receiver footprint without consulting implementation bodies at the call site.
+
+## Local composition hypothesis
+
+Index the entry and exit ports by semantic property and retain dependencies
+from ports to their users. Rewriting consumes adjacent operations on a property
+when it preserves both normal transitions and reachable violations. Seed the
+worklist with changed links, and enqueue users when a rewrite changes a
+producer. This can skip an unaffected interior only if the reduction rules are
+local, both interiors are already reduced, and instantiation preserves the
+premises of the interior rewrites. A successful splice alone gives none of
+these guarantees.
+
+If instantiation merges previously separated footprints, a stitch needs to
+invalidate the affected separation certificates and recover original ordering.
+Retain ordered witnesses behind conditional reductions, or store a guarded
+fast path with an ordered fallback. Compare both against a conservative
+initial approach that forms alias components before reducing. Forcing all
+effects through one memory or reachability token could hide all independent
+work; separate total operations whose outputs have no control dependency from
+operations that constrain reachability.
+
+## Design constraints from the literature
+
+- GPG composes memory updates and reduces indirection, with ordering and
+  intervening updates constraining strong updates and elimination. This
+  motivates retaining alias and traversal witnesses. Argi also needs custody,
+  authority and failures before return. [Gharat, Khedker and Mycroft](https://www.microsoft.com/en-us/research/publication/generalized-points-to-graphs-a-precise-and-scalable-abstraction-for-points-to-analysis/)
+- The micro-transformer approach uses locality to factor summary construction.
+  Apply the idea where an operator has a sound footprint and frame rule.
+  Separation that depends on a caller cannot be assumed during inference.
+  [Yorsh, Yahav and Chandra](https://research.ibm.com/publications/generating-precise-and-concise-procedure-summaries)
+- Open graph composition suggests explicit interfaces and boundary-preserving
+  rewrites. Interaction nets motivate redex discovery via adjacent ports.
+  Argi's shared values and conditional aliasing do not inherit interaction-net
+  locality or confluence by construction. [Dixon and Kissinger](https://arxiv.org/abs/1011.4114)
+  [Lafont](https://doi.org/10.1145/96709.96718)
+- MemorySSA exposes def-use and uses alias queries to refine clobbers. Its
+  conservative memory chain is a useful context for unresolved interference,
+  with indexed region dependencies preferable when separation is known.
+  [LLVM MemorySSA](https://llvm.org/docs/MemorySSA.html)
+- Trace theory justifies exchanging independent actions once the independence
+  premise is established. Here even disjoint footprints can interact through
+  reachability. Effect quantales motivate ordered composition, joins and
+  iteration, while the implementation still needs a bounded abstract domain
+  and a coverage test for the fixed point. [Mazurkiewicz](https://www.mimuw.edu.pl/~sl/teaching/22_23/TW/LITERATURA/book-of-traces-intro.pdf)
+  [Gordon](https://arxiv.org/abs/1808.02010)
+- IFDS exploits distributivity over finite fact sets and matched call/return
+  paths. Sparse tabulation is an option for an independently distributive
+  subproblem. A strong update conditional on aliasing and initialization of
+  different facts does not in general distribute over individual fact unions.
+  [Reps, Horwitz and Sagiv](https://www.cs.odu.edu/~cmo/classes/old/cs791sp05/readings/RepsHorwitzSagiv95.pdf)
+
+## First experiment
+
+The Zig test module reduces finite unary updates into indexed boundary entries.
+The sparse product accepts only total updates on certified separated partitions.
+Non-total updates and port collisions are rejected before mutation. The ordered
+unary oracle separately checks aborts and distinct violations. Tests enumerate
+the input states and triples of the sample operations, and touch one existing
+key in a map containing 8,192 entries. The counter measures successful existing
+boundary updates. Insertion still scans incoming entries and hash map growth
+may relocate existing storage.
+
+The experiment has no graph interior or deferred substitution yet. The next
+discriminating test is a shared ordered fragment whose substitution merges two
+ports. Compare retaining a witness for that fragment with reducing it only
+after alias classification. Measure boundary preparation, copying, index
+growth and semantic revisits independently before building a general-purpose
+graph builder. A finite unary leaf establishes neither whole-program
+convergence nor the precision of joins for correlated choices.
