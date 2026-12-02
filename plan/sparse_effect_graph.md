@@ -555,3 +555,13 @@ This is a fail-closed fast path. Unknown overlap still needs a caller
 proof or conservative dependency representation. The next comparison
 is whether rebuilding only the collided use chains can recover
 the exact semantics while retaining unchanged interiors.
+
+Exact alias collisions now have a replay baseline. Values retain their
+property index, so the builder can re-emit operations in original order
+under the merged coordinates using the same operation and use arrays.
+In the counterexample, the check is connected to the preceding write
+from what was originally a separate port, and its failure is retained.
+The test records two rebuilt operations for the collision and zero for
+the separated path. Replay cost is linear in the incoming interior and
+is counted separately from seam visits. This is a correctness baseline
+for comparing a future repair of only the affected use chains.

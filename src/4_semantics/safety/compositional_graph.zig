@@ -22,7 +22,7 @@ const Block = struct {
         result: ValueId,
         control_predecessor: ?OperationId = null,
     };
-    const Value = struct { producer: ?OperationId = null, uses: UseId = .none, known_copy: ?bool = null };
+    const Value = struct { property_index: u32, producer: ?OperationId = null, uses: UseId = .none, known_copy: ?bool = null };
     const Use = struct { consumer: OperationId, next: UseId };
     const Boundary = struct { input: ValueId, output: ValueId };
 
@@ -67,7 +67,11 @@ const Block = struct {
             if (self.first_check == null) self.first_check = producer;
             self.last_check = producer;
         }
-        self.values.appendAssumeCapacity(.{ .producer = producer, .known_copy = if (action == .copy) self.known(operand) else null });
+        self.values.appendAssumeCapacity(.{
+            .property_index = self.values.items[@intFromEnum(port.input)].property_index,
+            .producer = producer,
+            .known_copy = if (action == .copy) self.known(operand) else null,
+        });
         const link = &self.values.items[@intFromEnum(operand)].uses;
         self.uses.appendAssumeCapacity(.{ .consumer = producer, .next = link.* });
         link.* = use;
@@ -78,10 +82,14 @@ const Block = struct {
         const entry = self.boundary.getOrPutAssumeCapacity(property);
         if (!entry.found_existing) {
             const input: ValueId = @enumFromInt(self.values.items.len);
-            self.values.appendAssumeCapacity(.{});
+            self.values.appendAssumeCapacity(.{ .property_index = @intCast(entry.index) });
             entry.value_ptr.* = .{ .input = input, .output = input };
         }
         return entry.value_ptr.*;
+    }
+
+    fn propertyOf(self: *const Block, value: ValueId) Property {
+        return self.boundary.keys()[self.values.items[@intFromEnum(value)].property_index];
     }
 
     fn known(self: *const Block, value: ValueId) ?bool {
@@ -102,10 +110,11 @@ const Composition = struct {
     const Value = struct { instance: InstanceId, local: ValueId };
     const Operation = struct { instance: InstanceId, local: OperationId };
     const Port = struct { input: Value, output: Value };
-    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0 };
+    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, rebuilt_nodes: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
     blocks: std.ArrayList(*const Block) = .empty,
+    specialized_blocks: std.ArrayList(*Block) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Port) = .empty,
     connections: std.AutoArrayHashMapUnmanaged(Value, Value) = .empty,
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
@@ -115,6 +124,11 @@ const Composition = struct {
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
         self.blocks.deinit(allocator);
+        for (self.specialized_blocks.items) |block| {
+            block.deinit(allocator);
+            allocator.destroy(block);
+        }
+        self.specialized_blocks.deinit(allocator);
         self.boundary.deinit(allocator);
         self.connections.deinit(allocator);
         self.bypass.deinit(allocator);
@@ -140,6 +154,43 @@ const Composition = struct {
 
     fn append(self: *Composition, allocator: std.mem.Allocator, right: *const Block) !Stats {
         return self.appendMapped(allocator, right, null);
+    }
+
+    fn appendSpecializing(
+        self: *Composition,
+        allocator: std.mem.Allocator,
+        right: *const Block,
+        substitution: *const Substitution,
+    ) !Stats {
+        return self.appendMapped(allocator, right, substitution) catch |err| switch (err) {
+            error.AliasRequiresSpecialization => self.rebuildAliased(allocator, right, substitution),
+            else => err,
+        };
+    }
+
+    fn rebuildAliased(
+        self: *Composition,
+        allocator: std.mem.Allocator,
+        right: *const Block,
+        substitution: *const Substitution,
+    ) !Stats {
+        const specialized = try allocator.create(Block);
+        errdefer allocator.destroy(specialized);
+        specialized.* = .{};
+        errdefer specialized.deinit(allocator);
+        for (right.operations.items) |operation| {
+            try specialized.emitFrom(
+                allocator,
+                instantiate(right.propertyOf(operation.result), substitution),
+                instantiate(right.propertyOf(operation.input), substitution),
+                operation.action,
+            );
+        }
+        try self.specialized_blocks.ensureUnusedCapacity(allocator, 1);
+        var stats = try self.append(allocator, specialized);
+        stats.rebuilt_nodes = right.operations.items.len;
+        self.specialized_blocks.appendAssumeCapacity(specialized);
+        return stats;
     }
 
     // Distinct instantiated region IDs still require a separation proof.
@@ -419,8 +470,18 @@ test "sparse compositional graph substitutes boundaries before committing rewrit
     try std.testing.expectEqual(@as(usize, 0), composed.connections.count());
     try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
 
+    var specialized: Composition = .{};
+    defer specialized.deinit(allocator);
+    _ = try specialized.append(allocator, &left);
+    const rebuilt = try specialized.appendSpecializing(allocator, &right, &substitution);
+    try std.testing.expectEqual(@as(usize, 2), rebuilt.rebuilt_nodes);
+    const block = specialized.blocks.items[1];
+    try std.testing.expectEqual(block.operations.items[0].result, block.operations.items[1].input);
+    try std.testing.expectEqual(@as(?bool, true), block.known(block.operations.items[1].input));
+    try std.testing.expectEqual(@as(usize, 0), specialized.bypass.count());
+
     try substitution.put(allocator, 9, 2);
-    const stats = try composed.appendMapped(allocator, &right, &substitution);
+    const stats = try composed.appendSpecializing(allocator, &right, &substitution);
     try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 2, .links = 2 }, stats);
     try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
 }
