@@ -324,12 +324,35 @@ test "safety sparse store region join covers concrete destinations under retirem
     };
 }
 
-// A reduced effect over two evaluated operands. The round trip preserves
-// the stored value but ends observations of both places on normal return.
-const RoundTripEffect = struct {
-    fn apply(state: *Store, operands: [2]Place) !void {
-        _ = try state.checkMove(operands[0], operands[1]);
-        for (operands) |place| state.retire(place);
+// A symbolic execution over a two-place interface. The first move fixes
+// entry obligations. Later moves read the updated occupancy and accumulate
+// retirement independently of where the value ends up.
+const MoveEffect = struct {
+    entry_owner: u1,
+    exit_owner: u1,
+    retired: std.EnumSet(Operand),
+
+    const Operand = enum(u1) { first, second };
+
+    fn start(source: Operand) MoveEffect {
+        return .{
+            .entry_owner = @intFromEnum(source),
+            .exit_owner = 1 - @intFromEnum(source),
+            .retired = std.EnumSet(Operand).initOne(source),
+        };
+    }
+
+    fn append(self: *MoveEffect, source: Operand) !void {
+        if (@intFromEnum(source) != self.exit_owner) return error.Vacant;
+        self.retired.insert(source);
+        self.exit_owner = 1 - self.exit_owner;
+    }
+
+    fn apply(self: MoveEffect, state: *Store, operands: [2]Place) !void {
+        const index = try state.checkMove(operands[self.entry_owner], operands[1 - self.entry_owner]);
+        var retired = self.retired.iterator();
+        while (retired.next()) |operand| state.retire(operands[@intFromEnum(operand)]);
+        state.cells.items[index].place = operands[self.exit_owner];
     }
 };
 
@@ -338,19 +361,26 @@ test "safety sparse store reduced effect preserves retirement and alias obligati
     const source: Place = .{ .root = @enumFromInt(0) };
     const temporary: Place = .{ .root = @enumFromInt(1) };
     const saved: Place = .{ .root = @enumFromInt(2) };
-    for ([_][2]Place{ .{ source, temporary }, .{ source, source }, .{ temporary, source } }) |operands| {
-        var direct: Store = .{};
-        defer direct.cells.deinit(allocator);
-        try direct.initialize(allocator, source, .owner);
-        try direct.observe(allocator, source, saved);
-        var summarized: Store = .{ .cells = try direct.cells.clone(allocator) };
-        defer summarized.cells.deinit(allocator);
-        const direct_result: anyerror!void = blk: {
-            direct.move(operands[0], operands[1]) catch |err| break :blk err;
-            break :blk direct.move(operands[1], operands[0]);
-        };
-        const summary_result: anyerror!void = RoundTripEffect.apply(&summarized, operands);
-        try std.testing.expectEqual(direct_result, summary_result);
-        try std.testing.expectEqualDeep(direct.cells.items, summarized.cells.items);
+    for (1..9) |count| {
+        for ([_][2]Place{ .{ source, temporary }, .{ source, source }, .{ temporary, source } }) |operands| {
+            var direct: Store = .{};
+            defer direct.cells.deinit(allocator);
+            try direct.initialize(allocator, source, .owner);
+            try direct.observe(allocator, source, saved);
+            var summarized: Store = .{ .cells = try direct.cells.clone(allocator) };
+            defer summarized.cells.deinit(allocator);
+            const direct_result: anyerror!void = blk: {
+                for (0..count) |step| {
+                    const from = step % 2;
+                    direct.move(operands[from], operands[1 - from]) catch |err| break :blk err;
+                }
+                break :blk {};
+            };
+            var effect = MoveEffect.start(.first);
+            for (1..count) |step| try effect.append(if (step % 2 == 0) .first else .second);
+            const summary_result: anyerror!void = effect.apply(&summarized, operands);
+            try std.testing.expectEqual(direct_result, summary_result);
+            try std.testing.expectEqualDeep(direct.cells.items, summarized.cells.items);
+        }
     }
 }
