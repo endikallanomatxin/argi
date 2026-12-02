@@ -22,7 +22,13 @@ const Block = struct {
         result: ValueId,
         control_predecessor: ?OperationId = null,
     };
-    const Value = struct { property_index: u32, producer: ?OperationId = null, uses: UseId = .none, known_copy: ?bool = null };
+    const Value = struct {
+        property_index: u32,
+        producer: ?OperationId = null,
+        previous_definition: ?ValueId = null,
+        uses: UseId = .none,
+        known_copy: ?bool = null,
+    };
     const Use = struct { consumer: OperationId, next: UseId };
     const Boundary = struct { input: ValueId, output: ValueId };
 
@@ -70,6 +76,7 @@ const Block = struct {
         self.values.appendAssumeCapacity(.{
             .property_index = self.values.items[@intFromEnum(port.input)].property_index,
             .producer = producer,
+            .previous_definition = port.output,
             .known_copy = if (action == .copy) self.known(operand) else null,
         });
         const link = &self.values.items[@intFromEnum(operand)].uses;
@@ -92,6 +99,28 @@ const Block = struct {
         return self.boundary.keys()[self.values.items[@intFromEnum(value)].property_index];
     }
 
+    // A copy can read a property without defining it, or define it without
+    // reading its preceding version. Walk both sides of that incidence.
+    fn appendPropertyUsers(
+        self: *const Block,
+        allocator: std.mem.Allocator,
+        port: Boundary,
+        operations: *std.ArrayList(OperationId),
+    ) !void {
+        var definition: ?ValueId = port.output;
+        while (definition) |id| {
+            const value = self.values.items[@intFromEnum(id)];
+            if (value.producer) |producer| try operations.append(allocator, producer);
+            var use_id = value.uses;
+            while (use_id != .none) {
+                const use = self.uses.items[@intFromEnum(use_id)];
+                try operations.append(allocator, use.consumer);
+                use_id = use.next;
+            }
+            definition = value.previous_definition;
+        }
+    }
+
     fn known(self: *const Block, value: ValueId) ?bool {
         const producer = self.values.items[@intFromEnum(value)].producer orelse return null;
         return switch (self.operations.items[@intFromEnum(producer)].action) {
@@ -110,7 +139,7 @@ const Composition = struct {
     const Value = struct { instance: InstanceId, local: ValueId };
     const Operation = struct { instance: InstanceId, local: OperationId };
     const Port = struct { input: Value, output: Value };
-    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, rebuilt_nodes: usize = 0 };
+    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, rebuilt_nodes: usize = 0, alias_incident_nodes: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
     blocks: std.ArrayList(*const Block) = .empty,
@@ -168,12 +197,52 @@ const Composition = struct {
         };
     }
 
+    fn aliasIncidence(
+        allocator: std.mem.Allocator,
+        right: *const Block,
+        substitution: *const Substitution,
+    ) ![]OperationId {
+        const Group = struct { first: Block.Boundary, collided: bool = false };
+        var groups: std.AutoHashMapUnmanaged(Property, Group) = .empty;
+        defer groups.deinit(allocator);
+        var operations: std.ArrayList(OperationId) = .empty;
+        defer operations.deinit(allocator);
+        for (right.boundary.keys(), right.boundary.values()) |property, port| {
+            const entry = try groups.getOrPut(allocator, instantiate(property, substitution));
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .{ .first = port };
+                continue;
+            }
+            if (!entry.value_ptr.collided) {
+                try right.appendPropertyUsers(allocator, entry.value_ptr.first, &operations);
+                entry.value_ptr.collided = true;
+            }
+            try right.appendPropertyUsers(allocator, port, &operations);
+        }
+        const order = struct {
+            fn lessThan(_: void, a: OperationId, b: OperationId) bool {
+                return @intFromEnum(a) < @intFromEnum(b);
+            }
+        };
+        std.mem.sortUnstable(OperationId, operations.items, {}, order.lessThan);
+        var unique: usize = 0;
+        for (operations.items) |operation| {
+            if (unique != 0 and operations.items[unique - 1] == operation) continue;
+            operations.items[unique] = operation;
+            unique += 1;
+        }
+        operations.shrinkRetainingCapacity(unique);
+        return operations.toOwnedSlice(allocator);
+    }
+
     fn rebuildAliased(
         self: *Composition,
         allocator: std.mem.Allocator,
         right: *const Block,
         substitution: *const Substitution,
     ) !Stats {
+        const incident = try aliasIncidence(allocator, right, substitution);
+        defer allocator.free(incident);
         const specialized = try allocator.create(Block);
         errdefer allocator.destroy(specialized);
         specialized.* = .{};
@@ -189,6 +258,7 @@ const Composition = struct {
         try self.specialized_blocks.ensureUnusedCapacity(allocator, 1);
         var stats = try self.append(allocator, specialized);
         stats.rebuilt_nodes = right.operations.items.len;
+        stats.alias_incident_nodes = incident.len;
         self.specialized_blocks.appendAssumeCapacity(specialized);
         return stats;
     }
@@ -484,4 +554,28 @@ test "sparse compositional graph substitutes boundaries before committing rewrit
     const stats = try composed.appendSpecializing(allocator, &right, &substitution);
     try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 2, .links = 2 }, stats);
     try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
+}
+
+test "sparse compositional graph indexes alias incidence through copy definitions and uses" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const c: Property = .{ .region = 3, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    for (4..4100) |region|
+        try block.emit(allocator, .{ .region = @intCast(region), .kind = .authority }, .{ .set = true });
+    try block.emit(allocator, a, .{ .set = false });
+    try block.emitFrom(allocator, a, c, .copy);
+    try block.emitFrom(allocator, c, b, .copy);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, c, .{ .require = false });
+    var mapping: Composition.Substitution = .empty;
+    defer mapping.deinit(allocator);
+    try mapping.put(allocator, b.region, a.region);
+    const incident = try Composition.aliasIncidence(allocator, &block, &mapping);
+    defer allocator.free(incident);
+    try std.testing.expectEqualSlices(OperationId, &.{
+        @enumFromInt(4096), @enumFromInt(4097), @enumFromInt(4098), @enumFromInt(4099),
+    }, incident);
 }

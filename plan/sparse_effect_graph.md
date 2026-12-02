@@ -565,3 +565,13 @@ The test records two rebuilt operations for the collision and zero for
 the separated path. Replay cost is linear in the incoming interior and
 is counted separately from seam visits. This is a correctness baseline
 for comparing a future repair of only the affected use chains.
+
+Each value now also links to the previous definition of its property.
+Walking that chain plus consumer links indexes all direct alias
+incidence, including copies that read one property and define another.
+A scaling test merges two ports and finds four incident operations out
+of 4,101. A check on a copy's output is outside the seed set; it may
+still be affected transitively. Exact specialization currently reports
+both the incidence count and the full replay count. This separates
+the size of the initial repair from the cost of the correctness
+baseline, without assuming that repair stops at the initial seeds.
