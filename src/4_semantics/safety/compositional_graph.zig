@@ -16,7 +16,12 @@ const Block = struct {
         copy,
     };
 
-    const Operation = struct { action: Action, input: ValueId, result: ValueId };
+    const Operation = struct {
+        action: Action,
+        input: ValueId,
+        result: ValueId,
+        control_predecessor: ?OperationId = null,
+    };
     const Value = struct { producer: ?OperationId = null, uses: UseId = .none, known_copy: ?bool = null };
     const Use = struct { consumer: OperationId, next: UseId };
     const Boundary = struct { input: ValueId, output: ValueId };
@@ -25,6 +30,8 @@ const Block = struct {
     values: std.ArrayList(Value) = .empty,
     uses: std.ArrayList(Use) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Boundary) = .empty,
+    first_check: ?OperationId = null,
+    last_check: ?OperationId = null,
 
     fn deinit(self: *Block, allocator: std.mem.Allocator) void {
         self.operations.deinit(allocator);
@@ -50,7 +57,16 @@ const Block = struct {
         const producer: OperationId = @enumFromInt(self.operations.items.len);
         const result: ValueId = @enumFromInt(self.values.items.len);
         const use: UseId = @enumFromInt(self.uses.items.len);
-        self.operations.appendAssumeCapacity(.{ .action = action, .input = operand, .result = result });
+        self.operations.appendAssumeCapacity(.{
+            .action = action,
+            .input = operand,
+            .result = result,
+            .control_predecessor = if (action == .require) self.last_check else null,
+        });
+        if (action == .require) {
+            if (self.first_check == null) self.first_check = producer;
+            self.last_check = producer;
+        }
         self.values.appendAssumeCapacity(.{ .producer = producer, .known_copy = if (action == .copy) self.known(operand) else null });
         const link = &self.values.items[@intFromEnum(operand)].uses;
         self.uses.appendAssumeCapacity(.{ .consumer = producer, .next = link.* });
@@ -86,7 +102,7 @@ const Composition = struct {
     const Value = struct { instance: InstanceId, local: ValueId };
     const Operation = struct { instance: InstanceId, local: OperationId };
     const Port = struct { input: Value, output: Value };
-    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0 };
+    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
     blocks: std.ArrayList(*const Block) = .empty,
@@ -94,6 +110,8 @@ const Composition = struct {
     connections: std.AutoArrayHashMapUnmanaged(Value, Value) = .empty,
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
     known_copies: std.AutoHashMapUnmanaged(Value, bool) = .empty,
+    control_connections: std.AutoHashMapUnmanaged(Operation, Operation) = .empty,
+    last_check: ?Operation = null,
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
         self.blocks.deinit(allocator);
@@ -101,6 +119,16 @@ const Composition = struct {
         self.connections.deinit(allocator);
         self.bypass.deinit(allocator);
         self.known_copies.deinit(allocator);
+        self.control_connections.deinit(allocator);
+    }
+
+    fn controlPredecessor(self: *const Composition, check: Operation) ?Operation {
+        const block = self.blocks.items[@intFromEnum(check.instance)];
+        const operation = block.operations.items[@intFromEnum(check.local)];
+        std.debug.assert(operation.action == .require);
+        if (operation.control_predecessor) |local|
+            return .{ .instance = check.instance, .local = local };
+        return self.control_connections.get(check);
     }
 
     // Property coordinates must already be exact. Distinct keys of the
@@ -156,7 +184,18 @@ const Composition = struct {
         try self.connections.ensureUnusedCapacity(allocator, connections.items.len);
         try self.bypass.ensureUnusedCapacity(allocator, @intCast(bypass.items.len));
         try self.known_copies.ensureUnusedCapacity(allocator, @intCast(known_copies.items.len));
+        const needs_control_link = self.last_check != null and right.first_check != null;
+        if (needs_control_link) try self.control_connections.ensureUnusedCapacity(allocator, 1);
+
         self.blocks.appendAssumeCapacity(right);
+        if (needs_control_link) {
+            self.control_connections.putAssumeCapacityNoClobber(
+                .{ .instance = instance, .local = right.first_check.? },
+                self.last_check.?,
+            );
+            stats.control_links = 1;
+        }
+        if (right.last_check) |last| self.last_check = .{ .instance = instance, .local = last };
         for (known_copies.items) |fact|
             self.known_copies.putAssumeCapacity(.{ .instance = instance, .local = fact.value }, fact.known);
         for (connections.items) |link|
@@ -274,7 +313,7 @@ test "sparse compositional graph reuses a boundary through repeated instances" {
     _ = try composed.append(allocator, &producer);
     for (1..1001) |index| {
         const stats = try composed.append(allocator, &consumer);
-        try std.testing.expectEqual(Composition.Stats{ .ports = 1, .nodes = 2, .links = 2 }, stats);
+        try std.testing.expectEqual(Composition.Stats{ .ports = 1, .nodes = 2, .links = 2, .control_links = @intFromBool(index > 1) }, stats);
         const port = composed.boundary.get(property).?;
         try std.testing.expectEqual(@as(u32, 0), @intFromEnum(port.input.instance));
         try std.testing.expectEqual(index, @intFromEnum(port.output.instance));
@@ -308,4 +347,27 @@ test "sparse compositional graph propagates facts across property dependencies" 
     try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
     _ = try composed.append(allocator, &check);
     try std.testing.expectEqual(@as(usize, 2), composed.bypass.count());
+}
+
+test "sparse compositional graph stitches control independently of property overlap" {
+    const allocator = std.testing.allocator;
+    var left: Block = .{};
+    defer left.deinit(allocator);
+    try left.emit(allocator, .{ .region = 1, .kind = .authority }, .{ .require = true });
+    var right: Block = .{};
+    defer right.deinit(allocator);
+    try right.emit(allocator, .{ .region = 2, .kind = .occupancy }, .{ .require = true });
+    try right.emit(allocator, .{ .region = 3, .kind = .observation }, .{ .require = true });
+
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.append(allocator, &left);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .control_links = 1 }, try composed.append(allocator, &right));
+    const last = composed.last_check.?;
+    const middle = composed.controlPredecessor(last).?;
+    const first = composed.controlPredecessor(middle).?;
+    try std.testing.expectEqual(Composition.Operation{ .instance = @enumFromInt(1), .local = @enumFromInt(0) }, middle);
+    try std.testing.expectEqual(Composition.Operation{ .instance = @enumFromInt(0), .local = @enumFromInt(0) }, first);
+    try std.testing.expectEqual(null, composed.controlPredecessor(first));
+    try std.testing.expectEqual(@as(usize, 0), composed.connections.count());
 }

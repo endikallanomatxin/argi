@@ -530,3 +530,14 @@ two copies, bypasses a check on one copy in the current block, and
 bypasses another on the other copy when the next block is appended.
 The copy rule models property flow. Resource moves still require
 multiple linked updates, custody and temporal obligations.
+
+Potentially failing checks now have a separate indexed control chain.
+The first check in an appended block links to the accumulated final
+check, even when their data properties are disjoint. Total writes and
+copies do not acquire a global control link. Their values are observable
+on normal continuation through the relevant checks. Bypassed checks
+remain no-ops in the control chain, so a data reduction does not discard
+the predecessor order. The test composes disjoint properties and checks
+that it creates one control seam and zero data seams. This models
+straight-line normal continuation; branches and control join are still
+outside the core.
