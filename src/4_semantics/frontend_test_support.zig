@@ -1107,3 +1107,57 @@ test "safety infers page acquisition outcomes from the installed provider" {
         }
     }.check);
 }
+
+test "safety publishes checked allocation slot observations through core wrappers" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(a, "tests/feature_tests/collections/22_dynamic_array_borrowed_index_string", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            const registry = @import("primitives/registry.zig");
+            const summaries = @import("safety/summaries.zig");
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const work = arena.allocator();
+            var engine = summaries.Engine.init(work);
+            defer engine.deinit();
+            var infer = @import("safety/summary_infer.zig").Infer.init(work, graph, &engine);
+            defer infer.deinit();
+            const reachability = @import("global/reachability.zig");
+            const entry = for (graph.functions.items, 0..) |function, index| {
+                if (std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "main") and function.body != null)
+                    break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+            } else return error.MissingEntry;
+            var unit = try reachability.dependencyUnit(work, graph, &.{entry});
+            defer unit.deinit();
+            infer.unit = &unit;
+            try infer.inferSafetySummariesFixedPoint();
+
+            var primitive_seen = false;
+            var wrapper_seen = false;
+            for (graph.functions.items, 0..) |function, index| {
+                if (!unit.contains(@enumFromInt(index))) continue;
+                const name = graph.text(graph.declarationSourceName(function.declaration));
+                if (function.safety_primitive == .establish_allocation_slot) {
+                    const summary = engine.summaries.get(@enumFromInt(index)) orelse return error.MissingSlotSummary;
+                    try std.testing.expectEqualDeep(registry.AllocationSlotTransfer.effect, summary.outputs[0]);
+                    primitive_seen = true;
+                } else if (std.mem.eql(u8, name, "_trusted_dynamic_array_element_reference") and function.body != null and function.output_bindings.len == 1) {
+                    const summary = engine.summaries.get(@enumFromInt(index)) orelse return error.MissingSlotWrapperSummary;
+                    const relation = summary.outputs[0].reference_relation orelse return error.MissingSlotObservation;
+                    try std.testing.expectEqual(registry.AllocationSlotTransfer.observation.grade, relation.grade);
+                    try std.testing.expectEqual(@as(u32, 0), relation.source.input_index);
+                    const backing = registry.AllocationSlotTransfer.observation.source.projections[1..];
+                    const projections = relation.source.projections;
+                    try std.testing.expect(projections.len > backing.len);
+                    try std.testing.expectEqual(.dereference, std.meta.activeTag(projections[0]));
+                    try std.testing.expectEqualDeep(backing, projections[projections.len - backing.len ..]);
+                    try std.testing.expect(summary.outputs[0].input_owned_roots.len != 0);
+                    wrapper_seen = true;
+                }
+            }
+            try std.testing.expect(primitive_seen);
+            try std.testing.expect(wrapper_seen);
+        }
+    }.check);
+}
