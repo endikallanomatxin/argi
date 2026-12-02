@@ -161,3 +161,20 @@ it retains three nodes, then merges ports with conflicting writes. The
 exhaustive test now exercises this representation in place of ordinal
 selection. This bounded update domain still has no reads, conditional
 execution, or observations, so it remains one reduction for the larger graph.
+
+## Reachability between write sets
+
+A failing read separates two write sets. Stitching can fuse the writes before
+the call with the callee's first write set. The read then sees the fused state,
+and its failure prevents the following writes. The test validates the same
+callee under all four substitutions over two regions, with all four initial
+states. Aliasing a write with the checked region changes whether the test
+reaches the remaining effects.
+
+This is a conservative graph ordering rule. It avoids crossing an unresolved
+check, including with a supposedly disjoint write that could affect state on
+normal return. Each unresolved check still adds a segment. Reducing that
+growth requires representing obligations and their data and reachability
+dependencies, so a proved or redundant check can be removed and its adjacent
+write sets fused. Any proof based on separation must survive later
+instantiation before that rewrite can be published.

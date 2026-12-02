@@ -264,10 +264,7 @@ test "safety effect graph specializes compact overwrites without retaining write
         for ([_][3]Region{ .{ a, a, a }, .{ a, a, b }, .{ a, b, a }, .{ a, b, b }, .{ a, b, c } }) |mapping| {
             var specialized: OrderedWrites = .{};
             defer specialized.deinit(allocator);
-            var mapped: [3]Region = undefined;
-            for (fragment.nodes.items, 0..) |node, index|
-                mapped[index] = mapping[@intFromEnum(node.region)];
-            try specialized.stitch(allocator, &fragment, mapped[0..fragment.nodes.items.len]);
+            try specialized.stitch(allocator, &fragment, &mapping);
             for (0..8) |initial| {
                 var expected: [3]State = undefined;
                 for (&expected, 0..) |*state, region|
@@ -350,7 +347,7 @@ const OrderedWrites = struct {
     }
 
     // Incoming nodes may come from a published, immutable summary. Mapping
-    // uses caller coordinates indexed by incoming node ID.
+    // uses caller coordinates indexed by incoming region ID.
     fn stitch(
         self: *OrderedWrites,
         allocator: std.mem.Allocator,
@@ -358,12 +355,11 @@ const OrderedWrites = struct {
         mapping: []const Region,
     ) !void {
         std.debug.assert(self != incoming);
-        std.debug.assert(mapping.len == incoming.nodes.items.len);
         var next = incoming.first;
         while (next != .none) {
             const index = @intFromEnum(next);
             const entry = incoming.nodes.items[index];
-            try self.write(allocator, mapping[index], entry.value);
+            try self.write(allocator, mapping[@intFromEnum(entry.region)], entry.value);
             next = entry.next;
         }
     }
@@ -390,10 +386,94 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 
     var specialized: OrderedWrites = .{};
     defer specialized.deinit(allocator);
-    // The composed node IDs were allocated in order b, c, a.
     // Merge c and a, whose writes disagree.
-    try specialized.stitch(allocator, &composed, &.{ a, b, b });
+    try specialized.stitch(allocator, &composed, &.{ b, a, b });
     try std.testing.expectEqual(@as(usize, 2), specialized.nodes.items.len);
     try std.testing.expectEqual(State.vacant, specialized.node(specialized.index.get(a).?).value);
     try std.testing.expectEqual(State.vacant, specialized.node(specialized.index.get(b).?).value);
+}
+
+// A potentially failing check observes the preceding writes and controls
+// reachability of the following writes. Keep it as an ordered boundary
+// between independently reducible write sets.
+const CheckedWrites = struct {
+    const Segment = struct {
+        writes: OrderedWrites,
+        check: Region,
+    };
+
+    segments: std.ArrayList(Segment) = .empty,
+    tail: OrderedWrites = .{},
+
+    fn deinit(self: *CheckedWrites, allocator: std.mem.Allocator) void {
+        for (self.segments.items) |*segment| segment.writes.deinit(allocator);
+        self.segments.deinit(allocator);
+        self.tail.deinit(allocator);
+    }
+
+    fn requireOccupied(self: *CheckedWrites, allocator: std.mem.Allocator, region: Region) !void {
+        try self.segments.append(allocator, .{ .writes = self.tail, .check = region });
+        self.tail = .{};
+    }
+
+    // Incoming region IDs are local coordinates in the substitution.
+    fn stitch(
+        self: *CheckedWrites,
+        allocator: std.mem.Allocator,
+        incoming: *const CheckedWrites,
+        substitution: []const Region,
+    ) !void {
+        std.debug.assert(self != incoming);
+        for (incoming.segments.items) |segment| {
+            try self.tail.stitch(allocator, &segment.writes, substitution);
+            try self.requireOccupied(allocator, substitution[@intFromEnum(segment.check)]);
+        }
+        try self.tail.stitch(allocator, &incoming.tail, substitution);
+    }
+
+    fn apply(self: *const CheckedWrites, storage: []State) ?Region {
+        for (self.segments.items) |segment| {
+            applyWrites(&segment.writes, storage);
+            if (storage[@intFromEnum(segment.check)] != .occupied) return segment.check;
+        }
+        applyWrites(&self.tail, storage);
+        return null;
+    }
+
+    fn applyWrites(writes: *const OrderedWrites, storage: []State) void {
+        // Within an instantiated segment each exact region has one write.
+        for (writes.nodes.items) |entry| storage[@intFromEnum(entry.region)] = entry.value;
+    }
+};
+
+test "safety effect graph stitches writes across calls without moving them across checks" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var prefix: CheckedWrites = .{};
+    defer prefix.deinit(allocator);
+    try prefix.tail.write(allocator, a, .occupied);
+    var callee: CheckedWrites = .{};
+    defer callee.deinit(allocator);
+    try callee.tail.write(allocator, b, .vacant);
+    try callee.requireOccupied(allocator, a);
+    try callee.tail.write(allocator, b, .occupied);
+
+    for ([_][2]Region{ .{ a, b }, .{ a, a }, .{ b, a }, .{ b, b } }) |mapping| {
+        var composed: CheckedWrites = .{};
+        defer composed.deinit(allocator);
+        try composed.stitch(allocator, &prefix, &.{ a, b });
+        try composed.stitch(allocator, &callee, &mapping);
+
+        for (0..4) |entry| {
+            var storage = [2]State{ @enumFromInt(entry & 1), @enumFromInt(entry >> 1) };
+            var expected = storage;
+            expected[0] = .occupied;
+            expected[@intFromEnum(mapping[1])] = .vacant;
+            const failure: ?Region = if (expected[@intFromEnum(mapping[0])] == .vacant) mapping[0] else null;
+            if (failure == null) expected[@intFromEnum(mapping[1])] = .occupied;
+            try std.testing.expectEqual(failure, composed.apply(&storage));
+            try std.testing.expectEqualSlices(State, &expected, &storage);
+        }
+    }
 }
