@@ -405,50 +405,67 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
+// Cache belongs to one immutable Semantic Graph. Each allocated summary
+// keeps its address when the index grows during recursive inference.
+pub const RelocationSummaries = struct {
+    allocator: std.mem.Allocator,
+    graph: *const Graph.GlobalSemanticGraph,
+    entries: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*CheckedWrites) = .empty,
+
+    pub fn deinit(self: *RelocationSummaries) void {
+        var entries = self.entries.valueIterator();
+        while (entries.next()) |entry| {
+            const summary = entry.* orelse continue;
+            summary.deinit(self.allocator);
+            self.allocator.destroy(summary);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    pub fn infer(self: *RelocationSummaries, function: Graph.GlobalFunctionId) !*const CheckedWrites {
+        if (self.entries.get(function)) |entry|
+            return entry orelse error.RecursiveEffect;
+
+        try self.entries.put(self.allocator, function, null);
+        errdefer _ = self.entries.remove(function);
+        const summary = try self.allocator.create(CheckedWrites);
+        errdefer self.allocator.destroy(summary);
+        summary.* = try inferRelocationBody(self, function);
+        self.entries.getPtr(function).?.* = summary;
+        return summary;
+    }
+};
+
 // Relocation updates occupancy and retires snapshots of the source.
 // Snapshots created inside the body are outside this model.
-pub fn inferRelocation(
-    allocator: std.mem.Allocator,
-    graph: *const Graph.GlobalSemanticGraph,
-    function: Graph.GlobalFunctionId,
-) !CheckedWrites {
-    var active: ActiveFunctions = .empty;
-    defer active.deinit(allocator);
-    return inferRelocationBody(allocator, graph, function, &active);
-}
-
-const ActiveFunctions = std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, void);
-
 fn inferRelocationBody(
-    allocator: std.mem.Allocator,
-    graph: *const Graph.GlobalSemanticGraph,
+    summaries: *RelocationSummaries,
     function: Graph.GlobalFunctionId,
-    active: *ActiveFunctions,
 ) !CheckedWrites {
-    if ((try active.getOrPut(allocator, function)).found_existing) return error.RecursiveEffect;
-    defer _ = active.remove(function);
+    const allocator = summaries.allocator;
+    const graph = summaries.graph;
     const interface = try move_lowering.moveFunctionInterface(graph, function);
     const block = graph.blocks.items[@intFromEnum(interface.body)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     var result: CheckedWrites = .{};
     errdefer result.deinit(allocator);
     for (statements) |statement|
-        try lowerRelocation(allocator, &result, graph, statement, interface.formals, active);
+        try lowerRelocation(summaries, &result, statement, interface.formals);
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
-            try lowerRelocation(allocator, &result, graph, result_node, interface.formals, active);
+            try lowerRelocation(summaries, &result, result_node, interface.formals);
     }
     return result;
 }
 
 fn lowerRelocation(
-    allocator: std.mem.Allocator,
+    summaries: *RelocationSummaries,
     effect: *CheckedWrites,
-    graph: *const Graph.GlobalSemanticGraph,
     statement: Graph.GlobalNodeId,
     formals: [2]Graph.GlobalBindingId,
-    active: *ActiveFunctions,
 ) anyerror!void {
+    const allocator = summaries.allocator;
+    const graph = summaries.graph;
     const node = graph.node(statement).content;
     if (node == .function_call) {
         const call = node.function_call;
@@ -456,9 +473,8 @@ fn lowerRelocation(
         if (graph.function(call.callee).safety_primitive == .none) {
             const interface = try move_lowering.moveFunctionInterface(graph, call.callee);
             const mapping = try resolveCallRegions(graph, call.input, interface.formals, formals);
-            var callee = try inferRelocationBody(allocator, graph, call.callee, active);
-            defer callee.deinit(allocator);
-            return effect.stitch(allocator, &callee, &mapping);
+            const callee = try summaries.infer(call.callee);
+            return effect.stitch(allocator, callee, &mapping);
         }
     }
 

@@ -375,5 +375,10 @@ substitution derives from the semantic argument fields and their binding
 identities; the experimental test supplies no mapping for that internal
 call. The helper is reduced in its own coordinates before stitching.
 Only direct calls with resolved, effect-free binding arguments and the
-existing two-region interface are handled. Active-function tracking
-rejects recursion, and repeated calls currently rebuild their summaries.
+existing two-region interface are handled. The cache owns one immutable
+summary per function in the Semantic Graph. A pending entry detects
+recursive inference and is removed on failure. Completed summaries keep
+stable addresses as the index grows. The fixture checks that a second
+query reuses the same summary and that the caller and callee each occupy
+one cache entry. Stitching still copies the callee's reduced effects
+into each caller; cache reuse does not bound that copy cost.

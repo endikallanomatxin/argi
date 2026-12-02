@@ -1201,19 +1201,22 @@ test "safety effect graph infers retirement from the real relocation implementat
     _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
+            var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+            defer summaries.deinit();
             for (graph.functions.items, 0..) |function, index| {
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_impl_transfer_Manager"))
                     continue;
 
-                var effect = try effects.inferRelocation(allocator, graph, @enumFromInt(index));
-                defer effect.deinit(allocator);
+                const effect = try summaries.infer(@enumFromInt(index));
+                try std.testing.expectEqual(effect, try summaries.infer(@enumFromInt(index)));
+                try std.testing.expectEqual(@as(usize, 2), summaries.entries.count());
                 var input = [2]effects.State{ .occupied, .vacant };
                 var round_trip: effects.CheckedWrites = .{};
                 defer round_trip.deinit(allocator);
                 const first: effects.Region = @enumFromInt(0);
                 const second: effects.Region = @enumFromInt(1);
-                try round_trip.stitch(allocator, &effect, &.{ first, second });
-                try round_trip.stitch(allocator, &effect, &.{ second, first });
+                try round_trip.stitch(allocator, effect, &.{ first, second });
+                try round_trip.stitch(allocator, effect, &.{ second, first });
                 var retired = [2]bool{ false, false };
                 try std.testing.expectEqual(null, round_trip.applyWithAccess(&input, &retired, &.{ true, true }));
                 try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, input);
@@ -1233,7 +1236,7 @@ test "safety effect graph infers retirement from the real relocation implementat
                 var aliased: effects.CheckedWrites = .{};
                 defer aliased.deinit(allocator);
                 const same: effects.Region = @enumFromInt(0);
-                try aliased.stitch(allocator, &effect, &.{ same, same });
+                try aliased.stitch(allocator, effect, &.{ same, same });
                 for ([_]effects.State{ .occupied, .vacant }) |state| {
                     var storage = [1]effects.State{state};
                     var no_retirement = [1]bool{false};
