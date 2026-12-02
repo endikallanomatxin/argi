@@ -34,8 +34,15 @@ const Value = union(enum) {
 
 const Store = struct {
     cells: std.ArrayList(Cell) = .empty,
+    graph: ?*const Graph.GlobalSemanticGraph = null,
 
     const Cell = struct { place: Place, value: Value, definite: bool = true };
+
+    fn overlaps(self: Store, left: Place, right: Place) bool {
+        if (self.graph) |graph| return @import("access_bounds.zig").storageMayOverlap(graph, left, right);
+        // Oracle tests without a graph use regular record layouts.
+        return left.mayOverlap(right);
+    }
 
     fn get(self: Store, place: Place) ?usize {
         for (self.cells.items, 0..) |cell, index| {
@@ -46,7 +53,7 @@ const Store = struct {
 
     fn initialize(self: *Store, allocator: std.mem.Allocator, place: Place, value: Value) !void {
         for (self.cells.items) |cell| {
-            if (cell.place.mayOverlap(place)) return error.Occupied;
+            if (self.overlaps(cell.place, place)) return error.Occupied;
         }
         try self.cells.append(allocator, .{ .place = place, .value = value });
     }
@@ -70,18 +77,18 @@ const Store = struct {
             if (cell.value != .reference) continue;
             const observation = &cell.value.reference;
             if (observation.region) |target| {
-                if (!target.mayOverlap(place)) continue;
+                if (!self.overlaps(target, place)) continue;
             }
             observation.live = false;
         }
     }
 
     fn checkMove(self: Store, source: Place, destination: Place) !usize {
-        if (source.mayOverlap(destination)) return error.UnresolvedOverlap;
+        if (self.overlaps(source, destination)) return error.UnresolvedOverlap;
         const index = self.get(source) orelse return error.Vacant;
         if (!self.cells.items[index].definite) return error.MaybeVacant;
         for (self.cells.items) |cell| {
-            if (cell.place.mayOverlap(destination)) return error.Occupied;
+            if (self.overlaps(cell.place, destination)) return error.Occupied;
         }
         return index;
     }
@@ -95,7 +102,8 @@ const Store = struct {
     /// Keep a cell if either branch can occupy it. A reference is usable
     /// only when present and live on every incoming path.
     fn join(self: *Store, allocator: std.mem.Allocator, other: Store) !void {
-        var merged: Store = .{ .cells = try self.cells.clone(allocator) };
+        if (self.graph != other.graph) return error.DifferentStorageShape;
+        var merged: Store = .{ .graph = self.graph, .cells = try self.cells.clone(allocator) };
         errdefer merged.cells.deinit(allocator);
         for (merged.cells.items) |*cell| {
             const peer = other.cells.items[
@@ -477,4 +485,25 @@ test "safety sparse store infers move effects from semantic graph bodies" {
     try std.testing.expectEqualDeep(effect.swapped(), (try MoveEffect.infer(&graph, body, .{ operands[1], operands[0] })).?);
     graph.node_refs.items[1] = graph.node_refs.items[0];
     try std.testing.expectError(error.Vacant, MoveEffect.infer(&graph, body, operands));
+}
+
+test "safety sparse store rejects moves between overlapping union fields" {
+    const allocator = std.testing.allocator;
+    var graph: Graph.GlobalSemanticGraph = .{};
+    defer graph.deinit(allocator);
+    const location: @FieldType(Graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const name: @FieldType(Graph.ValueField, "name") = .{ .start = 0, .len = 0 };
+    try graph.types.appendSlice(allocator, &.{
+        .{ .builtin = .UInt8 },
+        .{ .structural = .{ .fields = .{ .start = 0, .len = 2 }, .layout = .c_union } },
+    });
+    for (0..2) |_| try graph.fields.append(allocator, .{ .name = name, .source = location, .ty = @enumFromInt(0) });
+    try graph.bindings.append(allocator, .{ .name = name, .source = location, .ty = @enumFromInt(1), .mutability = .variable });
+    const first: Place = .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 0 }} };
+    const second: Place = .{ .root = first.root, .projections = &.{.{ .field = 1 }} };
+    var store: Store = .{ .graph = &graph };
+    defer store.cells.deinit(allocator);
+    try store.initialize(allocator, first, .owner);
+    try std.testing.expectError(error.UnresolvedOverlap, MoveEffect.start(.first).apply(&store, .{ first, second }));
+    try std.testing.expectError(error.Occupied, store.initialize(allocator, second, .owner));
 }
