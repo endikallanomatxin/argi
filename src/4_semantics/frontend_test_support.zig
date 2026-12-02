@@ -1338,3 +1338,42 @@ test "safety effect graph derives a four-region interface from compiled calls" {
         }
     }.check);
 }
+
+test "sparse compositional graph shares compiled relocation operations across calls" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            const effects = @import("safety/effect_graph.zig");
+            const common = @import("safety/compositional_graph.zig");
+            for (graph.functions.items, 0..) |function, index| {
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_pair"))
+                    continue;
+
+                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                defer summaries.deinit();
+                const summary = try summaries.infer(@enumFromInt(index));
+                var compiled = try common.CompiledRelocations.init(allocator, summary);
+                defer compiled.deinit(allocator);
+                try std.testing.expectEqual(@as(usize, 1), compiled.blocks.count());
+                try std.testing.expectEqual(@as(usize, 2), compiled.graph.blocks.items.len);
+                try std.testing.expectEqual(compiled.graph.blocks.items[0], compiled.graph.blocks.items[1]);
+
+                var occupancy = [4]bool{ true, true, false, false };
+                var observed = [4]bool{ true, true, true, true };
+                try std.testing.expect(try compiled.evaluate(allocator, &occupancy, &.{ true, true, true, true }, &observed));
+                try std.testing.expectEqual([4]bool{ false, false, true, true }, occupancy);
+                try std.testing.expectEqual([4]bool{ false, false, true, true }, observed);
+
+                occupancy = .{ true, true, false, false };
+                observed = .{ true, true, true, true };
+                try std.testing.expect(!try compiled.evaluate(allocator, &occupancy, &.{ true, true, true, false }, &observed));
+                try std.testing.expectEqual([4]bool{ true, true, false, false }, occupancy);
+                try std.testing.expectEqual([4]bool{ true, true, true, true }, observed);
+                return;
+            }
+            return error.MissingRelocationPair;
+        }
+    }.check);
+}

@@ -627,7 +627,7 @@ const RelocationStep = struct {
     },
 };
 
-const relocation_steps = [_]RelocationStep{
+pub const relocation_steps = [_]RelocationStep{
     .{ .port = 0, .action = .require_write },
     .{ .port = 1, .action = .require_write },
     .{ .port = 0, .action = .{ .require_occupancy = .occupied } },

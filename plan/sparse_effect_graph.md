@@ -721,3 +721,20 @@ exactly 8,191 nodes, the size of the final binary radix tree. A
 subsequent change to one port still creates 13 nodes and leaves the
 original frontier intact. Wide right operands still require one pass
 over their ports and temporary storage proportional to boundary width.
+
+## Compiled effects in the common graph
+
+The compiled relocation fixture now exercises the shared def-use graph.
+The adapter reuses the established relocation operation definition and
+lowers its authority, occupancy and entry-observation effects to ordinary
+checks and updates. It takes argument substitutions from the inferred
+Semantic Graph summary. Two calls in the four-region function share a
+single operation block. The test verifies both moves and retirements,
+then denies destination authority and verifies that the graph has no
+normal exit to publish.
+
+The adapter covers a straight-line relocation body or calls to
+straight-line leaves. It leaves nested compiled substitutions, captured
+authority, generation renewal and arbitrary control to future graph
+lowering. It uses the original relocation inference as input, rather than
+replacing the production checker.

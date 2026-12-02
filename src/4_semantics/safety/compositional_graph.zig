@@ -1623,3 +1623,104 @@ test "sparse compositional graph shares a large frontier when one port changes" 
     const before = published.ports.root.?.branch.children[0];
     try std.testing.expectEqual(before, updated.ports.root.?.branch.children[0]);
 }
+
+const relocation = @import("effect_graph.zig");
+
+// Translate the straight-line relocation fragment into common graph blocks.
+// Direct leaf calls share a compiled block, retaining only instance seams.
+pub const CompiledRelocations = struct {
+    const Summary = relocation.RelocationSummary;
+    const Kind = @FieldType(Property, "kind");
+
+    graph: Composition = .{},
+    blocks: std.AutoHashMapUnmanaged(*const Summary, *Block) = .empty,
+
+    pub fn deinit(self: *CompiledRelocations, allocator: std.mem.Allocator) void {
+        self.graph.deinit(allocator);
+        var blocks = self.blocks.valueIterator();
+        while (blocks.next()) |block| {
+            block.*.deinit(allocator);
+            allocator.destroy(block.*);
+        }
+        self.blocks.deinit(allocator);
+    }
+
+    fn emitMove(block: *Block, allocator: std.mem.Allocator, operands: [2]relocation.Region) !void {
+        for (relocation.relocation_steps) |step| {
+            const region = @intFromEnum(operands[step.port]);
+            switch (step.action) {
+                .require_write => try block.emit(allocator, .{ .region = region, .kind = .authority }, .{ .require = true }),
+                .require_occupancy => |expected| try block.emit(allocator, .{ .region = region, .kind = .occupancy }, .{ .require = expected == .occupied }),
+                .update => |update| {
+                    try block.emit(allocator, .{ .region = region, .kind = .occupancy }, .{ .set = update.value == .occupied });
+                    if (update.retires_entry)
+                        try block.emit(allocator, .{ .region = region, .kind = .observation }, .{ .set = false });
+                },
+            }
+        }
+    }
+
+    fn leafBlock(self: *CompiledRelocations, allocator: std.mem.Allocator, summary: *const Summary) !*const Block {
+        if (self.blocks.get(summary)) |block| return block;
+        const block = try allocator.create(Block);
+        errdefer allocator.destroy(block);
+        block.* = .{};
+        errdefer block.deinit(allocator);
+        for (summary.operations.items) |operation| switch (operation) {
+            .move => |operands| try emitMove(block, allocator, operands),
+            .call => return error.NestedRelocationCall,
+        };
+        try self.blocks.put(allocator, summary, block);
+        return block;
+    }
+
+    pub fn init(allocator: std.mem.Allocator, summary: *const Summary) !CompiledRelocations {
+        var result: CompiledRelocations = .{};
+        errdefer result.deinit(allocator);
+        for (summary.operations.items) |operation| {
+            if (operation == .move) {
+                // A whole linear body shares its own local block.
+                const block = try result.leafBlock(allocator, summary);
+                _ = try result.graph.append(allocator, block);
+                return result;
+            }
+        }
+        for (summary.operations.items) |operation| {
+            const call = operation.call;
+            var substitution: Composition.Substitution = .empty;
+            defer substitution.deinit(allocator);
+            for (call.mapping, 0..) |region, local|
+                try substitution.put(allocator, @intCast(local), @intFromEnum(region));
+            const block = try result.leafBlock(allocator, call.summary);
+            _ = try result.graph.appendSpecializing(allocator, block, &substitution);
+        }
+        return result;
+    }
+
+    // Return false for a violation. Only a normal exit publishes outputs.
+    pub fn evaluate(self: *const CompiledRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
+        if (occupancy.len != writable.len or occupancy.len != observations.len) return error.InvalidInterface;
+        const root: StitchedCompositions.Ref = .{ .leaf = &self.graph };
+        var evaluation: Interpreter = .{ .root = root, .allocator = allocator };
+        defer evaluation.deinit();
+        for (self.graph.boundary.keys()) |property| {
+            if (property.region >= occupancy.len) return error.InvalidInterface;
+            const input = switch (property.kind) {
+                .occupancy => occupancy[property.region],
+                .authority => writable[property.region],
+                .observation => observations[property.region],
+            };
+            try evaluation.setInput(property, input);
+        }
+        if (try evaluation.run(root, 0) != null) return false;
+        for (self.graph.boundary.keys(), self.graph.boundary.values()) |property, port| {
+            const output = evaluation.read(StitchedCompositions.lift(port.output, 0));
+            switch (property.kind) {
+                .occupancy => occupancy[property.region] = output,
+                .observation => observations[property.region] = output,
+                .authority => {},
+            }
+        }
+        return true;
+    }
+};
