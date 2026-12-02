@@ -17270,7 +17270,12 @@ test "allocation acquisition origin survives consumption without restoring permi
     var state = SafetyChecker.FunctionState.init(a);
     defer state.deinit();
     const origin = try state.establishCapability();
-    const arguments = [_]facts.ValueFacts{ .{ .storage_capabilities = &.{origin} }, .{}, .{}, .{}, .{} };
+    const shape = primitive_transfer.AllocationTransfer;
+    const provider_root = try state.tracker.establish(.fresh);
+    const anchor_root = try state.tracker.establish(.fresh);
+    var arguments = [_]facts.ValueFacts{ .{ .storage_capabilities = &.{origin} }, .{}, .{}, .{}, .{} };
+    arguments[shape.borrowed_fields[0].input].dependencies = try checker.oneDependency(anchor_root);
+    arguments[shape.borrowed_fields[1].input].dependencies = try checker.oneDependency(provider_root);
     const value = try checker.evaluatePrimitive(@enumFromInt(0), @enumFromInt(0), .establish_allocation, &.{}, &arguments, &state, .{ .file_index = 0, .offset = 0 });
     const data = try checker.projectValueFacts(value, &.{.{ .field = primitive_transfer.AllocationTransfer.data_field }});
     var engine = summary_engine.Engine.init(a);
@@ -17293,6 +17298,12 @@ test "allocation acquisition origin survives consumption without restoring permi
     }
     const summary_data = try checker.projectValueFacts(summarized, &.{.{ .field = primitive_transfer.AllocationTransfer.data_field }});
     for ([_]facts.ValueFacts{ value, summarized }) |allocation| {
+        try std.testing.expectEqual(@as(usize, 1), allocation.owned_roots.len);
+        for (shape.borrowed_fields, [_]facts.ValidityRootId{ anchor_root, provider_root }) |borrowed, root_id| {
+            const dependency = try checker.projectValueFacts(allocation, &.{.{ .field = borrowed.field }});
+            try std.testing.expect(valueDependsOnRoot(dependency, root_id));
+            try std.testing.expectEqual(@as(usize, 0), dependency.owned_roots.len);
+        }
         const release_address = try checker.projectValueFacts(allocation, &.{.{ .field = primitive_transfer.AllocationTransfer.storage_address_field }});
         try std.testing.expectEqualSlices(facts.StorageCapabilityId, &.{origin}, release_address.acquisition_origins);
         try std.testing.expectEqual(@as(usize, 0), release_address.storage_capabilities.len);
