@@ -537,7 +537,7 @@ pub const Product = struct {
                 premise.returns = try context.select(premise.returns, factor.relation.returns, .no);
             }
             premise = try premise.frame(untouched, context);
-            if (try context.select(required.relation.returns, .no, premise.returns) != .no) return false;
+            if (!try required.relation.covers(premise, context)) return false;
         }
 
         // Cells outside the covering product are implicitly unchanged.
@@ -552,7 +552,7 @@ pub const Product = struct {
             }
             if (untouched.len == 0) continue;
             const identity = try (decision.Relation{ .returns = .yes }).frame(untouched, context);
-            if (try context.select(identity.returns, .no, factor.relation.returns) != .no) return false;
+            if (!try identity.covers(factor.relation, context)) return false;
         }
         return true;
     }

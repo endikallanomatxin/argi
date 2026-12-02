@@ -446,6 +446,12 @@ pub const Relation = struct {
         };
     }
 
+    /// Inclusion checks normal transitions and failing entry states independently.
+    pub fn covers(self: Relation, candidate: Relation, context: *Context) !bool {
+        return (try context.select(self.returns, .no, candidate.returns)) == .no and
+            (try context.select(self.violates, .no, candidate.violates)) == .no;
+    }
+
     pub fn join(a: Relation, b: Relation, context: *Context) !Relation {
         return .{
             .returns = try context.select(a.returns, .yes, b.returns),

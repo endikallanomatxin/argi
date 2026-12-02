@@ -46,6 +46,10 @@ pub fn solve(
         definitions: []const Equation,
         decision_context: *decision.Context,
 
+        pub fn covers(self: @This(), previous: decision.Relation, next: decision.Relation) !bool {
+            return previous.covers(next, self.decision_context);
+        }
+
         pub fn evaluate(self: @This(), index: usize, current: []const decision.Relation) !decision.Relation {
             const equation = self.definitions[index];
             var next = equation.direct;
