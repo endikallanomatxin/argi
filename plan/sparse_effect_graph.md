@@ -382,3 +382,15 @@ stable addresses as the index grows. The fixture checks that a second
 query reuses the same summary and that the caller and callee each occupy
 one cache entry. Stitching still copies the callee's reduced effects
 into each caller; cache reuse does not bound that copy cost.
+
+The compiled caller of a Virtual method now projects the registry's
+unconditional relocation declaration through the same operation builder
+as the concrete relocation primitive. It resolves source and destination
+from the semantic input positions. The fixture verifies the resulting
+occupancy and retirement, with only the caller in the inference cache.
+No implementation body is needed for this projection.
+
+The result describes the declared move, not the entire Virtual call:
+receiver validity, captured dependencies, latent access and early
+termination still need modelling. The production checker verifies
+contract conformance before the test inspects the graph.

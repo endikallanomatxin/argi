@@ -1250,3 +1250,31 @@ test "safety effect graph infers retirement from the real relocation implementat
         }
     }.check);
 }
+
+test "safety effect graph projects relocation from a Virtual contract" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            const effects = @import("safety/effect_graph.zig");
+            for (graph.functions.items, 0..) |function, index| {
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_owned"))
+                    continue;
+
+                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                defer summaries.deinit();
+                const effect = try summaries.infer(@enumFromInt(index));
+                try std.testing.expectEqual(@as(usize, 1), summaries.entries.count());
+
+                var storage = [2]effects.State{ .occupied, .vacant };
+                var retired = [2]bool{ false, false };
+                try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true }));
+                try std.testing.expectEqual([2]effects.State{ .vacant, .occupied }, storage);
+                try std.testing.expectEqual([2]bool{ true, false }, retired);
+                return;
+            }
+            return error.MissingVirtualWrapper;
+        }
+    }.check);
+}

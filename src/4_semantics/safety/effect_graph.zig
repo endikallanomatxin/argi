@@ -467,6 +467,30 @@ fn lowerRelocation(
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const node = graph.node(statement).content;
+    if (node == .virtual_call) {
+        const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
+        const registry = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
+        const contract = registry.safety_contract orelse return error.UnsupportedBody;
+        if (contract.output_count != 0 or contract.relocations.len != 1 or contract.outcomes.len != 0)
+            return error.UnsupportedBody;
+        // Only project the declared relocation. Receiver, access bounds
+        // and any effects beyond this projection require separate proof.
+        const arguments = graph.node(call.input).content;
+        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
+            return error.UnsupportedBody;
+        const fields = arguments.struct_value_literal.fields;
+        const values = graph.value_fields.items[fields.start..][0..fields.len];
+        for (values) |field| {
+            if (graph.node(field.value).content != .binding_use) return error.UnsupportedBody;
+        }
+        const move = contract.relocations[0];
+        if (move.source >= values.len or move.destination >= values.len or
+            move.source == call.self_input_index or move.destination == call.self_input_index)
+            return error.UnsupportedBody;
+        const source = graph.node(values[move.source].value).content.binding_use;
+        const target = graph.node(values[move.destination].value).content.binding_use;
+        return appendRelocation(allocator, effect, formals, .{ source, target });
+    }
     if (node == .function_call) {
         const call = node.function_call;
         if (call.callee_value != null) return error.UnsupportedBody;
@@ -478,7 +502,15 @@ fn lowerRelocation(
         }
     }
 
-    const operands = try move_lowering.moveOperands(graph, statement);
+    return appendRelocation(allocator, effect, formals, try move_lowering.moveOperands(graph, statement));
+}
+
+fn appendRelocation(
+    allocator: std.mem.Allocator,
+    effect: *CheckedWrites,
+    formals: [2]Graph.GlobalBindingId,
+    operands: [2]Graph.GlobalBindingId,
+) !void {
     const source = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
     const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
     try effect.requireState(allocator, @enumFromInt(source), null);
