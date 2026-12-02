@@ -51,7 +51,23 @@ const Store = struct {
         return null;
     }
 
+    fn exactType(self: Store, place: Place) !?Graph.GlobalTypeId {
+        for (place.projections) |projection| {
+            if (projection == .dynamic_index or projection == .dereference)
+                return error.UnresolvedPlace;
+        }
+        const graph = self.graph orelse return null;
+        if (@intFromEnum(place.root) >= graph.bindings.items.len or graph.isBindingTypeUnresolved(place.root))
+            return error.UnresolvedPlace;
+        var ty = graph.binding(place.root).ty;
+        for (place.projections) |projection| {
+            ty = @import("value_shape.zig").projectedType(graph, ty, projection) orelse return error.UnresolvedPlace;
+        }
+        return ty;
+    }
+
     fn initialize(self: *Store, allocator: std.mem.Allocator, place: Place, value: Value) !void {
+        _ = try self.exactType(place);
         for (self.cells.items) |cell| {
             if (self.overlaps(cell.place, place)) return error.Occupied;
         }
@@ -84,7 +100,13 @@ const Store = struct {
     }
 
     fn checkMove(self: Store, source: Place, destination: Place) !usize {
+        const source_type = try self.exactType(source);
+        const destination_type = try self.exactType(destination);
         if (self.overlaps(source, destination)) return error.UnresolvedOverlap;
+        if (self.graph) |graph| {
+            if (!@import("../global/types.zig").equal(graph, source_type.?, destination_type.?))
+                return error.IncompatiblePlaces;
+        }
         const index = self.get(source) orelse return error.Vacant;
         if (!self.cells.items[index].definite) return error.MaybeVacant;
         for (self.cells.items) |cell| {
@@ -506,4 +528,9 @@ test "safety sparse store rejects moves between overlapping union fields" {
     try store.initialize(allocator, first, .owner);
     try std.testing.expectError(error.UnresolvedOverlap, MoveEffect.start(.first).apply(&store, .{ first, second }));
     try std.testing.expectError(error.Occupied, store.initialize(allocator, second, .owner));
+    const missing_field: Place = .{ .root = first.root, .projections = &.{.{ .field = 2 }} };
+    try std.testing.expectError(error.UnresolvedPlace, store.move(first, missing_field));
+    const unresolved: Place = .{ .root = first.root, .projections = &.{.dynamic_index} };
+    try std.testing.expectError(error.UnresolvedPlace, store.initialize(allocator, unresolved, .owner));
+    try std.testing.expectEqual(@as(usize, 1), store.cells.items.len);
 }
