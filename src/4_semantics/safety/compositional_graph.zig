@@ -3810,44 +3810,56 @@ const AliasEffect = struct {
             return self.effect.seal(allocator);
         }
 
-        // Edges always point to earlier terms. Walk backwards to mark
-        // live operands, then forwards to rebuild just the live array.
+        fn addLive(allocator: std.mem.Allocator, remap: *std.AutoHashMapUnmanaged(Id, Id), live: *std.ArrayList(Id), id: Id) !void {
+            const entry = try remap.getOrPut(allocator, id);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .no;
+                try live.append(allocator, id);
+            }
+        }
+
         fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
             const nodes = self.effect.nodes.items;
-            const remap = try allocator.alloc(?Id, nodes.len);
-            defer allocator.free(remap);
-            @memset(remap, null);
-            remap[0] = .no;
-            remap[1] = .yes;
-            for (self.effect.checks.items) |check| remap[@intFromEnum(check.operand)] = .no;
-            for (self.effect.outputs.items) |output| remap[@intFromEnum(output)] = .no;
-            var index = nodes.len;
-            var live: usize = 2;
-            while (index > 2) {
-                index -= 1;
-                if (remap[index] == null) continue;
-                live += 1;
-                if (nodes[index] == .select) {
-                    const select = nodes[index].select;
-                    remap[@intFromEnum(select.value)] = .no;
-                    remap[@intFromEnum(select.fallback)] = .no;
+            var remap: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer remap.deinit(allocator);
+            var live: std.ArrayList(Id) = .empty;
+            defer live.deinit(allocator);
+            try addLive(allocator, &remap, &live, .no);
+            try addLive(allocator, &remap, &live, .yes);
+            for (self.effect.checks.items) |check| try addLive(allocator, &remap, &live, check.operand);
+            for (self.effect.outputs.items) |output| try addLive(allocator, &remap, &live, output);
+            var index: usize = 2;
+            while (index < live.items.len) : (index += 1) {
+                switch (nodes[@intFromEnum(live.items[index])]) {
+                    .select => |select| {
+                        try addLive(allocator, &remap, &live, select.value);
+                        try addLive(allocator, &remap, &live, select.fallback);
+                    },
+                    else => {},
                 }
             }
+
+            // Edges point to smaller IDs, so sorting the live terms is
+            // sufficient to publish them in dependency order.
+            const Order = struct {
+                fn lessThan(_: void, left: Id, right: Id) bool {
+                    return @intFromEnum(left) < @intFromEnum(right);
+                }
+            };
+            std.mem.sortUnstable(Id, live.items, {}, Order.lessThan);
             var packed_nodes: std.ArrayList(Node) = .empty;
-            try packed_nodes.ensureTotalCapacityPrecise(allocator, live);
-            packed_nodes.appendSliceAssumeCapacity(nodes[0..2]);
-            for (nodes[2..], remap[2..]) |node, *mapped| {
-                if (mapped.* == null) continue;
-                mapped.* = @enumFromInt(packed_nodes.items.len);
-                var updated = node;
+            try packed_nodes.ensureTotalCapacityPrecise(allocator, live.items.len);
+            for (live.items) |id| {
+                remap.getPtr(id).?.* = @enumFromInt(packed_nodes.items.len);
+                var node = nodes[@intFromEnum(id)];
                 if (node == .select) {
-                    updated.select.value = remap[@intFromEnum(node.select.value)].?;
-                    updated.select.fallback = remap[@intFromEnum(node.select.fallback)].?;
+                    node.select.value = remap.get(node.select.value).?;
+                    node.select.fallback = remap.get(node.select.fallback).?;
                 }
-                packed_nodes.appendAssumeCapacity(updated);
+                packed_nodes.appendAssumeCapacity(node);
             }
-            for (self.effect.checks.items) |*check| check.operand = remap[@intFromEnum(check.operand)].?;
-            for (self.effect.outputs.items) |*output| output.* = remap[@intFromEnum(output.*)].?;
+            for (self.effect.checks.items) |*check| check.operand = remap.get(check.operand).?;
+            for (self.effect.outputs.items) |*output| output.* = remap.get(output.*).?;
             self.effect.nodes.deinit(allocator);
             self.effect.nodes = packed_nodes;
         }
@@ -4689,4 +4701,27 @@ test "sparse compositional graph frees unobserved copy terms at publication" {
     defer effect.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), effect.nodes.capacity);
     try std.testing.expectEqualSlices(AliasEffect.Id, &.{ .no, .no }, effect.outputs.items);
+}
+
+test "sparse compositional graph compaction scratch follows live terms" {
+    const allocator = std.testing.allocator;
+    var allocated: [2]usize = undefined;
+    for ([_]usize{ 1, 16_384 }, &allocated) |dead, *bytes| {
+        var builder: AliasEffect.Builder = .{};
+        var tracked = std.testing.FailingAllocator.init(allocator, .{});
+        const gpa = tracked.allocator();
+        defer builder.effect.deinit(gpa);
+        try builder.effect.nodes.appendSlice(gpa, &.{ .{ .constant = false }, .{ .constant = true } });
+        for (0..dead) |index| try builder.effect.nodes.append(gpa, .{ .input = @intCast(index) });
+        const observed: AliasEffect.Id = @enumFromInt(builder.effect.nodes.items.len);
+        try builder.effect.nodes.append(gpa, .{ .input = @intCast(dead) });
+        try builder.effect.checks.append(gpa, .{ .operand = observed, .expected = true, .origin = @enumFromInt(17) });
+        const before = tracked.allocated_bytes;
+        try builder.compact(gpa);
+        bytes.* = tracked.allocated_bytes - before;
+        try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
+        try std.testing.expectEqual(@as(AliasEffect.Id, @enumFromInt(2)), builder.effect.checks.items[0].operand);
+        try std.testing.expectEqual(@as(u32, @intCast(dead)), builder.effect.nodes.items[2].input);
+    }
+    try std.testing.expectEqual(allocated[0], allocated[1]);
 }

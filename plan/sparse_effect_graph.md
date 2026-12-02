@@ -1320,3 +1320,12 @@ regression with 512 unobserved, overwritten copies retains only the
 two reserved constants. The sweep still touches the whole temporary
 array when there is dead work, and the head index adds construction
 cost even when no sweep is needed.
+
+Packing now discovers terms from the root indexes and traverses
+only their edges. The temporary ID map and the ordering pass cover
+live terms only. Sorting by original ID preserves dependency order
+and adds O(live terms × log(live terms)) work. A focused allocator
+test measures the same scratch allocation with one dead term and
+16,384 dead terms when the diagnostic root is the only nonconstant
+term retained. This measurement excludes construction and release
+of the original term array.
