@@ -3810,58 +3810,50 @@ const AliasEffect = struct {
             return self.effect.seal(allocator);
         }
 
-        fn addLive(allocator: std.mem.Allocator, remap: *std.AutoHashMapUnmanaged(Id, Id), live: *std.ArrayList(Id), id: Id) !void {
-            const entry = try remap.getOrPut(allocator, id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = .no;
-                try live.append(allocator, id);
+        const Packing = struct {
+            remap: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+            pending: std.ArrayList(Id) = .empty,
+            nodes: std.ArrayList(Node) = .empty,
+
+            fn visit(self: *Packing, allocator: std.mem.Allocator, source: []const Node, root: Id) !void {
+                if (self.remap.contains(root)) return;
+                try self.pending.append(allocator, root);
+                while (self.pending.items.len != 0) {
+                    const id = self.pending.items[self.pending.items.len - 1];
+                    var node = source[@intFromEnum(id)];
+                    if (node == .select) {
+                        node.select.value = self.remap.get(node.select.value) orelse {
+                            try self.pending.append(allocator, node.select.value);
+                            continue;
+                        };
+                        node.select.fallback = self.remap.get(node.select.fallback) orelse {
+                            try self.pending.append(allocator, node.select.fallback);
+                            continue;
+                        };
+                    }
+                    const packed_id: Id = @enumFromInt(self.nodes.items.len);
+                    try self.remap.put(allocator, id, packed_id);
+                    try self.nodes.append(allocator, node);
+                    _ = self.pending.pop();
+                }
             }
-        }
+        };
 
         fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
             const nodes = self.effect.nodes.items;
-            var remap: std.AutoHashMapUnmanaged(Id, Id) = .empty;
-            defer remap.deinit(allocator);
-            var live: std.ArrayList(Id) = .empty;
-            defer live.deinit(allocator);
-            try addLive(allocator, &remap, &live, .no);
-            try addLive(allocator, &remap, &live, .yes);
-            for (self.effect.checks.items) |check| try addLive(allocator, &remap, &live, check.operand);
-            for (self.effect.outputs.items) |output| try addLive(allocator, &remap, &live, output);
-            var index: usize = 2;
-            while (index < live.items.len) : (index += 1) {
-                switch (nodes[@intFromEnum(live.items[index])]) {
-                    .select => |select| {
-                        try addLive(allocator, &remap, &live, select.value);
-                        try addLive(allocator, &remap, &live, select.fallback);
-                    },
-                    else => {},
-                }
-            }
-
-            // Edges point to smaller IDs, so sorting the live terms is
-            // sufficient to publish them in dependency order.
-            const Order = struct {
-                fn lessThan(_: void, left: Id, right: Id) bool {
-                    return @intFromEnum(left) < @intFromEnum(right);
-                }
-            };
-            std.mem.sortUnstable(Id, live.items, {}, Order.lessThan);
-            var packed_nodes: std.ArrayList(Node) = .empty;
-            try packed_nodes.ensureTotalCapacityPrecise(allocator, live.items.len);
-            for (live.items) |id| {
-                remap.getPtr(id).?.* = @enumFromInt(packed_nodes.items.len);
-                var node = nodes[@intFromEnum(id)];
-                if (node == .select) {
-                    node.select.value = remap.get(node.select.value).?;
-                    node.select.fallback = remap.get(node.select.fallback).?;
-                }
-                packed_nodes.appendAssumeCapacity(node);
-            }
-            for (self.effect.checks.items) |*check| check.operand = remap.get(check.operand).?;
-            for (self.effect.outputs.items) |*output| output.* = remap.get(output.*).?;
+            var packing: Packing = .{};
+            defer packing.remap.deinit(allocator);
+            defer packing.pending.deinit(allocator);
+            defer packing.nodes.deinit(allocator);
+            try packing.visit(allocator, nodes, .no);
+            try packing.visit(allocator, nodes, .yes);
+            for (self.effect.checks.items) |check| try packing.visit(allocator, nodes, check.operand);
+            for (self.effect.outputs.items) |output| try packing.visit(allocator, nodes, output);
+            const packed_nodes = try packing.nodes.toOwnedSlice(allocator);
+            for (self.effect.checks.items) |*check| check.operand = packing.remap.get(check.operand).?;
+            for (self.effect.outputs.items) |*output| output.* = packing.remap.get(output.*).?;
             self.effect.nodes.deinit(allocator);
-            self.effect.nodes = packed_nodes;
+            self.effect.nodes = .fromOwnedSlice(packed_nodes);
         }
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
@@ -4578,25 +4570,29 @@ test "sparse compositional graph agrees with concrete execution under either gro
     };
     const Instruction = struct {
         port: usize,
-        expected: bool,
-        writes: bool,
+        action: Block.Action,
+        source: usize,
 
         fn decode(index: usize) @This() {
-            return .{ .port = index / 4, .expected = index & 1 != 0, .writes = index & 2 != 0 };
+            const width = 4 + ports.len;
+            const port = index / width;
+            const operation = index % width;
+            return switch (operation) {
+                0, 1 => .{ .port = port, .action = .{ .require = operation == 1 }, .source = port },
+                2, 3 => .{ .port = port, .action = .{ .set = operation == 3 }, .source = port },
+                else => .{ .port = port, .action = .copy, .source = operation - 4 },
+            };
         }
 
         fn publish(self: @This(), gpa: std.mem.Allocator, origin: DiagnosticId) !AliasEffect {
             var block: Block = .{};
             defer block.deinit(gpa);
-            try block.emit(gpa, ports[self.port], if (self.writes)
-                .{ .set = self.expected }
-            else
-                .{ .require = self.expected });
-            if (!self.writes) block.operations.items[0].diagnostic = origin;
+            try block.emitFrom(gpa, ports[self.port], ports[self.source], self.action);
+            if (self.action == .require) block.operations.items[0].diagnostic = origin;
             return AliasEffect.publish(gpa, &block, &ports);
         }
     };
-    const choices = ports.len * 4;
+    const choices = ports.len * (4 + ports.len);
     const partitions = [_][3]u32{
         .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
     };
@@ -4628,10 +4624,11 @@ test "sparse compositional graph agrees with concrete execution under either gro
                 const diagnostic: ?DiagnosticId = execute: {
                     for (operations, 0..) |op, index| {
                         const place = &storage[mapping[op.port]];
-                        if (op.writes) {
-                            place.* = op.expected;
-                        } else if (place.* != op.expected) {
-                            break :execute @enumFromInt(index);
+                        switch (op.action) {
+                            .set => |value| place.* = value,
+                            .copy => place.* = storage[mapping[op.source]],
+                            .require => |expected| if (place.* != expected) break :execute @enumFromInt(index),
+                            else => unreachable,
                         }
                     }
                     break :execute null;

@@ -1329,3 +1329,10 @@ test measures the same scratch allocation with one dead term and
 16,384 dead terms when the diagnostic root is the only nonconstant
 term retained. This measurement excludes construction and release
 of the original term array.
+
+Packing now emits each live term after its dependencies using an
+explicit stack and a sparse map. Each term has at most two edges, so
+the walk has expected linear cost in live terms plus root references.
+The exhaustive composition oracle also covers all source and
+destination pairs for copies, bringing its inventory to 9,261
+programs and 740,880 comparisons across both groupings.
