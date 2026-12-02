@@ -2584,7 +2584,7 @@ const Domain = struct {
     /// These expressions can be forgotten as data only after evaluating
     /// their initialization obligations. Any effectful expression still
     /// needs ordinary graph lowering.
-    fn evaluatePlainPayload(self: Domain, state: State, id: graph.GlobalNodeId) !State {
+    fn evaluatePlainPayload(self: Domain, state: State, id: graph.GlobalNodeId) anyerror!State {
         const node = self.semantic.node(id);
         const ty = node.ty orelse return error.UnsupportedTransformerNode;
         if (!value_shape.isPlainValue(self.semantic, ty)) return error.UnsupportedTransformerNode;
@@ -2592,15 +2592,20 @@ const Domain = struct {
             if (self.storageAuthorization(id) != null) return error.UnrepresentedStorageCapability;
             if (try self.opaqueUnsignedAccess(id)) |ready| return self.apply(state, ready, &.{});
         }
+        if (value_shape.isUnsignedRecord(self.semantic, ty)) {
+            switch (node.content) {
+                .binding_use => |binding| if (try self.opaqueRecordBindingAccess(binding)) |ready|
+                    return self.apply(state, ready, &.{}),
+                .struct_field_access => return self.evaluateOpaqueRecord(state, id),
+                else => {},
+            }
+        }
         switch (node.content) {
             .int_literal, .float_literal, .bool_literal, .char_literal => return state,
             .choice_literal => |choice| return if (choice.payload) |payload| self.evaluatePlainPayload(state, payload) else state,
             .struct_value_literal => |record| {
                 // Only resolved fields are evaluated by record construction.
-                var next = state;
-                for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
-                    next = try self.evaluatePlainPayload(next, field.value);
-                return next;
+                return self.evaluateRecordFields(state, record.fields, .payload);
             },
             .binding_use, .move_value => {
                 const moved = node.content == .move_value;
@@ -2972,12 +2977,7 @@ const Domain = struct {
             return self.apply(state, (try self.opaqueUnsignedAccess(id)) orelse return error.UnsupportedTransformerNode, &.{});
         }
         switch (node.content) {
-            .struct_value_literal => |record| {
-                var evaluated = state;
-                for (self.semantic.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
-                    evaluated = try self.evaluateOpaqueRecord(evaluated, field.value);
-                return evaluated;
-            },
+            .struct_value_literal => |record| return self.evaluateRecordFields(state, record.fields, .unsigned),
             .binding_use => |binding| return self.apply(state, (try self.opaqueRecordBindingAccess(binding)) orelse return error.UnsupportedTransformerNode, &.{}),
             .struct_field_access => |field| {
                 const parent_type = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
@@ -2990,6 +2990,17 @@ const Domain = struct {
             },
             else => return error.UnsupportedTransformerNode,
         }
+    }
+
+    fn evaluateRecordFields(self: Domain, state: State, fields: @FieldType(@FieldType(graph.Node.Content, "struct_value_literal"), "fields"), comptime mode: enum { payload, unsigned }) anyerror!State {
+        var next = state;
+        for (self.semantic.value_fields.items[fields.start..][0..fields.len]) |field| {
+            next = switch (mode) {
+                .payload => try self.evaluatePlainPayload(next, field.value),
+                .unsigned => try self.evaluateOpaqueRecord(next, field.value),
+            };
+        }
+        return next;
     }
 
     fn storeOpaqueRecord(self: Domain, state: State, binding: graph.GlobalBindingId, rhs: graph.GlobalNodeId, permission: decision.Formula) !State {
