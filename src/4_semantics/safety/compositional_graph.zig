@@ -560,8 +560,9 @@ const StitchedCompositions = struct {
     const Port = struct { input: Value, output: Value, known: ?bool };
     const Fact = struct { value: Value, known: bool };
     const Ports = struct {
+        const Entry = struct { key: Property, port: Port };
         const Node = union(enum) {
-            leaf: struct { key: Property, port: Port },
+            leaf: Entry,
             branch: struct { bit: u6, children: [2]*const Node },
         };
 
@@ -592,38 +593,51 @@ const StitchedCompositions = struct {
             return if (keyBits(leaf.key) == keyBits(key)) leaf.port else null;
         }
 
-        fn put(self: *Ports, allocator: std.mem.Allocator, key: Property, port: Port, allocations: *usize) !void {
-            const bits = keyBits(key);
-            const leaf = try allocator.create(Node);
-            allocations.* += 1;
-            leaf.* = .{ .leaf = .{ .key = key, .port = port } };
-            const old = self.root orelse {
-                self.root = leaf;
-                self.len = 1;
-                return;
-            };
-            const difference = keyBits(closest(old, bits).leaf.key) ^ bits;
-            const pivot: ?u6 = if (difference == 0) null else @intCast(63 - @clz(difference));
-            self.root = try replace(allocator, old, leaf, bits, pivot, allocations);
-            if (pivot != null) self.len += 1;
+        fn lessThan(_: void, left: Entry, right: Entry) bool {
+            return keyBits(left.key) < keyBits(right.key);
         }
 
-        fn replace(allocator: std.mem.Allocator, old: *const Node, leaf: *const Node, bits: u64, pivot: ?u6, allocations: *usize) std.mem.Allocator.Error!*const Node {
-            if (old.* == .branch and (pivot == null or old.branch.bit > pivot.?)) {
-                const node = try allocator.create(Node);
-                allocations.* += 1;
-                node.* = old.*;
-                const index = direction(bits, node.branch.bit);
-                node.branch.children[index] = try replace(allocator, old.branch.children[index], leaf, bits, pivot, allocations);
-                return node;
+        // Entries are sorted and unique. Rebuild each changed prefix only
+        // once, sharing entire old subtrees that receive no updates.
+        fn merge(allocator: std.mem.Allocator, old: ?*const Node, updates: []const Entry, allocations: *usize) std.mem.Allocator.Error!?*const Node {
+            if (updates.len == 0) return old;
+            const first = keyBits(updates[0].key);
+            const last = keyBits(updates[updates.len - 1].key);
+            var difference = first ^ last;
+            var old_bits: u64 = 0;
+            if (old) |root| {
+                old_bits = keyBits(closest(root, 0).leaf.key);
+                difference |= first ^ old_bits;
+                if (root.* == .branch) difference |= @as(u64, 1) << root.branch.bit;
             }
-            const bit = pivot orelse return leaf;
-            const index = direction(bits, bit);
             const node = try allocator.create(Node);
             allocations.* += 1;
-            node.* = .{ .branch = .{ .bit = bit, .children = undefined } };
-            node.branch.children[index] = leaf;
-            node.branch.children[1 - index] = old;
+            if (difference == 0) {
+                node.* = .{ .leaf = updates[0] };
+                return node;
+            }
+            const bit: u6 = @intCast(63 - @clz(difference));
+            var children: [2]?*const Node = .{ null, null };
+            if (old) |root| {
+                if (root.* == .branch and root.branch.bit == bit) {
+                    children = .{ root.branch.children[0], root.branch.children[1] };
+                } else {
+                    children[direction(old_bits, bit)] = root;
+                }
+            }
+
+            var low: usize = 0;
+            var high = updates.len;
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                if (direction(keyBits(updates[mid].key), bit) == 0)
+                    low = mid + 1
+                else
+                    high = mid;
+            }
+            const left = (try merge(allocator, children[0], updates[0..low], allocations)).?;
+            const right = (try merge(allocator, children[1], updates[low..], allocations)).?;
+            node.* = .{ .branch = .{ .bit = bit, .children = .{ left, right } } };
             return node;
         }
 
@@ -735,27 +749,41 @@ const StitchedCompositions = struct {
         return .{ .instance = value.instance + base, .local = value.local };
     }
 
-    fn addBoundary(self: *StitchedCompositions, source: Ref, base: u64) !void {
+    fn addBoundary(self: *StitchedCompositions, allocator: std.mem.Allocator, source: Ref, base: u64) !void {
+        var inline_updates: [8]Ports.Entry = undefined;
+        const count = source.frontier();
+        const updates = if (count <= inline_updates.len) inline_updates[0..count] else try allocator.alloc(Ports.Entry, count);
+        defer if (count > inline_updates.len) allocator.free(updates);
+        var added: usize = 0;
         switch (source) {
-            .leaf => |leaf| for (leaf.boundary.keys()) |key| {
-                try self.addPort(key, source.port(key).?, base);
+            .leaf => |leaf| {
+                for (leaf.boundary.keys(), updates) |key, *entry| {
+                    entry.* = self.updatedPort(key, source.port(key).?, base, &added);
+                }
+                std.mem.sortUnstable(Ports.Entry, updates, {}, Ports.lessThan);
             },
             .stitch => |stitch| {
                 var entries = stitch.ports.iterator();
-                while (entries.next()) |entry| try self.addPort(entry.key, entry.port, base);
+                for (updates) |*update| {
+                    const entry = entries.next().?;
+                    update.* = self.updatedPort(entry.key, entry.port, base, &added);
+                }
             },
         }
+        self.ports.root = try Ports.merge(self.port_arena.allocator(), self.ports.root, updates, &self.stats.frontier_nodes);
+        self.ports.len += added;
+        self.stats.boundary_entries += updates.len;
     }
 
-    fn addPort(self: *StitchedCompositions, key: Property, port: Port, base: u64) !void {
+    fn updatedPort(self: *const StitchedCompositions, key: Property, port: Port, base: u64, added: *usize) Ports.Entry {
         const previous = self.ports.get(key);
+        if (previous == null) added.* += 1;
         const output = shift(port.output, base);
-        try self.ports.put(self.port_arena.allocator(), key, .{
+        return .{ .key = key, .port = .{
             .input = if (previous) |old| old.input else shift(port.input, base),
             .output = output,
             .known = self.facts.get(output) orelse port.known,
-        }, &self.stats.frontier_nodes);
-        self.stats.boundary_entries += 1;
+        } };
     }
 
     const Publication = union(enum) {
@@ -836,10 +864,10 @@ const StitchedCompositions = struct {
         }
         while (work.pop()) |fact| try result.propagate(allocator, fact, &work);
         switch (left) {
-            .leaf => try result.addBoundary(left, 0),
+            .leaf => try result.addBoundary(allocator, left, 0),
             .stitch => |published| result.ports = published.ports,
         }
-        try result.addBoundary(right, split);
+        try result.addBoundary(allocator, right, split);
         return result;
     }
 
@@ -1571,6 +1599,12 @@ test "sparse compositional graph shares a large frontier when one port changes" 
     const empty: Composition = .{};
     var published = try StitchedCompositions.init(allocator, .{ .leaf = &large }, .{ .leaf = &empty });
     defer published.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 8191), published.stats.frontier_nodes);
+    for (0..4096) |index| {
+        const key: Property = .{ .region = @intCast(index), .kind = .occupancy };
+        try std.testing.expectEqual(@as(?bool, false), published.ports.get(key).?.known);
+    }
 
     const changed: Property = .{ .region = 2048, .kind = .occupancy };
     var writer: Block = .{};

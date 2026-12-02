@@ -710,3 +710,14 @@ port separately. The arena also retains intermediate paths when a
 single stitch inserts many ports, so initial and wide publication need
 a bulk builder before drawing memory conclusions. Routing inside a
 destination graph is a different cost and still depends on stitch depth.
+
+Frontier publication now sorts an incoming hash boundary once and
+merges a sorted batch into the persistent radix tree. Already
+published boundaries are traversed in key order. The merge visits
+changed prefixes once and allocates a node only for the final tree.
+It shares untouched subtrees and uses inline scratch for small
+batches. For 4,096 distinct ports, initial publication allocates
+exactly 8,191 nodes, the size of the final binary radix tree. A
+subsequent change to one port still creates 13 nodes and leaves the
+original frontier intact. Wide right operands still require one pass
+over their ports and temporary storage proportional to boundary width.
