@@ -773,3 +773,23 @@ test verifies repair of the second operand when two generation
 ports identify the same storage. Reduction currently leaves these
 obligations in the graph; it does not yet infer symbolic equalities
 or abstract generations at loop headers.
+
+## Finite equality for generation loops
+
+For the deterministic generation-only fragment, a loop boundary can
+retain the equality partition of its live tokens. Fresh operations
+produce tokens distinct from all boundary tokens. Copies preserve
+identity and checks only compare it. These operations are invariant
+under bijective renaming, so a canonical first-occurrence numbering
+represents all concrete states in a partition. The closure repeatedly
+applies the same graph interpreter until a boundary partition repeats
+or an obligation fails. A repeated partition covers all later steps
+in this deterministic fragment. The number of partitions is finite
+for a fixed interface but grows quickly with its width.
+
+The test checks two cases. Keeping the original snapshot reports a
+failure on the second iteration. Reacquiring it on each iteration
+stabilizes after one transfer, although concrete generations keep
+changing. The algorithm exposes a finite oracle for this fragment.
+It does not yet factor independent ports, express custody of historical
+values, or compose nondeterministic loop summaries.

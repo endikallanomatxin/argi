@@ -1895,3 +1895,113 @@ test "sparse compositional graph repairs the second operand of a generation chec
     defer evaluation.deinit();
     try std.testing.expectEqual(null, try evaluation.run(graph, 0));
 }
+
+// For a fixed generation-only interface, token equality is invariant under
+// renaming. Canonical labels retain the partition of the live boundary.
+fn GenerationClosure(comptime width: usize) type {
+    return struct {
+        const Self = @This();
+        const Labels = [width]u32;
+        const Coordinate = StitchedCompositions.Value;
+
+        normal: std.AutoHashMapUnmanaged(Labels, void) = .empty,
+        failure: ?StitchedCompositions.Operation = null,
+
+        fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.normal.deinit(allocator);
+        }
+
+        fn normalize(tokens: [width]Coordinate) Labels {
+            var labels: Labels = undefined;
+            var count: u32 = 0;
+            for (tokens, 0..) |token, index| {
+                for (tokens[0..index], 0..) |previous, prior| {
+                    if (std.meta.eql(token, previous)) {
+                        labels[index] = labels[prior];
+                        break;
+                    }
+                } else {
+                    labels[index] = count;
+                    count += 1;
+                }
+            }
+            return labels;
+        }
+
+        fn external(label: u32) Coordinate {
+            // Real instances are strictly less than the graph's u64 count.
+            return .{ .instance = std.math.maxInt(u64), .local = @enumFromInt(label) };
+        }
+
+        fn close(allocator: std.mem.Allocator, body: StitchedCompositions.Ref, ports: [width]Property, entry: Labels) !Self {
+            if (body.frontier() != width) return error.InvalidInterface;
+            var boundary: [width]StitchedCompositions.Port = undefined;
+            for (ports, &boundary, 0..) |property, *port, index| {
+                if (property.kind != .generation) return error.InvalidInterface;
+                for (ports[0..index]) |previous| {
+                    if (previous.region == property.region) return error.InvalidInterface;
+                }
+                port.* = body.port(property) orelse return error.InvalidInterface;
+            }
+            var evaluation: Interpreter = .{ .root = body, .allocator = allocator };
+            defer evaluation.deinit();
+            var result: Self = .{};
+            errdefer result.deinit(allocator);
+            var tokens: [width]Coordinate = undefined;
+            for (entry, &tokens) |label, *token| token.* = external(label);
+            var state = normalize(tokens);
+
+            while (!(try result.normal.getOrPut(allocator, state)).found_existing) {
+                evaluation.values.clearRetainingCapacity();
+                for (boundary, state) |port, label| {
+                    try evaluation.values.put(allocator, port.input, .{ .generation = external(label) });
+                }
+                if (try evaluation.run(body, 0)) |failure| {
+                    result.failure = failure;
+                    break;
+                }
+                for (boundary, &tokens) |port, *token|
+                    token.* = evaluation.readValue(port.output).generation;
+                state = normalize(tokens);
+            }
+            return result;
+        }
+    };
+}
+
+test "sparse compositional graph closes generation loops by boundary equality" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    var body: Block = .{};
+    defer body.deinit(allocator);
+    try body.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try body.emit(allocator, generation, .fresh);
+    var graph: Composition = .{};
+    defer graph.deinit(allocator);
+    _ = try graph.append(allocator, &body);
+
+    const Closure = GenerationClosure(2);
+    const root: StitchedCompositions.Ref = .{ .leaf = &graph };
+    var stale = try Closure.close(allocator, root, .{ generation, snapshot }, .{ 7, 7 });
+    defer stale.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), stale.normal.count());
+    try std.testing.expect(stale.normal.contains(.{ 0, 0 }));
+    try std.testing.expect(stale.normal.contains(.{ 0, 1 }));
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(stale.failure.?.local));
+
+    // Reacquiring the snapshot at the end of each iteration keeps
+    // equality, although the concrete generation changes every time.
+    var refreshed: Block = .{};
+    defer refreshed.deinit(allocator);
+    try refreshed.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try refreshed.emit(allocator, generation, .fresh);
+    try refreshed.emitFrom(allocator, snapshot, generation, .copy);
+    var refreshed_graph: Composition = .{};
+    defer refreshed_graph.deinit(allocator);
+    _ = try refreshed_graph.append(allocator, &refreshed);
+    var live = try Closure.close(allocator, .{ .leaf = &refreshed_graph }, .{ generation, snapshot }, .{ 7, 7 });
+    defer live.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), live.normal.count());
+    try std.testing.expectEqual(null, live.failure);
+}
