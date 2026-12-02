@@ -557,6 +557,12 @@ pub const CheckedWrites = struct {
         }
     };
 
+    const Property = enum { occupancy, writable };
+    const FactKey = struct {
+        region: Region,
+        property: Property = .occupancy,
+    };
+
     const Overlay = struct {
         allocator: std.mem.Allocator,
         input: []const State,
@@ -564,7 +570,7 @@ pub const CheckedWrites = struct {
         writable: []const bool = &.{},
         writes: std.AutoHashMapUnmanaged(Region, State) = .empty,
 
-        facts: std.AutoHashMapUnmanaged(Region, State) = .empty,
+        facts: std.AutoHashMapUnmanaged(FactKey, State) = .empty,
         retirements: std.AutoHashMapUnmanaged(Region, void) = .empty,
 
         fn deinit(self: *Overlay) void {
@@ -576,19 +582,30 @@ pub const CheckedWrites = struct {
         fn read(self: *const Overlay, region: Region) ?State {
             var layer: ?*const Overlay = self;
             while (layer) |current| : (layer = current.parent) {
-                if (current.writes.get(region) orelse current.facts.get(region)) |value| return value;
+                if (current.writes.get(region) orelse current.facts.get(.{ .region = region })) |value| return value;
             }
             const index = @intFromEnum(region);
             return if (index < self.input.len) self.input[index] else null;
         }
 
         fn entryFact(self: *const Overlay, region: Region) ?State {
+            return self.entryProperty(.{ .region = region });
+        }
+
+        // A writable property uses occupied for granted and vacant for denied.
+        fn entryProperty(self: *const Overlay, key: FactKey) ?State {
             var layer: ?*const Overlay = self;
             while (layer) |current| : (layer = current.parent) {
-                if (current.facts.get(region)) |value| return value;
+                if (current.facts.get(key)) |value| return value;
             }
-            const index = @intFromEnum(region);
-            return if (index < self.input.len) self.input[index] else null;
+            const index = @intFromEnum(key.region);
+            return switch (key.property) {
+                .occupancy => if (index < self.input.len) self.input[index] else null,
+                .writable => if (index < self.writable.len)
+                    (if (self.writable[index]) .occupied else .vacant)
+                else
+                    null,
+            };
         }
 
         fn retire(self: *Overlay, region: Region) !void {
@@ -910,7 +927,7 @@ const ControlGraph = struct {
                 .guard => |guard| {
                     const state = storage.read(guard.region) orelse blk: {
                         try self.fork(successor(current, guard.vacant), storage, .{ .region = guard.region, .value = .vacant }, visitor);
-                        try storage.facts.put(storage.allocator, guard.region, .occupied);
+                        try storage.facts.put(storage.allocator, .{ .region = guard.region }, .occupied);
                         break :blk .occupied;
                     };
                     const next = if (state == .vacant) guard.vacant else guard.occupied;
@@ -930,19 +947,22 @@ const ControlGraph = struct {
     fn interpret(body: *const CheckedWrites, storage: *CheckedWrites.Overlay, visitor: anytype) !bool {
         for (body.segments.items) |segment| {
             try CheckedWrites.applyWrites(&segment.writes, storage);
-            const expected = segment.expected orelse {
-                if (CheckedWrites.mayWrite(storage.writable, segment.check)) continue;
-                try visitor.violation(segment.check, storage);
-                return false;
+            const key: CheckedWrites.FactKey = .{
+                .region = segment.check,
+                .property = if (segment.expected == null) .writable else .occupancy,
             };
-            const state = storage.read(segment.check);
+            const expected = segment.expected orelse .occupied;
+            const state = switch (key.property) {
+                .occupancy => storage.read(key.region),
+                .writable => storage.entryProperty(key),
+            };
             if (state == expected) continue;
             if (state != null) {
                 try visitor.violation(segment.check, storage);
                 return false;
             }
             // Report the opposite refinement, then continue on success.
-            const fact = try storage.facts.getOrPut(storage.allocator, segment.check);
+            const fact = try storage.facts.getOrPut(storage.allocator, key);
             std.debug.assert(!fact.found_existing);
             fact.value_ptr.* = if (expected == .occupied) .vacant else .occupied;
             try visitor.violation(segment.check, storage);
@@ -968,7 +988,7 @@ const ControlGraph = struct {
             .writable = parent.writable,
         };
         defer storage.deinit();
-        if (assumption) |fact| try storage.facts.put(storage.allocator, fact.region, fact.value);
+        if (assumption) |fact| try storage.facts.put(storage.allocator, .{ .region = fact.region }, fact.value);
         return self.run(root, &storage, visitor);
     }
 
@@ -1238,7 +1258,7 @@ test "safety effect graph reports failure entry conditions across intervening wr
 // A reusable materialization of the outcome relation for fixed alias
 // coordinates. Different clauses may overlap when control is nondeterministic.
 const PublishedOutcomes = struct {
-    const Binding = struct { region: Region, value: State, retires_entry: bool = false };
+    const Binding = struct { region: Region, value: State, property: CheckedWrites.Property = .occupancy, retires_entry: bool = false };
     const Clause = struct {
         first: usize,
         effects: usize,
@@ -1273,7 +1293,7 @@ const PublishedOutcomes = struct {
         while (layer) |current| : (layer = current.parent) {
             var facts = current.facts.iterator();
             while (facts.next()) |fact|
-                try self.bindings.append(self.allocator, .{ .region = fact.key_ptr.*, .value = fact.value_ptr.* });
+                try self.bindings.append(self.allocator, .{ .region = fact.key_ptr.region, .property = fact.key_ptr.property, .value = fact.value_ptr.* });
         }
         const effects = self.bindings.items.len;
         if (failure == null) {
@@ -1296,12 +1316,12 @@ const PublishedOutcomes = struct {
         });
     }
 
-    fn apply(self: *const PublishedOutcomes, input: []const State, visitor: anytype) !void {
-        var path: CheckedWrites.Overlay = .{ .allocator = self.allocator, .input = input };
+    fn apply(self: *const PublishedOutcomes, input: []const State, writable: []const bool, visitor: anytype) !void {
+        var path: CheckedWrites.Overlay = .{ .allocator = self.allocator, .input = input, .writable = writable };
         defer path.deinit();
         clauses: for (self.clauses.items) |clause| {
             for (self.bindings.items[clause.first..clause.effects]) |fact| {
-                if (path.entryFact(fact.region) != fact.value) continue :clauses;
+                if (path.entryProperty(.{ .region = fact.region, .property = fact.property }) != fact.value) continue :clauses;
             }
             if (clause.violation) |region| {
                 try visitor.violation(region, &path);
@@ -1324,6 +1344,7 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
     const b: Region = @enumFromInt(1);
     var body: CheckedWrites = .{};
     defer body.deinit(allocator);
+    try body.requireState(allocator, a, null);
     try body.tail.update(allocator, a, .occupied, true);
     try body.requireOccupied(allocator, b);
     const graph: ControlGraph = .{ .nodes = &.{
@@ -1338,11 +1359,11 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
         defer symbolic.deinit();
         try graph.run(@enumFromInt(2), &symbolic, &published);
     }
-    try std.testing.expectEqual(@as(usize, 3), published.clauses.items.len);
+    try std.testing.expectEqual(@as(usize, 4), published.clauses.items.len);
 
     const Events = struct {
         output: ?[2]State = null,
-        failed: bool = false,
+        failed: ?Region = null,
         retired: bool = false,
 
         fn normal(self: *@This(), path: *const CheckedWrites.Overlay) !void {
@@ -1351,18 +1372,18 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
         }
 
         fn violation(self: *@This(), region: Region, _: *const CheckedWrites.Overlay) !void {
-            try std.testing.expectEqual(b, region);
-            self.failed = true;
+            self.failed = region;
         }
     };
-    for (0..4) |entry| {
-        const input = [2]State{ @enumFromInt(entry & 1), @enumFromInt(entry >> 1) };
-        var concrete: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &input };
+    for (0..8) |entry| {
+        const input = [2]State{ @enumFromInt(entry & 1), @enumFromInt((entry >> 1) & 1) };
+        const writable = [2]bool{ entry & 4 != 0, false };
+        var concrete: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &input, .writable = &writable };
         defer concrete.deinit();
         var expected: Events = .{};
         try graph.run(@enumFromInt(2), &concrete, &expected);
         var actual: Events = .{};
-        try published.apply(&input, &actual);
+        try published.apply(&input, &writable, &actual);
         try std.testing.expectEqualDeep(expected, actual);
     }
 }

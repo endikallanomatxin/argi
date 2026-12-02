@@ -358,3 +358,12 @@ and the destination and checks that both failures leave storage and
 observations unchanged. Permissions are immutable for this fragment.
 Loan acquisition, completion and symbolic permission conditions in
 published outcome clauses still require representation.
+
+Published outcome predicates now distinguish occupancy and write authority
+by property as well as region. An unresolved authority check refines the
+denied and granted alternatives and retains their distinct conditions.
+Replaying the published summary matches those predicates against the
+caller's occupancy and authority. The test compares direct evaluation and
+replay across all relevant concrete assignments, including denial before
+any write or retirement. These facts still describe immutable entry
+authority; they do not model executions that acquire or return it.
