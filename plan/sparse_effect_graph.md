@@ -1217,3 +1217,11 @@ outputs and make the same number of allocations requesting the same
 total bytes. The measurement covers composition, excluding operand
 construction. Surviving nodes are still copied, making this an owned
 correctness baseline for selective persistent sharing.
+
+Substitution also exposes redundant predicates at the boundary. An
+alias select's fallback is reached only when its predicate is false,
+so a nested select on the same pair can be bypassed before importing
+it. This applies to the symmetric ordering of the pair and needs no
+separation assumption. Alternating writes composed 4,096 times keep
+four published terms, including the two constants. The regression
+checks the aliased and disjoint interpretations after every step.

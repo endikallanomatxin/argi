@@ -3853,6 +3853,19 @@ const AliasEffect = struct {
         memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
         inputs: ?*Import = null,
 
+        const Term = struct {
+            source: *Import,
+            id: Id,
+
+            fn resolve(self: Term) Term {
+                const prefix = self.source.inputs orelse return self;
+                return switch (self.source.effect.nodes.items[@intFromEnum(self.id)]) {
+                    .input => |port| .{ .source = prefix, .id = prefix.effect.outputs.items[port] },
+                    else => self,
+                };
+            }
+        };
+
         fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
             if (id == .no or id == .yes) return id;
             if (self.memo.get(id)) |existing| return existing;
@@ -3864,7 +3877,19 @@ const AliasEffect = struct {
                     try builder.intern(allocator, .{ .input = port }),
                 .select => |select| blk: {
                     var reduced = select;
-                    reduced.fallback = try self.term(builder, allocator, select.fallback);
+                    var fallback = (Term{ .source = self, .id = select.fallback }).resolve();
+                    while (true) {
+                        const previous = switch (fallback.source.effect.nodes.items[@intFromEnum(fallback.id)]) {
+                            .select => |candidate| candidate,
+                            else => break,
+                        };
+                        const same = previous.read == select.read and previous.write == select.write;
+                        const reversed = previous.read == select.write and previous.write == select.read;
+                        if (!same and !reversed) break;
+                        // The fallback is only reached when this alias test is false.
+                        fallback = (Term{ .source = fallback.source, .id = previous.fallback }).resolve();
+                    }
+                    reduced.fallback = try fallback.source.term(builder, allocator, fallback.id);
                     const constant: Id = if (select.value) .yes else .no;
                     if (reduced.fallback == constant) break :blk constant;
                     break :blk try builder.intern(allocator, .{ .select = reduced });
@@ -4050,4 +4075,39 @@ test "sparse compositional graph translation does not allocate for overwritten t
     try std.testing.expectEqualSlices(AliasEffect.Node, small_result.nodes.items, large_result.nodes.items);
     try std.testing.expectEqualSlices(AliasEffect.Check, small_result.checks.items, large_result.checks.items);
     try std.testing.expectEqualSlices(AliasEffect.Id, small_result.outputs.items, large_result.outputs.items);
+}
+
+test "sparse compositional graph removes repeated alias predicates at the seam" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var clear_block: Block = .{};
+    defer clear_block.deinit(allocator);
+    try clear_block.emit(allocator, a, .{ .set = false });
+    var clear = try AliasEffect.publish(allocator, &clear_block, &ports);
+    defer clear.deinit(allocator);
+    var set_block: Block = .{};
+    defer set_block.deinit(allocator);
+    try set_block.emit(allocator, a, .{ .set = true });
+    var set = try AliasEffect.publish(allocator, &set_block, &ports);
+    defer set.deinit(allocator);
+
+    var result = try clear.then(allocator, &set);
+    defer result.deinit(allocator);
+    for (0..4096) |index| {
+        const last = index % 2 != 0;
+        const next = try result.then(allocator, if (last) &set else &clear);
+        result.deinit(allocator);
+        result = next;
+        try std.testing.expectEqual(@as(usize, 4), result.nodes.items.len);
+        for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+            for ([_]bool{ false, true }) |initial| {
+                var output: [2]bool = undefined;
+                try std.testing.expectEqual(null, result.apply(&mapping, &.{ initial, initial }, &output));
+                try std.testing.expectEqual([2]bool{ last, if (mapping[1] == 0) last else initial }, output);
+            }
+        }
+    }
 }
