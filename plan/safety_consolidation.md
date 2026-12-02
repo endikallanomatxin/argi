@@ -4275,3 +4275,84 @@ The interpreter now distinguishes missing opaque observations from
 unsupported graph syntax. Fixtures 28 and 30 both reach the move in
 `_trusted_uninit_write`, whose destination still lacks automatically
 bound occupancy and dependency coordinates.
+
+### Replacement architecture for the compositional model
+
+Treat the current factored interpreter as a baseline for experiments. Stop
+adding operation-specific coordinate tables to it. Its useful result is the
+semantics of composition, including violations on prefixes that never return.
+Its frame is a poor source of semantics: it assigns a meaning to each bit
+through separate tables, and an operation must know which table created its
+operands. Turning those tables into an interface would retain the problem.
+
+The replacement candidate is a sparse typed store with explicit observations.
+Its minimum vocabulary is:
+
+- A place identifies storage, and a region identifies a backing reservation or
+  an abstract subset of it. Paths select fields, active payloads and elements.
+  Overlap is typed and can be unknown. Distinct names do not prove disjointness.
+- A value has initialization, a type, and sparse projected contents. Reference
+  leaves carry an observed target and its generation. Loading a reference from
+  a place yields the stored observation. The generation of the place is a
+  separate fact. Erased handles retain observations and a contract identity.
+- Custody says who must destroy an initialized value. Authority permits access
+  to a region. A storage acquisition receipt grants one consumable permission.
+  A reservation's identity can survive consumption of that permission.
+- Dependencies name observations or resources whose continued validity is
+  required. A container can certify that a selected member is currently
+  initialized and owned even when the member belongs to a summarized set of
+  allocations. This does not revive references saved before removal or growth.
+
+Use typed projection to resolve operands lazily from the existing Semantic
+Graph. The result contains location candidates and traversal obligations. The
+semantic operations then work on those operands: observe or load, copy, move,
+initialize, destroy or retire, and transfer authority. Replacement sequences
+evaluation of the destination and RHS, destruction and initialization. A
+field, a choice payload and an indexed slot differ in projection and
+disjointness, while transfer uses the same rules. A checked primitive can
+certify containment or separation on normal return. A trusted assumption has
+local scope, and publication retains ordinary observable effects that its use
+justified.
+
+A function uses the same operations on a store whose entry has symbolic roots.
+Publish its obligations and observable changes in entry-relative coordinates.
+Calls bind those roots to evaluated operands. Unknown aliasing requires the
+summary to preserve the relevant overlap constraint or conservatively combine
+the effects; substituting distinct symbolic names is insufficient. A Virtual
+contract supplies a bound on this same interface, and implementations must
+refine it before erasure. Keep receiver traversal and handle-slot access
+independent of the mapped contract region.
+
+For convergence, intern only keys drawn from the finite analysis unit and its
+interface. Demand creates a typed projection from a finite vocabulary. Open
+indices and recursive projection suffixes collapse to typed region selections
+with conservative overlap. Repeated resource creation uses current and
+summarized instances. When a current instance moves into the summarized set,
+a preexisting observation cannot inherit evidence about every member. A later
+selection can obtain fresh evidence through the store's occupancy and custody
+invariant. This is a candidate abstraction and needs a simulation argument:
+retirement must affect every old observation it can invalidate, and strong
+updates require a definite target. At loops and recursive calls, join the
+whole observable effect, including failures, and use inclusion as the stopping
+criterion. A fixed number of observations per allocation site alone does not
+guarantee convergence if paths or predicates can grow independently.
+
+Evaluate three representations with the same operation semantics. A small
+enumerable relation is the oracle for aliasing, order and joins. A sparse
+symbolic store with guarded updates is the implementation candidate. Keep
+conditions factored where possible and use decision diagrams only where a
+representative test shows correlations worth retaining. A flat may/must store
+is the simpler comparison and should be tested for precision loss at
+conditional replacement. Avoid trace-based summaries: repeated composition
+would retain intermediate state that no interface observes.
+
+The first replacement gate is a single operation fragment: move a resource
+out, initialize the same place again, and observe it through an old handle
+and a fresh one. Execute the same fragment for lexical places, projected
+record fields and opaque positions. Enumerate aliased and distinct inputs,
+and include a conditional branch in which the old handle survives. Compare
+direct interpretation, composed summary application and the concrete oracle.
+Then add a Virtual contract that admits the same transfer. Require equal
+verdicts and record the facts retained and work performed before deleting the
+corresponding observation and custody paths in the old interpreter. Keep
+DynamicArray growth and allocator failure as subsequent external gates.
