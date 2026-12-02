@@ -124,3 +124,25 @@ The result applies to total unary effects and exact partitions. A
 non-total operation introduces reachability dependencies across otherwise
 disjoint groups, and a may-overlap footprint cannot be treated as an exact
 partition.
+
+## Last-writer reduction
+
+An unconditional overwrite with no observations, checks, ownership changes or
+other effects can discard every earlier overwrite of the same symbolic port.
+Under any exact alias partition, the last write to a concrete region is the
+maximum over the last writes of the ports mapped to that region. This yields
+an alias-stable reduction in one scan, with one value and ordinal per written
+port and no replay or sort. Identity is represented by an absent entry.
+
+This rule can apply to an independently justified property of a compound
+operation. It cannot erase the complete operation if intermediate
+observations, generation changes or authority transitions remain relevant.
+For example, interleaving a toggle on one port between constant writes to
+another makes its position relative to the surviving write relevant after
+the ports merge. The fallback witness remains necessary for the general
+unary experiment. Ordinals in this test are local to one fragment;
+maintaining relative order across repeated composition is still open.
+
+The exhaustive Zig test covers 46,656 six-write sequences, all five alias
+partitions of three ports and all eight initial states. It compares with
+direct writes into a concrete array instead of replaying the reduced effects.

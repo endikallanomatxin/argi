@@ -134,6 +134,39 @@ const Specialization = struct {
     }
 };
 
+// A total overwrite carries no dependency on the previous value. Its
+// boundary retains the position of its final write so specialization can
+// choose the last writer even when symbolic ports coalesce.
+const Overwrite = struct {
+    ordinal: u32,
+    value: State,
+
+    fn latest(first: Overwrite, second: Overwrite) Overwrite {
+        return if (first.ordinal > second.ordinal) first else second;
+    }
+
+    fn effect(self: Overwrite) Effect {
+        const outcome: Outcome = if (self.value == .occupied) .occupied else .vacant;
+        return .{ .outcomes = .{ outcome, outcome } };
+    }
+};
+
+fn specializeOverwrites(
+    allocator: std.mem.Allocator,
+    ports: []const ?Overwrite,
+    mapping: []const Region,
+) !std.AutoArrayHashMapUnmanaged(Region, Overwrite) {
+    std.debug.assert(ports.len == mapping.len);
+    var result: std.AutoArrayHashMapUnmanaged(Region, Overwrite) = .empty;
+    errdefer result.deinit(allocator);
+    for (ports, mapping) |port, region| {
+        const write = port orelse continue;
+        const entry = try result.getOrPut(allocator, region);
+        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.latest(write) else write;
+    }
+    return result;
+}
+
 test "safety effect graph composition agrees with a bounded sequential oracle" {
     const operations = [_]Effect{
         .{},
@@ -240,5 +273,42 @@ test "safety effect graph replays only the ports that become aliases" {
         var separated = try Specialization.init(allocator, &ports, &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) });
         defer separated.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 0), separated.replayed);
+    }
+}
+
+test "safety effect graph specializes compact overwrites without retaining writes" {
+    const allocator = std.testing.allocator;
+    // Enumerate six writes over three ports, with all possible values.
+    for (0..46656) |encoded| {
+        var rest = encoded;
+        var ports = [_]?Overwrite{null} ** 3;
+        var writes: [6]struct { port: usize, value: State } = undefined;
+        for (&writes, 0..) |*write, index| {
+            const digit = rest % 6;
+            rest /= 6;
+            write.* = .{ .port = digit / 2, .value = @enumFromInt(digit % 2) };
+            ports[write.port] = .{ .ordinal = @intCast(index), .value = write.value };
+        }
+        // Every partition of three ports, up to renaming.
+        const a: Region = @enumFromInt(0);
+        const b: Region = @enumFromInt(1);
+        const c: Region = @enumFromInt(2);
+        for ([_][3]Region{ .{ a, a, a }, .{ a, a, b }, .{ a, b, a }, .{ a, b, b }, .{ a, b, c } }) |mapping| {
+            var specialized = try specializeOverwrites(allocator, &ports, &mapping);
+            defer specialized.deinit(allocator);
+            for (0..8) |initial| {
+                var expected: [3]State = undefined;
+                for (&expected, 0..) |*state, region|
+                    state.* = @enumFromInt((initial >> @intCast(region)) & 1);
+                for (writes) |write| expected[@intFromEnum(mapping[write.port])] = write.value;
+                for (expected, 0..) |state, region| {
+                    const actual = if (specialized.get(@enumFromInt(region))) |write| write.effect() else Effect{};
+                    try std.testing.expectEqual(
+                        if (state == .occupied) Outcome.occupied else .vacant,
+                        actual.outcomes[(initial >> @intCast(region)) & 1],
+                    );
+                }
+            }
+        }
     }
 }
