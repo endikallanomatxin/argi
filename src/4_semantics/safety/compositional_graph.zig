@@ -4465,3 +4465,81 @@ test "sparse compositional graph imports a shared boundary producer once" {
         try std.testing.expectEqual(expected, try suffix.term(&builder, allocator, @enumFromInt(index)));
     try std.testing.expectEqual(@as(usize, count + 1), prefix.visited + suffix.visited);
 }
+
+test "sparse compositional graph agrees with concrete execution under either grouping" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+        .{ .region = 3, .kind = .occupancy },
+    };
+    const Instruction = struct {
+        port: usize,
+        expected: bool,
+        writes: bool,
+
+        fn decode(index: usize) @This() {
+            return .{ .port = index / 4, .expected = index & 1 != 0, .writes = index & 2 != 0 };
+        }
+
+        fn publish(self: @This(), gpa: std.mem.Allocator, origin: DiagnosticId) !AliasEffect {
+            var block: Block = .{};
+            defer block.deinit(gpa);
+            try block.emit(gpa, ports[self.port], if (self.writes)
+                .{ .set = self.expected }
+            else
+                .{ .require = self.expected });
+            if (!self.writes) block.operations.items[0].diagnostic = origin;
+            return AliasEffect.publish(gpa, &block, &ports);
+        }
+    };
+    const choices = ports.len * 4;
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (0..choices * choices * choices) |program| {
+        const operations = [3]Instruction{
+            .decode(program % choices),
+            .decode(program / choices % choices),
+            .decode(program / (choices * choices)),
+        };
+        var first = try operations[0].publish(allocator, @enumFromInt(0));
+        defer first.deinit(allocator);
+        var second = try operations[1].publish(allocator, @enumFromInt(1));
+        defer second.deinit(allocator);
+        var third = try operations[2].publish(allocator, @enumFromInt(2));
+        defer third.deinit(allocator);
+        var pair_left = try first.then(allocator, &second);
+        defer pair_left.deinit(allocator);
+        var pair_right = try second.then(allocator, &third);
+        defer pair_right.deinit(allocator);
+        var left = try pair_left.then(allocator, &third);
+        defer left.deinit(allocator);
+        var right = try first.then(allocator, &pair_right);
+        defer right.deinit(allocator);
+
+        for (partitions) |mapping| {
+            for (0..8) |bits| {
+                var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+                const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+                const diagnostic: ?DiagnosticId = execute: {
+                    for (operations, 0..) |op, index| {
+                        const place = &storage[mapping[op.port]];
+                        if (op.writes) {
+                            place.* = op.expected;
+                        } else if (place.* != op.expected) {
+                            break :execute @enumFromInt(index);
+                        }
+                    }
+                    break :execute null;
+                };
+                for ([_]*const AliasEffect{ &left, &right }) |summary| {
+                    var output: [3]bool = undefined;
+                    try std.testing.expectEqual(diagnostic, summary.apply(&mapping, &input, &output));
+                    if (diagnostic == null)
+                        try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+                }
+            }
+        }
+    }
+}

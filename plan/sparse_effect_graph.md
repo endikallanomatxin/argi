@@ -1282,3 +1282,11 @@ different input leaves to one 256-decision chain. Translation
 visits 257 producer nodes in total, with a separate binding lookup
 for each input. A path that crosses decisions before the boundary
 still needs context-sensitive translation.
+
+The Boolean publisher and composer have an exhaustive associativity
+regression against an independent storage interpreter. It enumerates
+all 1,728 three-instruction sequences of writes and requirements on
+three ports. Both groupings must agree with direct execution on the
+first diagnostic or all output values across all five alias partitions
+and eight initial valuations. This covers the currently implemented
+Boolean effects and provides a baseline for changing their storage.
