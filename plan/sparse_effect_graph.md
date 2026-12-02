@@ -691,3 +691,22 @@ The test publishes a previously proved check 10,000 times with no
 allocations and verifies that a contradictory suffix remains present
 and reports its first failure. Mixed writes, checks and copies still
 use the graph and its ordinary reduction rules.
+
+## Persistent frontier index
+
+Published stitches now use a compressed binary radix tree keyed by the
+34 bits of region and property kind. A stitch shares the left root when
+it is already published and copies only the paths updated by incoming
+ports. Lookup depth is bounded by the key width, independent of stitch
+depth. The right ports still require a scan because their instance
+coordinates shift. Published trees borrow subtrees from their left
+operand; the operand must outlive the result.
+
+The new test changes one port in a 4,096-port frontier. It updates one
+boundary entry, creates 13 index nodes, and verifies that the untouched
+root child is shared and the old frontier still has its original value.
+Initial conversion from an assembled hash frontier still inserts each
+port separately. The arena also retains intermediate paths when a
+single stitch inserts many ports, so initial and wide publication need
+a bulk builder before drawing memory conclusions. Routing inside a
+destination graph is a different cost and still depends on stitch depth.
