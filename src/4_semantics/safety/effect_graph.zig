@@ -458,15 +458,37 @@ const CheckedWrites = struct {
     // The zero-iteration exit is always the input. On a positive exit,
     // storage contains the only additional normal exit. After failure in
     // the first iteration, storage has no positive-exit meaning.
-    fn applyClosure(self: *const CheckedWrites, storage: []State, scratch: []State) ClosureResult {
-        if (self.apply(storage)) |region| return .{ .positive_exit = false, .violation = region };
+    const Closure = struct {
+        body: *const CheckedWrites,
+        repeated_violation: ?Region,
 
-        // After the first success, every location written by the body has
-        // its final constant value. A second success must reproduce that
-        // state. Use scratch so a failed second iteration leaves the first
-        // normal exit available to the caller.
-        @memcpy(scratch, storage);
-        return .{ .positive_exit = true, .violation = self.apply(scratch) };
+        fn apply(self: Closure, storage: []State) ClosureResult {
+            if (self.body.apply(storage)) |region|
+                return .{ .positive_exit = false, .violation = region };
+            return .{ .positive_exit = true, .violation = self.repeated_violation };
+        }
+    };
+
+    // Compile after exact alias substitution. A check before its region's
+    // first write is the only kind whose result can change after success.
+    fn closure(self: *const CheckedWrites, allocator: std.mem.Allocator) !Closure {
+        var final: std.AutoHashMapUnmanaged(Region, State) = .empty;
+        defer final.deinit(allocator);
+        var entry_checks: std.ArrayList(Region) = .empty;
+        defer entry_checks.deinit(allocator);
+        for (self.segments.items) |segment| {
+            for (segment.writes.nodes.items) |entry|
+                try final.put(allocator, entry.region, entry.value);
+            if (!final.contains(segment.check))
+                try entry_checks.append(allocator, segment.check);
+        }
+        for (self.tail.nodes.items) |entry|
+            try final.put(allocator, entry.region, entry.value);
+        for (entry_checks.items) |region| {
+            if (final.get(region) == .vacant)
+                return .{ .body = self, .repeated_violation = region };
+        }
+        return .{ .body = self, .repeated_violation = null };
     }
 
     fn applyWrites(writes: *const OrderedWrites, storage: []State) void {
@@ -646,11 +668,11 @@ test "safety effect graph checked overwrite loops stabilize without a state prod
             var specialized: CheckedWrites = .{};
             defer specialized.deinit(allocator);
             try specialized.stitch(allocator, &body, &mapping);
+            const closure = try specialized.closure(allocator);
             for (0..4) |entry| {
                 var storage = [2]State{ @enumFromInt(entry & 1), @enumFromInt(entry >> 1) };
                 var concrete = storage;
-                var scratch: [2]State = undefined;
-                const actual = specialized.applyClosure(&storage, &scratch);
+                const actual = closure.apply(&storage);
                 var expected_exit: ?[2]State = null;
                 var expected_failure: ?Region = null;
                 for (0..5) |_| {

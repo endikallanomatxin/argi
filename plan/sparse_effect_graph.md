@@ -228,10 +228,21 @@ from the first or second execution if either fails. This bound follows from
 the operation semantics and does not apply to bodies with moves, toggles,
 conditional writes, or observation renewal.
 
-The prototype evaluates the second execution in scratch storage to retain
-the normal exit when that execution reports a violation. It needs one spare
-state vector and at most two passes over the specialized fragment. The Zig
-test compares 4,096 bodies, two alias partitions and every input state
-against direct repeated execution. This is a closure query for concrete
-entry states of the experiment; it does not yet publish a composable loop
-node or solve unknown input aliasing.
+After exact alias substitution, the builder can determine the second
+iteration's result on first success without rerunning the body. A check
+preceded by a write to its region sees the same constant in both passes.
+An entry-dependent check on an unwritten region also sees the same value.
+The first entry-dependent check whose region ends vacant is exactly the
+second iteration's failure; if none exists, the second iteration succeeds.
+The published closure therefore adds one optional diagnostic region to a
+borrowed immutable body. Building it takes a scan of the specialized
+fragment and temporary storage proportional to its written footprint and
+entry checks. Applying it evaluates the body once, without a state-vector
+copy. The Zig oracle still compares 4,096 bodies, two alias partitions and
+every input state against direct repeated execution.
+
+The cached diagnostic assumes exact alias coordinates and must be
+recomputed when further substitution changes aliasing. The closure exposes
+its positive exit and reachable violation. It still needs to be wired into
+a graph node that feeds both zero- and positive-iteration exits to an
+arbitrary continuation.
