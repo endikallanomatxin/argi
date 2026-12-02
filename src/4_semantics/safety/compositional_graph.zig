@@ -3920,6 +3920,7 @@ const AliasEffect = struct {
         inputs: ?*Import = null,
         pending: std.ArrayList(Term) = .empty,
         excluded: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        visited: usize = 0,
 
         const Term = struct {
             source: *Import,
@@ -3934,17 +3935,28 @@ const AliasEffect = struct {
             }
         };
 
-        fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) !Id {
+        fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
+            if (id == .no or id == .yes) return id;
             if (self.memo.get(id)) |existing| return existing;
+            const root = (Term{ .source = self, .id = id }).resolve();
+            if (root.source != self) {
+                // A direct boundary binding carries no alias assumptions.
+                // Cache the translation by its producer, even when many
+                // distinct input leaves lead to that same producer.
+                const value = try root.source.term(builder, allocator, root.id);
+                try self.memo.put(allocator, id, value);
+                return value;
+            }
             self.pending.clearRetainingCapacity();
             self.excluded.clearRetainingCapacity();
-            var current: Term = .{ .source = self, .id = id };
+            var current = root;
             var result: Id = while (true) {
                 if (current.id == .no or current.id == .yes) break current.id;
                 // A cached root is reusable only without path assumptions.
                 if (self.excluded.count() == 0) {
                     if (current.source.memo.get(current.id)) |existing| break existing;
                 }
+                if (@import("builtin").is_test) self.visited += 1;
                 const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
                 switch (node) {
                     .constant => unreachable,
@@ -3971,7 +3983,7 @@ const AliasEffect = struct {
                     result = try builder.intern(allocator, .{ .select = select });
                 }
             }
-            if (id != .no and id != .yes) try self.memo.put(allocator, id, result);
+            try self.memo.put(allocator, id, result);
             return result;
         }
 
@@ -4411,4 +4423,45 @@ test "sparse compositional graph bounds interleaved writes under all alias parti
             try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
         }
     }
+}
+
+test "sparse compositional graph imports a shared boundary producer once" {
+    const allocator = std.testing.allocator;
+    const count = 256;
+    var left: AliasEffect = .{};
+    defer left.deinit(allocator);
+    try left.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true }, .{ .input = 0 } });
+    var chain: AliasEffect.Id = @enumFromInt(2);
+    for (1..count + 1) |port| {
+        const next: AliasEffect.Id = @enumFromInt(left.nodes.items.len);
+        try left.nodes.append(allocator, .{ .select = .{
+            .read = 0,
+            .write = @intCast(port),
+            .value = port % 2 == 0,
+            .fallback = chain,
+        } });
+        chain = next;
+    }
+    try left.outputs.resize(allocator, count);
+    @memset(left.outputs.items, chain);
+
+    var right: AliasEffect = .{};
+    defer right.deinit(allocator);
+    try right.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    for (0..count) |port| try right.nodes.append(allocator, .{ .input = @intCast(port) });
+
+    var builder: AliasEffect.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, left.nodes.items[0..2]);
+    var prefix: AliasEffect.Import = .{ .effect = &left };
+    defer prefix.memo.deinit(allocator);
+    defer prefix.pending.deinit(allocator);
+    defer prefix.excluded.deinit(allocator);
+    var suffix: AliasEffect.Import = .{ .effect = &right, .inputs = &prefix };
+    defer suffix.memo.deinit(allocator);
+    const expected = try suffix.term(&builder, allocator, @enumFromInt(2));
+    for (3..count + 2) |index|
+        try std.testing.expectEqual(expected, try suffix.term(&builder, allocator, @enumFromInt(index)));
+    try std.testing.expectEqual(@as(usize, count + 1), prefix.visited + suffix.visited);
 }

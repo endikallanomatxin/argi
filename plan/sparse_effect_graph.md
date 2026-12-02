@@ -1274,3 +1274,11 @@ nodes, a tradeoff to measure before adopting this representation.
 Two interleaved writes repeated across 4,096 compositions retain
 the original term count. A concrete storage oracle checks every
 alias partition and initial Boolean valuation for three ports.
+
+Direct boundary bindings now memoize by the prefix producer as well
+as the suffix input. This is safe because no alias predicate has been
+traversed on that path. An instrumented synthetic test binds 256
+different input leaves to one 256-decision chain. Translation
+visits 257 producer nodes in total, with a separate binding lookup
+for each input. A path that crosses decisions before the boundary
+still needs context-sensitive translation.
