@@ -1116,3 +1116,13 @@ need no seam or propagation and that a read through a merged port does
 connect and reduce. This does not yet remove the unused coordinate
 from the frontier index, where it also identifies the property updated
 by an overwrite.
+
+Exact block compaction now discovers live definitions by worklist.
+It seeds the worklist with output roots and the indexed diagnostic
+chain, follows operands backward, and sorts only the retained
+operations before rebuilding. There is no full interior scan or
+interior-sized temporary bitset. A test reduces 8,192 renewals of
+one property to a single definition and zero read links. The pass
+still scans the frontier and rebuilds the retained operations. Its
+cost grows with that live slice, including any diagnostics that
+still depend on overwritten definitions.

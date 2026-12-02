@@ -155,28 +155,34 @@ const Block = struct {
     // This projection assumes an injective property mapping. Replaying a
     // removed write under later aliasing could change a retained operand.
     fn compactExact(self: *const Block, allocator: std.mem.Allocator) !Block {
-        var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.values.items.len);
+        var live: std.AutoArrayHashMapUnmanaged(OperationId, void) = .empty;
         defer live.deinit(allocator);
-        for (self.boundary.values()) |port| live.set(@intFromEnum(port.output));
-        var index = self.operations.items.len;
-        while (index != 0) {
-            index -= 1;
-            const operation = self.operations.items[index];
-            const check = operation.action == .require or operation.action == .require_same;
-            if (!check and !live.isSet(@intFromEnum(operation.result))) continue;
-            live.set(@intFromEnum(operation.result));
-            switch (operation.action) {
-                .copy, .require, .require_same => live.set(@intFromEnum(operation.input)),
-                .set, .fresh => {},
-            }
-            if (operation.other) |other| live.set(@intFromEnum(other));
+        for (self.boundary.values()) |port| try self.markDefinition(allocator, &live, port.output);
+        var check = self.last_check;
+        while (check) |id| {
+            try live.put(allocator, id, {});
+            check = self.operations.items[@intFromEnum(id)].control_predecessor;
         }
+        var cursor: usize = 0;
+        while (cursor < live.count()) : (cursor += 1) {
+            const operation = self.operations.items[@intFromEnum(live.keys()[cursor])];
+            if (readsOperand(operation.action)) try self.markDefinition(allocator, &live, operation.input);
+            if (operation.other) |other| try self.markDefinition(allocator, &live, other);
+        }
+        const ordered = try allocator.dupe(OperationId, live.keys());
+        defer allocator.free(ordered);
+        const order = struct {
+            fn lessThan(_: void, a: OperationId, b: OperationId) bool {
+                return @intFromEnum(a) < @intFromEnum(b);
+            }
+        };
+        std.mem.sortUnstable(OperationId, ordered, {}, order.lessThan);
 
         var result: Block = .{};
         errdefer result.deinit(allocator);
         result.separation_footprint = try allocator.dupe(Property, self.separation_footprint orelse self.boundary.keys());
-        for (self.operations.items) |operation| {
-            if (!live.isSet(@intFromEnum(operation.result))) continue;
+        for (ordered) |id| {
+            const operation = self.operations.items[@intFromEnum(id)];
             const destination = self.propertyOf(operation.result);
             const source = switch (operation.action) {
                 .set, .fresh => destination,
@@ -187,6 +193,11 @@ const Block = struct {
             result.operations.items[result.operations.items.len - 1].diagnostic = operation.diagnostic;
         }
         return result;
+    }
+
+    fn markDefinition(self: *const Block, allocator: std.mem.Allocator, live: *std.AutoArrayHashMapUnmanaged(OperationId, void), value: ValueId) !void {
+        if (self.values.items[@intFromEnum(value)].producer) |producer|
+            try live.put(allocator, producer, {});
     }
 
     fn propertyOf(self: *const Block, value: ValueId) Property {
@@ -3504,4 +3515,17 @@ test "sparse compositional graph skips unused seam inputs but reconnects repaire
     const stats = try prefix.appendSpecializing(allocator, &reader, &mapping);
     try std.testing.expectEqual(@as(usize, 2), stats.links);
     try std.testing.expectEqual(@as(usize, 1), prefix.bypass.count());
+}
+
+test "sparse compositional graph compacts long overwrite histories from boundary roots" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    for (0..8192) |_| try block.emit(allocator, generation, .fresh);
+    var compact = try block.compactExact(allocator);
+    defer compact.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), compact.operations.items.len);
+    try std.testing.expectEqual(@as(usize, 2), compact.values.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compact.uses.items.len);
 }
