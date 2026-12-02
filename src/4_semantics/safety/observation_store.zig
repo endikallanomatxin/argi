@@ -401,26 +401,32 @@ test "safety sparse store reduced effect preserves retirement and alias obligati
     const source: Place = .{ .root = @enumFromInt(0) };
     const temporary: Place = .{ .root = @enumFromInt(1) };
     const saved: Place = .{ .root = @enumFromInt(2) };
+    const field: Place = .{ .root = source.root, .projections = &.{.{ .field = 0 }} };
     for (1..9) |count| {
-        for ([_][2]Place{ .{ source, temporary }, .{ source, source }, .{ temporary, source } }) |operands| {
-            var direct: Store = .{};
-            defer direct.cells.deinit(allocator);
-            try direct.initialize(allocator, source, .owner);
-            try direct.observe(allocator, source, saved);
-            var summarized: Store = .{ .cells = try direct.cells.clone(allocator) };
-            defer summarized.cells.deinit(allocator);
-            const direct_result: anyerror!void = blk: {
-                for (0..count) |step| {
-                    const from = step % 2;
-                    direct.move(operands[from], operands[1 - from]) catch |err| break :blk err;
+        for ([_][2]Place{ .{ source, temporary }, .{ source, source }, .{ temporary, source }, .{ source, field } }) |operands| {
+            for (0..4) |occupied| {
+                var direct: Store = .{};
+                defer direct.cells.deinit(allocator);
+                if (occupied & 1 != 0) {
+                    try direct.initialize(allocator, source, .owner);
+                    try direct.observe(allocator, source, saved);
                 }
-                break :blk {};
-            };
-            var effect = MoveEffect.start(.first);
-            for (1..count) |step| try effect.append(if (step % 2 == 0) .first else .second);
-            const summary_result: anyerror!void = effect.apply(&summarized, operands);
-            try std.testing.expectEqual(direct_result, summary_result);
-            try std.testing.expectEqualDeep(direct.cells.items, summarized.cells.items);
+                if (occupied & 2 != 0) try direct.initialize(allocator, temporary, .owner);
+                var summarized: Store = .{ .cells = try direct.cells.clone(allocator) };
+                defer summarized.cells.deinit(allocator);
+                const direct_result: anyerror!void = blk: {
+                    for (0..count) |step| {
+                        const from = step % 2;
+                        direct.move(operands[from], operands[1 - from]) catch |err| break :blk err;
+                    }
+                    break :blk {};
+                };
+                var effect = MoveEffect.start(.first);
+                for (1..count) |step| try effect.append(if (step % 2 == 0) .first else .second);
+                const summary_result: anyerror!void = effect.apply(&summarized, operands);
+                try std.testing.expectEqual(direct_result, summary_result);
+                try std.testing.expectEqualDeep(direct.cells.items, summarized.cells.items);
+            }
         }
     }
 }
