@@ -282,3 +282,12 @@ test retains three control nodes and visits two terminal outcomes.
 The hash index is builder data. The graph only needs the nodes.
 This is structural sharing; distinct subgraphs with overlapping outcome
 sets can still force repeated visits.
+
+Guard edges select a successor from the current occupancy of a region.
+The sparse interpreter follows only the matching successor. Testing an
+unchanged region again sees the same fact, including when two symbolic
+operands have been mapped to the same exact region. The test enumerates
+all entry occupancies under both identified and separate guards and
+checks the precise failure condition. This models deterministic
+predicates over concrete entry states; symbolic guards will also need
+to carry facts about their path into later queries.

@@ -743,6 +743,7 @@ const ControlGraph = struct {
         exit,
         linear: struct { body: *const CheckedWrites, next: Id },
         choice: struct { left: Id, right: Id },
+        guard: struct { region: Region, vacant: Id, occupied: Id },
         repeat: struct { loop: CheckedWrites.Closure, next: Id },
     };
 
@@ -796,6 +797,13 @@ const ControlGraph = struct {
                 .choice => |choice| {
                     try self.fork(successor(current, choice.left), storage, visitor);
                     current = successor(current, choice.right);
+                },
+                .guard => |guard| {
+                    const next = switch (storage.read(guard.region)) {
+                        .vacant => guard.vacant,
+                        .occupied => guard.occupied,
+                    };
+                    current = successor(current, next);
                 },
                 .repeat => |repeat| {
                     const next = successor(current, repeat.next);
@@ -951,4 +959,55 @@ test "safety effect graph interns identical alternatives without expanding repea
     try graph.run(root, &storage, &events);
     try std.testing.expectEqual(std.EnumSet(State).initFull(), events.states);
     try std.testing.expectEqual(@as(usize, 2), events.visits);
+}
+
+test "safety effect graph guards share observed state across nested branches" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var writer: CheckedWrites = .{};
+    defer writer.deinit(allocator);
+    try writer.tail.write(allocator, a, .occupied);
+    var failure: CheckedWrites = .{};
+    defer failure.deinit(allocator);
+    try failure.tail.write(allocator, a, .vacant);
+    try failure.requireOccupied(allocator, a);
+
+    const Events = struct {
+        exits: usize = 0,
+        failures: usize = 0,
+
+        fn violation(self: *@This(), region: Region) !void {
+            try std.testing.expectEqual(a, region);
+            self.failures += 1;
+        }
+
+        fn normal(self: *@This(), storage: *const CheckedWrites.Overlay) !void {
+            try std.testing.expectEqual(State.occupied, storage.read(a));
+            self.exits += 1;
+        }
+    };
+    for ([_]Region{ a, b }) |observed| {
+        // After the first guard sees a vacant, checking the same region
+        // again must take its vacant edge. A distinct region can disagree.
+        const graph: ControlGraph = .{ .nodes = &.{
+            .exit,
+            .{ .linear = .{ .body = &writer, .next = @enumFromInt(0) } },
+            .{ .linear = .{ .body = &failure, .next = @enumFromInt(0) } },
+            .{ .guard = .{ .region = observed, .vacant = @enumFromInt(1), .occupied = @enumFromInt(2) } },
+            .{ .guard = .{ .region = a, .vacant = @enumFromInt(3), .occupied = @enumFromInt(0) } },
+        } };
+        for (0..4) |entry| {
+            const input = [2]State{ @enumFromInt(entry & 1), @enumFromInt(entry >> 1) };
+            var storage: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &input };
+            defer storage.writes.deinit(allocator);
+            var events: Events = .{};
+            try graph.run(@enumFromInt(4), &storage, &events);
+            const unsafe = input[0] == .vacant and input[@intFromEnum(observed)] == .occupied;
+            try std.testing.expectEqual(
+                if (unsafe) Events{ .failures = 1 } else Events{ .exits = 1 },
+                events,
+            );
+        }
+    }
 }
