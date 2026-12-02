@@ -35,7 +35,7 @@ relocate_pair := (.first: $&Resource, .second: $&Resource, .left: $&Resource, .r
     relocate_helper(right, second)
 }
 
-forward_pair := (.first: $&Resource, .second: $&Resource, .left: $&Resource, .right: $&Resource) -> () {
+forward_pair := (.unused: $&Manager, .first: $&Resource, .second: $&Resource, .left: $&Resource, .right: $&Resource) -> () {
     relocate_pair(first, second, left, right)
 }
 
@@ -57,7 +57,7 @@ main := () -> (.status_code: Int32 = 0) {
         right ::= Resource(0)
         deinit($&left)
         deinit($&right)
-        forward_pair($&first, $&second, $&left, $&right)
+        forward_pair($&manager, $&first, $&second, $&left, $&right)
         if left.value != 1 { status_code = 3 }
         if right.value != 2 { status_code = 4 }
     }

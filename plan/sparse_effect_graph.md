@@ -465,3 +465,13 @@ completed first move with materialized evaluation. The cache currently
 selects components by summary width and call structure. Discovering
 components inside a wide body and bounding work across wide calls
 remain open.
+
+Summary publication now projects away unused writable formals. The
+boundary retains signature order for surviving ports and remaps both
+local moves and deferred call substitutions. Because callees already
+publish projected boundaries, this also removes unused ports across
+ordinary call edges. The compiled wrapper takes five writable inputs
+but publishes four ports, with the unused input placed first to
+exercise remapping. This projection describes the relocation fragment,
+including the supported contract projection; it is not a claim that an
+unmodelled effect cannot access a removed parameter.

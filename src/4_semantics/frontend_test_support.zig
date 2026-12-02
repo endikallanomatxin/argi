@@ -1302,6 +1302,7 @@ test "safety effect graph derives a four-region interface from compiled calls" {
                 var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
+                try std.testing.expectEqual(@as(usize, 5), function.input.len);
                 try std.testing.expectEqual(@as(usize, 4), summary.formals.len);
                 try std.testing.expectEqual(@as(usize, 3), summaries.entries.count());
 

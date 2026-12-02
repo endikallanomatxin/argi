@@ -503,10 +503,8 @@ fn inferRelocationBody(
     }
     const block = graph.blocks.items[@intFromEnum(body)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    const can_memoize = formals.items.len == 2;
     var result: RelocationSummary = .{
         .formals = try formals.toOwnedSlice(allocator),
-        .can_memoize = can_memoize,
     };
     errdefer result.deinitOwned(allocator);
     for (statements) |statement|
@@ -515,7 +513,50 @@ fn inferRelocationBody(
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
             try lowerRelocation(summaries, &result, result_node, result.formals);
     }
+    try compactRelocationBoundary(allocator, &result);
+    result.can_memoize = result.can_memoize and result.formals.len == 2;
     return result;
+}
+
+fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationSummary) !void {
+    const remap = try allocator.alloc(?Region, summary.formals.len);
+    defer allocator.free(remap);
+    @memset(remap, null);
+    const used: Region = @enumFromInt(0);
+    for (summary.operations.items) |operation| {
+        const ports = switch (operation) {
+            .move => |*move| move,
+            .call => |call| call.mapping,
+        };
+        for (ports) |port| remap[@intFromEnum(port)] = used;
+    }
+
+    var count: usize = 0;
+    for (remap) |*port| {
+        if (port.* == null) continue;
+        port.* = @enumFromInt(count);
+        count += 1;
+    }
+    if (count == summary.formals.len) return;
+
+    const formals = try allocator.alloc(Graph.GlobalBindingId, count);
+    errdefer allocator.free(formals);
+    for (summary.formals, remap) |binding, port| {
+        if (port) |mapped| formals[@intFromEnum(mapped)] = binding;
+    }
+    for (summary.operations.items) |*operation| switch (operation.*) {
+        .move => |*move| {
+            for (move) |*port| port.* = remap[@intFromEnum(port.*)].?;
+        },
+        .call => |*call| {
+            const mapping = try allocator.alloc(Region, call.mapping.len);
+            for (mapping, call.mapping) |*port, old| port.* = remap[@intFromEnum(old)].?;
+            allocator.free(call.mapping);
+            call.mapping = mapping;
+        },
+    };
+    allocator.free(summary.formals);
+    summary.formals = formals;
 }
 
 fn lowerRelocation(
