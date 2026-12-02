@@ -3,7 +3,7 @@ const std = @import("std");
 
 const Property = struct {
     region: u32,
-    kind: enum { occupancy, authority, observation },
+    kind: enum { occupancy, authority, observation, generation },
 };
 const ValueId = enum(u32) { _ };
 const OperationId = enum(u32) { _ };
@@ -27,6 +27,7 @@ const Block = struct {
         set: bool,
         require: bool,
         copy,
+        fresh,
     };
 
     const Operation = struct {
@@ -65,6 +66,13 @@ const Block = struct {
     }
 
     fn emitFrom(self: *Block, allocator: std.mem.Allocator, property: Property, source: Property, action: Action) !void {
+        const is_generation = property.kind == .generation;
+        switch (action) {
+            .fresh => if (!is_generation or source.kind != .generation) return error.InvalidProperty,
+            .copy => if (is_generation != (source.kind == .generation)) return error.InvalidProperty,
+            .set, .require => if (is_generation or source.kind == .generation) return error.InvalidProperty,
+        }
+
         if (self.uses.items.len >= @intFromEnum(UseId.none) or
             self.values.items.len >= @intFromEnum(UseId.none) - 2) return error.GraphTooLarge;
         try self.operations.ensureUnusedCapacity(allocator, 1);
@@ -85,7 +93,7 @@ const Block = struct {
         });
         const certificate: Certificate = switch (action) {
             .set => .overwrite,
-            .copy => .none,
+            .copy, .fresh => .none,
             .require => |expected| if (property.region == source.region and property.kind == source.kind and
                 (self.known(operand) orelse expected) == expected) .checks else .none,
         };
@@ -149,6 +157,7 @@ const Block = struct {
             // The forwarded property is known on normal continuation.
             .require => |expected| expected,
             .copy => self.values.items[@intFromEnum(value)].known_copy,
+            .fresh => null,
         };
     }
 };
@@ -479,7 +488,7 @@ const Composition = struct {
         return switch (action) {
             .require => |expected| expected == known,
             .copy => true,
-            .set => false,
+            .set, .fresh => false,
         };
     }
 
@@ -1005,7 +1014,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
             for (sequence, 0..) |action, index| {
                 switch (action) {
                     .set => |value| expected = value,
-                    .copy => unreachable,
+                    .copy, .fresh => unreachable,
                     .require => |value| if (expected != value) {
                         expected_failure = index;
                         break;
@@ -1024,6 +1033,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
                     switch (operation.action) {
                         .set => |value| actual = value,
                         .copy => actual = input,
+                        .fresh => unreachable,
                         .require => |value| if (input != value) {
                             actual_failure = index;
                             break;
@@ -1319,9 +1329,14 @@ test "sparse compositional graph stitches two published composites without copyi
 // Sequential reference interpreter for a published graph. It evaluates
 // the represented operations and is intentionally outside seam reduction.
 const Interpreter = struct {
+    const Payload = union(enum) {
+        boolean: bool,
+        generation: StitchedCompositions.Value,
+    };
+
     root: StitchedCompositions.Ref,
     allocator: std.mem.Allocator,
-    values: std.AutoHashMapUnmanaged(StitchedCompositions.Value, bool) = .empty,
+    values: std.AutoHashMapUnmanaged(StitchedCompositions.Value, Payload) = .empty,
 
     fn deinit(self: *Interpreter) void {
         self.values.deinit(self.allocator);
@@ -1329,10 +1344,14 @@ const Interpreter = struct {
 
     fn setInput(self: *Interpreter, property: Property, value: bool) !void {
         const port = self.root.port(property) orelse return error.UnknownProperty;
-        try self.values.put(self.allocator, port.input, value);
+        try self.values.put(self.allocator, port.input, .{ .boolean = value });
     }
 
     fn read(self: *const Interpreter, coordinate: StitchedCompositions.Value) bool {
+        return self.readValue(coordinate).boolean;
+    }
+
+    fn readValue(self: *const Interpreter, coordinate: StitchedCompositions.Value) Payload {
         var current = coordinate;
         while (true) {
             if (self.values.get(current)) |value| return value;
@@ -1395,17 +1414,19 @@ const Interpreter = struct {
                     for (block.operations.items, 0..) |operation, index| {
                         const local: OperationId = @enumFromInt(index);
                         const coordinate: StitchedCompositions.Operation = .{ .instance = base + instance, .local = local };
-                        const result = switch (operation.action) {
-                            .set => |value| value,
+                        const output: StitchedCompositions.Value = .{ .instance = coordinate.instance, .local = operation.result };
+                        const result: Payload = switch (operation.action) {
+                            .set => |value| .{ .boolean = value },
+                            .fresh => .{ .generation = output },
                             .copy, .require => blk: {
                                 const input = leaf.operand(.{ .instance = @enumFromInt(instance), .local = local });
-                                const value = self.read(.{ .instance = coordinate.instance, .local = input });
-                                if (operation.action == .require and value != operation.action.require and !self.isBypassed(coordinate))
+                                const value = self.readValue(.{ .instance = coordinate.instance, .local = input });
+                                if (operation.action == .require and value.boolean != operation.action.require and !self.isBypassed(coordinate))
                                     return coordinate;
                                 break :blk value;
                             },
                         };
-                        try self.values.put(self.allocator, .{ .instance = coordinate.instance, .local = operation.result }, result);
+                        try self.values.put(self.allocator, output, result);
                     }
                 }
                 return null;
@@ -1766,3 +1787,35 @@ pub const CompiledRelocations = struct {
         return true;
     }
 };
+
+test "sparse compositional graph snapshots keep their generation across fresh shared instances" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var observe: Block = .{};
+    defer observe.deinit(allocator);
+    try observe.emitFrom(allocator, snapshot, generation, .copy);
+    var renewal: Composition = .{};
+    defer renewal.deinit(allocator);
+    _ = try renewal.append(allocator, &renew);
+    var observation: Composition = .{};
+    defer observation.deinit(allocator);
+    _ = try observation.append(allocator, &observe);
+    var first = try StitchedCompositions.publish(allocator, .{ .leaf = &renewal }, .{ .leaf = &observation });
+    defer first.deinit(allocator);
+    var repeated = try StitchedCompositions.publish(allocator, first.ref(), .{ .leaf = &renewal });
+    defer repeated.deinit(allocator);
+
+    const root = repeated.ref();
+    var interpreter: Interpreter = .{ .root = root, .allocator = allocator };
+    defer interpreter.deinit();
+    try std.testing.expectEqual(null, try interpreter.run(root, 0));
+    const earlier = interpreter.readValue(root.port(snapshot).?.output).generation;
+    const current = interpreter.readValue(root.port(generation).?.output).generation;
+    try std.testing.expectEqual(@as(u64, 0), earlier.instance);
+    try std.testing.expectEqual(@as(u64, 2), current.instance);
+    try std.testing.expectEqual(earlier.local, current.local);
+}

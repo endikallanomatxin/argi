@@ -748,3 +748,17 @@ that wrapper and verifies the two moves, two retired observations,
 and the denied-authority case. The adapter has a compilation arena
 and distinct cache entries for distinct exact mappings; it does not
 yet bound the number of such mappings or infer recursive summaries.
+
+Generation values now use the same def-use and seam representation as
+Boolean properties. A fresh generation is identified by its operation
+instance and local value coordinate. Copying that value captures the
+generation, while later renewal of the original property produces
+a distinct token even when the renewal block is shared. Fresh operations
+are excluded from the constant-overwrite certificate, so publication
+cannot discard a renewal as a redundant Boolean update.
+
+The test captures a snapshot between two uses of the same renewal block
+and verifies distinct generation identities after composition. This
+models symbolic token flow in straight-line graphs. A validity check
+must still relate a snapshot to its region's current generation, and
+loop analysis will need a finite abstraction of such identities.
