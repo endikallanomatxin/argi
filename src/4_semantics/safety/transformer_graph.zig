@@ -4168,17 +4168,20 @@ const Domain = struct {
         return .{ .storage = storage, .live = storage };
     }
 
-    fn checkedReservationReturn(self: Domain, state: State, statement: graph.GlobalNodeId) !State {
+    fn checkedReservationReturn(self: Domain, state: State, statement: graph.GlobalNodeId, call: DirectCall, callee: graph.Function) !State {
         const proof = for (self.reservation_checks) |candidate| {
             if (candidate.statement == statement) break candidate;
         } else return error.UnrepresentedObservation;
+        const registry = @import("../primitives/registry.zig");
+        const arguments = explicitCallArguments(self.semantic, call, callee.input.len) orelse return error.UnsupportedTransformerNode;
         var ready: decision.Formula = .yes;
-        for (proof.operands) |operand| {
-            const observation = try self.receiptObservation(operand);
+        for (registry.forPrimitive(callee.safety_primitive).required_live_inputs) |path| {
+            if (path.projections.len != 0 or path.storage_domain != null or path.input_index >= arguments.len)
+                return error.UnrepresentedObservation;
+            const observation = try self.receiptObservation(arguments[path.input_index].value);
             ready = try self.context.select(try self.liveObservationAccess(observation), ready, .no);
         }
-        // Physical overlap aborts at runtime. Only the abstract normal
-        // outcome publishes this predicate on the evaluated observations.
+        // The local fact is available on normal return from the primitive.
         return self.apply(state, ready, &.{.{ .slot = proof.separated, .value = .yes }});
     }
 
@@ -4897,7 +4900,7 @@ const Domain = struct {
                             return try self.observeStorageAuthorization(state, call, input);
                         if (semantics.normal_return_fact) |check| switch (check) {
                             .disjoint_byte_ranges => return try self.checkedRangeReturn(state, id),
-                            .disjoint_allocations => return try self.checkedReservationReturn(state, id),
+                            .disjoint_allocations => return try self.checkedReservationReturn(state, id, call, callee),
                         };
                         switch (callee.safety_primitive) {
                             .establish_inherited_storage => return try self.consumeInheritedStorage(state, call, semantics.consumes_storage_input.?),
