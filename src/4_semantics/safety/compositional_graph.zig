@@ -1948,10 +1948,15 @@ fn GenerationClosure(comptime width: usize) type {
         const Classes = std.AutoHashMapUnmanaged(Generation, u32);
 
         fn normalize(allocator: std.mem.Allocator, classes: *Classes, tokens: *const Tokens, anchors: u32) !struct { labels: Labels, next: u32 } {
-            classes.clearRetainingCapacity();
             var labels: Labels = undefined;
+            const next = try normalizeInto(allocator, classes, tokens, anchors, &labels);
+            return .{ .labels = labels, .next = next };
+        }
+
+        fn normalizeInto(allocator: std.mem.Allocator, classes: *Classes, tokens: []const Generation, anchors: u32, labels: []u32) !u32 {
+            classes.clearRetainingCapacity();
             var count = anchors;
-            for (tokens, &labels) |token, *label| {
+            for (tokens, labels) |token, *label| {
                 if (token == .boundary and token.boundary < anchors) {
                     label.* = token.boundary;
                     continue;
@@ -1963,7 +1968,7 @@ fn GenerationClosure(comptime width: usize) type {
                 }
                 label.* = entry.value_ptr.*;
             }
-            return .{ .labels = labels, .next = count };
+            return count;
         }
 
         fn anchorInputs(self: *const Self, allocator: std.mem.Allocator, input: Tokens) !Tokens {
@@ -2056,7 +2061,17 @@ fn GenerationClosure(comptime width: usize) type {
 
         // Every arm is atomic. Its whole footprint, including its guard,
         // stays in one component. Equal entry tokens also stay together.
+        fn validatePorts(ports: []const Property) !void {
+            for (ports, 0..) |property, index| {
+                if (property.kind != .generation) return error.InvalidInterface;
+                for (ports[0..index]) |previous| {
+                    if (previous.region == property.region) return error.InvalidInterface;
+                }
+            }
+        }
+
         fn components(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) ![width]usize {
+            try validatePorts(&ports);
             var parents: [width]usize = undefined;
             var anchors: std.AutoHashMapUnmanaged(u32, usize) = .empty;
             defer anchors.deinit(allocator);
@@ -2144,8 +2159,6 @@ fn GenerationClosure(comptime width: usize) type {
                     try local_arms.append(allocator, arm);
                     try indices.append(allocator, ordinal);
                 }
-                var closure = try close(allocator, local_arms.items, ports, entry);
-                defer closure.deinit(allocator);
                 const column_count = std.mem.countScalar(usize, &partition, root);
                 const columns = try allocator.alloc(usize, column_count);
                 errdefer allocator.free(columns);
@@ -2155,12 +2168,27 @@ fn GenerationClosure(comptime width: usize) type {
                     columns[column] = port;
                     column += 1;
                 }
+                const local_ports = try allocator.alloc(Property, column_count);
+                defer allocator.free(local_ports);
+                const local_entry = try allocator.alloc(u32, column_count);
+                defer allocator.free(local_entry);
+                for (columns, local_ports, local_entry) |global, *port, *label| {
+                    port.* = ports[global];
+                    label.* = canonical.labels[global];
+                }
+                for (local_arms.items) |*arm| {
+                    if (arm.guard) |*guard| {
+                        guard.left = std.mem.indexOfScalar(usize, columns, guard.left).?;
+                        guard.right = std.mem.indexOfScalar(usize, columns, guard.right).?;
+                    }
+                }
+                var closure = try solve(allocator, local_arms.items, local_ports, local_entry, result.anchor_count);
+                defer closure.deinit(allocator);
                 const row_size = std.math.mul(usize, closure.normal.count(), column_count) catch return error.GraphTooLarge;
                 const rows = try allocator.alloc(u32, row_size);
                 errdefer allocator.free(rows);
-                for (closure.normal.keys(), 0..) |state, row| {
-                    for (columns, rows[row * column_count ..][0..column_count]) |port, *label| label.* = state[port];
-                }
+                for (closure.normal.keys(), 0..) |state, row|
+                    @memcpy(std.mem.sliceAsBytes(rows[row * column_count ..][0..column_count]), state);
                 var failures = closure.failures.keyIterator();
                 while (failures.next()) |failure| {
                     try result.failures.put(allocator, .{
@@ -2174,17 +2202,53 @@ fn GenerationClosure(comptime width: usize) type {
         }
 
         fn close(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) !Self {
-            for (ports, 0..) |property, index| {
-                if (property.kind != .generation) return error.InvalidInterface;
-                for (ports[0..index]) |previous| {
-                    if (previous.region == property.region) return error.InvalidInterface;
-                }
+            try validatePorts(&ports);
+            var classes: Classes = .empty;
+            defer classes.deinit(allocator);
+            var tokens: Tokens = undefined;
+            for (entry, &tokens) |label, *token| token.* = .{ .boundary = label };
+            const canonical = try normalize(allocator, &classes, &tokens, 0);
+            var result: Self = .{ .ports = ports, .entry = canonical.labels, .anchor_count = canonical.next };
+            errdefer result.deinit(allocator);
+            var solved = try solve(allocator, arms, &ports, &canonical.labels, canonical.next);
+            defer solved.deinit(allocator);
+            for (solved.normal.keys()) |bytes| {
+                var state: Labels = undefined;
+                @memcpy(std.mem.asBytes(&state), bytes);
+                try result.normal.put(allocator, state, {});
             }
-            const boundaries = try allocator.alloc([width]?StitchedCompositions.Port, arms.len);
+            result.failures = solved.failures;
+            solved.failures = .empty;
+            return result;
+        }
+
+        const Solved = struct {
+            normal: std.StringArrayHashMapUnmanaged(void) = .empty,
+            failures: std.AutoHashMapUnmanaged(Failure, void) = .empty,
+
+            fn deinit(self: *Solved, allocator: std.mem.Allocator) void {
+                for (self.normal.keys()) |row| allocator.free(row);
+                self.normal.deinit(allocator);
+                self.failures.deinit(allocator);
+            }
+
+            fn record(self: *Solved, allocator: std.mem.Allocator, labels: []const u32) !void {
+                const bytes = std.mem.sliceAsBytes(labels);
+                if (self.normal.contains(bytes)) return;
+                const copy = try allocator.dupe(u8, bytes);
+                errdefer allocator.free(copy);
+                try self.normal.put(allocator, copy, {});
+            }
+        };
+
+        fn solve(allocator: std.mem.Allocator, arms: []const Arm, ports: []const Property, entry: []const u32, anchor_count: u32) !Solved {
+            const size = std.math.mul(usize, ports.len, arms.len) catch return error.GraphTooLarge;
+            const boundaries = try allocator.alloc(?StitchedCompositions.Port, size);
             defer allocator.free(boundaries);
-            for (arms, boundaries) |arm, *boundary| {
+            for (arms, 0..) |arm, index| {
+                const boundary = boundaries[index * ports.len ..][0..ports.len];
                 if (arm.guard) |guard| {
-                    if (guard.left >= width or guard.right >= width) return error.InvalidInterface;
+                    if (guard.left >= ports.len or guard.right >= ports.len) return error.InvalidInterface;
                 }
                 var count: usize = 0;
                 for (ports, boundary) |property, *port| {
@@ -2193,22 +2257,25 @@ fn GenerationClosure(comptime width: usize) type {
                 }
                 if (arm.graph.frontier() != count) return error.InvalidInterface;
             }
-
-            var tokens: Tokens = undefined;
-            for (entry, &tokens) |label, *token| token.* = .{ .boundary = label };
-            var classes: Classes = .empty;
-            defer classes.deinit(allocator);
-            const canonical = try normalize(allocator, &classes, &tokens, 0);
-            var result: Self = .{ .ports = ports, .entry = canonical.labels, .anchor_count = canonical.next };
+            var result: Solved = .{};
             errdefer result.deinit(allocator);
-            try result.normal.put(allocator, result.entry, {});
+            try result.record(allocator, entry);
             if (arms.len == 0) return result;
             var evaluation: Interpreter = .{ .root = arms[0].graph, .allocator = allocator };
             defer evaluation.deinit();
+            const state = try allocator.alloc(u32, ports.len);
+            defer allocator.free(state);
+            const output = try allocator.alloc(u32, ports.len);
+            defer allocator.free(output);
+            const tokens = try allocator.alloc(Generation, ports.len);
+            defer allocator.free(tokens);
+            var classes: Classes = .empty;
+            defer classes.deinit(allocator);
             var cursor: usize = 0;
             while (cursor < result.normal.count()) : (cursor += 1) {
-                const state = result.normal.keys()[cursor];
-                for (arms, boundaries, 0..) |arm, boundary, index| {
+                @memcpy(std.mem.sliceAsBytes(state), result.normal.keys()[cursor]);
+                for (arms, 0..) |arm, index| {
+                    const boundary = boundaries[index * ports.len ..][0..ports.len];
                     if (arm.guard) |guard| {
                         if ((state[guard.left] == state[guard.right]) != guard.equal) continue;
                     }
@@ -2222,14 +2289,14 @@ fn GenerationClosure(comptime width: usize) type {
                         try result.failures.put(allocator, .{ .arm = index, .operation = failure }, {});
                         continue;
                     }
-                    for (boundary, state, &tokens) |port, label, *token| {
+                    for (boundary, state, tokens) |port, label, *token| {
                         token.* = if (port) |used|
                             evaluation.readValue(used.output).generation
                         else
                             .{ .boundary = label };
                     }
-                    const next = try normalize(allocator, &classes, &tokens, result.anchor_count);
-                    try result.normal.put(allocator, next.labels, {});
+                    _ = try normalizeInto(allocator, &classes, tokens, anchor_count, output);
+                    try result.record(allocator, output);
                 }
             }
             return result;

@@ -887,3 +887,13 @@ The solver still uses full-width temporary rows while closing each
 factor, and component discovery probes the frontier for each arm.
 Continuation application still consumes joint rows. Sparse local
 scratch and composition of factored results remain open.
+
+Joint and factored closures now share one fixed-point solver with
+runtime-width rows. A factor supplies only its own ports and remaps
+its guard operands to those columns. Its interpreter scratch, saved
+rows and per-arm boundary bindings are sized to that component,
+even when the surrounding interface is wide. Entry labels retain
+global anchor numbering. The joint oracle still uses the same solver
+over the full interface, so its semantics cannot drift from the
+factored path. Component discovery and assignment still scan global
+ports and arms; this change bounds solver storage, not discovery cost.
