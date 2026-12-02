@@ -146,3 +146,18 @@ maintaining relative order across repeated composition is still open.
 The exhaustive Zig test covers 46,656 six-write sequences, all five alias
 partitions of three ports and all eight initial states. It compares with
 direct writes into a concrete array instead of replaying the reduced effects.
+
+Repeated composition now uses a dense array of surviving writes and a
+region-to-node index. A write moves its node to the tail using 32-bit links.
+This encodes relative order without counters that grow with call depth.
+Stitching traverses the incoming survivors in order and updates only their
+mapped regions. A newly discovered alias is handled by the same update rule.
+Per-write work is expected constant with hashing and amortized array growth;
+the destination needs one node per written region. The caller supplies the
+boundary substitution, and scanning that boundary remains linear in its size.
+
+The repeated test composes the same fragment 10,000 times and checks that
+it retains three nodes, then merges ports with conflicting writes. The
+exhaustive test now exercises this representation in place of ordinal
+selection. This bounded update domain still has no reads, conditional
+execution, or observations, so it remains one reduction for the larger graph.

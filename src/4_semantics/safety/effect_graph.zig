@@ -134,39 +134,6 @@ const Specialization = struct {
     }
 };
 
-// A total overwrite carries no dependency on the previous value. Its
-// boundary retains the position of its final write so specialization can
-// choose the last writer even when symbolic ports coalesce.
-const Overwrite = struct {
-    ordinal: u32,
-    value: State,
-
-    fn latest(first: Overwrite, second: Overwrite) Overwrite {
-        return if (first.ordinal > second.ordinal) first else second;
-    }
-
-    fn effect(self: Overwrite) Effect {
-        const outcome: Outcome = if (self.value == .occupied) .occupied else .vacant;
-        return .{ .outcomes = .{ outcome, outcome } };
-    }
-};
-
-fn specializeOverwrites(
-    allocator: std.mem.Allocator,
-    ports: []const ?Overwrite,
-    mapping: []const Region,
-) !std.AutoArrayHashMapUnmanaged(Region, Overwrite) {
-    std.debug.assert(ports.len == mapping.len);
-    var result: std.AutoArrayHashMapUnmanaged(Region, Overwrite) = .empty;
-    errdefer result.deinit(allocator);
-    for (ports, mapping) |port, region| {
-        const write = port orelse continue;
-        const entry = try result.getOrPut(allocator, region);
-        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.latest(write) else write;
-    }
-    return result;
-}
-
 test "safety effect graph composition agrees with a bounded sequential oracle" {
     const operations = [_]Effect{
         .{},
@@ -281,34 +248,152 @@ test "safety effect graph specializes compact overwrites without retaining write
     // Enumerate six writes over three ports, with all possible values.
     for (0..46656) |encoded| {
         var rest = encoded;
-        var ports = [_]?Overwrite{null} ** 3;
+        var fragment: OrderedWrites = .{};
+        defer fragment.deinit(allocator);
         var writes: [6]struct { port: usize, value: State } = undefined;
-        for (&writes, 0..) |*write, index| {
+        for (&writes) |*write| {
             const digit = rest % 6;
             rest /= 6;
             write.* = .{ .port = digit / 2, .value = @enumFromInt(digit % 2) };
-            ports[write.port] = .{ .ordinal = @intCast(index), .value = write.value };
+            try fragment.write(allocator, @enumFromInt(write.port), write.value);
         }
         // Every partition of three ports, up to renaming.
         const a: Region = @enumFromInt(0);
         const b: Region = @enumFromInt(1);
         const c: Region = @enumFromInt(2);
         for ([_][3]Region{ .{ a, a, a }, .{ a, a, b }, .{ a, b, a }, .{ a, b, b }, .{ a, b, c } }) |mapping| {
-            var specialized = try specializeOverwrites(allocator, &ports, &mapping);
+            var specialized: OrderedWrites = .{};
             defer specialized.deinit(allocator);
+            var mapped: [3]Region = undefined;
+            for (fragment.nodes.items, 0..) |node, index|
+                mapped[index] = mapping[@intFromEnum(node.region)];
+            try specialized.stitch(allocator, &fragment, mapped[0..fragment.nodes.items.len]);
             for (0..8) |initial| {
                 var expected: [3]State = undefined;
                 for (&expected, 0..) |*state, region|
                     state.* = @enumFromInt((initial >> @intCast(region)) & 1);
                 for (writes) |write| expected[@intFromEnum(mapping[write.port])] = write.value;
                 for (expected, 0..) |state, region| {
-                    const actual = if (specialized.get(@enumFromInt(region))) |write| write.effect() else Effect{};
-                    try std.testing.expectEqual(
-                        if (state == .occupied) Outcome.occupied else .vacant,
-                        actual.outcomes[(initial >> @intCast(region)) & 1],
-                    );
+                    const actual = if (specialized.index.get(@enumFromInt(region))) |id|
+                        specialized.node(id).value
+                    else
+                        @as(State, @enumFromInt((initial >> @intCast(region)) & 1));
+                    try std.testing.expectEqual(state, actual);
                 }
             }
         }
     }
+}
+
+// Keep surviving writes in execution order. Rewriting an existing region
+// moves its node to the tail, so node indices never encode time.
+const OrderedWrites = struct {
+    const NodeId = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+    };
+
+    const Node = struct {
+        region: Region,
+        value: State,
+        previous: NodeId = .none,
+        next: NodeId = .none,
+    };
+
+    nodes: std.ArrayList(Node) = .empty,
+    index: std.AutoHashMapUnmanaged(Region, NodeId) = .empty,
+    first: NodeId = .none,
+    last: NodeId = .none,
+
+    fn deinit(self: *OrderedWrites, allocator: std.mem.Allocator) void {
+        self.nodes.deinit(allocator);
+        self.index.deinit(allocator);
+    }
+
+    fn node(self: *OrderedWrites, id: NodeId) *Node {
+        return &self.nodes.items[@intFromEnum(id)];
+    }
+
+    fn write(self: *OrderedWrites, allocator: std.mem.Allocator, region: Region, value: State) !void {
+        const id = self.index.get(region) orelse {
+            if (self.nodes.items.len == @intFromEnum(NodeId.none)) return error.TooManyRegions;
+            try self.nodes.ensureUnusedCapacity(allocator, 1);
+            const id: NodeId = @enumFromInt(self.nodes.items.len);
+            try self.index.put(allocator, region, id);
+            self.nodes.appendAssumeCapacity(.{ .region = region, .value = value });
+            self.linkLast(id);
+            return;
+        };
+
+        const updated = self.node(id);
+        updated.value = value;
+        if (id == self.last) return;
+        if (updated.previous == .none) {
+            self.first = updated.next;
+        } else {
+            self.node(updated.previous).next = updated.next;
+        }
+        self.node(updated.next).previous = updated.previous;
+        self.linkLast(id);
+    }
+
+    fn linkLast(self: *OrderedWrites, id: NodeId) void {
+        const updated = self.node(id);
+        updated.previous = self.last;
+        updated.next = .none;
+        if (self.last == .none) {
+            self.first = id;
+        } else {
+            self.node(self.last).next = id;
+        }
+        self.last = id;
+    }
+
+    // Incoming nodes may come from a published, immutable summary. Mapping
+    // uses caller coordinates indexed by incoming node ID.
+    fn stitch(
+        self: *OrderedWrites,
+        allocator: std.mem.Allocator,
+        incoming: *const OrderedWrites,
+        mapping: []const Region,
+    ) !void {
+        std.debug.assert(self != incoming);
+        std.debug.assert(mapping.len == incoming.nodes.items.len);
+        var next = incoming.first;
+        while (next != .none) {
+            const index = @intFromEnum(next);
+            const entry = incoming.nodes.items[index];
+            try self.write(allocator, mapping[index], entry.value);
+            next = entry.next;
+        }
+    }
+};
+
+test "safety effect graph repeated stitches retain only surviving writes" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    const c: Region = @enumFromInt(2);
+    var fragment: OrderedWrites = .{};
+    defer fragment.deinit(allocator);
+    try fragment.write(allocator, a, .occupied);
+    try fragment.write(allocator, b, .vacant);
+    try fragment.write(allocator, c, .occupied);
+    try fragment.write(allocator, a, .vacant);
+
+    var composed: OrderedWrites = .{};
+    defer composed.deinit(allocator);
+    for (0..10000) |_| {
+        try composed.stitch(allocator, &fragment, &.{ a, b, c });
+    }
+    try std.testing.expectEqual(@as(usize, 3), composed.nodes.items.len);
+
+    var specialized: OrderedWrites = .{};
+    defer specialized.deinit(allocator);
+    // The composed node IDs were allocated in order b, c, a.
+    // Merge c and a, whose writes disagree.
+    try specialized.stitch(allocator, &composed, &.{ a, b, b });
+    try std.testing.expectEqual(@as(usize, 2), specialized.nodes.items.len);
+    try std.testing.expectEqual(State.vacant, specialized.node(specialized.index.get(a).?).value);
+    try std.testing.expectEqual(State.vacant, specialized.node(specialized.index.get(b).?).value);
 }
