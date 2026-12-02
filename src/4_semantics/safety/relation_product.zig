@@ -514,8 +514,15 @@ pub const Product = struct {
     /// sharing its cells. Other nonempty factors cannot affect implication.
     pub fn covers(self: Product, incoming: Product, context: *decision.Context) !bool {
         if (try context.select(self.violates, .no, incoming.violates) != .no) return false;
-        for (incoming.factors.items) |factor| {
-            if (factor.relation.returns == .no) return true;
+        if (!incoming.hasNormalReturn()) return true;
+        if (!self.hasNormalReturn()) return false;
+        // Formulas are interned in this context. Equal factors require no
+        // framing, allocation or implication checks at a stable header.
+        if (self.factors.items.len == incoming.factors.items.len) {
+            for (self.factors.items, incoming.factors.items) |previous, next| {
+                if (previous.relation.returns != next.relation.returns or
+                    !std.mem.eql(Slot, previous.footprint, next.footprint)) break;
+            } else return true;
         }
         const scratch = context.allocator;
         for (self.factors.items) |required| {
@@ -1097,6 +1104,10 @@ test "safety a factored loop stops at semantic coverage across partitions" {
     failing.violates = try context.variable(decision.Relation.coordinate(slots[0], .input));
     try std.testing.expect(try failing.readsEntry(slots[0], &context, allocator));
     try std.testing.expect(!try failing.readsEntry(slots[1], &context, allocator));
+    try std.testing.expect(try identity.covers(bottom, &context));
+    try std.testing.expect(!try bottom.covers(identity, &context));
+    try std.testing.expect(!try bottom.covers(failing, &context));
+    try std.testing.expect(try failing.covers(bottom, &context));
 }
 
 test "safety selecting an outcome preserves its frame and earlier violations" {
