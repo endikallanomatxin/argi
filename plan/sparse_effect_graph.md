@@ -1089,3 +1089,12 @@ keys removed by compaction. A substitution that merges those keys must
 use the original block. The experiment is a linear block pass and
 currently compares local diagnostic ordinals separately; incremental
 mixed-block reclamation still needs stable diagnostic identities.
+
+Diagnostic origins now have their own local IDs, separate from the
+operation array index. Compaction retains them, and interpretation
+pairs each origin with its graph instance to report a failure.
+The symbolic comparison no longer rewrites the diagnostics to match
+after compaction. The concrete test also evaluates both blocks and
+reports the same original check under a failing entry. These IDs
+remain block-local; lowering from the compiler still needs to attach
+semantic source locations to them.

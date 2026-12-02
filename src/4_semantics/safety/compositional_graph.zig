@@ -7,6 +7,7 @@ const Property = struct {
 };
 const ValueId = enum(u32) { _ };
 const OperationId = enum(u32) { _ };
+const DiagnosticId = enum(u32) { _ };
 const Operand = struct { operation: OperationId, slot: u1 = 0 };
 const UseId = enum(u32) { none = std.math.maxInt(u32), _ };
 
@@ -37,6 +38,7 @@ const Block = struct {
         input: ValueId,
         other: ?ValueId = null,
         result: ValueId,
+        diagnostic: ?DiagnosticId = null,
         control_predecessor: ?OperationId = null,
     };
     const Value = struct {
@@ -101,6 +103,7 @@ const Block = struct {
             .input = operand,
             .other = other_value,
             .result = result,
+            .diagnostic = if (checks) @enumFromInt(@intFromEnum(producer)) else null,
             .control_predecessor = if (checks) self.last_check else null,
         });
         const certificate: Certificate = switch (action) {
@@ -174,6 +177,7 @@ const Block = struct {
             };
             const other = if (operation.other) |value| self.propertyOf(value) else null;
             try result.emitOperands(allocator, destination, source, other, operation.action);
+            result.operations.items[result.operations.items.len - 1].diagnostic = operation.diagnostic;
         }
         return result;
     }
@@ -1470,6 +1474,8 @@ const Generation = union(enum) {
     scoped_definition: struct { invocation: u64, value: StitchedCompositions.Value },
 };
 
+const Diagnostic = struct { instance: u64, origin: DiagnosticId };
+
 const Interpreter = struct {
     const Payload = union(enum) {
         boolean: bool,
@@ -1551,7 +1557,7 @@ const Interpreter = struct {
         };
     }
 
-    fn run(self: *Interpreter, graph: StitchedCompositions.Ref, base: u64) std.mem.Allocator.Error!?StitchedCompositions.Operation {
+    fn run(self: *Interpreter, graph: StitchedCompositions.Ref, base: u64) std.mem.Allocator.Error!?Diagnostic {
         switch (graph) {
             .stitch => |stitch| {
                 if (try self.run(stitch.left, base)) |failure| return failure;
@@ -1575,14 +1581,14 @@ const Interpreter = struct {
                                 const other = leaf.operandAt(scoped, 1);
                                 const actual = self.readValue(.{ .instance = coordinate.instance, .local = input });
                                 const expected = self.readValue(.{ .instance = coordinate.instance, .local = other });
-                                if (!std.meta.eql(actual.generation, expected.generation) and !self.isBypassed(coordinate)) return coordinate;
+                                if (!std.meta.eql(actual.generation, expected.generation) and !self.isBypassed(coordinate)) return .{ .instance = coordinate.instance, .origin = operation.diagnostic.? };
                                 break :blk actual;
                             },
                             .copy, .require => blk: {
                                 const input = leaf.operand(.{ .instance = @enumFromInt(instance), .local = local });
                                 const value = self.readValue(.{ .instance = coordinate.instance, .local = input });
                                 if (operation.action == .require and value.boolean != operation.action.require and !self.isBypassed(coordinate))
-                                    return coordinate;
+                                    return .{ .instance = coordinate.instance, .origin = operation.diagnostic.? };
                                 break :blk value;
                             },
                         };
@@ -1626,9 +1632,9 @@ test "sparse compositional graph nested stitches agree with sequential outcomes"
             try interpreter.setInput(b, !input);
             const failure = try interpreter.run(root, 0);
             if (input != expected) {
-                try std.testing.expectEqual(@as(?StitchedCompositions.Operation, .{
+                try std.testing.expectEqual(@as(?Diagnostic, .{
                     .instance = 1,
-                    .local = @enumFromInt(0),
+                    .origin = @enumFromInt(0),
                 }), failure);
             } else {
                 try std.testing.expectEqual(null, failure);
@@ -1765,7 +1771,7 @@ test "sparse compositional graph physically drops proved checks and keeps contra
     try interpreter.setInput(property, true);
     const violation = (try interpreter.run(root, 0)).?;
     try std.testing.expectEqual(@as(u64, 1), violation.instance);
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(violation.local));
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(violation.origin));
 }
 
 test "sparse compositional graph shares a large frontier when one port changes" {
@@ -2036,7 +2042,7 @@ test "sparse compositional graph repairs the second operand of a generation chec
 
 // For a fixed generation-only interface, token equality is invariant under
 // renaming. Canonical labels retain the partition of the live boundary.
-const LoopFailure = struct { arm: usize, operation: StitchedCompositions.Operation };
+const LoopFailure = struct { arm: usize, operation: Diagnostic };
 
 const LoopInvocations = struct {
     next: u64 = 0,
@@ -2633,7 +2639,7 @@ test "sparse compositional graph closes generation loops by boundary equality" {
     try std.testing.expect(stale.normal.contains(.{ 0, 0 }));
     try std.testing.expect(stale.normal.contains(.{ 1, 0 }));
     var failures = stale.failures.keyIterator();
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(failures.next().?.operation.local));
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(failures.next().?.operation.origin));
 
     // Reacquiring the snapshot at the end of each iteration keeps
     // equality, although the concrete generation changes every time.
@@ -2686,7 +2692,7 @@ test "sparse compositional graph closes alternatives without mixing their genera
     for (2..4) |arm| {
         try std.testing.expect(closure.failures.contains(.{
             .arm = arm,
-            .operation = .{ .instance = 0, .local = @enumFromInt(0) },
+            .operation = .{ .instance = 0, .origin = @enumFromInt(0) },
         }));
     }
 
@@ -2729,7 +2735,7 @@ test "sparse compositional graph closes alternatives without mixing their genera
     try std.testing.expectEqual(@as(usize, 1), negated.failures.count());
     try std.testing.expect(negated.failures.contains(.{
         .arm = 3,
-        .operation = .{ .instance = 0, .local = @enumFromInt(0) },
+        .operation = .{ .instance = 0, .origin = @enumFromInt(0) },
     }));
 }
 
@@ -2765,7 +2771,7 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
             self.normal_count += 1;
         }
 
-        fn continuationFailure(self: *@This(), failure: StitchedCompositions.Operation) !void {
+        fn continuationFailure(self: *@This(), failure: Diagnostic) !void {
             try std.testing.expectEqual(@as(u64, 0), failure.instance);
             self.continuation_failures += 1;
         }
@@ -2906,7 +2912,7 @@ const SymbolicTransfer = struct {
         boolean: bool,
         fresh: u64,
     };
-    const Check = struct { operation: ?OperationId, left: Term, right: Term };
+    const Check = struct { operation: ?DiagnosticId, left: Term, right: Term };
     const Comparison = enum { equal, distinct, unknown };
 
     outputs: std.AutoArrayHashMapUnmanaged(Property, Term) = .empty,
@@ -3126,7 +3132,7 @@ const SymbolicTransfer = struct {
         defer allocator.free(terms);
         for (block.boundary.keys(), block.boundary.values()) |property, port|
             terms[@intFromEnum(port.input)] = .{ .input = property };
-        for (block.operations.items, 0..) |operation, ordinal| {
+        for (block.operations.items) |operation| {
             const input = terms[@intFromEnum(operation.input)];
             const value: Term = switch (operation.action) {
                 .set => |value| .{ .boolean = value },
@@ -3142,7 +3148,7 @@ const SymbolicTransfer = struct {
                     else
                         terms[@intFromEnum(operation.other.?)];
                     if (!try result.require(allocator, &equalities, .{
-                        .operation = @enumFromInt(ordinal),
+                        .operation = operation.diagnostic,
                         .left = input,
                         .right = expected,
                     })) {
@@ -3395,10 +3401,23 @@ test "sparse compositional graph compacts overwritten copies but retains diagnos
     var reduced = try SymbolicTransfer.summarize(allocator, &compact);
     defer reduced.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), reduced.checks.items.len);
-    // Ordinals are local to the rebuilt block. Compare the obligation terms
-    // and normal outputs independently of the diagnostic's storage index.
-    original.checks.items[0].operation = reduced.checks.items[0].operation;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(64)), reduced.checks.items[0].operation);
     try std.testing.expect(try original.equivalent(allocator, &reduced));
+
+    for ([_]*const Block{ &block, &compact }) |candidate| {
+        var assembled: Composition = .{};
+        defer assembled.deinit(allocator);
+        _ = try assembled.append(allocator, candidate);
+        const root: StitchedCompositions.Ref = .{ .leaf = &assembled };
+        var evaluation: Interpreter = .{ .root = root, .allocator = allocator };
+        defer evaluation.deinit();
+        try evaluation.setGenerationInput(source, .{ .boundary = 0 });
+        try evaluation.setGenerationInput(unrelated, .{ .boundary = 1 });
+        try std.testing.expectEqual(@as(?Diagnostic, .{
+            .instance = 0,
+            .origin = @enumFromInt(64),
+        }), try evaluation.run(root, 0));
+    }
 
     var substitution: Composition.Substitution = .empty;
     defer substitution.deinit(allocator);
