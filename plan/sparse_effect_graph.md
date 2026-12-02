@@ -762,3 +762,14 @@ and verifies distinct generation identities after composition. This
 models symbolic token flow in straight-line graphs. A validity check
 must still relate a snapshot to its region's current generation, and
 loop analysis will need a finite abstraction of such identities.
+
+Generation validity now uses a two-operand equality obligation in
+the common graph. Both operand links carry their slot, so an exact
+alias repair can redirect either independently. Equality is a
+potentially failing operation on the existing control chain.
+The interpreter accepts a snapshot against the generation it
+captured and rejects the same snapshot after renewal. A separate
+test verifies repair of the second operand when two generation
+ports identify the same storage. Reduction currently leaves these
+obligations in the graph; it does not yet infer symbolic equalities
+or abstract generations at loop headers.

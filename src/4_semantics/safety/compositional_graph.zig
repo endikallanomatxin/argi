@@ -7,6 +7,7 @@ const Property = struct {
 };
 const ValueId = enum(u32) { _ };
 const OperationId = enum(u32) { _ };
+const Operand = struct { operation: OperationId, slot: u1 = 0 };
 const UseId = enum(u32) { none = std.math.maxInt(u32), _ };
 
 const Certificate = enum {
@@ -28,11 +29,13 @@ const Block = struct {
         require: bool,
         copy,
         fresh,
+        require_same,
     };
 
     const Operation = struct {
         action: Action,
         input: ValueId,
+        other: ?ValueId = null,
         result: ValueId,
         control_predecessor: ?OperationId = null,
     };
@@ -43,7 +46,7 @@ const Block = struct {
         uses: UseId = .none,
         known_copy: ?bool = null,
     };
-    const Use = struct { consumer: OperationId, next: UseId };
+    const Use = struct { consumer: OperationId, slot: u1, next: UseId };
     const Boundary = struct { input: ValueId, output: ValueId };
 
     operations: std.ArrayList(Operation) = .empty,
@@ -66,39 +69,46 @@ const Block = struct {
     }
 
     fn emitFrom(self: *Block, allocator: std.mem.Allocator, property: Property, source: Property, action: Action) !void {
+        try self.emitOperands(allocator, property, source, null, action);
+    }
+
+    fn emitOperands(self: *Block, allocator: std.mem.Allocator, property: Property, source: Property, other: ?Property, action: Action) !void {
         const is_generation = property.kind == .generation;
         switch (action) {
+            .require_same => if (!is_generation or source.kind != .generation or other == null or other.?.kind != .generation) return error.InvalidProperty,
             .fresh => if (!is_generation or source.kind != .generation) return error.InvalidProperty,
             .copy => if (is_generation != (source.kind == .generation)) return error.InvalidProperty,
             .set, .require => if (is_generation or source.kind == .generation) return error.InvalidProperty,
         }
 
-        if (self.uses.items.len >= @intFromEnum(UseId.none) or
-            self.values.items.len >= @intFromEnum(UseId.none) - 2) return error.GraphTooLarge;
+        if (self.uses.items.len >= @intFromEnum(UseId.none) - 1 or
+            self.values.items.len >= @intFromEnum(UseId.none) - 3) return error.GraphTooLarge;
         try self.operations.ensureUnusedCapacity(allocator, 1);
-        try self.values.ensureUnusedCapacity(allocator, 3);
-        try self.uses.ensureUnusedCapacity(allocator, 1);
-        try self.boundary.ensureUnusedCapacity(allocator, 2);
+        try self.values.ensureUnusedCapacity(allocator, 4);
+        try self.uses.ensureUnusedCapacity(allocator, 2);
+        try self.boundary.ensureUnusedCapacity(allocator, 3);
         const port = self.portAssumeCapacity(property);
         const operand = self.portAssumeCapacity(source).output;
+        const other_value = if (other) |key| self.portAssumeCapacity(key).output else null;
+        const checks = action == .require or action == .require_same;
 
         const producer: OperationId = @enumFromInt(self.operations.items.len);
         const result: ValueId = @enumFromInt(self.values.items.len);
-        const use: UseId = @enumFromInt(self.uses.items.len);
         self.operations.appendAssumeCapacity(.{
             .action = action,
             .input = operand,
+            .other = other_value,
             .result = result,
-            .control_predecessor = if (action == .require) self.last_check else null,
+            .control_predecessor = if (checks) self.last_check else null,
         });
         const certificate: Certificate = switch (action) {
             .set => .overwrite,
-            .copy, .fresh => .none,
+            .copy, .fresh, .require_same => .none,
             .require => |expected| if (property.region == source.region and property.kind == source.kind and
                 (self.known(operand) orelse expected) == expected) .checks else .none,
         };
         self.certificate = self.certificate.then(certificate);
-        if (action == .require) {
+        if (checks) {
             if (self.first_check == null) self.first_check = producer;
             self.last_check = producer;
         }
@@ -108,10 +118,16 @@ const Block = struct {
             .previous_definition = port.output,
             .known_copy = if (action == .copy) self.known(operand) else null,
         });
-        const link = &self.values.items[@intFromEnum(operand)].uses;
-        self.uses.appendAssumeCapacity(.{ .consumer = producer, .next = link.* });
-        link.* = use;
+        self.linkUse(operand, producer, 0);
+        if (other_value) |value| self.linkUse(value, producer, 1);
         self.boundary.putAssumeCapacity(property, .{ .input = port.input, .output = result });
+    }
+
+    fn linkUse(self: *Block, operand: ValueId, consumer: OperationId, slot: u1) void {
+        const use: UseId = @enumFromInt(self.uses.items.len);
+        const link = &self.values.items[@intFromEnum(operand)].uses;
+        self.uses.appendAssumeCapacity(.{ .consumer = consumer, .slot = slot, .next = link.* });
+        link.* = use;
     }
 
     fn portAssumeCapacity(self: *Block, property: Property) Boundary {
@@ -157,7 +173,7 @@ const Block = struct {
             // The forwarded property is known on normal continuation.
             .require => |expected| expected,
             .copy => self.values.items[@intFromEnum(value)].known_copy,
-            .fresh => null,
+            .fresh, .require_same => null,
         };
     }
 };
@@ -211,7 +227,7 @@ const Composition = struct {
     fn controlPredecessor(self: *const Composition, check: Operation) ?Operation {
         const block = self.blocks.items[@intFromEnum(check.instance)];
         const operation = block.operations.items[@intFromEnum(check.local)];
-        std.debug.assert(operation.action == .require);
+        std.debug.assert(operation.action == .require or operation.action == .require_same);
         if (operation.control_predecessor) |local|
             return .{ .instance = check.instance, .local = local };
         return self.control_connections.get(check);
@@ -281,15 +297,20 @@ const Composition = struct {
     const LocalBoundary = std.AutoArrayHashMapUnmanaged(Property, Block.Boundary);
 
     fn operand(self: *const Composition, operation: Operation) ValueId {
+        return self.operandAt(operation, 0);
+    }
+
+    fn operandAt(self: *const Composition, operation: Operation, slot: u1) ValueId {
         if (self.repairs.get(operation.instance)) |patch| {
-            if (patch.operands.get(operation.local)) |value| return value;
+            if (patch.operands.get(.{ .operation = operation.local, .slot = slot })) |value| return value;
         }
-        return self.blocks.items[@intFromEnum(operation.instance)].operations.items[@intFromEnum(operation.local)].input;
+        const original = self.blocks.items[@intFromEnum(operation.instance)].operations.items[@intFromEnum(operation.local)];
+        return if (slot == 0) original.input else original.other.?;
     }
 
     const Repairs = struct {
         const Edge = struct { operation: OperationId, next: ?usize };
-        operands: std.AutoHashMapUnmanaged(OperationId, ValueId) = .empty,
+        operands: std.AutoHashMapUnmanaged(Operand, ValueId) = .empty,
         heads: std.AutoHashMapUnmanaged(ValueId, usize) = .empty,
         edges: std.ArrayList(Edge) = .empty,
 
@@ -299,9 +320,9 @@ const Composition = struct {
             self.edges.deinit(allocator);
         }
 
-        fn add(self: *Repairs, allocator: std.mem.Allocator, operation: OperationId, value: ValueId) !void {
-            try self.operands.put(allocator, operation, value);
-            try self.edges.append(allocator, .{ .operation = operation, .next = self.heads.get(value) });
+        fn add(self: *Repairs, allocator: std.mem.Allocator, operand_key: Operand, value: ValueId) !void {
+            try self.operands.put(allocator, operand_key, value);
+            try self.edges.append(allocator, .{ .operation = operand_key.operation, .next = self.heads.get(value) });
             try self.heads.put(allocator, value, self.edges.items.len - 1);
         }
     };
@@ -333,12 +354,15 @@ const Composition = struct {
         errdefer repairs.deinit(allocator);
         for (incident) |id| {
             const operation = right.operations.items[@intFromEnum(id)];
-            const read = instantiate(right.propertyOf(operation.input), substitution);
             const write = instantiate(right.propertyOf(operation.result), substitution);
-            if (collided.contains(read)) {
-                const producer = ports.get(read).?.output;
-                if (producer != operation.input)
-                    try repairs.add(allocator, id, producer);
+            for ([_]?ValueId{ operation.input, operation.other }, 0..) |maybe_input, index| {
+                const input = maybe_input orelse continue;
+                const read = instantiate(right.propertyOf(input), substitution);
+                if (collided.contains(read)) {
+                    const producer = ports.get(read).?.output;
+                    if (producer != input)
+                        try repairs.add(allocator, .{ .operation = id, .slot = @intCast(index) }, producer);
+                }
             }
             if (collided.contains(write))
                 ports.getPtr(write).?.output = operation.result;
@@ -410,7 +434,7 @@ const Composition = struct {
             while (next != .none) {
                 const use = right.uses.items[@intFromEnum(next)];
                 stats.links += 1;
-                if (repairs == null or !repairs.?.operands.contains(use.consumer))
+                if (repairs == null or !repairs.?.operands.contains(.{ .operation = use.consumer, .slot = use.slot }))
                     try reduce(allocator, right, use.consumer, item.known, &work, &known_copies, &bypass, &stats);
                 next = use.next;
             }
@@ -488,7 +512,7 @@ const Composition = struct {
         return switch (action) {
             .require => |expected| expected == known,
             .copy => true,
-            .set, .fresh => false,
+            .set, .fresh, .require_same => false,
         };
     }
 
@@ -536,7 +560,7 @@ const Composition = struct {
             while (use_id != .none) {
                 const use = block.uses.items[@intFromEnum(use_id)];
                 result.stats.links += 1;
-                if (patch == null or !patch.?.operands.contains(use.consumer))
+                if (patch == null or !patch.?.operands.contains(.{ .operation = use.consumer, .slot = use.slot }))
                     try result.visit(allocator, block, value.instance, use.consumer, fact.known, &work);
                 use_id = use.next;
             }
@@ -926,7 +950,7 @@ const StitchedCompositions = struct {
                 while (use_id != .none) {
                     const use = block.uses.items[@intFromEnum(use_id)];
                     self.stats.links += 1;
-                    if (patch == null or !patch.?.operands.contains(use.consumer))
+                    if (patch == null or !patch.?.operands.contains(.{ .operation = use.consumer, .slot = use.slot }))
                         try self.visit(allocator, block, fact, use.consumer, work);
                     use_id = use.next;
                 }
@@ -1014,7 +1038,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
             for (sequence, 0..) |action, index| {
                 switch (action) {
                     .set => |value| expected = value,
-                    .copy, .fresh => unreachable,
+                    .copy, .fresh, .require_same => unreachable,
                     .require => |value| if (expected != value) {
                         expected_failure = index;
                         break;
@@ -1033,7 +1057,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
                     switch (operation.action) {
                         .set => |value| actual = value,
                         .copy => actual = input,
-                        .fresh => unreachable,
+                        .fresh, .require_same => unreachable,
                         .require => |value| if (input != value) {
                             actual_failure = index;
                             break;
@@ -1418,6 +1442,15 @@ const Interpreter = struct {
                         const result: Payload = switch (operation.action) {
                             .set => |value| .{ .boolean = value },
                             .fresh => .{ .generation = output },
+                            .require_same => blk: {
+                                const scoped: Composition.Operation = .{ .instance = @enumFromInt(instance), .local = local };
+                                const input = leaf.operandAt(scoped, 0);
+                                const other = leaf.operandAt(scoped, 1);
+                                const actual = self.readValue(.{ .instance = coordinate.instance, .local = input });
+                                const expected = self.readValue(.{ .instance = coordinate.instance, .local = other });
+                                if (!std.meta.eql(actual.generation, expected.generation)) return coordinate;
+                                break :blk actual;
+                            },
                             .copy, .require => blk: {
                                 const input = leaf.operand(.{ .instance = @enumFromInt(instance), .local = local });
                                 const value = self.readValue(.{ .instance = coordinate.instance, .local = input });
@@ -1818,4 +1851,47 @@ test "sparse compositional graph snapshots keep their generation across fresh sh
     try std.testing.expectEqual(@as(u64, 0), earlier.instance);
     try std.testing.expectEqual(@as(u64, 2), current.instance);
     try std.testing.expectEqual(earlier.local, current.local);
+
+    var access: Block = .{};
+    defer access.deinit(allocator);
+    try access.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var use: Composition = .{};
+    defer use.deinit(allocator);
+    _ = try use.append(allocator, &access);
+    for ([_]StitchedCompositions.Ref{ first.ref(), repeated.ref() }, 0..) |prefix, index| {
+        var checked = try StitchedCompositions.publish(allocator, prefix, .{ .leaf = &use });
+        defer checked.deinit(allocator);
+        const graph = checked.ref();
+        var evaluation: Interpreter = .{ .root = graph, .allocator = allocator };
+        defer evaluation.deinit();
+        const violation = try evaluation.run(graph, 0);
+        if (index == 0) {
+            try std.testing.expectEqual(null, violation);
+        } else {
+            try std.testing.expectEqual(@as(u64, 3), violation.?.instance);
+        }
+    }
+}
+
+test "sparse compositional graph repairs the second operand of a generation check" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const other: Property = .{ .region = 2, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    try block.emitOperands(allocator, generation, generation, other, .require_same);
+    var mapping: Composition.Substitution = .empty;
+    defer mapping.deinit(allocator);
+    try mapping.put(allocator, other.region, generation.region);
+
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.appendSpecializing(allocator, &block, &mapping);
+    const check: Composition.Operation = .{ .instance = @enumFromInt(0), .local = @enumFromInt(1) };
+    try std.testing.expectEqual(block.operations.items[0].result, composed.operandAt(check, 1));
+    const graph: StitchedCompositions.Ref = .{ .leaf = &composed };
+    var evaluation: Interpreter = .{ .root = graph, .allocator = allocator };
+    defer evaluation.deinit();
+    try std.testing.expectEqual(null, try evaluation.run(graph, 0));
 }
