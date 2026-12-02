@@ -3990,6 +3990,15 @@ const Domain = struct {
         return self.context.select(try self.context.variable(observation.live), try self.receiptAccess(observation), .no);
     }
 
+    fn liveBackingAccess(self: Domain, binding: graph.GlobalBindingId) !decision.Formula {
+        const backing = try self.findObservedBacking(binding, null);
+        return self.liveObservationAccess(.{
+            .storage = try self.coordinate(binding),
+            .live = backing.live,
+            .initialized = backing.initialized,
+        });
+    }
+
     fn liveReceiptAccess(self: Domain, value: graph.GlobalNodeId) !decision.Formula {
         var operand = value;
         while (self.reinterpretedObservationBase(operand)) |base| operand = base;
@@ -4229,13 +4238,7 @@ const Domain = struct {
                 return error.UnresolvedReferenceTarget;
             slot.* = acquisition;
             binding.* = allocation.binding_use;
-            const backing = try self.findObservedBacking(binding.*, null);
-            const receipt: ReceiptObservation = .{
-                .storage = try self.coordinate(binding.*),
-                .live = backing.live,
-                .initialized = backing.initialized,
-            };
-            ready = try self.context.select(ready, try self.liveObservationAccess(receipt), .no);
+            ready = try self.context.select(ready, try self.liveBackingAccess(binding.*), .no);
         }
         const separation = switch (evidence.separation) {
             .obligation => |cell| blk: {
@@ -4358,7 +4361,11 @@ const Domain = struct {
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
                 // Within this uninterrupted fragment the anchor and backing
                 // still describe the observation evaluated by establishment.
-                usable = try self.context.select(usable, try self.liveReceiptAccess(slot.anchor orelse return error.UnrepresentedObservation), .no);
+                usable = try self.context.select(
+                    try self.liveBackingAccess(anchor.binding_use),
+                    try self.liveReceiptAccess(slot.anchor orelse return error.UnrepresentedObservation),
+                    .no,
+                );
                 break :capture slot.index.?;
             };
             const ready = try self.apply(state, usable, &.{});
