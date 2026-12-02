@@ -1194,7 +1194,7 @@ test "safety sparse store infers the real relocation implementation" {
     }.check);
 }
 
-test "safety effect graph infers occupancy from the real relocation implementation" {
+test "safety effect graph infers retirement from the real relocation implementation" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
@@ -1205,11 +1205,19 @@ test "safety effect graph infers occupancy from the real relocation implementati
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_impl_transfer_Manager"))
                     continue;
 
-                var effect = try effects.inferRelocationOccupancy(allocator, graph, @enumFromInt(index));
+                var effect = try effects.inferRelocation(allocator, graph, @enumFromInt(index));
                 defer effect.deinit(allocator);
                 var input = [2]effects.State{ .occupied, .vacant };
-                try std.testing.expectEqual(null, effect.apply(&input));
-                try std.testing.expectEqual([2]effects.State{ .vacant, .occupied }, input);
+                var round_trip: effects.CheckedWrites = .{};
+                defer round_trip.deinit(allocator);
+                const first: effects.Region = @enumFromInt(0);
+                const second: effects.Region = @enumFromInt(1);
+                try round_trip.stitch(allocator, &effect, &.{ first, second });
+                try round_trip.stitch(allocator, &effect, &.{ second, first });
+                var retired = [2]bool{ false, false };
+                try std.testing.expectEqual(null, round_trip.applyWithRetirement(&input, &retired));
+                try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, input);
+                try std.testing.expectEqual([2]bool{ true, true }, retired);
 
                 var aliased: effects.CheckedWrites = .{};
                 defer aliased.deinit(allocator);

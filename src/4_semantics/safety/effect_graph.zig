@@ -293,6 +293,7 @@ const OrderedWrites = struct {
     const Node = struct {
         region: Region,
         value: State,
+        retires_entry: bool = false,
         previous: NodeId = .none,
         next: NodeId = .none,
     };
@@ -312,18 +313,23 @@ const OrderedWrites = struct {
     }
 
     fn write(self: *OrderedWrites, allocator: std.mem.Allocator, region: Region, value: State) !void {
+        try self.update(allocator, region, value, false);
+    }
+
+    fn update(self: *OrderedWrites, allocator: std.mem.Allocator, region: Region, value: State, retires_entry: bool) !void {
         const id = self.index.get(region) orelse {
             if (self.nodes.items.len == @intFromEnum(NodeId.none)) return error.TooManyRegions;
             try self.nodes.ensureUnusedCapacity(allocator, 1);
             const id: NodeId = @enumFromInt(self.nodes.items.len);
             try self.index.put(allocator, region, id);
-            self.nodes.appendAssumeCapacity(.{ .region = region, .value = value });
+            self.nodes.appendAssumeCapacity(.{ .region = region, .value = value, .retires_entry = retires_entry });
             self.linkLast(id);
             return;
         };
 
         const updated = self.node(id);
         updated.value = value;
+        updated.retires_entry = updated.retires_entry or retires_entry;
         if (id == self.last) return;
         if (updated.previous == .none) {
             self.first = updated.next;
@@ -359,7 +365,7 @@ const OrderedWrites = struct {
         while (next != .none) {
             const index = @intFromEnum(next);
             const entry = incoming.nodes.items[index];
-            try self.write(allocator, mapping[@intFromEnum(entry.region)], entry.value);
+            try self.update(allocator, mapping[@intFromEnum(entry.region)], entry.value, entry.retires_entry);
             next = entry.next;
         }
     }
@@ -399,9 +405,9 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
-// Occupancy projection of relocation. This experiment checks entry
-// occupancy and exact aliasing; it does not model authority or retirement.
-pub fn inferRelocationOccupancy(
+// Relocation updates occupancy and retires snapshots of the source.
+// Authority and snapshots created inside the body are outside this model.
+pub fn inferRelocation(
     allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
     function: Graph.GlobalFunctionId,
@@ -432,7 +438,7 @@ fn lowerRelocation(
     const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
     try effect.requireState(allocator, @enumFromInt(source), .occupied);
     try effect.requireState(allocator, @enumFromInt(target), .vacant);
-    try effect.tail.write(allocator, @enumFromInt(source), .vacant);
+    try effect.tail.update(allocator, @enumFromInt(source), .vacant, true);
     try effect.tail.write(allocator, @enumFromInt(target), .occupied);
 }
 
@@ -490,6 +496,11 @@ pub const CheckedWrites = struct {
         return self.interpret(DenseStorage{ .values = storage }) catch unreachable;
     }
 
+    pub fn applyWithRetirement(self: *const CheckedWrites, storage: []State, retired: []bool) ?Region {
+        std.debug.assert(storage.len == retired.len);
+        return self.interpret(DenseStorage{ .values = storage, .retired = retired }) catch unreachable;
+    }
+
     fn interpret(self: *const CheckedWrites, storage: anytype) !?Region {
         for (self.segments.items) |segment| {
             try applyWrites(&segment.writes, storage);
@@ -501,9 +512,14 @@ pub const CheckedWrites = struct {
 
     const DenseStorage = struct {
         values: []State,
+        retired: ?[]bool = null,
 
         fn read(self: DenseStorage, region: Region) State {
             return self.values[@intFromEnum(region)];
+        }
+
+        fn retire(self: DenseStorage, region: Region) error{}!void {
+            if (self.retired) |retired| retired[@intFromEnum(region)] = true;
         }
 
         fn write(self: DenseStorage, region: Region, value: State) error{}!void {
@@ -537,10 +553,12 @@ pub const CheckedWrites = struct {
         writes: std.AutoHashMapUnmanaged(Region, State) = .empty,
 
         facts: std.AutoHashMapUnmanaged(Region, State) = .empty,
+        retirements: std.AutoHashMapUnmanaged(Region, void) = .empty,
 
         fn deinit(self: *Overlay) void {
             self.writes.deinit(self.allocator);
             self.facts.deinit(self.allocator);
+            self.retirements.deinit(self.allocator);
         }
 
         fn read(self: *const Overlay, region: Region) ?State {
@@ -559,6 +577,18 @@ pub const CheckedWrites = struct {
             }
             const index = @intFromEnum(region);
             return if (index < self.input.len) self.input[index] else null;
+        }
+
+        fn retire(self: *Overlay, region: Region) !void {
+            try self.retirements.put(self.allocator, region, {});
+        }
+
+        fn isRetired(self: *const Overlay, region: Region) bool {
+            var layer: ?*const Overlay = self;
+            while (layer) |current| : (layer = current.parent) {
+                if (current.retirements.contains(region)) return true;
+            }
+            return false;
         }
 
         fn write(self: *Overlay, region: Region, value: State) !void {
@@ -591,7 +621,10 @@ pub const CheckedWrites = struct {
 
     fn applyWrites(writes: *const OrderedWrites, storage: anytype) !void {
         // Within an instantiated segment each exact region has one write.
-        for (writes.nodes.items) |entry| try storage.write(entry.region, entry.value);
+        for (writes.nodes.items) |entry| {
+            try storage.write(entry.region, entry.value);
+            if (entry.retires_entry) try storage.retire(entry.region);
+        }
     }
 };
 
@@ -1185,7 +1218,7 @@ test "safety effect graph reports failure entry conditions across intervening wr
 // A reusable materialization of the outcome relation for fixed alias
 // coordinates. Different clauses may overlap when control is nondeterministic.
 const PublishedOutcomes = struct {
-    const Binding = struct { region: Region, value: State };
+    const Binding = struct { region: Region, value: State, retires_entry: bool = false };
     const Clause = struct {
         first: usize,
         effects: usize,
@@ -1231,7 +1264,7 @@ const PublishedOutcomes = struct {
                 var writes = current.writes.iterator();
                 while (writes.next()) |write| {
                     if ((try seen.getOrPut(self.allocator, write.key_ptr.*)).found_existing) continue;
-                    try self.bindings.append(self.allocator, .{ .region = write.key_ptr.*, .value = write.value_ptr.* });
+                    try self.bindings.append(self.allocator, .{ .region = write.key_ptr.*, .value = write.value_ptr.*, .retires_entry = path.isRetired(write.key_ptr.*) });
                 }
             }
         }
@@ -1253,10 +1286,13 @@ const PublishedOutcomes = struct {
             if (clause.violation) |region| {
                 try visitor.violation(region, &path);
             } else {
-                for (self.bindings.items[clause.effects..clause.end]) |write|
+                for (self.bindings.items[clause.effects..clause.end]) |write| {
                     try path.write(write.region, write.value);
+                    if (write.retires_entry) try path.retire(write.region);
+                }
                 try visitor.normal(&path);
                 path.writes.clearRetainingCapacity();
+                path.retirements.clearRetainingCapacity();
             }
         }
     }
@@ -1268,7 +1304,7 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
     const b: Region = @enumFromInt(1);
     var body: CheckedWrites = .{};
     defer body.deinit(allocator);
-    try body.tail.write(allocator, a, .occupied);
+    try body.tail.update(allocator, a, .occupied, true);
     try body.requireOccupied(allocator, b);
     const graph: ControlGraph = .{ .nodes = &.{
         .exit,
@@ -1287,9 +1323,11 @@ test "safety effect graph publishes reusable sparse outcome clauses" {
     const Events = struct {
         output: ?[2]State = null,
         failed: bool = false,
+        retired: bool = false,
 
         fn normal(self: *@This(), path: *const CheckedWrites.Overlay) !void {
             self.output = .{ path.read(a).?, path.read(b).? };
+            self.retired = path.isRetired(a);
         }
 
         fn violation(self: *@This(), region: Region, _: *const CheckedWrites.Overlay) !void {

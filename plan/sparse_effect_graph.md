@@ -339,3 +339,13 @@ effects. It does not interpret Virtual dispatch or claim authority,
 generation retirement, or full move safety. Those effects must be
 represented explicitly before this projection can replace an existing
 safety proof.
+
+Relocation now also marks the source's entry observations retired.
+Occupancy is a last-writer property; retirement is accumulated by union
+within a segment and preserved by the sparse interpreter and publication.
+Thus a later write can restore occupancy without reviving an observation.
+The same compiled relocation body, stitched twice with opposite mappings,
+restores entry occupancy while retiring snapshots from both regions.
+This is a projection for observations already present at entry.
+Snapshots created between moves still need their own identities and
+validity rules. Authority is also outside this projection.
