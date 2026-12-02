@@ -1076,3 +1076,16 @@ regression publishes the proved check 1,000 times with zero allocations,
 then verifies that publication retains the same check after renewal.
 This rule removes a whole obligation-only suffix. Mixed blocks still
 need live-value and diagnostic-root projection.
+
+Exact-coordinate block compaction traces definitions backward from
+normal outputs and all potentially failing obligations. It removes
+overwritten copies and rebuilds the ordinary operation and use arrays.
+In the test, 63 of 64 copies disappear. The remaining copy feeds an
+earlier diagnostic whose operands must survive later overwrites.
+The symbolic reference transfer agrees before and after compaction.
+
+A compacted block retains the original separation footprint, including
+keys removed by compaction. A substitution that merges those keys must
+use the original block. The experiment is a linear block pass and
+currently compares local diagnostic ordinals separately; incremental
+mixed-block reclamation still needs stable diagnostic identities.

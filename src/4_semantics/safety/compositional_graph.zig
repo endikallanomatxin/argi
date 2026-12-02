@@ -54,10 +54,12 @@ const Block = struct {
     uses: std.ArrayList(Use) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Boundary) = .empty,
     certificate: Certificate = .empty,
+    separation_footprint: ?[]const Property = null,
     first_check: ?OperationId = null,
     last_check: ?OperationId = null,
 
     fn deinit(self: *Block, allocator: std.mem.Allocator) void {
+        if (self.separation_footprint) |footprint| allocator.free(footprint);
         self.operations.deinit(allocator);
         self.values.deinit(allocator);
         self.uses.deinit(allocator);
@@ -138,6 +140,42 @@ const Block = struct {
             entry.value_ptr.* = .{ .input = input, .output = input };
         }
         return entry.value_ptr.*;
+    }
+
+    // This projection assumes an injective property mapping. Replaying a
+    // removed write under later aliasing could change a retained operand.
+    fn compactExact(self: *const Block, allocator: std.mem.Allocator) !Block {
+        var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.values.items.len);
+        defer live.deinit(allocator);
+        for (self.boundary.values()) |port| live.set(@intFromEnum(port.output));
+        var index = self.operations.items.len;
+        while (index != 0) {
+            index -= 1;
+            const operation = self.operations.items[index];
+            const check = operation.action == .require or operation.action == .require_same;
+            if (!check and !live.isSet(@intFromEnum(operation.result))) continue;
+            live.set(@intFromEnum(operation.result));
+            switch (operation.action) {
+                .copy, .require, .require_same => live.set(@intFromEnum(operation.input)),
+                .set, .fresh => {},
+            }
+            if (operation.other) |other| live.set(@intFromEnum(other));
+        }
+
+        var result: Block = .{};
+        errdefer result.deinit(allocator);
+        result.separation_footprint = try allocator.dupe(Property, self.separation_footprint orelse self.boundary.keys());
+        for (self.operations.items) |operation| {
+            if (!live.isSet(@intFromEnum(operation.result))) continue;
+            const destination = self.propertyOf(operation.result);
+            const source = switch (operation.action) {
+                .set, .fresh => destination,
+                else => self.propertyOf(operation.input),
+            };
+            const other = if (operation.other) |value| self.propertyOf(value) else null;
+            try result.emitOperands(allocator, destination, source, other, operation.action);
+        }
+        return result;
     }
 
     fn propertyOf(self: *const Block, value: ValueId) Property {
@@ -333,6 +371,7 @@ const Composition = struct {
         right: *const Block,
         substitution: *const Substitution,
     ) !Stats {
+        if (right.separation_footprint != null) return error.AliasRequiresOriginalBlock;
         const incident = try aliasIncidence(allocator, right, substitution);
         defer allocator.free(incident);
         var ports: LocalBoundary = .empty;
@@ -384,6 +423,16 @@ const Composition = struct {
         right: *const Block,
         substitution: ?*const Substitution,
     ) !Stats {
+        if (substitution) |mapping| {
+            if (right.separation_footprint) |footprint| {
+                var keys: std.AutoHashMapUnmanaged(Property, void) = .empty;
+                defer keys.deinit(allocator);
+                for (footprint) |property| {
+                    if ((try keys.getOrPut(allocator, instantiate(property, mapping))).found_existing)
+                        return error.AliasRequiresOriginalBlock;
+                }
+            }
+        }
         return self.appendWithBoundary(allocator, right, &right.boundary, substitution, null);
     }
 
@@ -3319,4 +3368,43 @@ test "sparse compositional graph closes symbolic alternatives and preserves corr
     for (safe.transfers.items) |row| {
         for (row.checks.items) |condition| try std.testing.expectEqual(null, condition.operation);
     }
+}
+
+test "sparse compositional graph compacts overwritten copies but retains diagnostic operands" {
+    const allocator = std.testing.allocator;
+    const source: Property = .{ .region = 0, .kind = .generation };
+    const tracked: Property = .{ .region = 1, .kind = .generation };
+    const unrelated: Property = .{ .region = 65, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    for (1..65) |index| {
+        const destination: Property = .{ .region = @intCast(index), .kind = .generation };
+        try block.emitFrom(allocator, destination, source, .copy);
+    }
+    try block.emitOperands(allocator, tracked, tracked, unrelated, .require_same);
+    for (1..65) |index|
+        try block.emit(allocator, .{ .region = @intCast(index), .kind = .generation }, .fresh);
+
+    var compact = try block.compactExact(allocator);
+    defer compact.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 66), compact.operations.items.len);
+    try std.testing.expectEqual(Block.Action.copy, compact.operations.items[0].action);
+    try std.testing.expectEqual(compact.operations.items[0].result, compact.operations.items[1].input);
+    var original = try SymbolicTransfer.summarize(allocator, &block);
+    defer original.deinit(allocator);
+    var reduced = try SymbolicTransfer.summarize(allocator, &compact);
+    defer reduced.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), reduced.checks.items.len);
+    // Ordinals are local to the rebuilt block. Compare the obligation terms
+    // and normal outputs independently of the diagnostic's storage index.
+    original.checks.items[0].operation = reduced.checks.items[0].operation;
+    try std.testing.expect(try original.equivalent(allocator, &reduced));
+
+    var substitution: Composition.Substitution = .empty;
+    defer substitution.deinit(allocator);
+    try substitution.put(allocator, source.region, tracked.region);
+    var graph: Composition = .{};
+    defer graph.deinit(allocator);
+    try std.testing.expectError(error.AliasRequiresOriginalBlock, graph.appendSpecializing(allocator, &compact, &substitution));
+    try std.testing.expectEqual(@as(usize, 0), graph.blocks.items.len);
 }
