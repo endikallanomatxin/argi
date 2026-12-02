@@ -2019,7 +2019,7 @@ const Domain = struct {
                 if (try self.coordinate(binding) == observation.storage) break true;
             } else false;
             if (!owner) try self.validateDependencySlot(observation.storage);
-            try self.validateIndependentEvidenceSlot(observation.live, &.{observation.storage});
+            try self.validateIndependentEvidenceSlotExceptObservation(observation.live, &.{observation.storage});
             for (self.value_observations[0..index]) |previous| {
                 if (previous.live == observation.live or previous.storage == observation.live or
                     previous.live == observation.storage) return error.InvalidEvidenceCoordinate;
@@ -4201,11 +4201,8 @@ const Domain = struct {
         var ready = try self.context.select(try self.evidenceBit(evidence.authority), try self.evidenceBit(evidence.relocatable), .no);
         const coordinates = [_]Slot{ evidence.source, evidence.destination, evidence.authority, evidence.relocatable };
         for (coordinates, 0..) |cell, index| {
-            try self.validateDependencySlot(cell);
             if (std.mem.indexOfScalar(Slot, coordinates[0..index], cell) != null) return error.UnprovedSeparation;
-            for (self.observed_backings) |backing| {
-                if (cell == backing.live or cell == backing.initialized) return error.InvalidEvidenceCoordinate;
-            }
+            try self.validateIndependentEvidenceSlot(cell, &.{});
         }
         var acquisitions: [2]EstablishedSlot = undefined;
         var backing_bindings: [2]graph.GlobalBindingId = undefined;
@@ -4248,14 +4245,6 @@ const Domain = struct {
         ready = try self.context.select(separation, ready, .no);
         var writes: [2]decision.Write = undefined;
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
-        for (self.value_observations) |observation| {
-            if (std.mem.indexOfScalar(Slot, &coordinates, observation.live) != null)
-                return error.InvalidEvidenceCoordinate;
-            for (evidence.dependencies) |dependency| {
-                if (observation.live == dependency.value or observation.live == dependency.domain)
-                    return error.InvalidEvidenceCoordinate;
-            }
-        }
         var retired: std.ArrayList(decision.Write) = .empty;
         defer retired.deinit(self.context.allocator);
         try self.collectRetiredValueObservations(&retired, .{ evidence.source, evidence.destination }, .yes);
@@ -4358,10 +4347,7 @@ const Domain = struct {
                 return error.InvalidEvidenceCoordinate;
             for ([_]?Slot{ indices.write, abstract, indices.other_vacant }) |evidence_slot| {
                 const cell = evidence_slot orelse continue;
-                try self.validateDependencySlot(cell);
-                for (self.observed_backings) |observation| {
-                    if (cell == observation.live or cell == observation.initialized) return error.InvalidEvidenceCoordinate;
-                }
+                try self.validateIndependentEvidenceSlot(cell, &.{});
                 for (retention.dependencies) |dependency| {
                     if (cell == dependency.value or cell == dependency.domain) return error.InvalidEvidenceCoordinate;
                 }
@@ -4400,7 +4386,11 @@ const Domain = struct {
             var writes: [2]decision.Write = undefined;
             const move = try decision.Relation.custodyMoveEffect(source_slot, resident.?, authority, &writes, self.context);
             const transferred = try self.applyEffect(matching, move);
-            break :blk try self.retireCustodyObservations(transferred, source, source, .yes);
+            var retired: std.ArrayList(decision.Write) = .empty;
+            defer retired.deinit(self.context.allocator);
+            try self.collectRetiredValueObservations(&retired, .{ source_slot, resident.? }, .yes);
+            try self.collectRetiredReservations(&retired, .{ .move = .{ source, source } }, .yes);
+            break :blk try self.applyRetirements(transferred, retired.items);
         };
 
         const separate = try self.applyEffect(checked, .{ .returns = try self.context.select(comparison_result.value, .no, .yes) });
@@ -4414,6 +4404,13 @@ const Domain = struct {
     }
 
     fn validateIndependentEvidenceSlot(self: Domain, slot: Slot, reserved: []const Slot) !void {
+        for (self.value_observations) |observation| {
+            if (observation.live == slot) return error.InvalidEvidenceCoordinate;
+        }
+        try self.validateIndependentEvidenceSlotExceptObservation(slot, reserved);
+    }
+
+    fn validateIndependentEvidenceSlotExceptObservation(self: Domain, slot: Slot, reserved: []const Slot) !void {
         if (std.mem.indexOfScalar(Slot, reserved, slot) != null) return error.InvalidEvidenceCoordinate;
         for (self.observed_backings) |backing| {
             if (slot == backing.live or slot == backing.initialized) return error.InvalidEvidenceCoordinate;
@@ -5935,6 +5932,20 @@ test "safety graph moves consume custody through the decision relation" {
     var published_arena = std.heap.ArenaAllocator.init(a);
     defer published_arena.deinit();
     const modular = (try inferProduct(&semantic, @enumFromInt(0), &.{ source, target }, &.{}, dependent, &context, published_arena.allocator(), .{})).?;
+    var overlapping_evidence = dependent;
+    overlapping_evidence.value_observations = &.{
+        .{ .storage = @enumFromInt(0), .live = @enumFromInt(3) },
+    };
+    try std.testing.expectError(error.InvalidEvidenceCoordinate, inferProduct(
+        &semantic,
+        @enumFromInt(0),
+        &.{ source, target },
+        &.{},
+        overlapping_evidence,
+        &context,
+        published_arena.allocator(),
+        .{},
+    ));
     try std.testing.expectEqual(domain_cells.len, modular.width);
     try std.testing.expectEqual(@as(usize, 2), modular.effect.factors.items.len);
     try std.testing.expectEqualDeep(serial, try modular.effect.materialize(domain_cells, &context, published_arena.allocator()));
