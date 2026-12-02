@@ -1209,6 +1209,11 @@ It removes locally proved conditions and retains checks in execution
 order. A definite failure cuts off subsequent checks and outputs.
 The regression releases both operand summaries before evaluating
 the result and compares normal exits and two distinct diagnostic
-origins with direct execution. Translation still allocates dense
-memo arrays over both inputs and copies surviving nodes. It is an
-owned correctness baseline for selective persistent sharing.
+origins with direct execution. Translation memoizes only reached
+terms and bypasses the memo for constants. A regression compares
+prefixes with and without over 4,096 terms behind overwritten
+outputs. The compositions retain identical ordered obligations and
+outputs and make the same number of allocations requesting the same
+total bytes. The measurement covers composition, excluding operand
+construction. Surviving nodes are still copied, making this an owned
+correctness baseline for selective persistent sharing.

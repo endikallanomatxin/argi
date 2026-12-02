@@ -3850,12 +3850,12 @@ const AliasEffect = struct {
 
     const Import = struct {
         effect: *const AliasEffect,
-        memo: []?Id,
+        memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
         inputs: ?*Import = null,
 
         fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
-            const slot = &self.memo[@intFromEnum(id)];
-            if (slot.*) |existing| return existing;
+            if (id == .no or id == .yes) return id;
+            if (self.memo.get(id)) |existing| return existing;
             const result = switch (self.effect.nodes.items[@intFromEnum(id)]) {
                 .constant => |value| if (value) Id.yes else Id.no,
                 .input => |port| if (self.inputs) |prefix|
@@ -3870,7 +3870,7 @@ const AliasEffect = struct {
                     break :blk try builder.intern(allocator, .{ .select = reduced });
                 },
             };
-            slot.* = result;
+            try self.memo.put(allocator, id, result);
             return result;
         }
 
@@ -3901,15 +3901,11 @@ const AliasEffect = struct {
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        const left = try allocator.alloc(?Id, first.nodes.items.len);
-        defer allocator.free(left);
-        @memset(left, null);
-        var prefix: Import = .{ .effect = first, .memo = left };
+        var prefix: Import = .{ .effect = first };
+        defer prefix.memo.deinit(allocator);
         if (!try prefix.checks(&builder, allocator)) return builder.effect;
-        const right = try allocator.alloc(?Id, second.nodes.items.len);
-        defer allocator.free(right);
-        @memset(right, null);
-        var suffix: Import = .{ .effect = second, .memo = right, .inputs = &prefix };
+        var suffix: Import = .{ .effect = second, .inputs = &prefix };
+        defer suffix.memo.deinit(allocator);
         if (!try suffix.checks(&builder, allocator)) return builder.effect;
         for (second.outputs.items) |output|
             try builder.effect.outputs.append(allocator, try suffix.term(&builder, allocator, output));
@@ -4018,4 +4014,40 @@ test "sparse compositional graph composes alias DAG roots and releases both oper
                 try std.testing.expectEqual([2]bool{ expected[mapping[0]], expected[mapping[1]] }, output);
         }
     }
+}
+
+test "sparse compositional graph translation does not allocate for overwritten terms" {
+    const allocator = std.testing.allocator;
+    var ports: [128]Property = undefined;
+    for (&ports, 0..) |*port, index|
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+
+    var prefix: Block = .{};
+    defer prefix.deinit(allocator);
+    try prefix.emit(allocator, ports[0], .{ .require = true });
+    var small = try AliasEffect.publish(allocator, &prefix, &ports);
+    defer small.deinit(allocator);
+    for (ports, 0..) |port, index|
+        try prefix.emit(allocator, port, .{ .set = index % 2 == 0 });
+    var large = try AliasEffect.publish(allocator, &prefix, &ports);
+    defer large.deinit(allocator);
+    try std.testing.expect(large.nodes.items.len >= 4096);
+
+    var overwrite: Block = .{};
+    defer overwrite.deinit(allocator);
+    for (ports) |port| try overwrite.emit(allocator, port, .{ .set = false });
+    var suffix = try AliasEffect.publish(allocator, &overwrite, &ports);
+    defer suffix.deinit(allocator);
+
+    var small_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var small_result = try small.then(small_alloc.allocator(), &suffix);
+    defer small_result.deinit(small_alloc.allocator());
+    var large_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var large_result = try large.then(large_alloc.allocator(), &suffix);
+    defer large_result.deinit(large_alloc.allocator());
+    try std.testing.expectEqual(small_alloc.allocated_bytes, large_alloc.allocated_bytes);
+    try std.testing.expectEqual(small_alloc.allocations, large_alloc.allocations);
+    try std.testing.expectEqualSlices(AliasEffect.Node, small_result.nodes.items, large_result.nodes.items);
+    try std.testing.expectEqualSlices(AliasEffect.Check, small_result.checks.items, large_result.checks.items);
+    try std.testing.expectEqualSlices(AliasEffect.Id, small_result.outputs.items, large_result.outputs.items);
 }
