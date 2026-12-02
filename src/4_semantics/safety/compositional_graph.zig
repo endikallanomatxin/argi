@@ -2092,6 +2092,87 @@ fn GenerationClosure(comptime width: usize) type {
             return parents;
         }
 
+        const Product = struct {
+            // Labels below anchor_count name entry tokens. Other labels
+            // are local to the factor and must never alias across factors.
+            const Factor = struct { columns: []usize, rows: []u32 };
+            anchor_count: u32,
+            factors: std.ArrayList(Factor) = .empty,
+            failures: std.AutoHashMapUnmanaged(Failure, void) = .empty,
+
+            fn deinit(self: *Product, allocator: std.mem.Allocator) void {
+                for (self.factors.items) |factor| {
+                    allocator.free(factor.columns);
+                    allocator.free(factor.rows);
+                }
+                self.factors.deinit(allocator);
+                self.failures.deinit(allocator);
+            }
+        };
+
+        fn closeFactored(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) !Product {
+            const partition = try components(allocator, arms, ports, entry);
+            var classes: Classes = .empty;
+            defer classes.deinit(allocator);
+            var tokens: Tokens = undefined;
+            for (entry, &tokens) |label, *token| token.* = .{ .boundary = label };
+            const canonical = try normalize(allocator, &classes, &tokens, 0);
+            var result: Product = .{ .anchor_count = canonical.next };
+            errdefer result.deinit(allocator);
+            var local_arms: std.ArrayList(Arm) = .empty;
+            defer local_arms.deinit(allocator);
+            var indices: std.ArrayList(usize) = .empty;
+            defer indices.deinit(allocator);
+            const assigned = try allocator.alloc(?usize, arms.len);
+            defer allocator.free(assigned);
+            for (arms, assigned) |arm, *component| {
+                component.* = if (arm.guard) |guard| partition[guard.left] else null;
+                if (component.* != null) continue;
+                for (ports, partition) |property, root| {
+                    if (arm.graph.port(property) == null) continue;
+                    component.* = root;
+                    break;
+                }
+            }
+
+            for (partition, 0..) |root, index| {
+                if (root != index) continue;
+                local_arms.clearRetainingCapacity();
+                indices.clearRetainingCapacity();
+                for (arms, assigned, 0..) |arm, component, ordinal| {
+                    if (component != root) continue;
+                    try local_arms.append(allocator, arm);
+                    try indices.append(allocator, ordinal);
+                }
+                var closure = try close(allocator, local_arms.items, ports, entry);
+                defer closure.deinit(allocator);
+                const column_count = std.mem.countScalar(usize, &partition, root);
+                const columns = try allocator.alloc(usize, column_count);
+                errdefer allocator.free(columns);
+                var column: usize = 0;
+                for (partition, 0..) |candidate, port| {
+                    if (candidate != root) continue;
+                    columns[column] = port;
+                    column += 1;
+                }
+                const row_size = std.math.mul(usize, closure.normal.count(), column_count) catch return error.GraphTooLarge;
+                const rows = try allocator.alloc(u32, row_size);
+                errdefer allocator.free(rows);
+                for (closure.normal.keys(), 0..) |state, row| {
+                    for (columns, rows[row * column_count ..][0..column_count]) |port, *label| label.* = state[port];
+                }
+                var failures = closure.failures.keyIterator();
+                while (failures.next()) |failure| {
+                    try result.failures.put(allocator, .{
+                        .arm = indices.items[failure.arm],
+                        .operation = failure.operation,
+                    }, {});
+                }
+                try result.factors.append(allocator, .{ .columns = columns, .rows = rows });
+            }
+            return result;
+        }
+
         fn close(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) !Self {
             for (ports, 0..) |property, index| {
                 if (property.kind != .generation) return error.InvalidInterface;
@@ -2372,6 +2453,33 @@ test "sparse compositional graph separates independent loop arms and joins corre
     }
     const independent = try Closure.components(allocator, &arms, ports, labels);
     for (independent, 0..) |component, index| try std.testing.expectEqual(index, component);
+
+    var product = try Closure.closeFactored(allocator, &arms, ports, labels);
+    defer product.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, count), product.factors.items.len);
+    try std.testing.expectEqual(@as(usize, 0), product.failures.count());
+    for (product.factors.items, 0..) |factor, index| {
+        try std.testing.expectEqualSlices(usize, &.{index}, factor.columns);
+        try std.testing.expectEqualSlices(u32, &.{ @intCast(index), count }, factor.rows);
+    }
+
+    const Small = GenerationClosure(2);
+    const small_arms = [_]Small.Arm{ .{ .graph = arms[0].graph }, .{ .graph = arms[1].graph } };
+    var joint = try Small.close(allocator, &small_arms, ports[0..2].*, .{ 0, 1 });
+    defer joint.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), joint.normal.count());
+    var small_product = try Small.closeFactored(allocator, &small_arms, ports[0..2].*, .{ 0, 1 });
+    defer small_product.deinit(allocator);
+    const factors = small_product.factors.items;
+    try std.testing.expectEqual(@as(usize, 2), factors.len);
+    for (factors[0].rows) |left| {
+        for (factors[1].rows) |right| {
+            const distinct = if (left == small_product.anchor_count and right == small_product.anchor_count) right + 1 else right;
+            try std.testing.expect(joint.normal.contains(.{ left, distinct }));
+        }
+    }
+    // Joint normalization numbers the two anonymous classes apart.
+    try std.testing.expect(joint.normal.contains(.{ 2, 3 }));
 
     labels[3] = labels[5];
     arms[0].guard = .{ .left = 3, .right = 4, .equal = true };

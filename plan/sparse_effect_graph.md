@@ -874,3 +874,16 @@ that an equality guard and a shared entry token merge four of them.
 The discovery experiment currently probes every port for each arm.
 The existing closure still enumerates joint rows; the component
 partition is the input needed to replace that enumeration.
+
+The generation oracle can now close independent components separately
+and retain their projected rows as an implicit Cartesian product. Each
+arm is assigned to its component and diagnostics retain the original
+arm IDs. Entry labels are shared anchors; anonymous labels are local
+to a factor. A two-port test compares the product against all four
+joint outcomes. With 64 independent renewal arms the factored result
+stores 128 labels for 2^64 combinations, without enumerating them.
+
+The solver still uses full-width temporary rows while closing each
+factor, and component discovery probes the frontier for each arm.
+Continuation application still consumes joint rows. Sparse local
+scratch and composition of factored results remain open.
