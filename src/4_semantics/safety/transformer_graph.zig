@@ -3436,13 +3436,24 @@ const Domain = struct {
             next += 1;
         }
 
-        const ready = try self.context.select(
+        var ready = try self.context.select(
             try self.evidenceBit(receiver.live),
             try self.access(try self.coordinate(receiver.binding), false),
             .no,
         );
+        // As with direct calls, the transformer currently describes value
+        // changes, so an unchanged cell can still have been accessed.
+        for (mapping) |cell| {
+            ready = try self.context.select(ready, try self.callAccess(cell.?, true), .no);
+        }
         const with_receiver = try self.apply(state, ready, &.{});
         return self.composeBoundCall(with_receiver, method.effect, mapping);
+    }
+
+    fn callAccess(self: Domain, slot: Slot, writable: bool) !decision.Formula {
+        const readable = try self.access(slot, false);
+        if (!writable) return readable;
+        return self.context.select(readable, try self.access(slot, true), .no);
     }
 
     fn composeBoundCall(self: Domain, state: State, effect: Product, mapping: []const ?Slot) !State {
@@ -3665,8 +3676,7 @@ const Domain = struct {
                     };
                     // Effects do not yet carry a may-access footprint. A
                     // mutable argument can be read or written before return.
-                    authority = try self.context.select(authority, try self.access(out.*.?, false), .no);
-                    if (!by_value) authority = try self.context.select(authority, try self.access(out.*.?, true), .no);
+                    authority = try self.context.select(authority, try self.callAccess(out.*.?, !by_value), .no);
                     if (by_value) {
                         try scalar_snapshots.append(allocator, .{ .formal = argument_index, .actual = out.*.? });
                         out.* = null;
@@ -5216,29 +5226,32 @@ test "safety transformer semantic graph virtual dispatch keeps handle and receiv
     const outcomes = try keep.join(clear, &context, arena);
     const effect = try Product.publishContract(clear, .yes, outcomes, &context, arena);
     var evidence: Evidence = .{
-        .extra_slots = 2,
+        .extra_slots = 3,
         .virtual_handles = &.{.{ .binding = handle, .regions = &.{region}, .live = @enumFromInt(2) }},
-        .authority = &.{.{ .binding = handle, .read = @enumFromInt(3) }},
+        .authority = &.{
+            .{ .binding = handle, .read = @enumFromInt(3) },
+            .{ .binding = region, .write = @enumFromInt(4) },
+        },
     };
     try std.testing.expectError(error.MissingCallTransformer, inferWithEvidence(&semantic, @enumFromInt(0), &.{ handle, region }, &.{}, evidence, &context, .{}));
     evidence.virtual_methods = &.{.{ .registry = registry, .method = 1, .effect = effect, .arity = 1 }};
     const relation = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ handle, region }, &.{}, evidence, &context, .{})).?;
     const Valuation = struct {
-        entry: u4,
-        exit: u4,
+        entry: u5,
+        exit: u5,
         pub fn read(self: @This(), coordinate: Slot) bool {
             const index = @intFromEnum(coordinate);
             const bits = if (index % 3 == 0) self.entry else self.exit;
-            return bits & (@as(u4, 1) << @as(u2, @intCast(index / 3))) != 0;
+            return bits & (@as(u5, 1) << @as(u3, @intCast(index / 3))) != 0;
         }
     };
-    for (0..16) |index| {
-        const entry: u4 = @intCast(index);
-        const ready = entry & 12 == 12;
+    for (0..32) |index| {
+        const entry: u5 = @intCast(index);
+        const ready = entry & 28 == 28;
         try std.testing.expectEqual(!ready, context.evaluate(relation.violates, Valuation{ .entry = entry, .exit = 0 }));
-        for (0..16) |raw| {
-            const exit: u4 = @intCast(raw);
-            try std.testing.expectEqual(ready and (exit == entry or exit == entry & ~@as(u4, 2)), context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }));
+        for (0..32) |raw| {
+            const exit: u5 = @intCast(raw);
+            try std.testing.expectEqual(ready and (exit == entry or exit == entry & ~@as(u5, 2)), context.evaluate(relation.returns, Valuation{ .entry = entry, .exit = exit }));
         }
     }
 }
