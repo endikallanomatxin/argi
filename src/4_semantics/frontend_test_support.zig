@@ -1153,6 +1153,17 @@ test "safety publishes checked allocation slot observations through core wrapper
                     try std.testing.expectEqual(.dereference, std.meta.activeTag(projections[0]));
                     try std.testing.expectEqualDeep(backing, projections[projections.len - backing.len ..]);
                     try std.testing.expect(summary.outputs[0].input_owned_roots.len != 0);
+                    // The explicit anchor is a borrowed field of the same
+                    // allocation whose backing supplies the observation.
+                    const anchor_field = registry.AllocationTransfer.borrowed_fields[0].field;
+                    const dependencies = summary.outputs[0].input_dependencies;
+                    const retains_anchor = for (dependencies) |dependency| {
+                        if (dependency.validity_only and !dependency.transfers_ownership and dependency.path.eql(.{
+                            .input_index = relation.source.input_index,
+                            .projections = &.{ projections[1], .{ .field = anchor_field } },
+                        })) break true;
+                    } else false;
+                    try std.testing.expect(retains_anchor);
                     wrapper_seen = true;
                 }
             }
