@@ -442,13 +442,29 @@ const CheckedWrites = struct {
     }
 
     fn apply(self: *const CheckedWrites, storage: []State) ?Region {
+        return self.interpret(DenseStorage{ .values = storage }) catch unreachable;
+    }
+
+    fn interpret(self: *const CheckedWrites, storage: anytype) !?Region {
         for (self.segments.items) |segment| {
-            applyWrites(&segment.writes, storage);
-            if (storage[@intFromEnum(segment.check)] != .occupied) return segment.check;
+            try applyWrites(&segment.writes, storage);
+            if (storage.read(segment.check) == .vacant) return segment.check;
         }
-        applyWrites(&self.tail, storage);
+        try applyWrites(&self.tail, storage);
         return null;
     }
+
+    const DenseStorage = struct {
+        values: []State,
+
+        fn read(self: DenseStorage, region: Region) State {
+            return self.values[@intFromEnum(region)];
+        }
+
+        fn write(self: DenseStorage, region: Region, value: State) error{}!void {
+            self.values[@intFromEnum(region)] = value;
+        }
+    };
 
     const ClosureResult = struct {
         positive_exit: bool,
@@ -468,6 +484,50 @@ const CheckedWrites = struct {
             return .{ .positive_exit = true, .violation = self.repeated_violation };
         }
     };
+
+    const Overlay = struct {
+        allocator: std.mem.Allocator,
+        input: []const State,
+        writes: std.AutoHashMapUnmanaged(Region, State) = .empty,
+
+        fn read(self: *const Overlay, region: Region) State {
+            return self.writes.get(region) orelse self.input[@intFromEnum(region)];
+        }
+
+        fn write(self: *Overlay, region: Region, value: State) !void {
+            try self.writes.put(self.allocator, region, value);
+        }
+    };
+
+    // Visitor receives violations from the prefix of either path and normal
+    // returns from the continuation. An overlay is valid only for the call.
+    fn continueClosure(
+        loop: Closure,
+        continuation: *const CheckedWrites,
+        allocator: std.mem.Allocator,
+        input: []const State,
+        visitor: anytype,
+    ) !void {
+        var storage: Overlay = .{ .allocator = allocator, .input = input };
+        defer storage.writes.deinit(allocator);
+        if (try continuation.interpret(&storage)) |region| {
+            try visitor.violation(region);
+        } else {
+            try visitor.normal(&storage);
+        }
+
+        storage.writes.clearRetainingCapacity();
+        if (try loop.body.interpret(&storage)) |region| {
+            try visitor.violation(region);
+            return;
+        }
+        if (loop.repeated_violation) |region| try visitor.violation(region);
+        if (try continuation.interpret(&storage)) |region| {
+            try visitor.violation(region);
+        } else {
+            try visitor.normal(&storage);
+        }
+    }
 
     // Compile after exact alias substitution. A check before its region's
     // first write is the only kind whose result can change after success.
@@ -491,9 +551,9 @@ const CheckedWrites = struct {
         return .{ .body = self, .repeated_violation = null };
     }
 
-    fn applyWrites(writes: *const OrderedWrites, storage: []State) void {
+    fn applyWrites(writes: *const OrderedWrites, storage: anytype) !void {
         // Within an instantiated segment each exact region has one write.
-        for (writes.nodes.items) |entry| storage[@intFromEnum(entry.region)] = entry.value;
+        for (writes.nodes.items) |entry| try storage.write(entry.region, entry.value);
     }
 };
 
@@ -700,4 +760,46 @@ test "safety effect graph checked overwrite loops stabilize without a state prod
             }
         }
     }
+}
+
+test "safety effect graph loop composition preserves normal exits and both sources of violations" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var body: CheckedWrites = .{};
+    defer body.deinit(allocator);
+    try body.requireOccupied(allocator, a);
+    try body.tail.write(allocator, a, .vacant);
+    try body.tail.write(allocator, b, .occupied);
+    var continuation: CheckedWrites = .{};
+    defer continuation.deinit(allocator);
+    try continuation.requireOccupied(allocator, b);
+
+    const Events = struct {
+        failures: u8 = 0,
+        exits: usize = 0,
+
+        fn violation(self: *@This(), region: Region) !void {
+            self.failures |= @as(u8, 1) << @intCast(@intFromEnum(region));
+        }
+
+        fn normal(self: *@This(), storage: *const CheckedWrites.Overlay) !void {
+            self.exits += 1;
+            try std.testing.expectEqual(State.vacant, storage.read(a));
+            try std.testing.expectEqual(State.occupied, storage.read(b));
+            try std.testing.expectEqual(@as(usize, 2), storage.writes.count());
+        }
+    };
+    const input = try allocator.alloc(State, 8192);
+    defer allocator.free(input);
+    @memset(input, .vacant);
+    input[0] = .occupied;
+
+    const loop = try body.closure(allocator);
+    var events: Events = .{};
+    try CheckedWrites.continueClosure(loop, &continuation, allocator, input, &events);
+    try std.testing.expectEqual(@as(u8, 3), events.failures);
+    try std.testing.expectEqual(@as(usize, 1), events.exits);
+    try std.testing.expectEqual(State.occupied, input[0]);
+    try std.testing.expectEqual(State.vacant, input[1]);
 }

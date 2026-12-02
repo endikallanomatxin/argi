@@ -246,3 +246,14 @@ recomputed when further substitution changes aliasing. The closure exposes
 its positive exit and reachable violation. It still needs to be wired into
 a graph node that feeds both zero- and positive-iteration exits to an
 arbitrary continuation.
+
+The continuation experiment now evaluates both loop exits with a shared
+immutable entry and a sparse write overlay. The zero-iteration path
+visits the continuation directly. A successful body feeds its positive
+exit into the same continuation even if a later iteration can fail.
+The visitor sees each reachable violation and can aggregate normal
+outputs. A test with 8,192 input regions exercises a loop and continuation
+that together retain only two overlay entries. This measures overlay
+size, not elapsed time. The experiment composes one specialized loop with
+a straight-line continuation; arbitrary nested choices and compact
+publication of their outputs are separate problems.
