@@ -4177,3 +4177,12 @@ in `allocate_bytes`. The prototype produces no entry-point summary for
 any of these fixtures. Fixture 41 is a positive fixture, so the baseline
 verdict needs an independent reproduction before treating it as an
 expected rejection. Times and allocator peaks describe different coverage.
+
+Reproduced fixture 41 with the published checker source at `2a3b36b11`
+and one frontend worker. The diagnostic remains at the loop on line 62.
+Each iteration allocates an owned value and moves it into a pre-reserved
+`DynamicArray#(Allocation)`. The case therefore exercises repeated
+owner creation and retention even when the collection backing need not
+grow. The same run inferred 18 of 59 eligible bodies and did not infer
+the entry point. Keep fixture 41 as a positive convergence gate alongside
+fixture 49X, which requires rejection after the arena generation ends.
