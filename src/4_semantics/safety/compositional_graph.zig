@@ -151,6 +151,7 @@ const Composition = struct {
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
     known_copies: std.AutoHashMapUnmanaged(Value, bool) = .empty,
     control_connections: std.AutoHashMapUnmanaged(Operation, Operation) = .empty,
+    first_check: ?Operation = null,
     last_check: ?Operation = null,
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
@@ -165,6 +166,15 @@ const Composition = struct {
         self.bypass.deinit(allocator);
         self.known_copies.deinit(allocator);
         self.control_connections.deinit(allocator);
+    }
+
+    fn knownValue(self: *const Composition, source: Value) ?bool {
+        if (self.known_copies.get(source)) |known| return known;
+        const block = self.blocks.items[@intFromEnum(source.instance)];
+        const producer = block.values.items[@intFromEnum(source.local)].producer orelse return null;
+        if (self.repairs.contains(source.instance) and block.operations.items[@intFromEnum(producer)].action == .copy)
+            return null;
+        return block.known(source.local);
     }
 
     fn controlPredecessor(self: *const Composition, check: Operation) ?Operation {
@@ -354,14 +364,9 @@ const Composition = struct {
             try connections.append(allocator, .{ .input = destination.input, .output = source });
             stats.links += 1;
             const left = self.blocks.items[@intFromEnum(source.instance)];
-            if (left.values.items[@intFromEnum(source.local)].producer) |producer| {
+            if (left.values.items[@intFromEnum(source.local)].producer != null)
                 stats.nodes += 1;
-                // Static copy facts can depend on pre-repair operands.
-                if (self.repairs.contains(source.instance) and
-                    left.operations.items[@intFromEnum(producer)].action == .copy and
-                    !self.known_copies.contains(source)) continue;
-            }
-            if (self.known_copies.get(source) orelse left.known(source.local)) |known|
+            if (self.knownValue(source)) |known|
                 try work.append(allocator, .{ .value = destination.input, .known = known });
         }
 
@@ -401,6 +406,9 @@ const Composition = struct {
                 self.last_check.?,
             );
             stats.control_links = 1;
+        }
+        if (self.first_check == null) {
+            if (right.first_check) |first| self.first_check = .{ .instance = instance, .local = first };
         }
         if (right.last_check) |last| self.last_check = .{ .instance = instance, .local = last };
         for (known_copies.items) |fact|
@@ -511,6 +519,68 @@ const Composition = struct {
                 result.stats.links += 1;
                 try work.append(allocator, .{ .value = edge.input, .known = fact.known });
                 seam = edge.next;
+            }
+        }
+        return result;
+    }
+};
+
+// A published pair scopes the internal coordinates by side and overlays
+// only the new links. Both inputs must outlive the pair.
+const StitchedCompositions = struct {
+    const Side = enum { left, right };
+    const Value = struct { side: Side, coordinate: Composition.Value };
+    const Port = struct { input: Value, output: Value };
+
+    left: *const Composition,
+    right: *const Composition,
+    connections: std.AutoHashMapUnmanaged(Composition.Value, Composition.Value) = .empty,
+    right_bypass: std.AutoHashMapUnmanaged(Composition.Operation, void) = .empty,
+    control_seam: ?struct { previous: Composition.Operation, next: Composition.Operation } = null,
+    stats: Composition.Stats = .{},
+
+    fn deinit(self: *StitchedCompositions, allocator: std.mem.Allocator) void {
+        self.connections.deinit(allocator);
+        self.right_bypass.deinit(allocator);
+    }
+
+    fn boundary(self: *const StitchedCompositions, property: Property) ?Port {
+        const left = self.left.boundary.get(property);
+        const right = self.right.boundary.get(property);
+        return .{
+            .input = if (left) |port| .{ .side = .left, .coordinate = port.input } else .{ .side = .right, .coordinate = (right orelse return null).input },
+            .output = if (right) |port| .{ .side = .right, .coordinate = port.output } else .{ .side = .left, .coordinate = (left orelse return null).output },
+        };
+    }
+
+    fn init(allocator: std.mem.Allocator, left: *const Composition, right: *const Composition) !StitchedCompositions {
+        var result: StitchedCompositions = .{ .left = left, .right = right };
+        errdefer result.deinit(allocator);
+        const smaller = if (left.boundary.count() < right.boundary.count()) left else right;
+        for (smaller.boundary.keys()) |property| {
+            result.stats.ports += 1;
+            const source = (left.boundary.get(property) orelse continue).output;
+            const target = (right.boundary.get(property) orelse continue).input;
+            try result.connections.put(allocator, target, source);
+            result.stats.links += 1;
+            const block = left.blocks.items[@intFromEnum(source.instance)];
+            if (block.values.items[@intFromEnum(source.local)].producer != null)
+                result.stats.nodes += 1;
+            const known = left.knownValue(source) orelse continue;
+            var delta = try right.specializeEntry(allocator, property, known);
+            defer delta.deinit(allocator);
+            result.stats.nodes += delta.stats.nodes;
+            result.stats.links += delta.stats.links;
+            var checks = delta.bypass.keyIterator();
+            while (checks.next()) |check| {
+                if (!right.bypass.contains(check.*))
+                    try result.right_bypass.put(allocator, check.*, {});
+            }
+        }
+        if (left.last_check) |previous| {
+            if (right.first_check) |next| {
+                result.control_seam = .{ .previous = previous, .next = next };
+                result.stats.control_links = 1;
             }
         }
         return result;
@@ -834,4 +904,44 @@ test "sparse compositional graph specializes an assembled boundary through persi
     try std.testing.expectEqual(Composition.Stats{ .ports = 1, .nodes = 1, .links = 1 }, failure.stats);
     try std.testing.expectEqual(@as(usize, 0), failure.bypass.count());
     try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
+}
+
+test "sparse compositional graph stitches two published composites without copying instances" {
+    const allocator = std.testing.allocator;
+    const shared: Property = .{ .region = 1, .kind = .occupancy };
+    const output: Property = .{ .region = 2, .kind = .occupancy };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, shared, .{ .set = true });
+    var forward: Block = .{};
+    defer forward.deinit(allocator);
+    try forward.emitFrom(allocator, output, shared, .copy);
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, output, .{ .require = true });
+    var interior: Block = .{};
+    defer interior.deinit(allocator);
+    try interior.emit(allocator, .{ .region = 3, .kind = .authority }, .{ .require = true });
+    var other_interior: Block = .{};
+    defer other_interior.deinit(allocator);
+    try other_interior.emit(allocator, .{ .region = 4, .kind = .authority }, .{ .require = true });
+    var left: Composition = .{};
+    defer left.deinit(allocator);
+    var right: Composition = .{};
+    defer right.deinit(allocator);
+    for (0..4096) |_| _ = try left.append(allocator, &interior);
+    _ = try left.append(allocator, &writer);
+    for (0..4096) |_| _ = try right.append(allocator, &other_interior);
+    _ = try right.append(allocator, &forward);
+    _ = try right.append(allocator, &reader);
+
+    var composed = try StitchedCompositions.init(allocator, &left, &right);
+    defer composed.deinit(allocator);
+    try std.testing.expectEqual(&left, composed.left);
+    try std.testing.expectEqual(&right, composed.right);
+    try std.testing.expectEqual(@as(usize, 1), composed.connections.count());
+    try std.testing.expectEqual(@as(usize, 1), composed.right_bypass.count());
+    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 3, .links = 4, .control_links = 1 }, composed.stats);
+    try std.testing.expectEqual(StitchedCompositions.Side.left, composed.boundary(shared).?.input.side);
+    try std.testing.expectEqual(StitchedCompositions.Side.right, composed.boundary(output).?.output.side);
 }

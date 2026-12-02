@@ -609,3 +609,13 @@ and four links when the entry fact satisfies the first check. With
 the opposite fact, propagation stops after one operation and one
 link. This provides a traversal across assembled interiors; stitching
 two published composites with shared instance namespaces remains open.
+
+A stitched pair now borrows two assembled compositions and scopes their
+coordinates by side. Its frontier is a view over the two indexes.
+It records only the links at the intersection and the new bypass
+decisions from the affected right-side uses. The scaling test joins
+4,097 left instances with 4,098 right instances. It probes two boundary
+entries, visits three operation nodes and four data links, and adds
+one control seam. Both interiors remain shared. This pair view is not
+yet a recursively composable summary type; deeper composition needs a
+coordinate scheme that keeps boundary and seam resolution bounded.
