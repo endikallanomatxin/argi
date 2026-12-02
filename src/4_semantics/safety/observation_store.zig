@@ -426,14 +426,33 @@ const MoveEffect = struct {
         var result: ?MoveEffect = null;
         for (graph.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
             const statement = graph.node(id).content;
-            if (statement != .assignment) return error.UnsupportedBody;
-            const assignment = statement.assignment;
-            const value = graph.node(assignment.value).content;
-            if (value != .move_value) return error.UnsupportedBody;
-            const source = graph.node(value.move_value).content;
-            if (source != .binding_use) return error.UnsupportedBody;
-            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, source.binding_use) orelse return error.UnsupportedBody;
-            if (assignment.binding != formals[1 - index]) return error.UnsupportedBody;
+            const operands: [2]Graph.GlobalBindingId = switch (statement) {
+                .assignment => |assignment| blk: {
+                    const value = graph.node(assignment.value).content;
+                    if (value != .move_value) return error.UnsupportedBody;
+                    const source = graph.node(value.move_value).content;
+                    if (source != .binding_use) return error.UnsupportedBody;
+                    break :blk .{ source.binding_use, assignment.binding };
+                },
+                .function_call => |call| blk: {
+                    if (call.callee_value != null or graph.function(call.callee).safety_primitive != .relocate)
+                        return error.UnsupportedBody;
+                    const input = graph.node(call.input).content;
+                    if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or input.struct_value_literal.assumed_fields.len != 0)
+                        return error.UnsupportedBody;
+                    const start_index = input.struct_value_literal.fields.start;
+                    var bindings: [2]Graph.GlobalBindingId = undefined;
+                    for (graph.value_fields.items[start_index..][0..2], &bindings) |field, *binding| {
+                        const argument = graph.node(field.value).content;
+                        if (argument != .binding_use) return error.UnsupportedBody;
+                        binding.* = argument.binding_use;
+                    }
+                    break :blk bindings;
+                },
+                else => return error.UnsupportedBody,
+            };
+            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
+            if (operands[1] != formals[1 - index]) return error.UnsupportedBody;
             const move = start(@enumFromInt(index));
             result = if (result) |previous| try previous.then(move) else move;
         }
@@ -624,7 +643,6 @@ test "safety sparse store applies move effects through evaluated handles" {
     try store.initialize(allocator, source, .owner);
     try store.observe(allocator, source, source_handle);
     try store.address(allocator, destination, destination_handle);
-    const effect = MoveEffect.start(.first);
     var graph: Graph.GlobalSemanticGraph = .{};
     defer graph.deinit(allocator);
     const location: @FieldType(Graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
@@ -650,6 +668,19 @@ test "safety sparse store applies move effects through evaluated handles" {
         .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = callee, .input = @enumFromInt(2) } } },
     });
     const call: Graph.GlobalNodeId = @enumFromInt(3);
+    const relocation: Graph.GlobalFunctionId = @enumFromInt(1);
+    try graph.functions.append(allocator, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 2 },
+        .output = .{ .start = 0, .len = 0 },
+        .safety_primitive = .relocate,
+    });
+    try graph.nodes.append(allocator, .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = relocation, .input = @enumFromInt(2) } } });
+    try graph.node_refs.append(allocator, @enumFromInt(4));
+    try graph.blocks.append(allocator, .{ .nodes = .{ .start = 0, .len = 1 } });
+    graph.functions.items[0].body = @enumFromInt(0);
+    const effect = (try MoveEffect.infer(&graph, graph.function(callee).body.?, .{ source_handle.root, destination_handle.root })).?;
+
     graph.types.items[1].pointer.mutability = .read_only;
     try std.testing.expectError(error.AccessReserved, effect.applyCall(&store, &graph, call, callee));
     graph.types.items[1].pointer.mutability = .read_write;
