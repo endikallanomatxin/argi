@@ -1066,3 +1066,13 @@ available at seams, and bypasses remain metadata. The symbolic path
 transfer and generation closure remain reference experiments. The
 next shared representation needs live constraint roots and branch
 reachability before it can replace their symbolic fixed-point behavior.
+
+Publication now removes a suffix consisting of a single generation
+equality check when the prefix establishes both operand identities.
+The check must forward its first operand to the same property. The
+rule uses the effective operands and the published frontier, so it
+does not materialize a bypass or allocate a new instance. The snapshot
+regression publishes the proved check 1,000 times with zero allocations,
+then verifies that publication retains the same check after renewal.
+This rule removes a whole obligation-only suffix. Mixed blocks still
+need live-value and diagnostic-root projection.

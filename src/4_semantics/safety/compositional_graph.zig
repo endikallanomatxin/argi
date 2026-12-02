@@ -855,11 +855,39 @@ const StitchedCompositions = struct {
         }
     };
 
+    fn provedGenerationCheck(prefix: Ref, suffix: Ref) bool {
+        if (suffix != .leaf or suffix.leaf.blocks.items.len != 1) return false;
+        const leaf = suffix.leaf;
+        const block = leaf.blocks.items[0];
+        if (block.operations.items.len != 1) return false;
+        const operation = block.operations.items[0];
+        if (operation.action != .require_same) return false;
+
+        const check: Composition.Operation = .{ .instance = @enumFromInt(0), .local = @enumFromInt(0) };
+        const left = leaf.operandAt(check, 0);
+        const right = leaf.operandAt(check, 1);
+        var left_key: ?Property = null;
+        var right_key: ?Property = null;
+        for (leaf.boundary.keys(), leaf.boundary.values()) |key, port| {
+            if (port.input.local == left and port.output.local == operation.result) left_key = key;
+            if (port.input.local == right) right_key = key;
+        }
+        const a = left_key orelse return false;
+        const b = right_key orelse return false;
+        // The obligation forwards its first operand to the same property.
+        // If it writes to a different property, removing it would lose data.
+        if (std.meta.eql(a, b)) return true;
+        const first = (prefix.port(a) orelse return false).known orelse return false;
+        const second = (prefix.port(b) orelse return false).known orelse return false;
+        return first == .generation and second == .generation and std.meta.eql(first, second);
+    }
+
     // Exact property coordinates are a premise. Drop a certified suffix
     // when the prefix already establishes all its writes or requirements.
     fn publish(allocator: std.mem.Allocator, left: Ref, right: Ref) !Publication {
         if (right.count() == 0) return .{ .shared = left };
         if (left.count() == 0) return .{ .shared = right };
+        if (provedGenerationCheck(left, right)) return .{ .shared = left };
         if ((right.certificate() == .overwrite or right.certificate() == .checks) and right.frontier() <= left.frontier()) {
             const redundant = switch (right) {
                 .leaf => |leaf| blk: {
@@ -1909,19 +1937,29 @@ test "sparse compositional graph snapshots keep their generation across fresh sh
     defer use.deinit(allocator);
     _ = try use.append(allocator, &access);
     for ([_]StitchedCompositions.Ref{ first.ref(), repeated.ref() }, 0..) |prefix, index| {
-        var checked = try StitchedCompositions.publish(allocator, prefix, .{ .leaf = &use });
+        var checked = try StitchedCompositions.init(allocator, prefix, .{ .leaf = &use });
         defer checked.deinit(allocator);
-        const graph = checked.ref();
+        const graph: StitchedCompositions.Ref = .{ .stitch = &checked };
         var evaluation: Interpreter = .{ .root = graph, .allocator = allocator };
         defer evaluation.deinit();
         const violation = try evaluation.run(graph, 0);
         if (index == 0) {
-            try std.testing.expectEqual(@as(usize, 1), checked.stitched.bypass.count());
+            try std.testing.expectEqual(@as(usize, 1), checked.bypass.count());
             try std.testing.expectEqual(null, violation);
         } else {
             try std.testing.expectEqual(@as(u64, 3), violation.?.instance);
         }
     }
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    for (0..1000) |_| {
+        var published = try StitchedCompositions.publish(failing.allocator(), first.ref(), .{ .leaf = &use });
+        defer published.deinit(allocator);
+        try std.testing.expectEqual(first.ref().stitch, published.ref().stitch);
+    }
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    var stale = try StitchedCompositions.publish(allocator, repeated.ref(), .{ .leaf = &use });
+    defer stale.deinit(allocator);
+    try std.testing.expect(stale == .stitched);
 }
 
 test "sparse compositional graph repairs the second operand of a generation check" {
