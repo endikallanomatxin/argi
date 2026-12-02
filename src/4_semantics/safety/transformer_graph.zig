@@ -1656,11 +1656,7 @@ pub fn checkedOperands(semantic: *const graph.GlobalSemanticGraph, statement: gr
     const callee = semantic.function(call.callee);
     const registry = @import("../primitives/registry.zig");
     const check = registry.forPrimitive(callee.safety_primitive).normal_return_fact orelse return null;
-    const input = semantic.node(call.input).content;
-    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
-    const fields = input.struct_value_literal.fields;
-    if (fields.len != callee.input.len) return null;
-    const arguments = semantic.value_fields.items[fields.start..][0..fields.len];
+    const arguments = explicitCallArguments(semantic, call, callee.input.len) orelse return null;
     return switch (check) {
         .disjoint_byte_ranges => |roles| blk: {
             var result: [2]CheckedByteRange = undefined;
@@ -1742,6 +1738,14 @@ fn evaluationAnchor(semantic: *const graph.GlobalSemanticGraph, body: graph.Glob
     return null;
 }
 
+fn explicitCallArguments(semantic: *const graph.GlobalSemanticGraph, call: DirectCall, formal_count: usize) ?[]const graph.ValueField {
+    const input = semantic.node(call.input).content;
+    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
+    const fields = input.struct_value_literal.fields;
+    if (fields.len != formal_count) return null;
+    return semantic.value_fields.items[fields.start..][0..fields.len];
+}
+
 /// Identify the allocation and index operands of the checked primitive.
 pub fn slotAcquisition(
     semantic: *const graph.GlobalSemanticGraph,
@@ -1754,14 +1758,13 @@ pub fn slotAcquisition(
     const call = resultCall(semantic, forwardedReferenceOperand(semantic, initializer)) orelse return null;
     if (call.callee_value != null or @intFromEnum(call.callee) >= semantic.functions.items.len) return null;
     const callee = semantic.function(call.callee);
-    if (callee.safety_primitive != .establish_allocation_slot or callee.output.len != 1) return null;
-    const input = semantic.node(call.input).content;
-    if (input != .struct_value_literal or input.struct_value_literal.assumed_fields.len != 0) return null;
-    const fields = input.struct_value_literal.fields;
-    const roles = @import("../primitives/registry.zig").AllocationSlotTransfer;
-    if (fields.len != callee.input.len or fields.len <= roles.index_input) return null;
-    const allocation = semantic.value_fields.items[fields.start + roles.backing_input].value;
-    const index = semantic.value_fields.items[fields.start + roles.index_input].value;
+    const registry = @import("../primitives/registry.zig");
+    if (registry.forPrimitive(callee.safety_primitive).value != .allocation_slot or callee.output.len != 1) return null;
+    const arguments = explicitCallArguments(semantic, call, callee.input.len) orelse return null;
+    const roles = registry.AllocationSlotTransfer;
+    if (arguments.len <= roles.index_input) return null;
+    const allocation = arguments[roles.backing_input].value;
+    const index = arguments[roles.index_input].value;
     const evaluation = evaluationAnchor(semantic, body, consumer, operand) orelse return null;
     const choice = semantic.node(slotInitializer(semantic, body, evaluation, index)).content;
     if (choice != .choice_literal) return null;
@@ -1773,7 +1776,7 @@ pub fn slotAcquisition(
     const index_evaluation = evaluationAnchor(semantic, body, evaluation, index) orelse return null;
     return .{
         .allocation = allocation,
-        .raw_slot = semantic.value_fields.items[fields.start + roles.raw_slot_input].value,
+        .raw_slot = arguments[roles.raw_slot_input].value,
         .index = result,
         .index_evaluation = index_evaluation,
         .evaluation = evaluation,
