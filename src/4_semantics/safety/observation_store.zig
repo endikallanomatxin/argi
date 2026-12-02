@@ -32,6 +32,12 @@ const Store = struct {
         try self.initialize(allocator, into, .{ .reference = .{ .target = target } });
     }
 
+    fn copyReference(self: *Store, allocator: std.mem.Allocator, from: Place, into: Place) !void {
+        const value = self.cells.items[self.get(from) orelse return error.Vacant].value;
+        if (value != .reference) return error.ExpectedReference;
+        try self.initialize(allocator, into, value);
+    }
+
     fn retire(self: *Store, place: Place) void {
         for (self.cells.items) |*cell| {
             if (cell.value == .reference and cell.value.reference.target.mayOverlap(place))
@@ -97,7 +103,7 @@ test "safety sparse store agrees with explicit generations on bounded traces" {
     };
     const handle: Place = .{ .root = @enumFromInt(1) };
     const saved: Place = .{ .root = @enumFromInt(2) };
-    const Operation = enum { skip, forward, backward, capture };
+    const Operation = enum { skip, forward, backward, capture, copy_saved };
     const variants = std.enums.values(Operation);
     for (0..2) |initial_target| {
         for (0..std.math.pow(usize, variants.len, 5)) |sequence| {
@@ -124,6 +130,14 @@ test "safety sparse store agrees with explicit generations on bounded traces" {
                             occupied = to;
                         } else {
                             try std.testing.expectError(error.Vacant, state.move(places[from], places[to]));
+                        }
+                    },
+                    .copy_saved => {
+                        if (captured == null) {
+                            try state.copyReference(allocator, saved, handle);
+                            captured = .{ .target = initial_target, .generation = 0 };
+                        } else {
+                            try std.testing.expectError(error.Occupied, state.copyReference(allocator, saved, handle));
                         }
                     },
                     .capture => {
