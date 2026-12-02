@@ -3737,3 +3737,174 @@ test "sparse compositional graph composes alias-conditional effects after releas
     for (0..10000) |_| repeated = try repeated.then(prefix);
     try std.testing.expectEqualDeep(prefix, repeated);
 }
+
+// A read retains only writes that can reach it under a later exact
+// substitution. Predicates compare coordinates directly, without
+// enumerating partitions. Node indices are local to the published DAG.
+const AliasEffect = struct {
+    const Id = enum(u32) { no = 0, yes = 1, _ };
+    const Node = union(enum) {
+        constant: bool,
+        input: u32,
+        select: struct { read: u32, write: u32, value: bool, fallback: Id },
+    };
+    const Check = struct { operand: Id, expected: bool, origin: DiagnosticId };
+    const Write = struct { port: u32, value: bool };
+    const Builder = struct {
+        effect: AliasEffect = .{},
+        interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
+        writes: std.ArrayList(Write) = .empty,
+
+        fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            const result = try self.interned.getOrPut(allocator, node);
+            if (!result.found_existing) {
+                const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
+                try self.effect.nodes.append(allocator, node);
+                result.value_ptr.* = @enumFromInt(index);
+            }
+            return result.value_ptr.*;
+        }
+
+        fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
+            // All writes before the most recent direct write are hidden
+            // under every substitution of this particular operand.
+            var start: usize = 0;
+            var fallback: ?Id = null;
+            var index = self.writes.items.len;
+            while (index != 0) {
+                index -= 1;
+                const write = self.writes.items[index];
+                if (write.port != port) continue;
+                fallback = if (write.value) .yes else .no;
+                start = index + 1;
+                break;
+            }
+            var value = fallback orelse try self.intern(allocator, .{ .input = port });
+            for (self.writes.items[start..]) |write| {
+                if (ports[port].kind != ports[write.port].kind) continue;
+                const constant: Id = if (write.value) .yes else .no;
+                if (value == constant) continue;
+                value = try self.intern(allocator, .{ .select = .{
+                    .read = port,
+                    .write = write.port,
+                    .value = write.value,
+                    .fallback = value,
+                } });
+            }
+            return value;
+        }
+    };
+
+    arity: usize = 0,
+    nodes: std.ArrayList(Node) = .empty,
+    checks: std.ArrayList(Check) = .empty,
+    outputs: std.ArrayList(Id) = .empty,
+
+    fn deinit(self: *AliasEffect, allocator: std.mem.Allocator) void {
+        self.nodes.deinit(allocator);
+        self.checks.deinit(allocator);
+        self.outputs.deinit(allocator);
+    }
+
+    fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !AliasEffect {
+        if (block.separation_footprint != null) return error.UnsupportedProjection;
+        var builder: Builder = .{ .effect = .{ .arity = ports.len } };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        defer builder.writes.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
+        defer coordinates.deinit(allocator);
+        for (ports, 0..) |property, index| {
+            const entry = try coordinates.getOrPut(allocator, property);
+            if (entry.found_existing or property.kind == .generation) return error.InvalidInterface;
+            entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
+        }
+        for (block.operations.items) |operation| {
+            const property = block.propertyOf(operation.result);
+            const port = coordinates.get(property) orelse return error.InvalidInterface;
+            switch (operation.action) {
+                .set => |value| {
+                    for (builder.writes.items, 0..) |write, index| {
+                        if (write.port != port) continue;
+                        _ = builder.writes.orderedRemove(index);
+                        break;
+                    }
+                    try builder.writes.append(allocator, .{ .port = port, .value = value });
+                },
+                .require => |expected| {
+                    if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
+                    const operand = try builder.read(allocator, port, ports);
+                    if (operand == (if (expected) Id.yes else Id.no)) continue;
+                    try builder.effect.checks.append(allocator, .{ .operand = operand, .expected = expected, .origin = operation.diagnostic.? });
+                    if (operand == (if (expected) Id.no else Id.yes)) return builder.effect;
+                },
+                else => return error.UnsupportedProjection,
+            }
+        }
+        for (ports, 0..) |_, port|
+            try builder.effect.outputs.append(allocator, try builder.read(allocator, @intCast(port), ports));
+        return builder.effect;
+    }
+
+    fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
+        var current = id;
+        while (true) switch (self.nodes.items[@intFromEnum(current)]) {
+            .constant => |value| return value,
+            .input => |port| return input[port],
+            .select => |select| {
+                if (mapping[select.read] == mapping[select.write])
+                    return select.value;
+                current = select.fallback;
+            },
+        };
+    }
+
+    // Inputs to aliased ports of the same kind must agree.
+    fn apply(self: *const AliasEffect, mapping: []const u32, input: []const bool, output: []bool) ?DiagnosticId {
+        std.debug.assert(mapping.len == self.arity and input.len == self.arity and output.len == self.arity);
+        for (self.checks.items) |check| {
+            if (self.evaluate(check.operand, mapping, input) != check.expected) return check.origin;
+        }
+        for (self.outputs.items, output) |id, *value| value.* = self.evaluate(id, mapping, input);
+        return null;
+    }
+};
+
+test "sparse compositional graph checks alias conditions without enumerating partitions" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+    };
+    var effect = effect: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        for (0..4096) |_| try block.emit(allocator, ports[0], .{ .set = true });
+        try block.emit(allocator, ports[1], .{ .require = true });
+        try block.emit(allocator, ports[2], .{ .set = false });
+        try block.emit(allocator, ports[1], .{ .require = true });
+        break :effect try AliasEffect.publish(allocator, &block, &ports);
+    };
+    defer effect.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), effect.checks.items.len);
+    try std.testing.expect(effect.nodes.items.len < 12);
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 } }) |mapping| {
+        for (0..8) |bits| {
+            var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            const expected: ?DiagnosticId = expected: {
+                storage[mapping[0]] = true;
+                if (!storage[mapping[1]]) break :expected @enumFromInt(4096);
+                storage[mapping[2]] = false;
+                if (!storage[mapping[1]]) break :expected @enumFromInt(4098);
+                break :expected null;
+            };
+            var output: [3]bool = undefined;
+            try std.testing.expectEqual(expected, effect.apply(&mapping, &input, &output));
+            if (expected == null)
+                try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+        }
+    }
+}

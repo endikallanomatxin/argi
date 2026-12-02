@@ -1184,3 +1184,20 @@ This reference representation can retain at most one diagnostic.
 Composition rejects a second residual obligation instead of dropping
 it. General ordered obligation storage and symbolic overlap conditions
 that avoid enumerating partitions remain open.
+
+The Boolean reference publisher now also supports variable-width ports
+and ordered obligations through a shared decision DAG. Each predicate
+compares two instantiated regions of the same property kind. A read
+selects the most recent matching write or the entry value. A newer
+write through the same formal hides its predecessor under every
+substitution for subsequent reads. Earlier obligations retain their
+own operand roots. The published graph contains no pointer into the
+original block.
+
+A three-port test reduces 4,099 operations to fewer than 12 value
+nodes and two ordered obligations, then compares the first violation
+or normal output against concrete execution under all five alias
+partitions and eight Boolean inputs. Publication does not enumerate
+those partitions. This is still a reference builder: each retained
+read scans pending writers, and an owned DAG-to-DAG substitution
+and live-root reclamation are needed for general composition.
