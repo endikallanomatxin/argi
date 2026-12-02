@@ -35,6 +35,9 @@ const Value = union(enum) {
 const Store = struct {
     cells: std.ArrayList(Cell) = .empty,
     graph: ?*const Graph.GlobalSemanticGraph = null,
+    loans: []const Loan = &.{},
+
+    const Loan = struct { region: Place, mode: enum { shared, exclusive } };
 
     const Cell = struct { place: Place, value: Value, definite: bool = true };
 
@@ -42,6 +45,13 @@ const Store = struct {
         if (self.graph) |graph| return @import("access_bounds.zig").storageMayOverlap(graph, left, right);
         // Oracle tests without a graph use regular record layouts.
         return left.mayOverlap(right);
+    }
+
+    fn requireAccess(self: Store, place: Place, write: bool) !void {
+        for (self.loans) |loan| {
+            if ((write or loan.mode == .exclusive) and self.overlaps(loan.region, place))
+                return error.AccessReserved;
+        }
     }
 
     fn get(self: Store, place: Place) ?usize {
@@ -68,6 +78,7 @@ const Store = struct {
 
     fn initialize(self: *Store, allocator: std.mem.Allocator, place: Place, value: Value) !void {
         _ = try self.exactType(place);
+        try self.requireAccess(place, true);
         for (self.cells.items) |cell| {
             if (self.overlaps(cell.place, place)) return error.Occupied;
         }
@@ -75,12 +86,14 @@ const Store = struct {
     }
 
     fn observe(self: *Store, allocator: std.mem.Allocator, target: Place, into: Place) !void {
+        try self.requireAccess(target, false);
         const index = self.get(target) orelse return error.Vacant;
         if (!self.cells.items[index].definite) return error.MaybeVacant;
         try self.initialize(allocator, into, .{ .reference = .{ .region = target } });
     }
 
     fn copyReference(self: *Store, allocator: std.mem.Allocator, from: Place, into: Place) !void {
+        try self.requireAccess(from, false);
         const cell = self.cells.items[self.get(from) orelse return error.Vacant];
         if (!cell.definite) return error.MaybeVacant;
         const value = cell.value;
@@ -103,6 +116,8 @@ const Store = struct {
         const source_type = try self.exactType(source);
         const destination_type = try self.exactType(destination);
         if (self.overlaps(source, destination)) return error.UnresolvedOverlap;
+        try self.requireAccess(source, true);
+        try self.requireAccess(destination, true);
         if (self.graph) |graph| {
             if (!@import("../global/types.zig").equal(graph, source_type.?, destination_type.?))
                 return error.IncompatiblePlaces;
@@ -124,8 +139,9 @@ const Store = struct {
     /// Keep a cell if either branch can occupy it. A reference is usable
     /// only when present and live on every incoming path.
     fn join(self: *Store, allocator: std.mem.Allocator, other: Store) !void {
-        if (self.graph != other.graph) return error.DifferentStorageShape;
-        var merged: Store = .{ .graph = self.graph, .cells = try self.cells.clone(allocator) };
+        if (self.graph != other.graph or self.loans.ptr != other.loans.ptr or self.loans.len != other.loans.len)
+            return error.DifferentStorageShape;
+        var merged: Store = .{ .graph = self.graph, .loans = self.loans, .cells = try self.cells.clone(allocator) };
         errdefer merged.cells.deinit(allocator);
         for (merged.cells.items) |*cell| {
             const peer = other.cells.items[
@@ -150,7 +166,8 @@ const Store = struct {
         self.* = merged;
     }
 
-    fn read(self: Store, handle: Place) !?Place {
+    fn resolveReference(self: Store, handle: Place) !?Place {
+        try self.requireAccess(handle, false);
         const cell = self.cells.items[self.get(handle) orelse return error.Vacant];
         if (!cell.definite) return error.MaybeVacant;
         const value = cell.value;
@@ -184,11 +201,11 @@ test "safety sparse store keeps only extant observations across repeated replace
         try state.observe(allocator, source, renewed);
         try std.testing.expectEqual(@as(usize, 4), state.cells.items.len);
         if (aliases) {
-            try std.testing.expectError(error.NotDefinitelyLive, state.read(saved));
+            try std.testing.expectError(error.NotDefinitelyLive, state.resolveReference(saved));
         } else {
-            try std.testing.expect(observed.eql((try state.read(saved)).?));
+            try std.testing.expect(observed.eql((try state.resolveReference(saved)).?));
         }
-        try std.testing.expect(source.eql((try state.read(renewed)).?));
+        try std.testing.expect(source.eql((try state.resolveReference(renewed)).?));
     }
 }
 
@@ -249,18 +266,18 @@ test "safety sparse store agrees with explicit generations on bounded traces" {
                 try std.testing.expect(state.get(places[occupied]) != null);
                 try std.testing.expect(state.get(places[1 - occupied]) == null);
                 if (generations[initial_target] == 0) {
-                    try std.testing.expect(places[initial_target].eql((try state.read(saved)).?));
+                    try std.testing.expect(places[initial_target].eql((try state.resolveReference(saved)).?));
                 } else {
-                    try std.testing.expectError(error.NotDefinitelyLive, state.read(saved));
+                    try std.testing.expectError(error.NotDefinitelyLive, state.resolveReference(saved));
                 }
                 if (captured) |observation| {
                     if (generations[observation.target] == observation.generation) {
-                        try std.testing.expect(places[observation.target].eql((try state.read(handle)).?));
+                        try std.testing.expect(places[observation.target].eql((try state.resolveReference(handle)).?));
                     } else {
-                        try std.testing.expectError(error.NotDefinitelyLive, state.read(handle));
+                        try std.testing.expectError(error.NotDefinitelyLive, state.resolveReference(handle));
                     }
                 } else {
-                    try std.testing.expectError(error.Vacant, state.read(handle));
+                    try std.testing.expectError(error.Vacant, state.resolveReference(handle));
                 }
             }
         }
@@ -287,15 +304,15 @@ test "safety sparse store joins conditional retirement without reviving observat
     try std.testing.expectError(error.MaybeVacant, conditional.observe(allocator, source, fresh));
     try std.testing.expectError(error.MaybeVacant, conditional.move(source, fresh));
     try std.testing.expectError(error.Occupied, conditional.initialize(allocator, temporary, .owner));
-    try std.testing.expectError(error.NotDefinitelyLive, conditional.read(saved));
-    try std.testing.expect(source.eql((try unchanged.read(saved)).?));
+    try std.testing.expectError(error.NotDefinitelyLive, conditional.resolveReference(saved));
+    try std.testing.expect(source.eql((try unchanged.resolveReference(saved)).?));
     try replaced.move(temporary, source);
 
     try unchanged.join(allocator, replaced);
     try unchanged.join(allocator, unchanged);
-    try std.testing.expectError(error.NotDefinitelyLive, unchanged.read(saved));
+    try std.testing.expectError(error.NotDefinitelyLive, unchanged.resolveReference(saved));
     try unchanged.observe(allocator, source, fresh);
-    try std.testing.expect(source.eql((try unchanged.read(fresh)).?));
+    try std.testing.expect(source.eql((try unchanged.resolveReference(fresh)).?));
 }
 
 test "safety sparse store keeps validity independently of exact reference targets" {
@@ -316,11 +333,11 @@ test "safety sparse store keeps validity independently of exact reference target
     try right.observe(allocator, second, handle);
 
     try left.join(allocator, right);
-    try std.testing.expectEqual(@as(?Place, null), try left.read(handle));
+    try std.testing.expectEqual(@as(?Place, null), try left.resolveReference(handle));
     try left.move(unrelated, destination);
-    try std.testing.expectEqual(@as(?Place, null), try left.read(handle));
+    try std.testing.expectEqual(@as(?Place, null), try left.resolveReference(handle));
     try left.move(first, unrelated);
-    try std.testing.expectError(error.NotDefinitelyLive, left.read(handle));
+    try std.testing.expectError(error.NotDefinitelyLive, left.resolveReference(handle));
 }
 
 test "safety sparse store region join covers concrete destinations under retirement" {
@@ -533,4 +550,25 @@ test "safety sparse store rejects moves between overlapping union fields" {
     const unresolved: Place = .{ .root = first.root, .projections = &.{.dynamic_index} };
     try std.testing.expectError(error.UnresolvedPlace, store.initialize(allocator, unresolved, .owner));
     try std.testing.expectEqual(@as(usize, 1), store.cells.items.len);
+}
+
+test "safety sparse store separates loan authority from live custody" {
+    const allocator = std.testing.allocator;
+    const source: Place = .{ .root = @enumFromInt(0) };
+    const destination: Place = .{ .root = @enumFromInt(1) };
+    const handle: Place = .{ .root = @enumFromInt(2) };
+    var store: Store = .{};
+    defer store.cells.deinit(allocator);
+    try store.initialize(allocator, source, .owner);
+    try store.observe(allocator, source, handle);
+
+    const loan: Store.Loan = .{ .region = source, .mode = .shared };
+    store.loans = &.{loan};
+    try std.testing.expectError(error.AccessReserved, store.move(source, destination));
+    try std.testing.expectError(error.AccessReserved, MoveEffect.start(.first).apply(&store, .{ source, destination }));
+    try std.testing.expect(source.eql((try store.resolveReference(handle)).?));
+
+    store.loans = &.{};
+    try MoveEffect.start(.first).apply(&store, .{ source, destination });
+    try std.testing.expectError(error.NotDefinitelyLive, store.resolveReference(handle));
 }
