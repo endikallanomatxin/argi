@@ -681,3 +681,13 @@ counting test allocator; they do not represent compiler build speed.
 
 Run the comparison with:
 `zig test -O ReleaseSafe src/4_semantics/safety/compositional_graph.zig --test-filter 'physically drops'`
+
+The publication rule also removes a certified suffix of pure checks.
+Such a suffix leaves state unchanged on success and requires the
+conjunction of its per-property conditions. Contradictory conditions
+invalidate the certificate within a block and across seams. An
+alias-repaired instance does not currently reuse this certificate.
+The test publishes a previously proved check 10,000 times with no
+allocations and verifies that a contradictory suffix remains present
+and reports its first failure. Mixed writes, checks and copies still
+use the graph and its ordinary reduction rules.

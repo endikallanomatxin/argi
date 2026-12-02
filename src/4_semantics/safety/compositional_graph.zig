@@ -9,6 +9,19 @@ const ValueId = enum(u32) { _ };
 const OperationId = enum(u32) { _ };
 const UseId = enum(u32) { none = std.math.maxInt(u32), _ };
 
+const Certificate = enum {
+    empty,
+    overwrite,
+    checks,
+    none,
+
+    fn then(left: Certificate, right: Certificate) Certificate {
+        if (left == .empty) return right;
+        if (right == .empty or left == right) return left;
+        return .none;
+    }
+};
+
 const Block = struct {
     const Action = union(enum) {
         set: bool,
@@ -36,7 +49,7 @@ const Block = struct {
     values: std.ArrayList(Value) = .empty,
     uses: std.ArrayList(Use) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Boundary) = .empty,
-    total_overwrite: bool = true,
+    certificate: Certificate = .empty,
     first_check: ?OperationId = null,
     last_check: ?OperationId = null,
 
@@ -70,7 +83,13 @@ const Block = struct {
             .result = result,
             .control_predecessor = if (action == .require) self.last_check else null,
         });
-        self.total_overwrite = self.total_overwrite and action == .set;
+        const certificate: Certificate = switch (action) {
+            .set => .overwrite,
+            .copy => .none,
+            .require => |expected| if (property.region == source.region and property.kind == source.kind and
+                (self.known(operand) orelse expected) == expected) .checks else .none,
+        };
+        self.certificate = self.certificate.then(certificate);
         if (action == .require) {
             if (self.first_check == null) self.first_check = producer;
             self.last_check = producer;
@@ -153,7 +172,7 @@ const Composition = struct {
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
     known_copies: std.AutoHashMapUnmanaged(Value, bool) = .empty,
     control_connections: std.AutoHashMapUnmanaged(Operation, Operation) = .empty,
-    total_overwrite: bool = true,
+    certificate: Certificate = .empty,
     first_check: ?Operation = null,
     last_check: ?Operation = null,
 
@@ -345,6 +364,8 @@ const Composition = struct {
     ) !Stats {
         const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
         var stats: Stats = .{};
+        var certificate = self.certificate.then(right.certificate);
+        if (certificate == .checks and repairs != null) certificate = .none;
         var work: std.ArrayList(Work) = .empty;
         defer work.deinit(allocator);
         var connections: std.ArrayList(struct { input: ValueId, output: Value }) = .empty;
@@ -364,6 +385,8 @@ const Composition = struct {
                     return error.AliasRequiresSpecialization;
             }
             const source = (self.boundary.get(property) orelse continue).output;
+            if (certificate == .checks and self.knownValue(source) != right.known(destination.output))
+                certificate = .none;
             try connections.append(allocator, .{ .input = destination.input, .output = source });
             stats.links += 1;
             const left = self.blocks.items[@intFromEnum(source.instance)];
@@ -403,7 +426,7 @@ const Composition = struct {
         if (needs_control_link) try self.control_connections.ensureUnusedCapacity(allocator, 1);
 
         self.blocks.appendAssumeCapacity(right);
-        self.total_overwrite = self.total_overwrite and right.total_overwrite;
+        self.certificate = certificate;
         if (needs_control_link) {
             self.control_connections.putAssumeCapacityNoClobber(
                 .{ .instance = instance, .local = right.first_check.? },
@@ -548,10 +571,10 @@ const StitchedCompositions = struct {
             };
         }
 
-        fn totalOverwrite(self: Ref) bool {
+        fn certificate(self: Ref) Certificate {
             return switch (self) {
-                .leaf => |leaf| leaf.total_overwrite,
-                .stitch => |stitch| stitch.total_overwrite,
+                .leaf => |leaf| leaf.certificate,
+                .stitch => |stitch| stitch.certificate,
             };
         }
 
@@ -587,7 +610,7 @@ const StitchedCompositions = struct {
     right: Ref,
     split: u64,
     instances: u64,
-    total_overwrite: bool,
+    certificate: Certificate,
     ports: Ports = .empty,
     connections: std.AutoHashMapUnmanaged(Value, Value) = .empty,
     reverse: std.AutoHashMapUnmanaged(Value, Value) = .empty,
@@ -650,12 +673,12 @@ const StitchedCompositions = struct {
         }
     };
 
-    // Exact property coordinates are a premise. A total overwrite can be
-    // dropped when every value it writes already holds on normal return.
+    // Exact property coordinates are a premise. Drop a certified suffix
+    // when the prefix already establishes all its writes or requirements.
     fn publish(allocator: std.mem.Allocator, left: Ref, right: Ref) !Publication {
         if (right.count() == 0) return .{ .shared = left };
         if (left.count() == 0) return .{ .shared = right };
-        if (right.totalOverwrite() and right.frontier() <= left.frontier()) {
+        if ((right.certificate() == .overwrite or right.certificate() == .checks) and right.frontier() <= left.frontier()) {
             const redundant = switch (right) {
                 .leaf => |leaf| blk: {
                     for (leaf.boundary.keys()) |key| {
@@ -686,7 +709,7 @@ const StitchedCompositions = struct {
     fn init(allocator: std.mem.Allocator, left: Ref, right: Ref) !StitchedCompositions {
         const split = left.count();
         const count = std.math.add(u64, split, right.count()) catch return error.GraphTooLarge;
-        var result: StitchedCompositions = .{ .left = left, .right = right, .split = split, .instances = count, .total_overwrite = left.totalOverwrite() and right.totalOverwrite() };
+        var result: StitchedCompositions = .{ .left = left, .right = right, .split = split, .instances = count, .certificate = left.certificate().then(right.certificate()) };
         errdefer result.deinit(allocator);
         var first_right = right.control(true);
         if (first_right) |*check| check.instance += split;
@@ -719,7 +742,10 @@ const StitchedCompositions = struct {
     fn connect(self: *StitchedCompositions, allocator: std.mem.Allocator, key: Property, work: *std.ArrayList(Fact)) !void {
         self.stats.ports += 1;
         const source = self.left.port(key) orelse return;
-        const target = shift((self.right.port(key) orelse return).input, self.split);
+        const destination = self.right.port(key) orelse return;
+        if (self.certificate == .checks and source.known != destination.known)
+            self.certificate = .none;
+        const target = shift(destination.input, self.split);
         try self.connections.put(allocator, target, source.output);
         try self.reverse.put(allocator, source.output, target);
         self.stats.links += 1;
@@ -1371,7 +1397,7 @@ test "sparse compositional graph physically drops redundant total writes on publ
     }
     const baseline_ns = baseline_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
     try std.testing.expectEqual(baseline.allocated_bytes, baseline.freed_bytes);
-    std.debug.print("overwrite stitch (10000): folded {d} ns, 0 allocations; ordinary {d} ns, {d} allocations, {d} total bytes, {d} live bytes per result\n", .{
+    if (@import("builtin").mode == .ReleaseSafe) std.debug.print("overwrite stitch (10000): folded {d} ns, 0 allocations; ordinary {d} ns, {d} allocations, {d} total bytes, {d} live bytes per result\n", .{
         folded_ns, baseline_ns, baseline.allocations, baseline.allocated_bytes, live_bytes,
     });
 
@@ -1388,4 +1414,42 @@ test "sparse compositional graph physically drops redundant total writes on publ
     defer result.deinit(allocator);
     try std.testing.expect(result == .stitched);
     try std.testing.expectEqual(@as(?bool, true), result.ref().port(occupancy).?.known);
+}
+
+test "sparse compositional graph physically drops proved checks and keeps contradictions" {
+    const allocator = std.testing.allocator;
+    const property: Property = .{ .region = 1, .kind = .authority };
+    var test_true: Block = .{};
+    defer test_true.deinit(allocator);
+    try test_true.emit(allocator, property, .{ .require = true });
+    var test_false: Block = .{};
+    defer test_false.deinit(allocator);
+    try test_false.emit(allocator, property, .{ .require = false });
+    var left: Composition = .{};
+    defer left.deinit(allocator);
+    _ = try left.append(allocator, &test_true);
+    const original: StitchedCompositions.Ref = .{ .leaf = &left };
+    var fail = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    for (0..10000) |_| {
+        var next = try StitchedCompositions.publish(fail.allocator(), original, original);
+        defer next.deinit(allocator);
+        try std.testing.expect(next == .shared);
+        try std.testing.expectEqual(&left, next.ref().leaf);
+    }
+
+    var right: Composition = .{};
+    defer right.deinit(allocator);
+    _ = try right.append(allocator, &test_false);
+    _ = try right.append(allocator, &test_true);
+    try std.testing.expectEqual(Certificate.none, right.certificate);
+    var result = try StitchedCompositions.publish(allocator, original, .{ .leaf = &right });
+    defer result.deinit(allocator);
+    try std.testing.expect(result == .stitched);
+    const root = result.ref();
+    var interpreter: Interpreter = .{ .root = root, .allocator = allocator };
+    defer interpreter.deinit();
+    try interpreter.setInput(property, true);
+    const violation = (try interpreter.run(root, 0)).?;
+    try std.testing.expectEqual(@as(u64, 1), violation.instance);
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(violation.local));
 }
