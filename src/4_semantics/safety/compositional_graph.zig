@@ -3955,8 +3955,13 @@ const AliasEffect = struct {
                 .set, .copy => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
-                        .copy => try builder.read(allocator, coordinates.get(block.propertyOf(operation.input)) orelse
-                            return error.InvalidInterface, ports),
+                        .copy => capture: {
+                            const source = coordinates.get(block.propertyOf(operation.input)) orelse
+                                return error.InvalidInterface;
+                            // Read and write name the same storage under every substitution.
+                            if (source == port) continue;
+                            break :capture try builder.read(allocator, source, ports);
+                        },
                         else => unreachable,
                     };
                     for (builder.writes.items, 0..) |write, index| {
@@ -4721,4 +4726,31 @@ test "sparse compositional graph compaction scratch follows live terms" {
         try std.testing.expectEqual(@as(u32, @intCast(dead)), builder.effect.nodes.items[2].input);
     }
     try std.testing.expectEqual(allocated[0], allocated[1]);
+}
+
+test "sparse compositional graph self copies preserve an existing effect under aliasing" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .set = true });
+    var baseline_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var baseline = try AliasEffect.publish(baseline_alloc.allocator(), &block, &ports);
+    defer baseline.deinit(baseline_alloc.allocator());
+
+    for (0..4096) |_| try block.emitFrom(allocator, b, b, .copy);
+    var tracked = std.testing.FailingAllocator.init(allocator, .{});
+    var effect = try AliasEffect.publish(tracked.allocator(), &block, &ports);
+    defer effect.deinit(tracked.allocator());
+    try std.testing.expectEqual(baseline_alloc.allocated_bytes, tracked.allocated_bytes);
+    try std.testing.expectEqualSlices(AliasEffect.Node, baseline.nodes.items, effect.nodes.items);
+    try std.testing.expectEqualSlices(AliasEffect.Id, baseline.outputs.items, effect.outputs.items);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(null, effect.apply(&mapping, &.{ false, false }, &output));
+        try std.testing.expectEqual([2]bool{ true, mapping[1] == 0 }, output);
+    }
 }

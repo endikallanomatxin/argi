@@ -1336,3 +1336,11 @@ the walk has expected linear cost in live terms plus root references.
 The exhaustive composition oracle also covers all source and
 destination pairs for copies, bringing its inventory to 9,261
 programs and 740,880 comparisons across both groupings.
+
+A Boolean copy whose source and destination name the same property
+is an identity under every alias substitution. Publication bypasses
+it before reading or queuing a write. Adding 4,096 self copies to
+a write leaves allocated bytes, term layout and exit roots equal
+to publication of the write alone. This only applies to the Boolean
+snapshot copy operation, whose semantics have no separate access
+obligation.
