@@ -215,3 +215,23 @@ take the product of their states. A graph solver needs to retain those
 components separately where the effect's choice and reachability
 dependencies permit it, and bound the interface of the components it
 cannot separate.
+
+## Closure without a state product
+
+The checked overwrite fragment has a stronger bound than the finite oracle.
+For any exact substitution and any entry, a successful execution assigns
+each written region its final constant and leaves all other regions unchanged.
+Call this output W(s). W is idempotent. Running the body on W(s) either
+fails, or returns W(s) again. The closure therefore consists of the
+zero-iteration exit, the first normal exit if reachable, and the violation
+from the first or second execution if either fails. This bound follows from
+the operation semantics and does not apply to bodies with moves, toggles,
+conditional writes, or observation renewal.
+
+The prototype evaluates the second execution in scratch storage to retain
+the normal exit when that execution reports a violation. It needs one spare
+state vector and at most two passes over the specialized fragment. The Zig
+test compares 4,096 bodies, two alias partitions and every input state
+against direct repeated execution. This is a closure query for concrete
+entry states of the experiment; it does not yet publish a composable loop
+node or solve unknown input aliasing.

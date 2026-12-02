@@ -450,6 +450,25 @@ const CheckedWrites = struct {
         return null;
     }
 
+    const ClosureResult = struct {
+        positive_exit: bool,
+        violation: ?Region,
+    };
+
+    // The zero-iteration exit is always the input. On a positive exit,
+    // storage contains the only additional normal exit. After failure in
+    // the first iteration, storage has no positive-exit meaning.
+    fn applyClosure(self: *const CheckedWrites, storage: []State, scratch: []State) ClosureResult {
+        if (self.apply(storage)) |region| return .{ .positive_exit = false, .violation = region };
+
+        // After the first success, every location written by the body has
+        // its final constant value. A second success must reproduce that
+        // state. Use scratch so a failed second iteration leaves the first
+        // normal exit available to the caller.
+        @memcpy(scratch, storage);
+        return .{ .positive_exit = true, .violation = self.apply(scratch) };
+    }
+
     fn applyWrites(writes: *const OrderedWrites, storage: []State) void {
         // Within an instantiated segment each exact region has one write.
         for (writes.nodes.items) |entry| storage[@intFromEnum(entry.region)] = entry.value;
@@ -599,4 +618,64 @@ test "safety effect graph loop transformer covers all later iterations and termi
     try std.testing.expect(delayed.repeat().rows[0].contains(.invalid_read));
     const no_return: Relation = .{ .rows = .{ Set.initEmpty(), Set.initEmpty() } };
     try std.testing.expectEqual(Set.initOne(.invalid_read), delayed.repeat().then(no_return).rows[0]);
+}
+
+test "safety effect graph checked overwrite loops stabilize without a state product" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    // Four actions over two ports: occupy, vacate, read and identity.
+    for (0..4096) |encoded| {
+        var body: CheckedWrites = .{};
+        defer body.deinit(allocator);
+        var actions: [4]usize = undefined;
+        var rest = encoded;
+        for (&actions) |*action| {
+            action.* = rest % 8;
+            rest /= 8;
+            const region: Region = @enumFromInt(action.* / 4);
+            switch (action.* % 4) {
+                0 => try body.tail.write(allocator, region, .occupied),
+                1 => try body.tail.write(allocator, region, .vacant),
+                2 => try body.requireOccupied(allocator, region),
+                3 => {},
+                else => unreachable,
+            }
+        }
+        for ([_][2]Region{ .{ a, b }, .{ a, a } }) |mapping| {
+            var specialized: CheckedWrites = .{};
+            defer specialized.deinit(allocator);
+            try specialized.stitch(allocator, &body, &mapping);
+            for (0..4) |entry| {
+                var storage = [2]State{ @enumFromInt(entry & 1), @enumFromInt(entry >> 1) };
+                var concrete = storage;
+                var scratch: [2]State = undefined;
+                const actual = specialized.applyClosure(&storage, &scratch);
+                var expected_exit: ?[2]State = null;
+                var expected_failure: ?Region = null;
+                for (0..5) |_| {
+                    for (actions) |action| {
+                        const region = mapping[action / 4];
+                        const slot = &concrete[@intFromEnum(region)];
+                        switch (action % 4) {
+                            0 => slot.* = .occupied,
+                            1 => slot.* = .vacant,
+                            2 => if (slot.* == .vacant) {
+                                expected_failure = region;
+                                break;
+                            },
+                            3 => {},
+                            else => unreachable,
+                        }
+                    }
+                    if (expected_failure != null) break;
+                    if (expected_exit) |previous| try std.testing.expectEqual(previous, concrete);
+                    expected_exit = concrete;
+                }
+                try std.testing.expectEqual(expected_failure, actual.violation);
+                try std.testing.expectEqual(expected_exit != null, actual.positive_exit);
+                if (expected_exit) |expected| try std.testing.expectEqual(expected, storage);
+            }
+        }
+    }
 }
