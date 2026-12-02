@@ -3758,7 +3758,7 @@ pub const SafetyChecker = struct {
                 }
                 break :blk result;
             },
-            .allocation_slot => self.instantiateOutput(summary_infer.allocation_slot_effect, values, state),
+            .allocation_slot => self.instantiateOutput(primitive_transfer.AllocationSlotTransfer.effect, values, state),
             .restrict_reference, .depend_on => |transfer| try self.dependencyPrimitive(values, transfer),
             .relocate => try self.relocatePrimitive(source, values, state),
             .opaque_move => blk: {

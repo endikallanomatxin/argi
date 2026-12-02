@@ -141,7 +141,7 @@ test "checked backing can widen a view only within the certified reservation" {
     widened.end = 3;
     try std.testing.expect(!holds(.checked_backing, first, widened));
     try std.testing.expect(holds(.backing, first, widened));
-    const slot = @import("summary_infer.zig").allocation_slot_relation;
+    const slot = @import("../primitives/registry.zig").AllocationSlotTransfer.observation;
     try std.testing.expectEqual(Grade.checked_backing, slot.grade);
     try std.testing.expectEqual(Grade.backing, slot.then(.backing).grade);
 }

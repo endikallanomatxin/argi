@@ -12,20 +12,6 @@ const contracts = @import("contracts.zig");
 const cleanup_activation = @import("cleanup_activation.zig");
 const primitive_transfer = @import("../primitives/registry.zig");
 
-pub const allocation_slot_relation: facts.ReferenceRelation = .{
-    .source = .{ .input_index = primitive_transfer.AllocationSlotTransfer.backing_input, .projections = &.{ .dereference, .{ .field = primitive_transfer.AllocationTransfer.backing_reference_field }, .{ .variant = 1 }, .{ .field = 0 } } },
-    .grade = .checked_backing,
-};
-
-pub const allocation_slot_effect: facts.ValueEffect = .{
-    .input_dependencies = &.{
-        .{ .path = .{ .input_index = primitive_transfer.AllocationSlotTransfer.anchor_input }, .validity_only = true },
-        .{ .path = .{ .input_index = primitive_transfer.AllocationSlotTransfer.backing_input, .projections = &.{.dereference} }, .validity_only = true },
-    },
-    .input_owned_roots = &.{.{ .input_index = primitive_transfer.AllocationSlotTransfer.backing_input }},
-    .reference_relation = allocation_slot_relation,
-};
-
 /// Symbolic SafetySummary inference over the compact GlobalSG.
 ///
 /// This is the indexed counterpart of the old checker's `inferBlock` /
@@ -341,7 +327,7 @@ pub const Infer = struct {
                             .input_index = access.input,
                             .projections = switch (access.region) {
                                 .direct => &.{},
-                                .allocation_backing => allocation_slot_relation.source.projections,
+                                .allocation_backing => primitive_transfer.AllocationSlotTransfer.observation.source.projections,
                             },
                         },
                         .mode = if (access.write) .write else .read,
@@ -9118,7 +9104,7 @@ pub const Infer = struct {
                 if (callee) |id| result.reference_relation = self.primitiveReferenceRelation(self.graph.function(id));
                 break :blk result;
             },
-            .allocation_slot => allocation_slot_effect,
+            .allocation_slot => primitive_transfer.AllocationSlotTransfer.effect,
             .restrict_reference, .depend_on => |transfer| blk: {
                 var result = try self.mergeValueEffects(
                     if (transfer == .depend_on)

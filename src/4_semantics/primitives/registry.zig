@@ -1,5 +1,6 @@
 const std = @import("std");
 const primitives = @import("schema.zig");
+const safety = @import("../safety/safety_facts.zig");
 const syntax = @import("../../3_syntax/syntax_tree.zig");
 
 /// Trusted declarations are identified only in the bundled core. Signature
@@ -395,6 +396,23 @@ pub const AllocationSlotTransfer = struct {
     pub const raw_slot_input = 1;
     pub const anchor_input = 2;
     pub const index_input = 3;
+
+    pub const observation: safety.ReferenceRelation = .{
+        .source = .{
+            .input_index = backing_input,
+            .projections = &.{ .dereference, .{ .field = AllocationTransfer.backing_reference_field }, .{ .variant = 1 }, .{ .field = 0 } },
+        },
+        .grade = .checked_backing,
+    };
+
+    pub const effect: safety.ValueEffect = .{
+        .input_dependencies = &.{
+            .{ .path = .{ .input_index = anchor_input }, .validity_only = true },
+            .{ .path = .{ .input_index = backing_input, .projections = &.{.dereference} }, .validity_only = true },
+        },
+        .input_owned_roots = &.{.{ .input_index = backing_input }},
+        .reference_relation = observation,
+    };
 };
 
 /// Allocation establishment publishes one fresh storage root and borrows its
