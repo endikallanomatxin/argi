@@ -9147,15 +9147,14 @@ pub const Infer = struct {
         // data carries the fresh lifetime. A backing-region anchor is copied
         // from the input without transferring ownership from the allocator.
         const shape = primitive_transfer.AllocationTransfer;
-        const fields = try self.allocator.alloc(facts.OutputFieldEffect, try shape.fieldCount(self.graph, callee));
+        const layout = try shape.resultFields(self.graph, callee);
+        const fields = try self.allocator.alloc(facts.OutputFieldEffect, layout.len);
         const empty = try self.allocator.create(facts.ValueEffect);
         empty.* = .{};
         for (fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .value = empty };
         const data = try self.allocator.create(facts.ValueEffect);
         data.* = .{ .fresh_dependencies = try self.oneFresh(source), .input_acquisition_origins = try self.oneInputPath(shape.origin_input, &.{}) };
         fields[shape.data_field].value = data;
-        const allocation_type = self.graph.fields.items[self.graph.function(callee).output.start].ty;
-        const layout = types.fields(self.graph, allocation_type) orelse return error.InvalidAllocationPrimitive;
         if (@import("../global/c_abi.zig").isRawPointer(self.graph, self.graph.fields.items[layout.start + shape.data_field].ty)) {
             const address = try self.allocator.create(facts.ValueEffect);
             address.* = data.*;

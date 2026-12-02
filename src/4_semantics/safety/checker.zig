@@ -3683,7 +3683,8 @@ pub const SafetyChecker = struct {
                 const root = try self.establishProducedRoot(state, .primitive_owner);
                 state.tracker.roots.items[@intFromEnum(root)].owned_resource = true;
                 const shape = primitive_transfer.AllocationTransfer;
-                const fields = try self.allocator.alloc(facts.FieldFacts, try shape.fieldCount(self.graph, callee));
+                const layout = try shape.resultFields(self.graph, callee);
+                const fields = try self.allocator.alloc(facts.FieldFacts, layout.len);
                 const origins = if (values.len > shape.origin_input) try self.acquisitionOrigins(values[shape.origin_input]) else &.{};
                 for (fields, 0..) |*field, index| {
                     const value = try self.allocator.create(facts.ValueFacts);
@@ -3694,14 +3695,12 @@ pub const SafetyChecker = struct {
                         .none => .{},
                     };
                     if (backing == .observed_address) {
-                        const allocation_type = self.graph.fields.items[self.graph.function(callee).output.start].ty;
-                        if (self.fieldTypeAt(allocation_type, @intCast(index))) |data_type| {
-                            if (@import("../global/c_abi.zig").isRawPointer(self.graph, data_type)) {
-                                const address = try self.allocator.create(facts.ValueFacts);
-                                address.* = value.*;
-                                address.owned_backing = root;
-                                value.fields = try self.allocator.dupe(facts.FieldFacts, &.{.{ .index = 0, .value = address }});
-                            }
+                        const data_type = self.graph.fields.items[layout.start + index].ty;
+                        if (@import("../global/c_abi.zig").isRawPointer(self.graph, data_type)) {
+                            const address = try self.allocator.create(facts.ValueFacts);
+                            address.* = value.*;
+                            address.owned_backing = root;
+                            value.fields = try self.allocator.dupe(facts.FieldFacts, &.{.{ .index = 0, .value = address }});
                         }
                     }
                     for (shape.borrowed_fields) |borrowed| if (index == borrowed.field) {

@@ -416,14 +416,14 @@ pub const AllocationTransfer = struct {
         };
     }
 
-    pub fn fieldCount(graph: *const @import("../global/graph.zig").GlobalSemanticGraph, callee: @import("../global/graph.zig").GlobalFunctionId) !u32 {
+    pub fn resultFields(graph: *const @import("../global/graph.zig").GlobalSemanticGraph, callee: @import("../global/graph.zig").GlobalFunctionId) !@import("../global/graph.zig").FieldRange {
         const function = graph.function(callee);
         if (function.output.len != 1) return error.InvalidAllocationPrimitive;
         const output = graph.fields.items[function.output.start].ty;
         const fields = @import("../global/types.zig").fields(graph, output) orelse return error.InvalidAllocationPrimitive;
         if (fields.len <= data_field) return error.InvalidAllocationPrimitive;
         for (borrowed_fields) |borrowed| if (fields.len <= borrowed.field) return error.InvalidAllocationPrimitive;
-        return fields.len;
+        return fields;
     }
     pub const data_field = 0;
     pub const deallocator_field = 4;
