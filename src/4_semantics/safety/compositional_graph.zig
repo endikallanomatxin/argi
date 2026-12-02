@@ -1110,3 +1110,144 @@ test "sparse compositional graph stitches two published composites without copyi
     try std.testing.expectEqual(composed.ports.get(shared).?.input, repeated.ports.get(shared).?.input);
     try std.testing.expectEqual(composed.instances + composed.ports.get(output).?.output.instance, repeated.ports.get(output).?.output.instance);
 }
+
+// Sequential reference interpreter for a published graph. It evaluates
+// the represented operations and is intentionally outside seam reduction.
+const Interpreter = struct {
+    root: StitchedCompositions.Ref,
+    allocator: std.mem.Allocator,
+    values: std.AutoHashMapUnmanaged(StitchedCompositions.Value, bool) = .empty,
+
+    fn deinit(self: *Interpreter) void {
+        self.values.deinit(self.allocator);
+    }
+
+    fn setInput(self: *Interpreter, property: Property, value: bool) !void {
+        const port = self.root.port(property) orelse return error.UnknownProperty;
+        try self.values.put(self.allocator, port.input, value);
+    }
+
+    fn read(self: *const Interpreter, coordinate: StitchedCompositions.Value) bool {
+        var current = coordinate;
+        while (true) {
+            if (self.values.get(current)) |value| return value;
+            current = self.source(current) orelse unreachable;
+        }
+    }
+
+    fn source(self: *const Interpreter, coordinate: StitchedCompositions.Value) ?StitchedCompositions.Value {
+        var graph = self.root;
+        var base: u64 = 0;
+        while (true) switch (graph) {
+            .stitch => |stitch| {
+                const relative = coordinate.instance - base;
+                if (stitch.connections.get(.{ .instance = relative, .local = coordinate.local })) |producer|
+                    return StitchedCompositions.shift(producer, base);
+                if (relative < stitch.split) {
+                    graph = stitch.left;
+                } else {
+                    base += stitch.split;
+                    graph = stitch.right;
+                }
+            },
+            .leaf => |leaf| {
+                const key: Composition.Value = .{ .instance = @enumFromInt(coordinate.instance - base), .local = coordinate.local };
+                if (leaf.connections.get(key)) |producer| return StitchedCompositions.lift(producer, base);
+                return null;
+            },
+        };
+    }
+
+    fn isBypassed(self: *const Interpreter, coordinate: StitchedCompositions.Operation) bool {
+        var graph = self.root;
+        var base: u64 = 0;
+        while (true) switch (graph) {
+            .stitch => |stitch| {
+                const relative = coordinate.instance - base;
+                if (stitch.bypass.contains(.{ .instance = relative, .local = coordinate.local })) return true;
+                if (relative < stitch.split) {
+                    graph = stitch.left;
+                } else {
+                    base += stitch.split;
+                    graph = stitch.right;
+                }
+            },
+            .leaf => |leaf| return leaf.bypass.contains(.{
+                .instance = @enumFromInt(coordinate.instance - base),
+                .local = coordinate.local,
+            }),
+        };
+    }
+
+    fn run(self: *Interpreter, graph: StitchedCompositions.Ref, base: u64) std.mem.Allocator.Error!?StitchedCompositions.Operation {
+        switch (graph) {
+            .stitch => |stitch| {
+                if (try self.run(stitch.left, base)) |failure| return failure;
+                return self.run(stitch.right, base + stitch.split);
+            },
+            .leaf => |leaf| {
+                for (leaf.blocks.items, 0..) |block, instance| {
+                    for (block.operations.items, 0..) |operation, index| {
+                        const local: OperationId = @enumFromInt(index);
+                        const coordinate: StitchedCompositions.Operation = .{ .instance = base + instance, .local = local };
+                        const result = switch (operation.action) {
+                            .set => |value| value,
+                            .copy, .require => blk: {
+                                const input = leaf.operand(.{ .instance = @enumFromInt(instance), .local = local });
+                                const value = self.read(.{ .instance = coordinate.instance, .local = input });
+                                if (operation.action == .require and value != operation.action.require and !self.isBypassed(coordinate))
+                                    return coordinate;
+                                break :blk value;
+                            },
+                        };
+                        try self.values.put(self.allocator, .{ .instance = coordinate.instance, .local = operation.result }, result);
+                    }
+                }
+                return null;
+            },
+        }
+    }
+};
+
+test "sparse compositional graph nested stitches agree with sequential outcomes" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .observation };
+
+    for ([_]bool{ false, true }) |expected| {
+        var copy: Block = .{};
+        defer copy.deinit(allocator);
+        try copy.emitFrom(allocator, b, a, .copy);
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, b, .{ .require = expected });
+        var left: Composition = .{};
+        defer left.deinit(allocator);
+        _ = try left.append(allocator, &copy);
+        var right: Composition = .{};
+        defer right.deinit(allocator);
+        _ = try right.append(allocator, &check);
+        var read = try StitchedCompositions.init(allocator, .{ .leaf = &left }, .{ .leaf = &right });
+        defer read.deinit(allocator);
+        var repeated = try StitchedCompositions.init(allocator, .{ .stitch = &read }, .{ .stitch = &read });
+        defer repeated.deinit(allocator);
+
+        for ([_]bool{ false, true }) |input| {
+            const root: StitchedCompositions.Ref = .{ .stitch = &repeated };
+            var interpreter: Interpreter = .{ .root = root, .allocator = allocator };
+            defer interpreter.deinit();
+            try interpreter.setInput(a, input);
+            try interpreter.setInput(b, !input);
+            const failure = try interpreter.run(root, 0);
+            if (input != expected) {
+                try std.testing.expectEqual(@as(?StitchedCompositions.Operation, .{
+                    .instance = 1,
+                    .local = @enumFromInt(0),
+                }), failure);
+            } else {
+                try std.testing.expectEqual(null, failure);
+                try std.testing.expectEqual(input, interpreter.read(root.port(b).?.output));
+            }
+        }
+    }
+}

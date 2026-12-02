@@ -635,3 +635,13 @@ The published boundary is rebuilt at each stitch, and resolving a
 visited coordinate takes time proportional to tree depth. Neither cost
 is captured by the semantic node counter. A skewed tree can therefore
 still be expensive despite sparse node visits.
+
+An independent sequential interpreter now validates assembled graphs
+through their published coordinates. It follows forward seam links
+and repaired operands, accounts for bypasses in each enclosing stitch,
+and takes the first failing check in execution order. The nested test
+uses the same copy-and-check graph twice and checks both input values
+against the direct predicate, including the first instance's diagnostic
+coordinate and the final output of the second instance on success.
+The interpreter deliberately traverses the interior and serves as a
+correctness oracle for the sparse composition algorithm.
