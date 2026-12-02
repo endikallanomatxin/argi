@@ -845,7 +845,9 @@ fn inferProductFlow(
             evidence.relocations.len != 0))
         return error.UnrepresentedObservation;
     var entry: Product = .{};
-    for (unsigned_order[frame_prefix_width..]) |slot| {
+    // Every private cell starts clear, including local proof coordinates.
+    // Use logical order to leave interleaved public inputs unconstrained.
+    for (unsigned_order[unsigned_end..]) |slot| {
         const scope = footprint[@intFromEnum(slot)..][0..1];
         const clear = try decision.Relation.fromTransformer(.{
             .writes = &.{.{ .slot = slot, .value = .no }},
@@ -885,13 +887,6 @@ fn inferProductFlow(
     } else null;
     for (evidence.opaque_outputs) |binding| {
         entry = try domain.apply(entry, .yes, &.{.{ .slot = try domain.coordinate(binding), .value = .no }});
-    }
-    // Published guarantees describe this invocation's checks.
-    for (reservation_checks.items) |check| {
-        entry = try domain.apply(entry, .yes, &.{.{ .slot = check.separated, .value = .no }});
-    }
-    for (runtime_proof_start..width) |index| {
-        entry = try domain.apply(entry, .yes, &.{.{ .slot = @enumFromInt(index), .value = .no }});
     }
     const solve_stats = try flow.solve(Domain, allocator, headers, entry, domain, cancellation);
     var normal = headers[flow.normal_exit];
@@ -937,16 +932,14 @@ fn inferProductFlow(
         break :blk published;
     } else null;
     return .{
-        .effect = try publishFlowExit(result, mapping, result_width, context, arena),
+        .effect = if (mapping) |coordinates|
+            try result.projectCoordinates(coordinates, context, arena)
+        else
+            try result.project(result_width, context, arena),
         .width = result_width,
         .solve_stats = solve_stats,
         .reservation_checks = if (evidence.retain_local_observations) try arena.dupe(ReservationCheck, reservation_checks.items) else &.{},
     };
-}
-
-fn publishFlowExit(effect: Product, mapping: ?[]const ?Slot, width: usize, context: *decision.Context, arena: std.mem.Allocator) !Product {
-    if (mapping) |coordinates| return effect.projectCoordinates(coordinates, context, arena);
-    return effect.project(width, context, arena);
 }
 
 const GroupMember = struct {
