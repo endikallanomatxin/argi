@@ -291,3 +291,15 @@ all entry occupancies under both identified and separate guards and
 checks the precise failure condition. This models deterministic
 predicates over concrete entry states; symbolic guards will also need
 to carry facts about their path into later queries.
+
+Symbolic input evaluation now refines an unknown occupancy only on
+observation. Guard successors inherit their respective input facts.
+Writes shadow those facts for subsequent reads, while the facts still
+describe the original input. A check on unknown occupancy reports a
+possible violation and continues on the occupied refinement. The test
+observes one symbolic region at index 8,000 and verifies that a repeated
+guard cannot introduce an inconsistent path, while an unguarded check
+reports a failure and still has a normal exit. Unknown occupancy is
+distinct from unresolved aliasing: this evaluator still requires exact
+region coordinates and reports reachable diagnostics without publishing
+their complete path conditions.
