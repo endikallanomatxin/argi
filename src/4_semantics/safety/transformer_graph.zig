@@ -1022,7 +1022,7 @@ const GroupMember = struct {
                 try copied_bit_arguments.append(arena, ordinal);
                 continue;
             }
-            if (untrackedUnsigned(semantic, ty)) {
+            if (opaqueResultType(semantic, ty)) {
                 if (parameter.mutability != .constant or parameter.deferred_initialization) return null;
                 continue;
             }
@@ -1356,7 +1356,7 @@ fn inferSummaryGroupWithSession(
         var untracked_scalar_arguments: std.ArrayList(usize) = .empty;
         for (formals[0..arity], 0..) |binding, index| {
             if (std.mem.indexOfScalar(usize, owning, index) != null) continue;
-            if (untrackedUnsigned(semantic, semantic.binding(binding).ty))
+            if (opaqueResultType(semantic, semantic.binding(binding).ty))
                 try untracked_scalar_arguments.append(arena, index);
         }
         recipe.* = .{
@@ -2943,6 +2943,16 @@ const Domain = struct {
             opaqueUnsignedRecord(self.semantic, self.semantic.binding(binding).ty);
     }
 
+    fn opaqueRecordBindingAccess(self: Domain, binding: graph.GlobalBindingId) !?decision.Formula {
+        if (!opaqueUnsignedRecord(self.semantic, self.semantic.binding(binding).ty)) return null;
+        if (self.isOpaqueUnsignedRecordLocal(binding)) {
+            const slot = try self.coordinate(binding);
+            return try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+        }
+        if (std.mem.indexOfScalar(graph.GlobalBindingId, self.opaque_unsigned_inputs, binding) == null) return null;
+        return try self.access(try self.coordinate(binding), false);
+    }
+
     fn evaluateOpaqueRecord(self: Domain, state: State, id: graph.GlobalNodeId) anyerror!State {
         const node = self.semantic.node(id);
         const ty = node.ty orelse return error.UnsupportedTransformerNode;
@@ -2960,11 +2970,7 @@ const Domain = struct {
                     evaluated = try self.evaluateOpaqueRecord(evaluated, field.value);
                 return evaluated;
             },
-            .binding_use => |binding| {
-                if (!self.isOpaqueUnsignedRecordLocal(binding)) return error.UnsupportedTransformerNode;
-                const slot = try self.coordinate(binding);
-                return self.apply(state, try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no), &.{});
-            },
+            .binding_use => |binding| return self.apply(state, (try self.opaqueRecordBindingAccess(binding)) orelse return error.UnsupportedTransformerNode, &.{}),
             else => return error.UnsupportedTransformerNode,
         }
     }
@@ -3172,9 +3178,8 @@ const Domain = struct {
                     first_field = projection.field_index;
                     root = self.semantic.node(projection.value).content;
                 }
-                if (root == .binding_use and self.isOpaqueUnsignedRecordLocal(root.binding_use)) {
-                    const slot = try self.coordinate(root.binding_use);
-                    break :blk try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
+                if (root == .binding_use) {
+                    if (try self.opaqueRecordBindingAccess(root.binding_use)) |ready| break :blk ready;
                 }
                 const base = self.semantic.node(field.value).content;
                 if (base == .binding_use) {
@@ -3571,7 +3576,11 @@ const Domain = struct {
                         else => {},
                     }
                     if (std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null) {
-                        const readable = (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
+                        const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
+                        const readable = if (opaqueUnsignedRecord(self.semantic, ty)) blk: {
+                            if (argument != .binding_use) return error.UnsupportedTransformerNode;
+                            break :blk (try self.opaqueRecordBindingAccess(argument.binding_use)) orelse return error.UnsupportedTransformerNode;
+                        } else (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
                         if (try effect.referencesCell(@enumFromInt(argument_index), self.context, allocator))
                             return error.InvalidEvidenceCoordinate;
                         if (by_value) return error.InvalidEvidenceCoordinate;
