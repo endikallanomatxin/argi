@@ -88,3 +88,70 @@ test "safety sparse store keeps only extant observations across repeated replace
         try std.testing.expect(source.eql(try state.read(renewed)));
     }
 }
+
+test "safety sparse store agrees with explicit generations on bounded traces" {
+    const allocator = std.testing.allocator;
+    const places = [_]Place{
+        .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 0 }} },
+        .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 1 }} },
+    };
+    const handle: Place = .{ .root = @enumFromInt(1) };
+    const saved: Place = .{ .root = @enumFromInt(2) };
+    const Operation = enum { skip, forward, backward, capture };
+    const variants = std.enums.values(Operation);
+    for (0..2) |initial_target| {
+        for (0..std.math.pow(usize, variants.len, 5)) |sequence| {
+            var state: Store = .{};
+            defer state.cells.deinit(allocator);
+            try state.initialize(allocator, places[initial_target], .owner);
+            try state.observe(allocator, places[initial_target], saved);
+
+            var occupied = initial_target;
+            var generations = [2]usize{ 0, 0 };
+            var captured: ?struct { target: usize, generation: usize } = null;
+            var encoding = sequence;
+            for (0..5) |_| {
+                const operation = variants[encoding % variants.len];
+                encoding /= variants.len;
+                switch (operation) {
+                    .skip => {},
+                    .forward, .backward => {
+                        const from: usize = if (operation == .forward) 0 else 1;
+                        const to = 1 - from;
+                        if (occupied == from) {
+                            try state.move(places[from], places[to]);
+                            generations[from] += 1;
+                            occupied = to;
+                        } else {
+                            try std.testing.expectError(error.Vacant, state.move(places[from], places[to]));
+                        }
+                    },
+                    .capture => {
+                        if (captured == null) {
+                            try state.observe(allocator, places[occupied], handle);
+                            captured = .{ .target = occupied, .generation = generations[occupied] };
+                        } else {
+                            try std.testing.expectError(error.Occupied, state.observe(allocator, places[occupied], handle));
+                        }
+                    },
+                }
+                try std.testing.expect(state.get(places[occupied]) != null);
+                try std.testing.expect(state.get(places[1 - occupied]) == null);
+                if (generations[initial_target] == 0) {
+                    try std.testing.expect(places[initial_target].eql(try state.read(saved)));
+                } else {
+                    try std.testing.expectError(error.Stale, state.read(saved));
+                }
+                if (captured) |observation| {
+                    if (generations[observation.target] == observation.generation) {
+                        try std.testing.expect(places[observation.target].eql(try state.read(handle)));
+                    } else {
+                        try std.testing.expectError(error.Stale, state.read(handle));
+                    }
+                } else {
+                    try std.testing.expectError(error.Vacant, state.read(handle));
+                }
+            }
+        }
+    }
+}
