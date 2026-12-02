@@ -13,10 +13,11 @@ const Block = struct {
     const Action = union(enum) {
         set: bool,
         require: bool,
+        copy,
     };
 
     const Operation = struct { action: Action, input: ValueId, result: ValueId };
-    const Value = struct { producer: ?OperationId = null, uses: UseId = .none };
+    const Value = struct { producer: ?OperationId = null, uses: UseId = .none, known_copy: ?bool = null };
     const Use = struct { consumer: OperationId, next: UseId };
     const Boundary = struct { input: ValueId, output: ValueId };
 
@@ -33,28 +34,38 @@ const Block = struct {
     }
 
     fn emit(self: *Block, allocator: std.mem.Allocator, property: Property, action: Action) !void {
-        const existing = self.boundary.get(property);
+        try self.emitFrom(allocator, property, property, action);
+    }
+
+    fn emitFrom(self: *Block, allocator: std.mem.Allocator, property: Property, source: Property, action: Action) !void {
         if (self.uses.items.len >= @intFromEnum(UseId.none) or
-            self.values.items.len >= @intFromEnum(UseId.none) - 1) return error.GraphTooLarge;
+            self.values.items.len >= @intFromEnum(UseId.none) - 2) return error.GraphTooLarge;
         try self.operations.ensureUnusedCapacity(allocator, 1);
-        try self.values.ensureUnusedCapacity(allocator, if (existing == null) 2 else 1);
+        try self.values.ensureUnusedCapacity(allocator, 3);
         try self.uses.ensureUnusedCapacity(allocator, 1);
-        if (existing == null) try self.boundary.ensureUnusedCapacity(allocator, 1);
-        const port = existing orelse blk: {
-            const input: ValueId = @enumFromInt(self.values.items.len);
-            self.values.appendAssumeCapacity(.{});
-            break :blk Boundary{ .input = input, .output = input };
-        };
+        try self.boundary.ensureUnusedCapacity(allocator, 2);
+        const port = self.portAssumeCapacity(property);
+        const operand = self.portAssumeCapacity(source).output;
 
         const producer: OperationId = @enumFromInt(self.operations.items.len);
         const result: ValueId = @enumFromInt(self.values.items.len);
         const use: UseId = @enumFromInt(self.uses.items.len);
-        self.operations.appendAssumeCapacity(.{ .action = action, .input = port.output, .result = result });
-        self.values.appendAssumeCapacity(.{ .producer = producer });
-        const link = &self.values.items[@intFromEnum(port.output)].uses;
+        self.operations.appendAssumeCapacity(.{ .action = action, .input = operand, .result = result });
+        self.values.appendAssumeCapacity(.{ .producer = producer, .known_copy = if (action == .copy) self.known(operand) else null });
+        const link = &self.values.items[@intFromEnum(operand)].uses;
         self.uses.appendAssumeCapacity(.{ .consumer = producer, .next = link.* });
         link.* = use;
         self.boundary.putAssumeCapacity(property, .{ .input = port.input, .output = result });
+    }
+
+    fn portAssumeCapacity(self: *Block, property: Property) Boundary {
+        const entry = self.boundary.getOrPutAssumeCapacity(property);
+        if (!entry.found_existing) {
+            const input: ValueId = @enumFromInt(self.values.items.len);
+            self.values.appendAssumeCapacity(.{});
+            entry.value_ptr.* = .{ .input = input, .output = input };
+        }
+        return entry.value_ptr.*;
     }
 
     fn known(self: *const Block, value: ValueId) ?bool {
@@ -63,6 +74,7 @@ const Block = struct {
             .set => |value_set| value_set,
             // The forwarded property is known on normal continuation.
             .require => |expected| expected,
+            .copy => self.values.items[@intFromEnum(value)].known_copy,
         };
     }
 };
@@ -81,12 +93,14 @@ const Composition = struct {
     boundary: std.AutoArrayHashMapUnmanaged(Property, Port) = .empty,
     connections: std.AutoArrayHashMapUnmanaged(Value, Value) = .empty,
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
+    known_copies: std.AutoHashMapUnmanaged(Value, bool) = .empty,
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
         self.blocks.deinit(allocator);
         self.boundary.deinit(allocator);
         self.connections.deinit(allocator);
         self.bypass.deinit(allocator);
+        self.known_copies.deinit(allocator);
     }
 
     // Property coordinates must already be exact. Distinct keys of the
@@ -100,6 +114,8 @@ const Composition = struct {
         defer connections.deinit(allocator);
         var bypass: std.ArrayList(OperationId) = .empty;
         defer bypass.deinit(allocator);
+        var known_copies: std.ArrayList(Work) = .empty;
+        defer known_copies.deinit(allocator);
 
         for (right.boundary.keys(), right.boundary.values()) |property, destination| {
             stats.ports += 1;
@@ -109,7 +125,7 @@ const Composition = struct {
             const left = self.blocks.items[@intFromEnum(source.instance)];
             if (left.values.items[@intFromEnum(source.local)].producer != null)
                 stats.nodes += 1;
-            if (left.known(source.local)) |known|
+            if (self.known_copies.get(source) orelse left.known(source.local)) |known|
                 try work.append(allocator, .{ .value = destination.input, .known = known });
         }
 
@@ -125,6 +141,11 @@ const Composition = struct {
                         try bypass.append(allocator, use.consumer);
                         try work.append(allocator, .{ .value = operation.result, .known = expected });
                     },
+                    .copy => {
+                        const derived: Work = .{ .value = operation.result, .known = item.known };
+                        try known_copies.append(allocator, derived);
+                        try work.append(allocator, derived);
+                    },
                     .set => {},
                 }
                 next = use.next;
@@ -134,7 +155,10 @@ const Composition = struct {
         try self.boundary.ensureUnusedCapacity(allocator, right.boundary.count() - connections.items.len);
         try self.connections.ensureUnusedCapacity(allocator, connections.items.len);
         try self.bypass.ensureUnusedCapacity(allocator, @intCast(bypass.items.len));
+        try self.known_copies.ensureUnusedCapacity(allocator, @intCast(known_copies.items.len));
         self.blocks.appendAssumeCapacity(right);
+        for (known_copies.items) |fact|
+            self.known_copies.putAssumeCapacity(.{ .instance = instance, .local = fact.value }, fact.known);
         for (connections.items) |link|
             self.connections.putAssumeCapacityNoClobber(.{ .instance = instance, .local = link.input }, link.output);
         for (bypass.items) |operation|
@@ -142,7 +166,8 @@ const Composition = struct {
         for (right.boundary.keys(), right.boundary.values()) |property, destination| {
             const port = self.boundary.getOrPutAssumeCapacity(property);
             if (!port.found_existing) port.value_ptr.input = .{ .instance = instance, .local = destination.input };
-            port.value_ptr.output = .{ .instance = instance, .local = destination.output };
+            if (!port.found_existing or destination.output != destination.input)
+                port.value_ptr.output = .{ .instance = instance, .local = destination.output };
         }
         return stats;
     }
@@ -201,6 +226,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
             for (sequence, 0..) |action, index| {
                 switch (action) {
                     .set => |value| expected = value,
+                    .copy => unreachable,
                     .require => |value| if (expected != value) {
                         expected_failure = index;
                         break;
@@ -218,6 +244,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
                 if (!composed.bypass.contains(.{ .instance = @enumFromInt(1), .local = @enumFromInt(index) })) {
                     switch (operation.action) {
                         .set => |value| actual = value,
+                        .copy => actual = input,
                         .require => |value| if (input != value) {
                             actual_failure = index;
                             break;
@@ -254,4 +281,31 @@ test "sparse compositional graph reuses a boundary through repeated instances" {
     }
     try std.testing.expectEqual(@as(usize, 1000), composed.bypass.count());
     try std.testing.expectEqual(@as(usize, 1), consumer.operations.items.len);
+}
+
+test "sparse compositional graph propagates facts across property dependencies" {
+    const allocator = std.testing.allocator;
+    const source: Property = .{ .region = 1, .kind = .observation };
+    const destination: Property = .{ .region = 2, .kind = .observation };
+    const third: Property = .{ .region = 3, .kind = .observation };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, source, .{ .set = false });
+    var forward: Block = .{};
+    defer forward.deinit(allocator);
+    try forward.emitFrom(allocator, destination, source, .copy);
+    try forward.emitFrom(allocator, third, source, .copy);
+    try forward.emit(allocator, third, .{ .require = false });
+    var check: Block = .{};
+    defer check.deinit(allocator);
+    try check.emit(allocator, destination, .{ .require = false });
+
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.append(allocator, &writer);
+    const stats = try composed.append(allocator, &forward);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 3, .nodes = 4, .links = 4 }, stats);
+    try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
+    _ = try composed.append(allocator, &check);
+    try std.testing.expectEqual(@as(usize, 2), composed.bypass.count());
 }

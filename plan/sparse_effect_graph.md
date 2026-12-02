@@ -520,3 +520,13 @@ depth. The shared consumer still has a single operation in memory. The
 instance and bypass metadata do grow per append. Composing two already
 assembled compositions without splicing their instance metadata remains
 open, as do branching control and alias-dependent rewrites.
+
+Copy operations now consume one property's value and produce another's.
+The same indexed worklist follows all consumers of the changed value.
+A discovered constant can therefore cross properties and a later
+block boundary. An input port used only for reading leaves the existing
+output coordinate intact. A focused test makes one changed port feed
+two copies, bypasses a check on one copy in the current block, and
+bypasses another on the other copy when the next block is appended.
+The copy rule models property flow. Resource moves still require
+multiple linked updates, custody and temporal obligations.
