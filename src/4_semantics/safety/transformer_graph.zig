@@ -3456,10 +3456,13 @@ const Domain = struct {
         return self.context.select(readable, try self.access(slot, true), .no);
     }
 
-    fn composeBoundCall(self: Domain, state: State, effect: Product, mapping: []const ?Slot) !State {
-        const bound = try effect.rebaseSparse(mapping, self.footprint.len, self.context, self.arena);
+    fn composeBoundCall(self: Domain, state: State, effect: Product, mapping: ?[]const ?Slot) !State {
+        const bound = if (mapping) |coordinates|
+            try effect.rebaseSparse(coordinates, self.footprint.len, self.context, self.arena)
+        else
+            effect;
         const returned = try state.then(bound, self.context, self.arena);
-        return self.retireReservationChecks(returned, .{ .sparse_call = mapping });
+        return self.retireReservationChecks(returned, .{ .call = mapping });
     }
 
     const ResultTarget = struct {
@@ -3883,16 +3886,15 @@ const Domain = struct {
                         return error.InvalidEvidenceCoordinate;
                 }
             }
-            const returned = try state.then(effect, self.context, self.arena);
-            return self.retireReservationChecks(returned, .shared_call);
+            return self.composeBoundCall(state, effect, null);
         }
     }
 
     const ReservationChange = union(enum) {
         move: [2]Slot,
         generation: Slot,
-        shared_call,
-        sparse_call: []const ?Slot,
+        // Without a mapping the callee can access any represented storage.
+        call: ?[]const ?Slot,
     };
 
     fn collectRetiredReservations(self: Domain, writes: *std.ArrayList(decision.Write), change: ReservationChange, when: decision.Formula) !void {
@@ -3908,8 +3910,11 @@ const Domain = struct {
                 if (change == .move and observation.live != observation.storage and observation.initialized == null) continue;
                 const changed = switch (change) {
                     .generation => unreachable,
-                    .shared_call => true,
-                    .sparse_call => |slots| std.mem.indexOfScalar(?Slot, slots, observation.storage) != null,
+                    .call => |mapping| if (mapping) |slots|
+                        std.mem.indexOfScalar(?Slot, slots, observation.storage) != null or
+                            (observation.handle != null and std.mem.indexOfScalar(?Slot, slots, observation.handle) != null)
+                    else
+                        true,
                     .move => |slots| slots[0] == observation.storage or slots[1] == observation.storage,
                 };
                 if (changed) break true;
@@ -3924,7 +3929,7 @@ const Domain = struct {
         var writes: std.ArrayList(decision.Write) = .empty;
         defer writes.deinit(self.context.allocator);
         try self.collectRetiredReservations(&writes, change, .yes);
-        return if (writes.items.len == 0) state else self.apply(state, .yes, writes.items);
+        return self.applyRetirements(state, writes.items);
     }
 
     fn precedingStatement(self: Domain, consumer: graph.GlobalNodeId) ?graph.GlobalNodeId {
