@@ -466,6 +466,14 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\proof_test_identity := (.allocation: $&Allocation) -> (.result: $&Allocation) {
         \\    result = allocation
         \\}
+        \\ProofTestNumber := (.number: UIntNative)
+        \\ProofTestEnvelope := (.inner: ProofTestNumber)
+        \\proof_test_read_number := (.value: &ProofTestNumber) -> (.result: UIntNative) {
+        \\    result = value&.number
+        \\}
+        \\proof_test_project_number := (.value: &ProofTestEnvelope) -> (.result: UIntNative) {
+        \\    result = proof_test_read_number(.value = &value&.inner).result
+        \\}
         \\proof_test_capacity_forward := (.allocation: $&Allocation) -> () {
         \\    proof_test_capacity(.allocation = proof_test_identity(.allocation = allocation).result)
         \\}
@@ -551,6 +559,8 @@ test "safety projects local trust while preserving compiled procedure obligation
         \\    proof_test_recursive_comparison(.target = $&comparison_target, .descend = true)
         \\    proof_test_loop(.allocation = &first, .enabled = first.size == 0)
         \\    proof_test_recursive(.allocation = &first, .descend = first.size != 0)
+        \\    envelope :: ProofTestEnvelope = (.inner = (.number = 1))
+        \\    proof_test_project_number(.value = &envelope)
         \\    proof_test_capacity_forward(.allocation = $&first)
         \\    if first.size == 0 { proof_test_stopping_read(.allocation = &first) }
         \\    flag :: Bool = false
@@ -783,6 +793,13 @@ test "safety projects local trust while preserving compiled procedure obligation
                 const stopping_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(decision.Formula.no, try stopping.returnDomain(&context));
                 try std.testing.expectEqual(try context.select(stopping_live, .no, .yes), stopping.violates);
+                const projected_number = (try summaries.infer(try find(graph, "proof_test_project_number"))).?.effect;
+                const envelope_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
+                const field_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .input));
+                const field_initialized = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+                const field_ready = try context.select(envelope_live, try context.select(field_live, field_initialized, .no), .no);
+                try std.testing.expectEqual(field_ready, try projected_number.returnDomain(&context));
+                try std.testing.expectEqual(try context.select(field_ready, .no, .yes), projected_number.violates);
                 const capacity_forward = (try summaries.infer(try find(graph, "proof_test_capacity_forward"))).?;
                 const capacity_live = try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input));
                 try std.testing.expectEqual(capacity_live, try capacity_forward.effect.returnDomain(&context));

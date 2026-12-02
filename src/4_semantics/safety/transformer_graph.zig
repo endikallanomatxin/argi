@@ -250,6 +250,7 @@ pub const Evidence = struct {
         live: Slot,
         field: ?u32 = null,
         stored_reference: bool = false,
+        read_only_projection: bool = false,
         /// Initialization of the current value, independent of saved validity.
         initialized: ?Slot = null,
     };
@@ -458,7 +459,7 @@ pub const ProcedureSummaries = struct {
                             const binding = value.content.binding_use;
                             if (std.mem.indexOfScalar(graph.GlobalBindingId, member.observed_referents, binding) == null) continue;
                             if (!types.equal(semantic, semantic.binding(binding).ty, semantic.binding(projection.binding).ty)) continue;
-                            try appendStoredObservation(&fields, .{ .binding = binding, .field = projection.field }, scratch);
+                            try appendStoredObservation(&fields, .{ .binding = binding, .field = projection.field, .stored = projection.stored }, scratch);
                         }
                     }
                     if (fields.items.len == member.observed_fields.len) continue;
@@ -1340,7 +1341,7 @@ fn inferSummaryGroupWithSession(
         }
         for (member.observed_fields, observations[member.observed_referents.len..]) |projection, *observation| {
             const ordinal = std.mem.indexOfScalar(graph.GlobalBindingId, formals[0..arity], projection.binding) orelse return error.InvalidRecursiveGroup;
-            observation.* = .{ .argument = ordinal, .field = projection.field, .read_only = true, .stored_reference = true };
+            observation.* = .{ .argument = ordinal, .field = projection.field, .read_only = true, .stored_reference = projection.stored, .initialized = !projection.stored };
         }
         const owning = try arena.alloc(usize, member.custody.len);
         for (member.custody, owning, 0..) |binding, *ordinal, index| {
@@ -1441,6 +1442,7 @@ fn inferSummaryGroupWithSession(
                     .field = observation.field,
                     .initialized = if (observation.initialized) @enumFromInt(cell + 1) else null,
                     .stored_reference = observation.stored_reference,
+                    .read_only_projection = observation.read_only and observation.initialized,
                 };
                 cell += observation.width();
             }
@@ -1548,7 +1550,7 @@ fn inferSummaryGroupWithSession(
     }
 }
 
-pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32 };
+pub const BorrowedField = struct { binding: graph.GlobalBindingId, field: u32, stored: bool = true };
 
 fn collectLocalStoredObservations(
     semantic: *const graph.GlobalSemanticGraph,
@@ -1574,8 +1576,15 @@ fn collectLocalStoredObservations(
         const input = semantic.node(call.input).content;
         if (input != .struct_value_literal) continue;
         const values = input.struct_value_literal.fields;
-        for (semantic.value_fields.items[values.start..][0..values.len]) |field|
+        for (semantic.value_fields.items[values.start..][0..values.len]) |field| {
             try collectStoredObservation(semantic, field.value, observed, fields, arena);
+            const ty = semantic.semanticType(semantic.node(field.value).ty orelse continue);
+            if (ty != .pointer or ty.pointer.mutability != .read_only) continue;
+            var projection = borrowedField(semantic, field.value) orelse continue;
+            if (std.mem.indexOfScalar(graph.GlobalBindingId, observed, projection.binding) == null) continue;
+            projection.stored = false;
+            try appendStoredObservation(fields, projection, arena);
+        }
     }
 }
 
@@ -1587,7 +1596,7 @@ fn collectStoredObservation(semantic: *const graph.GlobalSemanticGraph, value: g
 
 fn appendStoredObservation(fields: *std.ArrayList(BorrowedField), projection: BorrowedField, allocator: std.mem.Allocator) !void {
     for (fields.items) |existing| {
-        if (existing.binding == projection.binding and existing.field == projection.field) return;
+        if (existing.binding == projection.binding and existing.field == projection.field and existing.stored == projection.stored) return;
     }
     try fields.append(allocator, projection);
 }
@@ -2078,7 +2087,7 @@ const Domain = struct {
                 if (backing.stored_reference) {
                     if (value_shape.describe(self.semantic, field_ty) != .reference or backing.initialized != null)
                         return error.InvalidEvidenceCoordinate;
-                } else if (std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, backing.binding) == null)
+                } else if (!backing.read_only_projection and std.mem.indexOfScalar(graph.GlobalBindingId, self.exact_referents, backing.binding) == null)
                     return error.InvalidEvidenceCoordinate;
             }
             if (backing.stored_reference and backing.field == null) return error.InvalidEvidenceCoordinate;
@@ -3642,15 +3651,23 @@ const Domain = struct {
                     const argument = self.semantic.node(actual).content;
                     const formal: Slot = @enumFromInt(observation_index);
                     if (observation.read_only) {
-                        if ((observation.field != null) != observation.stored_reference or observation.initialized or
+                        if ((observation.field != null) != (observation.stored_reference or observation.initialized) or
+                            (observation.stored_reference and observation.initialized) or
                             try effect.referencesCell(@enumFromInt(observation.argument), self.context, allocator) or
                             !try effect.preservesCell(formal, self.context))
                             return error.InvalidEvidenceCoordinate;
                         const ty = self.semantic.semanticType(self.semantic.node(actual).ty orelse return error.UnsupportedTransformerNode);
-                        const receipt = if (observation.stored_reference) blk: {
+                        const receipt: ReceiptObservation = if (observation.field != null) blk: {
                             const base = self.semantic.node(forwardedReferenceOperand(self.semantic, actual)).content;
                             if (ty != .pointer or base != .binding_use) return error.UnrepresentedObservation;
-                            break :blk try self.storedReceipt(.{ .binding = base.binding_use, .field = observation.field.? });
+                            const projection: BorrowedField = .{ .binding = base.binding_use, .field = observation.field.? };
+                            if (observation.stored_reference) break :blk try self.storedReceipt(projection);
+                            const backing = try self.findObservedBacking(projection.binding, projection.field);
+                            break :blk .{
+                                .storage = try self.coordinate(projection.binding),
+                                .live = backing.live,
+                                .enclosing = projection.binding,
+                            };
                         } else switch (ty) {
                             .pointer => try self.receiptObservation(actual),
                             .virtual => try self.virtualReceipt(actual),
@@ -3664,6 +3681,15 @@ const Domain = struct {
                         authority = try self.context.select(authority, ready, .no);
                         mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, formal, receipt.live);
                         observation_index += 1;
+                        if (observation.initialized) {
+                            const base = self.semantic.node(forwardedReferenceOperand(self.semantic, actual)).content.binding_use;
+                            const backing = try self.findObservedBacking(base, observation.field);
+                            const initialized = backing.initialized orelse return error.UnrepresentedObservation;
+                            const cell: Slot = @enumFromInt(observation_index);
+                            if (!try effect.preservesCell(cell, self.context)) return error.InvalidEvidenceCoordinate;
+                            mapping[observation_index] = try self.bindPreservedInput(&preserved_inputs, &constants, cell, initialized);
+                            observation_index += 1;
+                        }
                         continue;
                     }
                     if (!try effect.cannotRenewCell(formal, self.context))
@@ -3676,6 +3702,7 @@ const Domain = struct {
                         if (argument != .binding_use) return error.UnsupportedTransformerNode;
                         break :blk try self.findObservedBacking(argument.binding_use, observation.field);
                     };
+                    if (backing.read_only_projection) return error.UnrepresentedObservation;
                     mapping[observation_index] = backing.live;
                     observation_index += 1;
                     if (observation.initialized) {
@@ -4385,7 +4412,7 @@ const Domain = struct {
         const ty = self.semantic.semanticType(self.semantic.node(address).ty orelse return null);
         if (ty != .pointer or ty.pointer.mutability != .read_write) return null;
         for (self.observed_backings) |backing| {
-            if (backing.binding == field.binding and backing.field == field.field and backing.initialized != null)
+            if (backing.binding == field.binding and backing.field == field.field and backing.initialized != null and !backing.read_only_projection)
                 return backing;
         }
         return null;
