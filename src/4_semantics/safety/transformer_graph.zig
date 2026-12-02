@@ -2582,6 +2582,12 @@ const Domain = struct {
         const node = self.semantic.node(id);
         const ty = node.ty orelse return error.UnsupportedTransformerNode;
         if (!value_shape.isPlainValue(self.semantic, ty)) return error.UnsupportedTransformerNode;
+        if (node.content == .binding_use and value_shape.plainBinaryChoice(self.semantic, ty) != null and
+            std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, node.content.binding_use) != null)
+        {
+            const choice = try self.choiceValue(id, ty);
+            return self.apply(state, choice.safe, &.{});
+        }
         if (untrackedUnsigned(self.semantic, ty)) {
             if (self.storageAuthorization(id) != null) return error.UnrepresentedStorageCapability;
             if (try self.opaqueUnsignedAccess(id)) |ready| return self.apply(state, ready, &.{});
@@ -4019,15 +4025,7 @@ const Domain = struct {
             }
             switch (index) {
                 shape.raw_slot_input => next = try self.evaluateOpaqueRecord(next, value),
-                shape.index_input => {
-                    const node = self.semantic.node(value);
-                    if (node.content == .binding_use and
-                        std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, node.content.binding_use) != null)
-                    {
-                        const choice = try self.choiceValue(value, node.ty orelse return error.UnsupportedTransformerNode);
-                        next = try self.apply(next, choice.safe, &.{});
-                    } else next = try self.evaluatePlainPayload(next, value);
-                },
+                shape.index_input => next = try self.evaluatePlainPayload(next, value),
                 else => return error.UnsupportedTransformerNode,
             }
         }
