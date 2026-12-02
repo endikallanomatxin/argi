@@ -178,3 +178,17 @@ growth requires representing obligations and their data and reachability
 dependencies, so a proved or redundant check can be removed and its adjacent
 write sets fused. Any proof based on separation must survive later
 instantiation before that rewrite can be published.
+
+Two local rules now remove checks at a seam. A check of the destination of
+the final write succeeds if that write sets it occupied. The proof survives
+any later identification of ports because the write remains final. A check
+repeated immediately on the same region is redundant on normal continuation
+of the first. Both cases leave the following write set open for fusion.
+An intervening vacant write through a different port blocks the first proof:
+the second port may alias the checked region after another substitution.
+
+The tests compose 10,000 writer/reader pairs into one write and no checks,
+then insert an intervening write and verify that the retained obligation
+fails precisely when the two ports coalesce. These rules bound that repeated
+composition pattern. They do not establish a finite transformer domain for
+arbitrary interleaved checks and writes.

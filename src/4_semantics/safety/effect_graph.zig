@@ -412,6 +412,16 @@ const CheckedWrites = struct {
     }
 
     fn requireOccupied(self: *CheckedWrites, allocator: std.mem.Allocator, region: Region) !void {
+        if (self.tail.last != .none) {
+            // The final write is also final after any identification of
+            // symbolic regions. An earlier write to this region would not
+            // suffice: an intervening write could acquire an alias later.
+            const last = self.tail.node(self.tail.last);
+            if (last.region == region and last.value == .occupied) return;
+        } else if (self.segments.items.len != 0) {
+            const previous = self.segments.items[self.segments.items.len - 1];
+            if (previous.check == region) return;
+        }
         try self.segments.append(allocator, .{ .writes = self.tail, .check = region });
         self.tail = .{};
     }
@@ -475,5 +485,40 @@ test "safety effect graph stitches writes across calls without moving them acros
             try std.testing.expectEqual(failure, composed.apply(&storage));
             try std.testing.expectEqualSlices(State, &expected, &storage);
         }
+    }
+}
+
+test "safety effect graph reduces checks under further alias substitution" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var writer: CheckedWrites = .{};
+    defer writer.deinit(allocator);
+    try writer.tail.write(allocator, a, .occupied);
+    var reader: CheckedWrites = .{};
+    defer reader.deinit(allocator);
+    try reader.requireOccupied(allocator, a);
+
+    var composed: CheckedWrites = .{};
+    defer composed.deinit(allocator);
+    for (0..10000) |_| {
+        try composed.stitch(allocator, &writer, &.{a});
+        try composed.stitch(allocator, &reader, &.{a});
+    }
+    try std.testing.expectEqual(@as(usize, 0), composed.segments.items.len);
+    try std.testing.expectEqual(@as(usize, 1), composed.tail.nodes.items.len);
+
+    try composed.tail.write(allocator, b, .vacant);
+    try composed.requireOccupied(allocator, a);
+    try composed.requireOccupied(allocator, a);
+    try std.testing.expectEqual(@as(usize, 1), composed.segments.items.len);
+
+    for ([_][2]Region{ .{ a, b }, .{ b, a }, .{ a, a }, .{ b, b } }) |mapping| {
+        var specialized: CheckedWrites = .{};
+        defer specialized.deinit(allocator);
+        try specialized.stitch(allocator, &composed, &mapping);
+        var storage = [2]State{ .vacant, .vacant };
+        const expected_failure: ?Region = if (mapping[0] == mapping[1]) mapping[0] else null;
+        try std.testing.expectEqual(expected_failure, specialized.apply(&storage));
     }
 }
