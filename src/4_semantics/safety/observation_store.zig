@@ -1,6 +1,7 @@
 //! Exact-place fragment used to evaluate a sparse safety store. All live
 //! observations reside in values in the store, including temporary operands.
 const std = @import("std");
+const Graph = @import("../global/graph.zig");
 const Place = @import("facts.zig").Place;
 
 const Observation = struct {
@@ -366,6 +367,27 @@ const MoveEffect = struct {
         self.* = try self.then(start(source));
     }
 
+    fn infer(graph: *const Graph.GlobalSemanticGraph, body: Graph.GlobalBlockId, formals: [2]Graph.GlobalBindingId) !?MoveEffect {
+        if (formals[0] == formals[1]) return error.UnresolvedOverlap;
+        const block = graph.blocks.items[@intFromEnum(body)];
+        if (block.ret_val != null) return error.UnsupportedBody;
+        var result: ?MoveEffect = null;
+        for (graph.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+            const statement = graph.node(id).content;
+            if (statement != .assignment) return error.UnsupportedBody;
+            const assignment = statement.assignment;
+            const value = graph.node(assignment.value).content;
+            if (value != .move_value) return error.UnsupportedBody;
+            const source = graph.node(value.move_value).content;
+            if (source != .binding_use) return error.UnsupportedBody;
+            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, source.binding_use) orelse return error.UnsupportedBody;
+            if (assignment.binding != formals[1 - index]) return error.UnsupportedBody;
+            const move = start(@enumFromInt(index));
+            result = if (result) |previous| try previous.then(move) else move;
+        }
+        return result;
+    }
+
     fn apply(self: MoveEffect, state: *Store, operands: [2]Place) !void {
         const index = try state.checkMove(operands[self.entry_owner], operands[1 - self.entry_owner]);
         var retired = self.retired.iterator();
@@ -424,4 +446,29 @@ test "safety sparse store composes reduced effects in caller operand order" {
             try std.testing.expectEqualDeep(direct, composed);
         }
     }
+}
+
+test "safety sparse store infers move effects from semantic graph bodies" {
+    const allocator = std.testing.allocator;
+    var graph: Graph.GlobalSemanticGraph = .{};
+    defer graph.deinit(allocator);
+    const location: @FieldType(Graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const operands: [2]Graph.GlobalBindingId = .{ @enumFromInt(0), @enumFromInt(1) };
+    for (operands, 0..) |source, index| {
+        const node: u32 = @intCast(graph.nodes.items.len);
+        try graph.nodes.appendSlice(allocator, &.{
+            .{ .source = location, .ty = null, .content = .{ .binding_use = source } },
+            .{ .source = location, .ty = null, .content = .{ .move_value = @enumFromInt(node) } },
+            .{ .source = location, .ty = null, .content = .{ .assignment = .{ .binding = operands[1 - index], .value = @enumFromInt(node + 1) } } },
+        });
+        try graph.node_refs.append(allocator, @enumFromInt(node + 2));
+    }
+    try graph.blocks.append(allocator, .{ .nodes = .{ .start = 0, .len = 2 } });
+    const body: Graph.GlobalBlockId = @enumFromInt(0);
+    const effect = (try MoveEffect.infer(&graph, body, operands)).?;
+    const forward = MoveEffect.start(.first);
+    try std.testing.expectEqualDeep(try forward.then(forward.swapped()), effect);
+    try std.testing.expectEqualDeep(effect.swapped(), (try MoveEffect.infer(&graph, body, .{ operands[1], operands[0] })).?);
+    graph.node_refs.items[1] = graph.node_refs.items[0];
+    try std.testing.expectError(error.Vacant, MoveEffect.infer(&graph, body, operands));
 }
