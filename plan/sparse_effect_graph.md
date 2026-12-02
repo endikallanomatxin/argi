@@ -846,3 +846,11 @@ or allocating invocation IDs, then instantiates each output in one pass.
 A regression rejects a mismatched entry partition without consuming an
 invocation ID. Normalization during fixed-point discovery still scans
 live tokens, and continuation evaluation still enumerates output rows.
+
+Generation normalization now indexes unnamed tokens by identity and
+assigns class labels in first-occurrence order. This replaces pairwise
+comparison with expected linear work per boundary. The fixed-point
+solver reuses the index capacity between transfers. A 4,096-port test
+normalizes distinct inputs and then a mix of retained anchors and
+shared fresh classes without any further allocations. This improves
+the cost per state. It does not reduce the number of reachable states.

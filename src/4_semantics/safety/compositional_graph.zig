@@ -1945,29 +1945,32 @@ fn GenerationClosure(comptime width: usize) type {
             self.failures.deinit(allocator);
         }
 
-        fn normalize(tokens: Tokens, anchors: u32) struct { labels: Labels, next: u32 } {
+        const Classes = std.AutoHashMapUnmanaged(Generation, u32);
+
+        fn normalize(allocator: std.mem.Allocator, classes: *Classes, tokens: *const Tokens, anchors: u32) !struct { labels: Labels, next: u32 } {
+            classes.clearRetainingCapacity();
             var labels: Labels = undefined;
             var count = anchors;
-            for (tokens, 0..) |token, index| {
+            for (tokens, &labels) |token, *label| {
                 if (token == .boundary and token.boundary < anchors) {
-                    labels[index] = token.boundary;
+                    label.* = token.boundary;
                     continue;
                 }
-                for (tokens[0..index], 0..) |previous, prior| {
-                    if (std.meta.eql(token, previous)) {
-                        labels[index] = labels[prior];
-                        break;
-                    }
-                } else {
-                    labels[index] = count;
+                const entry = try classes.getOrPut(allocator, token);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = count;
                     count += 1;
                 }
+                label.* = entry.value_ptr.*;
             }
             return .{ .labels = labels, .next = count };
         }
 
-        fn anchorInputs(self: *const Self, input: Tokens) !Tokens {
-            if (!std.meta.eql(normalize(input, 0).labels, self.entry)) return error.InvalidInterface;
+        fn anchorInputs(self: *const Self, allocator: std.mem.Allocator, input: Tokens) !Tokens {
+            var classes: Classes = .empty;
+            defer classes.deinit(allocator);
+            const canonical = try normalize(allocator, &classes, &input, 0);
+            if (!std.meta.eql(canonical.labels, self.entry)) return error.InvalidInterface;
             var anchors: Tokens = undefined;
             for (input, self.entry) |token, label| anchors[label] = token;
             return anchors;
@@ -1997,7 +2000,7 @@ fn GenerationClosure(comptime width: usize) type {
             captured: []const struct { property: Property, token: Generation },
             visitor: anytype,
         ) !void {
-            const anchors = try self.anchorInputs(input);
+            const anchors = try self.anchorInputs(allocator, input);
             var count: usize = 0;
             for (self.ports) |property| {
                 if (continuation.port(property) != null) count += 1;
@@ -2057,7 +2060,9 @@ fn GenerationClosure(comptime width: usize) type {
 
             var tokens: Tokens = undefined;
             for (entry, &tokens) |label, *token| token.* = .{ .boundary = label };
-            const canonical = normalize(tokens, 0);
+            var classes: Classes = .empty;
+            defer classes.deinit(allocator);
+            const canonical = try normalize(allocator, &classes, &tokens, 0);
             var result: Self = .{ .ports = ports, .entry = canonical.labels, .anchor_count = canonical.next };
             errdefer result.deinit(allocator);
             try result.normal.put(allocator, result.entry, {});
@@ -2084,7 +2089,8 @@ fn GenerationClosure(comptime width: usize) type {
                         else
                             .{ .boundary = label };
                     }
-                    try result.normal.put(allocator, normalize(tokens, result.anchor_count).labels, {});
+                    const next = try normalize(allocator, &classes, &tokens, result.anchor_count);
+                    try result.normal.put(allocator, next.labels, {});
                 }
             }
             return result;
@@ -2245,4 +2251,25 @@ test "sparse compositional graph instantiates loop outputs against a retained ca
     visitor = .{};
     try checked_loop.continueWith(allocator, &invocations, .{ original, original }, graph, &.{}, &visitor);
     try std.testing.expectEqual(Visitor{ .normal_count = 1, .continuation_failures = 1, .loop_failures = 1 }, visitor);
+}
+
+test "sparse compositional graph indexes generation classes across a wide boundary" {
+    const allocator = std.testing.allocator;
+    const Closure = GenerationClosure(4096);
+    var classes: Closure.Classes = .empty;
+    defer classes.deinit(allocator);
+    var tokens: Closure.Tokens = undefined;
+    for (&tokens, 0..) |*token, index|
+        token.* = .{ .boundary = @intCast(index) };
+    const entry = try Closure.normalize(allocator, &classes, &tokens, 0);
+    try std.testing.expectEqual(@as(u32, 4096), entry.next);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    for (&tokens, 0..) |*token, index| {
+        if (index % 2 == 0) continue;
+        token.* = .{ .loop = .{ .invocation = 0, .class = @intCast(index / 4) } };
+    }
+    const current = try Closure.normalize(failing.allocator(), &classes, &tokens, entry.next);
+    try std.testing.expectEqual(@as(u32, 5120), current.next);
+    for (current.labels, 0..) |label, index|
+        try std.testing.expectEqual(@as(u32, @intCast(if (index % 2 == 0) index else 4096 + index / 4)), label);
 }
