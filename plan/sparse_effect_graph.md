@@ -1373,3 +1373,15 @@ except the shared term array and its reference counter. Releasing
 the result frees both allocators' remaining storage. This measures
 allocation traffic and retained memory, excluding prefix construction
 from composition costs.
+
+Boundary-only suffixes now use one sharing path for checks, writes
+and forwards. A suffix root can bind to a prefix exit or a constant
+without translating terms. Sharing requires every previous prefix
+exit to remain a normal exit or a diagnostic operand. If an old
+root disappears or the combined checks remove normal reachability,
+composition falls back to root-driven translation and packing. An
+authority write now shares an unrelated occupancy decision graph
+without visiting its interior. A contrasting case overwrites a live
+entry root and verifies that fallback removes the obsolete term.
+This certificate is sufficient and can conservatively miss sharing
+when an old root survives only as an internal dependency.

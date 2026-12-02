@@ -3899,11 +3899,19 @@ const AliasEffect = struct {
     node_owner: ?*Owner = null,
     identity: bool = false,
     checks_only: bool = false,
+    boundary_only: bool = false,
 
     fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
         if (self.node_owner == null) {
             self.node_owner = try allocator.create(Owner);
             self.node_owner.?.* = .{ .allocator = allocator };
+            self.boundary_only = true;
+            for (self.nodes.items) |node| {
+                if (node == .select) {
+                    self.boundary_only = false;
+                    break;
+                }
+            }
         }
         self.owner = try allocator.create(Owner);
         self.owner.?.* = .{ .allocator = allocator };
@@ -4120,8 +4128,17 @@ const AliasEffect = struct {
         return true;
     }
 
-    fn thenChecks(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !?AliasEffect {
+    fn bindBoundary(first: *const AliasEffect, second: *const AliasEffect, term: Id) ?Id {
+        return switch (second.nodes.items[@intFromEnum(term)]) {
+            .constant => term,
+            .input => |input| first.outputs.items[input],
+            .select => null,
+        };
+    }
+
+    fn thenAtBoundary(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !?AliasEffect {
         const node_owner = first.node_owner orelse return null;
+        if (!second.boundary_only or second.outputs.items.len != second.ports.len) return null;
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         defer builder.passed.deinit(allocator);
         var published = false;
@@ -4131,20 +4148,29 @@ const AliasEffect = struct {
             if (!try builder.recordCheck(allocator, check)) unreachable;
         }
         for (second.checks.items) |check| {
-            const input = second.nodes.items[@intFromEnum(check.operand)].input;
             var bound = check;
-            bound.operand = first.outputs.items[input];
-            // If continuation is cut off, some prefix roots may die.
+            bound.operand = first.bindBoundary(second, check.operand).?;
             if (!try builder.recordCheck(allocator, bound)) return null;
         }
-        for (first.outputs.items) |output| try builder.appendOutput(allocator, output);
+        var exits: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        defer exits.deinit(allocator);
+        for (second.outputs.items) |output| {
+            try builder.appendOutput(allocator, first.bindBoundary(second, output).?);
+            const root = builder.effect.outputs.items[builder.effect.outputs.items.len - 1];
+            if (root != .no and root != .yes) try exits.put(allocator, root, {});
+        }
+        for (first.outputs.items) |root| {
+            if (root == .no or root == .yes) continue;
+            if (!exits.contains(root) and !builder.passed.contains(root)) return null;
+        }
 
-        // Each old exit either survives or becomes a checked term.
-        // Old diagnostics survive, so every node in this pool stays live.
+        // Every old root still has a direct reference. If an old exit
+        // has been cut, the general path discovers the remaining terms.
         node_owner.references += 1;
         builder.effect.node_owner = node_owner;
         builder.effect.nodes = first.nodes;
-        builder.effect.checks_only = first.checks_only;
+        builder.effect.boundary_only = first.boundary_only;
+        builder.effect.checks_only = first.checks_only and second.checks_only;
         const result = try builder.effect.seal(allocator);
         published = true;
         return result;
@@ -4161,9 +4187,7 @@ const AliasEffect = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = first.outputs.items.len != first.ports.len;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        if (second.checks_only) {
-            if (try first.thenChecks(allocator, second)) |result| return result;
-        }
+        if (try first.thenAtBoundary(allocator, second)) |result| return result;
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -4928,4 +4952,42 @@ test "sparse compositional graph shares large term pools without retaining opera
         try std.testing.expectEqual(composition_alloc.allocated_bytes, composition_alloc.freed_bytes);
     }
     try std.testing.expectEqual(composition_bytes[0], composition_bytes[1]);
+}
+
+test "sparse compositional graph shares terms across a write on an independent property" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const authority: Property = .{ .region = 1, .kind = .authority };
+    const ports = [_]Property{ a, b, authority };
+
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, a, .{ .set = true });
+    try write.emit(allocator, authority, .{ .set = true });
+    var prefix = try AliasEffect.publish(allocator, &write, &ports);
+    defer prefix.deinit(allocator);
+
+    var revoke: Block = .{};
+    defer revoke.deinit(allocator);
+    try revoke.emit(allocator, authority, .{ .set = false });
+    var suffix = try AliasEffect.publish(allocator, &revoke, &ports);
+    defer suffix.deinit(allocator);
+    var result = try prefix.then(allocator, &suffix);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+    try std.testing.expectEqual(AliasEffect.Id.no, result.outputs.items[2]);
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }) |mapping| {
+        var output: [3]bool = undefined;
+        try std.testing.expectEqual(null, result.apply(&mapping, &.{ false, false, false }, &output));
+        try std.testing.expectEqual([3]bool{ true, mapping[1] == 0, false }, output);
+    }
+
+    // Without an earlier write to authority, its entry term dies.
+    write.operations.items.len -= 1;
+    var with_dead_root = try AliasEffect.publish(allocator, &write, &ports);
+    defer with_dead_root.deinit(allocator);
+    var packed_result = try with_dead_root.then(allocator, &suffix);
+    defer packed_result.deinit(allocator);
+    try std.testing.expectEqual(with_dead_root.nodes.items.len - 1, packed_result.nodes.items.len);
 }
