@@ -1041,3 +1041,9 @@ matches the current generation. Adding a read arm exposes a terminal
 failure reached across iterations. The worklist still enumerates
 distinct symbolic paths up to this equivalence; guarded joins and
 independence recovery across paths remain separate work.
+
+The symbolic oracle distinguishes equality guards from safety checks.
+An unsatisfied guard disables its arm without reporting a violation
+or erasing earlier obligations. Guarding the read arm by the equality
+it requires removes the cross-iteration diagnostics, while the
+unguarded version still exposes them.

@@ -2784,7 +2784,7 @@ const SymbolicTransfer = struct {
         boolean: bool,
         fresh: u64,
     };
-    const Check = struct { operation: OperationId, left: Term, right: Term };
+    const Check = struct { operation: ?OperationId, left: Term, right: Term };
     const Comparison = enum { equal, distinct, unknown };
 
     outputs: std.AutoArrayHashMapUnmanaged(Property, Term) = .empty,
@@ -2821,7 +2821,7 @@ const SymbolicTransfer = struct {
         switch (compare(left, right)) {
             .equal => return true,
             .distinct => {
-                try self.checks.append(allocator, check);
+                if (check.operation != null) try self.checks.append(allocator, check);
                 self.has_normal_exit = false;
                 return false;
             },
@@ -2837,6 +2837,22 @@ const SymbolicTransfer = struct {
                 return true;
             },
         }
+    }
+
+    // A guard refines the normal path like a check, but its false
+    // edge disables the arm rather than reporting a violation.
+    fn guarded(allocator: std.mem.Allocator, left: Property, right: Property, body: *const SymbolicTransfer) !SymbolicTransfer {
+        if (left.kind != right.kind) return error.InvalidProperty;
+        var guard: SymbolicTransfer = .{};
+        defer guard.deinit(allocator);
+        var equalities: Equalities = .empty;
+        defer equalities.deinit(allocator);
+        _ = try guard.require(allocator, &equalities, .{
+            .operation = null,
+            .left = .{ .input = left },
+            .right = .{ .input = right },
+        });
+        return guard.then(allocator, body);
     }
 
     fn output(self: *const SymbolicTransfer, property: Property) Term {
@@ -3153,7 +3169,7 @@ test "sparse compositional graph propagates equality only on normal continuation
     try std.testing.expectEqual(@as(usize, 3), composed.checks.items.len);
     try std.testing.expectEqualDeep(first.checks.items[0], composed.checks.items[0]);
     try std.testing.expectEqualDeep(first.checks.items[1], composed.checks.items[1]);
-    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(composed.checks.items[2].operation));
+    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(composed.checks.items[2].operation.?));
 }
 
 test "sparse compositional graph closes symbolic transfers over all entries" {
@@ -3220,4 +3236,14 @@ test "sparse compositional graph closes symbolic alternatives and preserves corr
             break;
         }
     } else return error.MissingCrossIterationFailure;
+
+    var guarded_read = try SymbolicTransfer.guarded(allocator, generation, left, &arms[2]);
+    defer guarded_read.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), guarded_read.checks.items.len);
+    try std.testing.expectEqual(null, guarded_read.checks.items[0].operation);
+    var safe = try SymbolicTransfer.repeat(allocator, &.{ arms[0], arms[1], guarded_read });
+    defer safe.deinit(allocator);
+    for (safe.transfers.items) |row| {
+        for (row.checks.items) |condition| try std.testing.expectEqual(null, condition.operation);
+    }
 }
