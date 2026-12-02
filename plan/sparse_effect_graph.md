@@ -1006,3 +1006,13 @@ obligation remains available even when the graph has no normal exit.
 The renaming preserves equality; it is not a canonical comparison of
 arbitrary transfers, because output iteration order can differ.
 The current pass scans the live boundary and checks at publication.
+
+Symbolic composition now derives equality facts on normal continuation
+from ordered obligations. The same reducer is used for block inference
+and summary composition. A check implied by preceding equalities
+disappears, while unresolved checks and the first definite failure
+remain in execution order. Facts are keyed by SSA terms, so a renewal
+cannot inherit equality proved for an earlier generation. The test
+eliminates the transitive check following two input equalities and
+retains a check after renewal. The equality index is temporary; the
+ordered residual obligations still provide its source for composition.

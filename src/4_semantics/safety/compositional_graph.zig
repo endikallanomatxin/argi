@@ -2803,6 +2803,42 @@ const SymbolicTransfer = struct {
         return .unknown;
     }
 
+    const Equalities = std.AutoHashMapUnmanaged(Term, Term);
+
+    fn representative(equalities: *Equalities, term: Term) Term {
+        var current = term;
+        while (equalities.getPtr(current)) |parent| {
+            const next = parent.*;
+            if (equalities.get(next)) |grandparent| parent.* = grandparent;
+            current = parent.*;
+        }
+        return current;
+    }
+
+    fn require(self: *SymbolicTransfer, allocator: std.mem.Allocator, equalities: *Equalities, check: Check) !bool {
+        const left = representative(equalities, check.left);
+        const right = representative(equalities, check.right);
+        switch (compare(left, right)) {
+            .equal => return true,
+            .distinct => {
+                try self.checks.append(allocator, check);
+                self.has_normal_exit = false;
+                return false;
+            },
+            .unknown => {
+                try self.checks.append(allocator, check);
+                // Constants remain representatives when a check proves
+                // an input equals a constant on the normal continuation.
+                if (left == .input) {
+                    try equalities.put(allocator, left, right);
+                } else {
+                    try equalities.put(allocator, right, left);
+                }
+                return true;
+            },
+        }
+    }
+
     fn output(self: *const SymbolicTransfer, property: Property) Term {
         return self.outputs.get(property) orelse .{ .input = property };
     }
@@ -2838,19 +2874,24 @@ const SymbolicTransfer = struct {
     // Both summaries use the same exact property coordinates. Read every
     // suffix input from the unchanged prefix interface simultaneously.
     fn then(prefix: *const SymbolicTransfer, allocator: std.mem.Allocator, suffix: *const SymbolicTransfer) !SymbolicTransfer {
-        var result: SymbolicTransfer = .{ .has_normal_exit = prefix.has_normal_exit, .fresh_extent = prefix.fresh_extent };
+        var result: SymbolicTransfer = .{ .fresh_extent = prefix.fresh_extent };
         errdefer result.deinit(allocator);
-        try result.checks.appendSlice(allocator, prefix.checks.items);
-        if (!prefix.has_normal_exit) return result;
+        var equalities: Equalities = .empty;
+        defer equalities.deinit(allocator);
+        for (prefix.checks.items) |check| {
+            if (!try result.require(allocator, &equalities, check)) break;
+        }
+        if (!prefix.has_normal_exit) {
+            result.has_normal_exit = false;
+            return result;
+        }
         result.fresh_extent = std.math.add(u64, prefix.fresh_extent, suffix.fresh_extent) catch return error.GraphTooLarge;
         for (suffix.checks.items) |check| {
-            const left = prefix.resolve(check.left);
-            const right = prefix.resolve(check.right);
-            const relation = compare(left, right);
-            if (relation != .equal)
-                try result.checks.append(allocator, .{ .operation = check.operation, .left = left, .right = right });
-            if (relation == .distinct) {
-                result.has_normal_exit = false;
+            if (!try result.require(allocator, &equalities, .{
+                .operation = check.operation,
+                .left = prefix.resolve(check.left),
+                .right = prefix.resolve(check.right),
+            })) {
                 try result.compactFresh(allocator);
                 return result;
             }
@@ -2878,6 +2919,8 @@ const SymbolicTransfer = struct {
     fn summarize(allocator: std.mem.Allocator, block: *const Block) !SymbolicTransfer {
         var result: SymbolicTransfer = .{};
         errdefer result.deinit(allocator);
+        var equalities: Equalities = .empty;
+        defer equalities.deinit(allocator);
         const terms = try allocator.alloc(Term, block.values.items.len);
         defer allocator.free(terms);
         for (block.boundary.keys(), block.boundary.values()) |property, port|
@@ -2897,11 +2940,11 @@ const SymbolicTransfer = struct {
                         .{ .boolean = operation.action.require }
                     else
                         terms[@intFromEnum(operation.other.?)];
-                    const comparison = compare(input, expected);
-                    if (comparison != .equal)
-                        try result.checks.append(allocator, .{ .operation = @enumFromInt(ordinal), .left = input, .right = expected });
-                    if (comparison == .distinct) {
-                        result.has_normal_exit = false;
+                    if (!try result.require(allocator, &equalities, .{
+                        .operation = @enumFromInt(ordinal),
+                        .left = input,
+                        .right = expected,
+                    })) {
                         try result.compactFresh(allocator);
                         return result;
                     }
@@ -3020,4 +3063,32 @@ test "sparse compositional graph projects discarded generations after repeated c
         try std.testing.expectEqual(@as(usize, 1), current.outputs.count());
     }
     try std.testing.expectEqualDeep(SymbolicTransfer.Term{ .fresh = 0 }, current.output(generation));
+}
+
+test "sparse compositional graph propagates equality only on normal continuation" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .generation };
+    const b: Property = .{ .region = 2, .kind = .generation };
+    const c: Property = .{ .region = 3, .kind = .generation };
+    var prefix: Block = .{};
+    defer prefix.deinit(allocator);
+    try prefix.emitOperands(allocator, a, a, b, .require_same);
+    try prefix.emitOperands(allocator, b, b, c, .require_same);
+    var suffix: Block = .{};
+    defer suffix.deinit(allocator);
+    try suffix.emitOperands(allocator, a, a, c, .require_same);
+    try suffix.emit(allocator, c, .fresh);
+    try suffix.emitOperands(allocator, a, a, c, .require_same);
+
+    var first = try SymbolicTransfer.summarize(allocator, &prefix);
+    defer first.deinit(allocator);
+    var second = try SymbolicTransfer.summarize(allocator, &suffix);
+    defer second.deinit(allocator);
+    var composed = try first.then(allocator, &second);
+    defer composed.deinit(allocator);
+    try std.testing.expect(!composed.has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 3), composed.checks.items.len);
+    try std.testing.expectEqualDeep(first.checks.items[0], composed.checks.items[0]);
+    try std.testing.expectEqualDeep(first.checks.items[1], composed.checks.items[1]);
+    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(composed.checks.items[2].operation));
 }
