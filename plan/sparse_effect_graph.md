@@ -935,3 +935,11 @@ join and leaves the relation unchanged. This transfer updates rows in
 place. It can leave duplicate rows after overwriting the distinguishing
 column, so reduction of the resulting factor is still needed before
 using this transfer in a fixed point.
+
+Copies within one factor now canonicalize and deduplicate the affected
+rows during transfer. Only anchored labels survive renumbering.
+The row index refers to already retained prefixes and is reserved
+before any mutation, along with scratch for one row. The regression
+checks that the refresh collapses duplicate outcomes while preserving
+the distinct entry and fresh-generation cases. Storage capacity
+remains available for the lifetime of the mutable factor.

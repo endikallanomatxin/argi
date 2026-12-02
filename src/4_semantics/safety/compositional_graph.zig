@@ -2196,16 +2196,39 @@ fn GenerationClosure(comptime width: usize) type {
 
             // Copy each correlated source value along the normal
             // relation. Cross-factor copies need a factor join first.
-            fn copy(self: *Product, destination: usize, source: usize) !void {
+            fn copy(self: *Product, allocator: std.mem.Allocator, destination: usize, source: usize) !void {
                 if (!self.has_normal_exit or destination == source) return;
                 const from = self.locations[source];
                 const to = self.locations[destination];
                 if (from.factor != to.factor) return error.RequiresFactorJoin;
                 const factor = &self.factors.items[from.factor];
                 const stride = factor.columns.len;
-                var offset: usize = 0;
-                while (offset < factor.active) : (offset += stride)
-                    factor.rows[offset + to.column] = factor.rows[offset + from.column];
+                var classes: Classes = .empty;
+                defer classes.deinit(allocator);
+                try classes.ensureTotalCapacity(allocator, @intCast(stride));
+                var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+                defer seen.deinit(allocator);
+                try seen.ensureTotalCapacity(allocator, factor.active / stride);
+                const tokens = try allocator.alloc(Generation, stride);
+                defer allocator.free(tokens);
+                const normalized = try allocator.alloc(u32, stride);
+                defer allocator.free(normalized);
+
+                var read: usize = 0;
+                var write: usize = 0;
+                while (read < factor.active) : (read += stride) {
+                    const row = factor.rows[read..][0..stride];
+                    for (row, tokens) |label, *token| token.* = .{ .boundary = label };
+                    tokens[to.column] = tokens[from.column];
+                    // The reserved index has space for every class in a row.
+                    _ = normalizeInto(allocator, &classes, tokens, self.anchor_count, normalized) catch unreachable;
+                    if (seen.contains(std.mem.sliceAsBytes(normalized))) continue;
+                    const retained = factor.rows[write..][0..stride];
+                    @memcpy(retained, normalized);
+                    seen.putAssumeCapacityNoClobber(std.mem.sliceAsBytes(retained), {});
+                    write += stride;
+                }
+                factor.active = write;
             }
 
             fn deinit(self: *Product, allocator: std.mem.Allocator) void {
@@ -2513,7 +2536,9 @@ test "sparse compositional graph closes alternatives without mixing their genera
     try std.testing.expectEqual(closure.failures.count(), product.failures.count());
 
     // Refresh the other observation on every remaining normal exit.
-    try product.copy(2, 0);
+    try product.copy(allocator, 2, 0);
+    const factor = product.factors.items[0];
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 1, 1 }, factor.rows[0..factor.active]);
     const refreshed = product.equality(0, 2);
     try std.testing.expect(refreshed.may_equal and !refreshed.may_differ);
     try std.testing.expect(!product.requireEqual(1, 2));
@@ -2671,7 +2696,7 @@ test "sparse compositional graph separates independent loop arms and joins corre
     try std.testing.expect(!cross.may_equal and cross.may_differ);
     try std.testing.expectEqual(@as(usize, 0), cross.rows_visited);
 
-    try std.testing.expectError(error.RequiresFactorJoin, product.copy(count - 1, 0));
+    try std.testing.expectError(error.RequiresFactorJoin, product.copy(allocator, count - 1, 0));
     try std.testing.expectEqual(cross, product.equality(0, count - 1));
     try std.testing.expect(product.requireEqual(0, count - 1));
     try std.testing.expect(!product.has_normal_exit);
