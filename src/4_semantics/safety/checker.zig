@@ -3753,12 +3753,13 @@ pub const SafetyChecker = struct {
                 break :blk result;
             },
             .allocation_slot => blk: {
-                if (values.len < 3) break :blk .{};
+                const roles = primitive_transfer.AllocationSlotTransfer;
+                if (values.len <= roles.anchor_input) break :blk .{};
                 var dependencies = std.array_list.Managed(facts.ValidityDependency).init(self.allocator);
                 // Every possible allocation contributes its backing lifetime, even
                 // when the caller supplies a longer-lived anchor.
-                try self.collectAllocationDependencies(values[0], &.{}, state, &dependencies, true);
-                for (values[2].dependencies) |dependency| try appendDependencyFact(&dependencies, dependency);
+                try self.collectAllocationDependencies(values[roles.backing_input], &.{}, state, &dependencies, true);
+                for (values[roles.anchor_input].dependencies) |dependency| try appendDependencyFact(&dependencies, dependency);
                 const observation = try self.referenceObservationInput(summary_infer.allocation_slot_relation.source, values, state);
                 break :blk .{ .dependencies = try dependencies.toOwnedSlice(), .lexical_frame = executionPointerFrame(observation, state), .acquisition_origins = observation.acquisition_origins };
             },
@@ -17286,12 +17287,18 @@ test "allocation acquisition origin survives consumption without restoring permi
     const summarized = try checker.instantiateOutput(effect, &arguments, &state);
     const storage: facts.Place = .{ .root = @enumFromInt(0) };
     try state.setPlace(storage, .initialized, value);
-    const slot_args = [_]facts.ValueFacts{ .{ .referenced_place = storage }, .{}, .{} };
+    const slot_anchor = try state.tracker.establish(.fresh);
+    const slot_args = [_]facts.ValueFacts{ .{ .referenced_place = storage }, .{}, .{
+        .dependencies = try checker.oneDependency(slot_anchor),
+    }, .{} };
     const direct_slot = try checker.evaluatePrimitive(@enumFromInt(0), @enumFromInt(0), .establish_allocation_slot, &.{}, &slot_args, &state, .{ .file_index = 0, .offset = 0 });
     try state.setPlace(storage, .initialized, summarized);
     const slot_effect = try inference.primitiveValueEffect(.establish_allocation_slot, 2, null);
     const summarized_slot = try checker.instantiateOutput(slot_effect, &slot_args, &state);
-    for ([_]facts.ValueFacts{ direct_slot, summarized_slot }) |slot| {
+    for ([_]facts.ValueFacts{ direct_slot, summarized_slot }, [_]facts.ValueFacts{ value, summarized }) |slot, allocation| {
+        for ([_]facts.ValidityRootId{ allocation.owned_roots[0], anchor_root, provider_root, slot_anchor }) |root|
+            try std.testing.expect(valueDependsOnRoot(slot, root));
+        try std.testing.expectEqual(@as(usize, 0), slot.owned_roots.len);
         try std.testing.expectEqualSlices(facts.StorageCapabilityId, &.{origin}, slot.acquisition_origins);
         try std.testing.expectEqual(@as(usize, 0), slot.storage_capabilities.len);
         try std.testing.expect(!hasReferenceTarget(slot));
