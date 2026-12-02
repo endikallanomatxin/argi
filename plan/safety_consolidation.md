@@ -4265,3 +4265,13 @@ aliasing and choice joins before deleting the corresponding Evidence
 tables. Compare verdicts, retained coordinates and peak live allocations
 at equal coverage. Use real collections and allocators as external gates
 for the resulting model.
+
+A follow-up serial Debug measurement after the custody and call consolidation
+still infers 21/64 bodies for fixture 28, 18/65 for 29X, and 21/77 for 30.
+Inference took 23.1, 18.5 and 24.5 ms respectively, with peak live transformer
+allocations of 124,480, 85,555 and 124,264 bytes. These single-run samples
+measure partial coverage and cannot support an equal-coverage comparison.
+The interpreter now distinguishes missing opaque observations from
+unsupported graph syntax. Fixtures 28 and 30 both reach the move in
+`_trusted_uninit_write`, whose destination still lacks automatically
+bound occupancy and dependency coordinates.

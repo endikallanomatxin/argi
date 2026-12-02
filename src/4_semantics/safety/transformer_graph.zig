@@ -4342,7 +4342,7 @@ const Domain = struct {
             if (projection != null) return error.InvalidEvidenceCoordinate;
             projection = item;
         }
-        const retention = projection orelse return error.UnsupportedTransformerNode;
+        const retention = projection orelse return error.UnrepresentedObservation;
 
         const transferred = if (retention.index) |indices| blk: {
             if (indices.written != null and destination == null) return error.InvalidEvidenceCoordinate;
@@ -6135,7 +6135,7 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expect(try outside_move.effect.establishes(valid_entry, try context.select(previously_live, .no, .yes), &context));
     semantic.nodes.items[@intFromEnum(query)].content = .{ .binding_use = queried };
 
-    try std.testing.expectError(error.UnsupportedTransformerNode, inferWithEvidence(
+    try std.testing.expectError(error.UnrepresentedObservation, inferWithEvidence(
         &semantic,
         @enumFromInt(0),
         &.{ source, target },
