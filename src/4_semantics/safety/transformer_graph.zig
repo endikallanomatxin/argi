@@ -2092,7 +2092,8 @@ const Domain = struct {
             }
             if (backing.stored_reference and backing.field == null) return error.InvalidEvidenceCoordinate;
             for (self.observed_backings[0..index]) |previous| {
-                if ((previous.binding == backing.binding and previous.field == backing.field) or previous.live == backing.live or
+                if ((previous.binding == backing.binding and previous.field == backing.field and
+                    previous.stored_reference == backing.stored_reference) or previous.live == backing.live or
                     previous.initialized == backing.live or (backing.initialized != null and
                     (backing.initialized == previous.initialized or backing.initialized == previous.live)))
                     return error.InvalidEvidenceCoordinate;
@@ -2187,8 +2188,13 @@ const Domain = struct {
     }
 
     fn findObservedBacking(self: Domain, binding: graph.GlobalBindingId, field: ?u32) !Evidence.ObservedBacking {
+        return self.findObservation(binding, field, false);
+    }
+
+    fn findObservation(self: Domain, binding: graph.GlobalBindingId, field: ?u32, stored_reference: bool) !Evidence.ObservedBacking {
         for (self.observed_backings) |backing| {
-            if (backing.binding == binding and backing.field == field) return backing;
+            if (backing.binding == binding and backing.field == field and backing.stored_reference == stored_reference)
+                return backing;
         }
         return error.UnrepresentedObservation;
     }
@@ -4002,8 +4008,7 @@ const Domain = struct {
     }
 
     fn storedReceipt(self: Domain, projection: BorrowedField) !ReceiptObservation {
-        const backing = try self.findObservedBacking(projection.binding, projection.field);
-        if (!backing.stored_reference) return error.UnrepresentedObservation;
+        const backing = try self.findObservation(projection.binding, projection.field, true);
         return .{
             .storage = try self.coordinate(projection.binding),
             .live = backing.live,
@@ -7508,4 +7513,18 @@ test "safety storage consumption requires observation and receipt" {
     try std.testing.expectEqual(try context.select(ready, .no, .yes), effect.violates);
     const retired = try context.select(live, .no, try context.select(available, .no, .yes));
     try std.testing.expect(try effect.establishes(ready, retired, &context));
+}
+
+test "safety separates field storage from stored referent observations" {
+    const binding: graph.GlobalBindingId = @enumFromInt(0);
+    const storage: Slot = @enumFromInt(1);
+    const referent: Slot = @enumFromInt(2);
+    var domain: Domain = undefined;
+    domain.observed_backings = &.{
+        .{ .binding = binding, .field = 0, .live = referent, .stored_reference = true },
+        .{ .binding = binding, .field = 0, .live = storage },
+    };
+
+    try std.testing.expectEqual(storage, (try domain.findObservedBacking(binding, 0)).live);
+    try std.testing.expectEqual(referent, (try domain.findObservation(binding, 0, true)).live);
 }
