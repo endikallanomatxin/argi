@@ -916,3 +916,13 @@ that can pass or fail within one factor and a cross-factor condition
 that needs zero row visits across 64 independent components. This
 supports equality obligations; applying arbitrary continuations still
 requires a dependency-aware relational transfer.
+
+An equality obligation now transfers the factored normal relation.
+It compacts only the relevant factor's surviving rows, reports a
+reachable violation if it removed any rows, and leaves previously
+collected loop diagnostics intact. A definitely false cross-factor
+check empties the normal relation without looking at rows. Tests
+verify that a repeated check does not report a second failure after
+a successful refinement, and that no check is reached after normal
+continuation becomes empty. Filtering retains the original row
+allocation for the lifetime of the mutable result.

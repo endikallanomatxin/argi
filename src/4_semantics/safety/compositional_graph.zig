@@ -2121,7 +2121,11 @@ fn GenerationClosure(comptime width: usize) type {
         const Product = struct {
             // Labels below anchor_count name entry tokens. Other labels
             // are local to the factor and must never alias across factors.
-            const Factor = struct { columns: []usize, rows: []u32 };
+            const Factor = struct {
+                columns: []usize,
+                rows: []u32,
+                active: usize,
+            };
             const Location = struct { factor: usize, column: usize };
             const Equality = struct {
                 may_equal: bool,
@@ -2129,6 +2133,7 @@ fn GenerationClosure(comptime width: usize) type {
                 rows_visited: usize,
             };
 
+            has_normal_exit: bool = true,
             locations: [width]Location = undefined,
             anchor_count: u32,
             factors: std.ArrayList(Factor) = .empty,
@@ -2138,6 +2143,8 @@ fn GenerationClosure(comptime width: usize) type {
             // New generations are globally fresh and no arm can copy
             // across components, so different factors cannot share a token.
             fn equality(self: *const Product, left: usize, right: usize) Equality {
+                if (!self.has_normal_exit)
+                    return .{ .may_equal = false, .may_differ = false, .rows_visited = 0 };
                 const a = self.locations[left];
                 const b = self.locations[right];
                 if (a.factor != b.factor)
@@ -2148,7 +2155,7 @@ fn GenerationClosure(comptime width: usize) type {
                 const factor = self.factors.items[a.factor];
                 var result: Equality = .{ .may_equal = false, .may_differ = false, .rows_visited = 0 };
                 var offset: usize = 0;
-                while (offset < factor.rows.len) : (offset += factor.columns.len) {
+                while (offset < factor.active) : (offset += factor.columns.len) {
                     result.rows_visited += 1;
                     if (factor.rows[offset + a.column] == factor.rows[offset + b.column]) {
                         result.may_equal = true;
@@ -2158,6 +2165,33 @@ fn GenerationClosure(comptime width: usize) type {
                     if (result.may_equal and result.may_differ) break;
                 }
                 return result;
+            }
+
+            // Refine only the normal relation. The returned flag is the
+            // violation outcome on entry to this obligation.
+            fn requireEqual(self: *Product, left: usize, right: usize) bool {
+                if (!self.has_normal_exit or left == right) return false;
+                const a = self.locations[left];
+                const b = self.locations[right];
+                if (a.factor != b.factor) {
+                    self.has_normal_exit = false;
+                    return true;
+                }
+
+                const factor = &self.factors.items[a.factor];
+                const stride = factor.columns.len;
+                var read: usize = 0;
+                var write: usize = 0;
+                while (read < factor.active) : (read += stride) {
+                    const row = factor.rows[read..][0..stride];
+                    if (row[a.column] != row[b.column]) continue;
+                    if (write != read) @memcpy(factor.rows[write..][0..stride], row);
+                    write += stride;
+                }
+                const violation = write != factor.active;
+                factor.active = write;
+                self.has_normal_exit = write != 0;
+                return violation;
             }
 
             fn deinit(self: *Product, allocator: std.mem.Allocator) void {
@@ -2264,7 +2298,7 @@ fn GenerationClosure(comptime width: usize) type {
                 }
                 for (columns, 0..) |global, local|
                     result.locations[global] = .{ .factor = result.factors.items.len, .column = local };
-                try result.factors.append(allocator, .{ .columns = columns, .rows = rows });
+                try result.factors.append(allocator, .{ .columns = columns, .rows = rows, .active = rows.len });
             }
             return result;
         }
@@ -2457,6 +2491,13 @@ test "sparse compositional graph closes alternatives without mixing their genera
     try std.testing.expect(validity.rows_visited <= closure.normal.count());
     try std.testing.expectEqual(closure.failures.count(), product.failures.count());
 
+    try std.testing.expect(product.requireEqual(0, 1));
+    try std.testing.expect(product.has_normal_exit);
+    const refined = product.equality(0, 1);
+    try std.testing.expect(refined.may_equal and !refined.may_differ);
+    try std.testing.expect(!product.requireEqual(0, 1));
+    try std.testing.expectEqual(closure.failures.count(), product.failures.count());
+
     // A read arm guarded by that same equality is disabled on stale
     // inputs. The renewal arms and their correlated exits are unchanged.
     arms[2].guard = .{ .left = 0, .right = 1, .equal = true };
@@ -2609,6 +2650,10 @@ test "sparse compositional graph separates independent loop arms and joins corre
     const cross = product.equality(0, count - 1);
     try std.testing.expect(!cross.may_equal and cross.may_differ);
     try std.testing.expectEqual(@as(usize, 0), cross.rows_visited);
+
+    try std.testing.expect(product.requireEqual(0, count - 1));
+    try std.testing.expect(!product.has_normal_exit);
+    try std.testing.expect(!product.requireEqual(0, count - 1));
 
     const Small = GenerationClosure(2);
     const small_arms = [_]Small.Arm{ .{ .graph = arms[0].graph }, .{ .graph = arms[1].graph } };
