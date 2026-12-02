@@ -75,13 +75,18 @@ const Store = struct {
         }
     }
 
-    fn move(self: *Store, source: Place, destination: Place) !void {
+    fn checkMove(self: Store, source: Place, destination: Place) !usize {
         if (source.mayOverlap(destination)) return error.UnresolvedOverlap;
         const index = self.get(source) orelse return error.Vacant;
         if (!self.cells.items[index].definite) return error.MaybeVacant;
         for (self.cells.items) |cell| {
             if (cell.place.mayOverlap(destination)) return error.Occupied;
         }
+        return index;
+    }
+
+    fn move(self: *Store, source: Place, destination: Place) !void {
+        const index = try self.checkMove(source, destination);
         self.retire(source);
         self.cells.items[index].place = destination;
     }
@@ -317,4 +322,35 @@ test "safety sparse store region join covers concrete destinations under retirem
             }
         }
     };
+}
+
+// A reduced effect over two evaluated operands. The round trip preserves
+// the stored value but ends observations of both places on normal return.
+const RoundTripEffect = struct {
+    fn apply(state: *Store, operands: [2]Place) !void {
+        _ = try state.checkMove(operands[0], operands[1]);
+        for (operands) |place| state.retire(place);
+    }
+};
+
+test "safety sparse store reduced effect preserves retirement and alias obligations" {
+    const allocator = std.testing.allocator;
+    const source: Place = .{ .root = @enumFromInt(0) };
+    const temporary: Place = .{ .root = @enumFromInt(1) };
+    const saved: Place = .{ .root = @enumFromInt(2) };
+    for ([_][2]Place{ .{ source, temporary }, .{ source, source }, .{ temporary, source } }) |operands| {
+        var direct: Store = .{};
+        defer direct.cells.deinit(allocator);
+        try direct.initialize(allocator, source, .owner);
+        try direct.observe(allocator, source, saved);
+        var summarized: Store = .{ .cells = try direct.cells.clone(allocator) };
+        defer summarized.cells.deinit(allocator);
+        const direct_result: anyerror!void = blk: {
+            direct.move(operands[0], operands[1]) catch |err| break :blk err;
+            break :blk direct.move(operands[1], operands[0]);
+        };
+        const summary_result: anyerror!void = RoundTripEffect.apply(&summarized, operands);
+        try std.testing.expectEqual(direct_result, summary_result);
+        try std.testing.expectEqualDeep(direct.cells.items, summarized.cells.items);
+    }
 }
