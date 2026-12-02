@@ -317,7 +317,12 @@ pub const Product = struct {
     /// Both operands use the same frame and decision context. The result
     /// borrows their footprint slices and owns its factor list in arena.
     pub fn then(first: Product, second: Product, context: *decision.Context, arena: std.mem.Allocator) !Product {
-        var result: Product = .{ .violates = try first.violationsThrough(second.violates, context) };
+        if (!first.hasNormalReturn())
+            return fromRelation(.{ .violates = first.violates }, &.{}, context, arena);
+        const violations = try first.violationsThrough(second.violates, context);
+        if (!second.hasNormalReturn())
+            return fromRelation(.{ .violates = violations }, &.{}, context, arena);
+        var result: Product = .{ .violates = violations };
         try result.factors.appendSlice(arena, first.factors.items);
         for (second.factors.items) |factor| {
             try result.append(.{ .footprint = factor.footprint, .relation = factor.relation }, context, arena);
@@ -1123,6 +1128,18 @@ test "safety a factored loop stops at semantic coverage across partitions" {
     const failures_only = try failing.join(bottom, &context, allocator);
     try std.testing.expect(!failures_only.hasNormalReturn());
     try std.testing.expectEqual(failing.violates, failures_only.violates);
+
+    // The second violation sees the state after the first write.
+    const clear = try Product.fromTransformer(.{ .writes = &.{.{ .slot = slots[0], .value = .no }} }, &context, allocator);
+    const set = try Product.fromTransformer(.{ .writes = &.{.{ .slot = slots[0], .value = .yes }} }, &context, allocator);
+    const unreachable_failure = try clear.then(failing, &context, allocator);
+    try std.testing.expect(unreachable_failure.isBottom());
+    const reached_failure = try set.then(failing, &context, allocator);
+    try std.testing.expectEqual(.yes, reached_failure.violates);
+    try std.testing.expect(!reached_failure.hasNormalReturn());
+    try std.testing.expectEqual(@as(usize, 0), reached_failure.factors.items[0].footprint.len);
+    const skipped = try failing.then(set, &context, allocator);
+    try std.testing.expectEqualDeep(failing, skipped);
 }
 
 test "safety selecting an outcome preserves its frame and earlier violations" {
