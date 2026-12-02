@@ -4034,11 +4034,7 @@ const Domain = struct {
         const capture_id = switch (node.content) {
             .virtualize => |id| id,
             .binding_use => |binding| blk: {
-                for (self.custody_observations) |observation| {
-                    if (observation.binding != binding) continue;
-                    const storage = try self.coordinate(observation.target);
-                    return .{ .storage = storage, .live = observation.live, .initialized = storage };
-                }
+                if (try self.custodyReceipt(binding)) |receipt| return receipt;
                 if (self.findObservedBacking(binding, null) catch null) |backing|
                     return .{ .storage = try self.coordinate(binding), .live = backing.live };
                 const local = self.semantic.binding(binding);
@@ -4113,21 +4109,26 @@ const Domain = struct {
         return null;
     }
 
+    fn custodyReceipt(self: Domain, binding: graph.GlobalBindingId) !?ReceiptObservation {
+        for (self.custody_observations) |observation| {
+            if (observation.binding != binding) continue;
+            const storage = try self.coordinate(observation.target);
+            return .{
+                .storage = storage,
+                .live = observation.live,
+                .initialized = storage,
+                .handle = self.coordinate(binding) catch null,
+            };
+        }
+        return null;
+    }
+
     fn receiptObservation(self: Domain, value: graph.GlobalNodeId) !ReceiptObservation {
         const operand = forwardedReferenceOperand(self.semantic, value);
         const node = self.semantic.node(operand).content;
         if (node == .binding_use) {
             const binding = node.binding_use;
-            for (self.custody_observations) |observation| {
-                if (observation.binding != binding) continue;
-                const storage = try self.coordinate(observation.target);
-                return .{
-                    .storage = storage,
-                    .live = observation.live,
-                    .initialized = storage,
-                    .handle = self.coordinate(binding) catch null,
-                };
-            }
+            if (try self.custodyReceipt(binding)) |receipt| return receipt;
             if (self.semantic.binding(binding).mutability != .constant) return error.UnrepresentedObservation;
             if (self.semantic.binding(binding).initialization) |initializer| {
                 if (storedReferenceField(self.semantic, initializer)) |projection|
