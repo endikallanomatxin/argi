@@ -4314,28 +4314,22 @@ const Domain = struct {
         return self.context.select(equal.safe, try self.context.select(equal.value, .no, .yes), .no);
     }
 
-    fn exactOpaqueMove(self: Domain, state: State, input_id: graph.GlobalNodeId) !State {
-        const input = self.semantic.node(input_id).content;
-        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or
-            input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
-        const fields = input.struct_value_literal.fields;
-        const actuals = self.semantic.value_fields.items[fields.start..][0..fields.len];
-        const destination = (try self.indirectCustodyTarget(actuals[0].value, .read_write)) orelse return error.UnsupportedTransformerNode;
-        return self.custodyMove(state, destination, actuals[1].value);
-    }
+    fn opaqueMove(self: Domain, state: State, consumer: graph.GlobalNodeId, call: DirectCall, callee: graph.Function) !State {
+        const actuals = explicitCallArguments(self.semantic, call, callee.input.len) orelse return error.UnsupportedTransformerNode;
+        const registry = @import("../primitives/registry.zig");
+        const roles = registry.opaqueMoveOperands(callee.safety_primitive, actuals.len) orelse return error.UnsupportedTransformerNode;
+        if (roles.owner + 1 != actuals.len) return error.UnsupportedTransformerNode;
 
-    fn opaqueMoveIntoDomain(self: Domain, state: State, consumer: graph.GlobalNodeId, input_id: graph.GlobalNodeId) !State {
-        const input = self.semantic.node(input_id).content;
-        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 3 or
-            input.struct_value_literal.assumed_fields.len != 0) return error.UnsupportedTransformerNode;
-        const fields = input.struct_value_literal.fields;
-        const actuals = self.semantic.value_fields.items[fields.start..][0..fields.len];
-        const anchor = self.semantic.node(actuals[0].value).content;
-        const moved = self.semantic.node(actuals[2].value).content;
+        const destination_value = actuals[roles.destination].value;
+        const moved_value = actuals[roles.owner].value;
+        const destination = try self.indirectCustodyTarget(destination_value, .read_write);
+        const anchor_input = roles.storage orelse
+            return self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, moved_value);
+        const anchor = self.semantic.node(actuals[anchor_input].value).content;
+        const moved = self.semantic.node(moved_value).content;
         if (anchor != .binding_use or moved != .move_value) return error.UnsupportedTransformerNode;
         const source = self.semantic.node(moved.move_value).content;
         if (source != .binding_use) return error.UnsupportedTransformerNode;
-        const destination = try self.indirectCustodyTarget(actuals[1].value, .read_write);
         var projection: ?Evidence.OpaqueRetention = null;
         for (self.opaque_retention) |item| {
             if (item.anchor != anchor.binding_use or item.source != source.binding_use or
@@ -4351,7 +4345,7 @@ const Domain = struct {
             const written = if (indices.written != null)
                 indices.written.?
             else capture: {
-                const slot = establishedSlot(self.semantic, self.body, consumer, actuals[1].value, anchor.binding_use) orelse
+                const slot = establishedSlot(self.semantic, self.body, consumer, destination_value, anchor.binding_use) orelse
                     return error.UnresolvedReferenceTarget;
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
                 break :capture slot.index;
@@ -4373,8 +4367,8 @@ const Domain = struct {
                 }
             }
             const authorized_entry = try self.apply(ready, try self.evidenceBit(indices.write), &.{});
-            break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, actuals[2].value, source.binding_use, indices.queried, written, indices.other_vacant);
-        } else try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, actuals[2].value);
+            break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, moved_value, source.binding_use, indices.queried, written, indices.other_vacant);
+        } else try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, moved_value);
         if (retention.dependencies.len == 0) return transferred;
         const retain = try Product.retention(retention.dependencies, self.context, self.arena);
         return transferred.then(retain, self.context, self.arena);
@@ -4876,9 +4870,8 @@ const Domain = struct {
                         };
                         switch (callee.safety_primitive) {
                             .establish_inherited_storage => return try self.consumeInheritedStorage(state, call, semantics.consumes_storage_input.?),
-                            .trusted_opaque_move => return try self.exactOpaqueMove(state, call.input),
+                            .trusted_opaque_move, .trusted_opaque_move_in => return try self.opaqueMove(state, id, call, callee),
                             .trusted_opaque_relocate => return try self.relocateOpaqueSlots(state, id, call.input),
-                            .trusted_opaque_move_in => return try self.opaqueMoveIntoDomain(state, id, call.input),
                             else => {},
                         }
                         if (emptyDestructor(self.semantic, call.callee)) {

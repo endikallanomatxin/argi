@@ -348,8 +348,10 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
             .{ .input = 0 },
             .{ .input = 0, .write = true, .region = .allocation_backing },
         },
-        .execution_complete, .trusted_opaque_move => &.{.{ .input = 0, .write = true }},
-        .trusted_opaque_move_in, .trusted_opaque_move_out => &.{.{ .input = 1, .write = true }},
+        .execution_complete => &.{.{ .input = 0, .write = true }},
+        .trusted_opaque_move => &.{.{ .input = exact_opaque_move.destination, .write = true }},
+        .trusted_opaque_move_in => &.{.{ .input = domain_opaque_move.destination, .write = true }},
+        .trusted_opaque_move_out => &.{.{ .input = 1, .write = true }},
         .relocate, .trusted_opaque_relocate => &.{
             .{ .input = 0, .write = true },
             .{ .input = 1, .write = true },
@@ -457,8 +459,8 @@ pub const AllocationTransfer = struct {
 // never on the slot holding its reference. Data initialization remains separate.
 pub fn opaqueCleanupTransition(primitive: primitives.SafetyPrimitive) ?struct { input: u32, enabled: bool } {
     return switch (primitive) {
-        .trusted_opaque_move => .{ .input = 0, .enabled = true },
-        .trusted_opaque_move_in => .{ .input = 1, .enabled = true },
+        .trusted_opaque_move => .{ .input = exact_opaque_move.destination, .enabled = true },
+        .trusted_opaque_move_in => .{ .input = domain_opaque_move.destination, .enabled = true },
         .trusted_opaque_move_out => .{ .input = 1, .enabled = false },
         .trusted_opaque_drop => .{ .input = 0, .enabled = false },
         else => null,
@@ -468,14 +470,18 @@ pub fn opaqueCleanupTransition(primitive: primitives.SafetyPrimitive) ?struct { 
 /// Operand positions come from primitive identity, not completed arity.
 /// Auxiliary capability inputs do not change the represented operand positions.
 pub const OpaqueMoveOperands = struct {
+    destination: u32,
     owner: usize,
     storage: ?usize,
 };
 
+const exact_opaque_move: OpaqueMoveOperands = .{ .destination = 0, .owner = 1, .storage = null };
+const domain_opaque_move: OpaqueMoveOperands = .{ .destination = 1, .owner = 2, .storage = 0 };
+
 pub fn opaqueMoveOperands(primitive: primitives.SafetyPrimitive, argument_count: usize) ?OpaqueMoveOperands {
     const operands: OpaqueMoveOperands = switch (primitive) {
-        .trusted_opaque_move => .{ .owner = 1, .storage = null },
-        .trusted_opaque_move_in => .{ .owner = 2, .storage = 0 },
+        .trusted_opaque_move => exact_opaque_move,
+        .trusted_opaque_move_in => domain_opaque_move,
         else => return null,
     };
     return if (argument_count > operands.owner) operands else null;
@@ -485,6 +491,11 @@ test "opaque move operand identity survives additional capability inputs" {
     try std.testing.expectEqual(@as(usize, 1), opaqueMoveOperands(.trusted_opaque_move, 4).?.owner);
     try std.testing.expectEqual(@as(usize, 2), opaqueMoveOperands(.trusted_opaque_move_in, 4).?.owner);
     try std.testing.expectEqual(@as(?usize, 0), opaqueMoveOperands(.trusted_opaque_move_in, 4).?.storage);
+    for ([_]primitives.SafetyPrimitive{ .trusted_opaque_move, .trusted_opaque_move_in }) |primitive| {
+        const destination = opaqueMoveOperands(primitive, 4).?.destination;
+        try std.testing.expectEqual(destination, memoryAccesses(primitive).?[0].input);
+        try std.testing.expectEqual(destination, opaqueCleanupTransition(primitive).?.input);
+    }
     try std.testing.expectEqual(null, opaqueMoveOperands(.trusted_opaque_move_in, 2));
     try std.testing.expectEqual(null, opaqueMoveOperands(.relocate, 4));
 }

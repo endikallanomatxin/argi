@@ -4168,7 +4168,7 @@ pub const SafetyChecker = struct {
         if (operands.storage) |storage_index| {
             try self.closeOpaqueOwnedRoots(source, values[operands.owner], state, null);
             if (try self.primitiveArgumentStorage(argument_ids, values, storage_index, state)) |storage| {
-                try self.markOpaqueArgumentAccess(argument_ids, 1, state, storage);
+                try self.markOpaqueArgumentAccess(argument_ids, operands.destination, state, storage);
                 try self.hideOpaqueDependencies(state, storage, values[operands.owner]);
                 return;
             }
@@ -4186,9 +4186,9 @@ pub const SafetyChecker = struct {
         try self.closeOpaqueOwnedRoots(source, owner, state, null);
         var domains = std.array_list.Managed(StorageIdentity).init(self.state_allocator);
         defer domains.deinit();
-        try self.collectOpaqueWriteDomains(state, values[0], &domains);
+        try self.collectOpaqueWriteDomains(state, values[operands.destination], &domains);
         if (domains.items.len == 1)
-            try self.markOpaqueArgumentAccess(argument_ids, 0, state, domains.items[0]);
+            try self.markOpaqueArgumentAccess(argument_ids, operands.destination, state, domains.items[0]);
         for (domains.items) |storage| {
             try self.hideOpaqueDependencies(state, storage, owner);
         }
