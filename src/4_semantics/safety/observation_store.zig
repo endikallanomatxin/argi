@@ -380,7 +380,7 @@ test "safety sparse store region join covers concrete destinations under retirem
 // A symbolic execution over a two-place interface. The first move fixes
 // entry obligations. Later moves read the updated occupancy and accumulate
 // retirement independently of where the value ends up.
-const MoveEffect = struct {
+pub const MoveEffect = struct {
     entry_owner: u1,
     exit_owner: u1,
     retired: std.EnumSet(Operand),
@@ -419,12 +419,35 @@ const MoveEffect = struct {
         self.* = try self.then(start(source));
     }
 
+    pub fn inferFunction(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalFunctionId) !?MoveEffect {
+        const function = graph.function(id);
+        const body = function.body orelse return error.UnsupportedBody;
+        if (function.output.len != 0 or function.input.len != function.input_bindings.len) return error.UnsupportedBody;
+        var formals: [2]Graph.GlobalBindingId = undefined;
+        var count: usize = 0;
+        const inputs = graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+        for (inputs) |binding| {
+            const ty = graph.semanticType(graph.binding(binding).ty);
+            if (ty != .pointer or ty.pointer.mutability != .read_write) continue;
+            if (count == formals.len) return error.UnsupportedBody;
+            formals[count] = binding;
+            count += 1;
+        }
+        if (count != formals.len) return error.UnsupportedBody;
+        return infer(graph, body, formals);
+    }
+
     fn infer(graph: *const Graph.GlobalSemanticGraph, body: Graph.GlobalBlockId, formals: [2]Graph.GlobalBindingId) !?MoveEffect {
         if (formals[0] == formals[1]) return error.UnresolvedOverlap;
         const block = graph.blocks.items[@intFromEnum(body)];
-        if (block.ret_val != null) return error.UnsupportedBody;
+        const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
+        const tail = if (block.ret_val) |id|
+            if (statements.len != 0 and statements[statements.len - 1] == id) null else id
+        else
+            null;
         var result: ?MoveEffect = null;
-        for (graph.node_refs.items[block.nodes.start..][0..block.nodes.len]) |id| {
+        for (0..statements.len + @intFromBool(tail != null)) |ordinal| {
+            const id = if (ordinal < statements.len) statements[ordinal] else tail.?;
             const statement = graph.node(id).content;
             const operands: [2]Graph.GlobalBindingId = switch (statement) {
                 .assignment => |assignment| blk: {
