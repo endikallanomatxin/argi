@@ -7426,3 +7426,31 @@ test "safety choice payload reads and moves require source authority" {
     try std.testing.expectEqual(move_safe, try moved.returnDomain(&context));
     try std.testing.expectEqual(try context.select(move_safe, .no, .yes), moved.violates);
 }
+
+test "safety storage consumption requires observation and receipt" {
+    const a = std.testing.allocator;
+    var context: decision.Context = .{ .allocator = a };
+    defer context.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var domain: Domain = undefined;
+    domain.context = &context;
+    domain.arena = arena.allocator();
+
+    const live_slot: Slot = @enumFromInt(0);
+    const available_slot: Slot = @enumFromInt(1);
+    const authority_slot: Slot = @enumFromInt(2);
+    const authority = try context.variable(authority_slot);
+    const effect = try domain.spendStorageAuthorization(.{}, .{
+        .live = live_slot,
+        .available = available_slot,
+    }, authority);
+    const live = try context.variable(decision.Relation.coordinate(live_slot, .input));
+    const available = try context.variable(decision.Relation.coordinate(available_slot, .input));
+    const allowed = try context.variable(decision.Relation.coordinate(authority_slot, .input));
+    const ready = try context.select(allowed, try context.select(live, available, .no), .no);
+    try std.testing.expectEqual(ready, try effect.returnDomain(&context));
+    try std.testing.expectEqual(try context.select(ready, .no, .yes), effect.violates);
+    const retired = try context.select(live, .no, try context.select(available, .no, .yes));
+    try std.testing.expect(try effect.establishes(ready, retired, &context));
+}
