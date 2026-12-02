@@ -1563,27 +1563,65 @@ const RelocationEvaluation = struct {
         failure: ?u1 = null,
     };
 
-    const Key = struct { summary: *const RelocationSummary, entry: Entry };
+    const Trace = struct {
+        result: Result,
+        reads_occupancy: u2 = 0,
+        reads_writable: u2 = 0,
+        writes: u2 = 0,
+    };
+    const Row = struct { entry: Entry, trace: Trace };
 
     allocator: std.mem.Allocator,
-    outcomes: std.AutoHashMapUnmanaged(Key, Result) = .empty,
+    outcomes: std.AutoHashMapUnmanaged(*const RelocationSummary, std.ArrayList(Row)) = .empty,
 
     fn deinit(self: *RelocationEvaluation) void {
+        var lists = self.outcomes.valueIterator();
+        while (lists.next()) |list| list.deinit(self.allocator);
         self.outcomes.deinit(self.allocator);
     }
 
-    fn evaluate(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) std.mem.Allocator.Error!Result {
+    fn evaluate(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) !Result {
+        return (try self.query(summary, entry)).result;
+    }
+
+    fn query(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) std.mem.Allocator.Error!Trace {
         std.debug.assert(!entry.aliased or (entry.occupancy[0] == entry.occupancy[1] and
             entry.writable[0] == entry.writable[1]));
-        const key: Key = .{ .summary = summary, .entry = entry };
-        if (self.outcomes.get(key)) |result| return result;
-        const result = try self.compute(summary, entry);
-        try self.outcomes.put(self.allocator, key, result);
+        if (self.outcomes.get(summary)) |rows| {
+            for (rows.items) |row| {
+                if (row.entry.aliased != entry.aliased) continue;
+                if ((row.trace.reads_occupancy & (bits(State, row.entry.occupancy) ^ bits(State, entry.occupancy))) != 0 or
+                    (row.trace.reads_writable & (bits(bool, row.entry.writable) ^ bits(bool, entry.writable))) != 0)
+                    continue;
+                var trace = row.trace;
+                for (entry.occupancy, 0..) |value, port| {
+                    if (trace.writes & mask(@intCast(port)) == 0) trace.result.occupancy[port] = value;
+                }
+                return trace;
+            }
+        }
+        const trace = try self.compute(summary, entry);
+        const slot = try self.outcomes.getOrPut(self.allocator, summary);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(self.allocator, .{ .entry = entry, .trace = trace });
+        return trace;
+    }
+
+    fn mask(port: u1) u2 {
+        return @as(u2, 1) << port;
+    }
+
+    fn bits(comptime T: type, values: [2]T) u2 {
+        var result: u2 = 0;
+        for (values, 0..) |value, port| {
+            const set = if (T == bool) value else value == .occupied;
+            if (set) result |= mask(@intCast(port));
+        }
         return result;
     }
 
-    fn compute(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) !Result {
-        var result: Result = .{ .occupancy = entry.occupancy };
+    fn compute(self: *RelocationEvaluation, summary: *const RelocationSummary, entry: Entry) !Trace {
+        var trace: Trace = .{ .result = .{ .occupancy = entry.occupancy } };
         for (summary.operations.items) |operation| {
             const ports = switch (operation) {
                 .move => |ports| ports,
@@ -1592,50 +1630,67 @@ const RelocationEvaluation = struct {
             const a: u1 = @intCast(@intFromEnum(ports[0]));
             const b: u1 = @intCast(@intFromEnum(ports[1]));
             const local: Entry = .{
-                .occupancy = .{ result.occupancy[a], result.occupancy[b] },
+                .occupancy = .{ trace.result.occupancy[a], trace.result.occupancy[b] },
                 .writable = .{ entry.writable[a], entry.writable[b] },
                 .aliased = entry.aliased or a == b,
             };
             const next = switch (operation) {
                 .move => transfer(local),
-                .call => |call| try self.evaluate(call.summary, local),
+                .call => |call| try self.query(call.summary, local),
             };
 
-            result.occupancy[a] = next.occupancy[0];
-            result.occupancy[b] = next.occupancy[1];
-            result.retired[a] = result.retired[a] or next.retired[0];
-            result.retired[b] = result.retired[b] or next.retired[1];
-            if (next.failure) |port| {
-                result.failure = if (entry.aliased) 0 else if (port == 0) a else b;
+            for ([_]u1{ a, b }, 0..) |parent, child_index| {
+                const child = mask(@intCast(child_index));
+                if (next.reads_occupancy & child != 0 and trace.writes & mask(parent) == 0)
+                    trace.reads_occupancy |= mask(parent);
+                if (next.reads_writable & child != 0) trace.reads_writable |= mask(parent);
+            }
+            for ([_]u1{ a, b }, 0..) |parent, child_index| {
+                if (next.writes & mask(@intCast(child_index)) != 0) {
+                    trace.writes |= mask(parent);
+                    trace.result.occupancy[parent] = next.result.occupancy[child_index];
+                }
+                trace.result.retired[parent] = trace.result.retired[parent] or next.result.retired[child_index];
+            }
+            if (next.result.failure) |port| {
+                trace.result.failure = if (entry.aliased) 0 else if (port == 0) a else b;
                 break;
             }
         }
-        return result;
+        return trace;
     }
 
-    fn transfer(entry: Entry) Result {
-        var result: Result = .{ .occupancy = entry.occupancy };
+    fn transfer(entry: Entry) Trace {
+        var trace: Trace = .{ .result = .{ .occupancy = entry.occupancy } };
         for (relocation_steps) |step| {
             const port = step.port;
             const permitted = switch (step.action) {
-                .require_write => entry.writable[port],
-                .require_occupancy => |expected| result.occupancy[port] == expected,
+                .require_write => blk: {
+                    trace.reads_writable |= mask(port);
+                    break :blk entry.writable[port];
+                },
+                .require_occupancy => |expected| blk: {
+                    if (trace.writes & mask(port) == 0) trace.reads_occupancy |= mask(port);
+                    break :blk trace.result.occupancy[port] == expected;
+                },
                 .update => |update| blk: {
-                    result.occupancy[port] = update.value;
-                    result.retired[port] = result.retired[port] or update.retires_entry;
+                    trace.writes |= mask(port);
+                    trace.result.occupancy[port] = update.value;
+                    trace.result.retired[port] = trace.result.retired[port] or update.retires_entry;
                     if (entry.aliased) {
-                        result.occupancy[1 - port] = update.value;
-                        result.retired[1 - port] = result.retired[port];
+                        trace.writes |= mask(1 - port);
+                        trace.result.occupancy[1 - port] = update.value;
+                        trace.result.retired[1 - port] = trace.result.retired[port];
                     }
                     break :blk true;
                 },
             };
             if (!permitted) {
-                result.failure = port;
+                trace.result.failure = port;
                 break;
             }
         }
-        return result;
+        return trace;
     }
 };
 
@@ -1720,4 +1775,23 @@ test "safety effect graph retains updates preceding a failed cached call" {
         .retired = .{ true, false },
         .failure = 0,
     }, actual);
+}
+
+test "safety effect graph reuses early failure without keying on unobserved inputs" {
+    const allocator = std.testing.allocator;
+    var summary: RelocationSummary = .{};
+    defer summary.operations.deinit(allocator);
+    try summary.operations.append(allocator, .{ .move = .{ @enumFromInt(0), @enumFromInt(1) } });
+    var evaluator: RelocationEvaluation = .{ .allocator = allocator };
+    defer evaluator.deinit();
+    for (0..8) |entry| {
+        const occupancy = [2]State{ @enumFromInt(entry & 1), @enumFromInt((entry >> 1) & 1) };
+        const result = try evaluator.evaluate(&summary, .{
+            .occupancy = occupancy,
+            .writable = .{ false, entry & 4 != 0 },
+            .aliased = false,
+        });
+        try std.testing.expectEqualDeep(RelocationEvaluation.Result{ .occupancy = occupancy, .failure = 0 }, result);
+    }
+    try std.testing.expectEqual(@as(usize, 1), evaluator.outcomes.get(&summary).?.items.len);
 }

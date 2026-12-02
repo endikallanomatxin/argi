@@ -423,3 +423,17 @@ Generalizing it by including
 all signature properties in the key would recreate the state product.
 The useful design question is which input facts an interacting component
 actually consults, and what representation can share the remaining cases.
+
+Each cached outcome now records the entry facts actually read along its
+execution. Call edges map those dependencies back to the caller.
+An occupancy read dominated by a caller write does not become an entry
+dependency. Replay uses cached values only for written ports and keeps
+the current caller's values for untouched ports. Alias shape remains a
+required part of the match. A test varies two occupancies and destination
+authority after an early source denial and checks that all eight inputs
+share one cached row while retaining their respective occupancy.
+
+This prototype scans the rows of a summary. There can be at most 20
+different concrete entries for the two-port domain. A wider interface
+needs indexed matching and a bound on the number of interacting
+observations; the projection rule by itself gives neither.
