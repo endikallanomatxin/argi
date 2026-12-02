@@ -4878,3 +4878,54 @@ test "sparse compositional graph shares live terms with a residual suffix diagno
     try std.testing.expectEqual(null, result.apply(&.{ 0, 0 }, &.{ false, false }, &output));
     try std.testing.expectEqual([2]bool{ true, true }, output);
 }
+
+test "sparse compositional graph shares large term pools without retaining operand boundaries" {
+    const allocator = std.testing.allocator;
+    var ports: [128]Property = undefined;
+    for (&ports, 0..) |*port, index|
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+
+    var check: Block = .{};
+    defer check.deinit(allocator);
+    try check.emit(allocator, ports[127], .{ .require = true });
+    var suffix = try AliasEffect.publish(allocator, &check, &ports);
+    defer suffix.deinit(allocator);
+
+    var composition_bytes: [2]usize = undefined;
+    for ([_]usize{ 1, 127 }, &composition_bytes) |writes, *bytes| {
+        var prefix_alloc = std.testing.FailingAllocator.init(allocator, .{});
+        var composition_alloc = std.testing.FailingAllocator.init(allocator, .{});
+        const prefix_gpa = prefix_alloc.allocator();
+        const composition_gpa = composition_alloc.allocator();
+        {
+            var composed, const retained_bytes = blk: {
+                var block: Block = .{};
+                defer block.deinit(allocator);
+                for (ports[0..writes], 0..) |port, index|
+                    try block.emit(allocator, port, .{ .set = index % 2 == 0 });
+                var prefix = try AliasEffect.publish(prefix_gpa, &block, &ports);
+                defer prefix.deinit(prefix_gpa);
+                if (writes > 1) try std.testing.expect(prefix.nodes.items.len > 4096);
+                var result = try prefix.then(composition_gpa, &suffix);
+                errdefer result.deinit(composition_gpa);
+                try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+                const term_bytes = prefix.nodes.capacity * @sizeOf(AliasEffect.Node);
+                break :blk .{ result, term_bytes + @sizeOf(AliasEffect.Owner) };
+            };
+            defer composed.deinit(composition_gpa);
+            try std.testing.expectEqual(retained_bytes, prefix_alloc.allocated_bytes - prefix_alloc.freed_bytes);
+            bytes.* = composition_alloc.allocated_bytes;
+
+            var mapping: [128]u32 = undefined;
+            for (&mapping, 0..) |*port, index| port.* = @intCast(index);
+            var output: [128]bool = undefined;
+            const input = [_]bool{false} ** 128;
+            try std.testing.expect(composed.apply(&mapping, &input, &output) != null);
+            mapping[127] = 0;
+            try std.testing.expectEqual(null, composed.apply(&mapping, &input, &output));
+        }
+        try std.testing.expectEqual(prefix_alloc.allocated_bytes, prefix_alloc.freed_bytes);
+        try std.testing.expectEqual(composition_alloc.allocated_bytes, composition_alloc.freed_bytes);
+    }
+    try std.testing.expectEqual(composition_bytes[0], composition_bytes[1]);
+}

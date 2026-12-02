@@ -1364,3 +1364,12 @@ retains a prefix write and an alias-dependent suffix diagnostic after
 both operands are released. This path copies boundary and diagnostic
 arrays and applies only when successful suffix execution preserves
 storage.
+
+At a fixed 128-port interface, composition with a residual check
+requests the same total bytes for a one-write prefix and for a
+127-write prefix with more than 4,096 terms. Separate allocator
+accounting verifies that releasing the prefix frees everything
+except the shared term array and its reference counter. Releasing
+the result frees both allocators' remaining storage. This measures
+allocation traffic and retained memory, excluding prefix construction
+from composition costs.
