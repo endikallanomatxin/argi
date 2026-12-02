@@ -599,3 +599,13 @@ from the unspecialized block remain unavailable in repaired instances
 unless propagation has re-established them. The reverse delta currently
 lasts only for the append; recomposing a published composite with
 changed inputs will require retaining or rebuilding its reverse index.
+
+Reverse-use patches now survive publication along with a reverse index
+for inter-instance seams. Given a fixed entry fact, specialization
+starts at the assembled frontier and follows both kinds of links.
+It publishes conditional bypass decisions in a separate overlay,
+leaving the base graph reusable. The test visits three operations
+and four links when the entry fact satisfies the first check. With
+the opposite fact, propagation stops after one operation and one
+link. This provides a traversal across assembled interiors; stitching
+two published composites with shared instance namespaces remains open.

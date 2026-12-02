@@ -143,8 +143,9 @@ const Composition = struct {
     const Work = struct { value: ValueId, known: bool };
 
     blocks: std.ArrayList(*const Block) = .empty,
-    repaired_instances: std.AutoHashMapUnmanaged(InstanceId, void) = .empty,
-    repaired_operands: std.AutoHashMapUnmanaged(Operation, ValueId) = .empty,
+    repairs: std.AutoHashMapUnmanaged(InstanceId, Repairs) = .empty,
+    seam_heads: std.AutoHashMapUnmanaged(Value, usize) = .empty,
+    seam_uses: std.ArrayList(struct { input: Value, next: ?usize }) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Port) = .empty,
     connections: std.AutoArrayHashMapUnmanaged(Value, Value) = .empty,
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
@@ -154,8 +155,11 @@ const Composition = struct {
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
         self.blocks.deinit(allocator);
-        self.repaired_instances.deinit(allocator);
-        self.repaired_operands.deinit(allocator);
+        var patches = self.repairs.valueIterator();
+        while (patches.next()) |patch| patch.deinit(allocator);
+        self.repairs.deinit(allocator);
+        self.seam_heads.deinit(allocator);
+        self.seam_uses.deinit(allocator);
         self.boundary.deinit(allocator);
         self.connections.deinit(allocator);
         self.bypass.deinit(allocator);
@@ -236,8 +240,10 @@ const Composition = struct {
     const LocalBoundary = std.AutoArrayHashMapUnmanaged(Property, Block.Boundary);
 
     fn operand(self: *const Composition, operation: Operation) ValueId {
-        return self.repaired_operands.get(operation) orelse
-            self.blocks.items[@intFromEnum(operation.instance)].operations.items[@intFromEnum(operation.local)].input;
+        if (self.repairs.get(operation.instance)) |patch| {
+            if (patch.operands.get(operation.local)) |value| return value;
+        }
+        return self.blocks.items[@intFromEnum(operation.instance)].operations.items[@intFromEnum(operation.local)].input;
     }
 
     const Repairs = struct {
@@ -283,7 +289,7 @@ const Composition = struct {
         }
 
         var repairs: Repairs = .{};
-        defer repairs.deinit(allocator);
+        errdefer repairs.deinit(allocator);
         for (incident) |id| {
             const operation = right.operations.items[@intFromEnum(id)];
             const read = instantiate(right.propertyOf(operation.input), substitution);
@@ -298,14 +304,10 @@ const Composition = struct {
         }
 
         const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
-        try self.repaired_instances.ensureUnusedCapacity(allocator, 1);
-        try self.repaired_operands.ensureUnusedCapacity(allocator, repairs.operands.count());
+        try self.repairs.ensureUnusedCapacity(allocator, 1);
         var stats = try self.appendWithBoundary(allocator, right, &ports, null, &repairs);
         stats.alias_incident_nodes = incident.len;
-        self.repaired_instances.putAssumeCapacityNoClobber(instance, {});
-        var operands = repairs.operands.iterator();
-        while (operands.next()) |repair|
-            self.repaired_operands.putAssumeCapacityNoClobber(.{ .instance = instance, .local = repair.key_ptr.* }, repair.value_ptr.*);
+        self.repairs.putAssumeCapacityNoClobber(instance, repairs);
         return stats;
     }
 
@@ -355,7 +357,7 @@ const Composition = struct {
             if (left.values.items[@intFromEnum(source.local)].producer) |producer| {
                 stats.nodes += 1;
                 // Static copy facts can depend on pre-repair operands.
-                if (self.repaired_instances.contains(source.instance) and
+                if (self.repairs.contains(source.instance) and
                     left.operations.items[@intFromEnum(producer)].action == .copy and
                     !self.known_copies.contains(source)) continue;
             }
@@ -385,6 +387,8 @@ const Composition = struct {
         try self.blocks.ensureUnusedCapacity(allocator, 1);
         try self.boundary.ensureUnusedCapacity(allocator, incoming.count() - connections.items.len);
         try self.connections.ensureUnusedCapacity(allocator, connections.items.len);
+        try self.seam_heads.ensureUnusedCapacity(allocator, @intCast(connections.items.len));
+        try self.seam_uses.ensureUnusedCapacity(allocator, connections.items.len);
         try self.bypass.ensureUnusedCapacity(allocator, @intCast(bypass.items.len));
         try self.known_copies.ensureUnusedCapacity(allocator, @intCast(known_copies.items.len));
         const needs_control_link = self.last_check != null and right.first_check != null;
@@ -401,8 +405,12 @@ const Composition = struct {
         if (right.last_check) |last| self.last_check = .{ .instance = instance, .local = last };
         for (known_copies.items) |fact|
             self.known_copies.putAssumeCapacity(.{ .instance = instance, .local = fact.value }, fact.known);
-        for (connections.items) |link|
-            self.connections.putAssumeCapacityNoClobber(.{ .instance = instance, .local = link.input }, link.output);
+        for (connections.items) |link| {
+            const input: Value = .{ .instance = instance, .local = link.input };
+            self.connections.putAssumeCapacityNoClobber(input, link.output);
+            self.seam_uses.appendAssumeCapacity(.{ .input = input, .next = self.seam_heads.get(link.output) });
+            self.seam_heads.putAssumeCapacity(link.output, self.seam_uses.items.len - 1);
+        }
         for (bypass.items) |operation|
             self.bypass.putAssumeCapacity(.{ .instance = instance, .local = operation }, {});
         for (incoming.keys(), incoming.values()) |local, destination| {
@@ -426,18 +434,86 @@ const Composition = struct {
     ) !void {
         stats.nodes += 1;
         const operation = block.operations.items[@intFromEnum(id)];
+        if (!forwards(operation.action, known)) return;
         const derived: Work = .{ .value = operation.result, .known = known };
-        switch (operation.action) {
-            .require => |expected| if (expected == known) {
-                try bypass.append(allocator, id);
-                try work.append(allocator, derived);
-            },
-            .copy => {
-                try copies.append(allocator, derived);
-                try work.append(allocator, derived);
-            },
-            .set => {},
+        if (operation.action == .require) try bypass.append(allocator, id) else try copies.append(allocator, derived);
+        try work.append(allocator, derived);
+    }
+
+    fn forwards(action: Block.Action, known: bool) bool {
+        return switch (action) {
+            .require => |expected| expected == known,
+            .copy => true,
+            .set => false,
+        };
+    }
+
+    const Specialization = struct {
+        const Fact = struct { value: Value, known: bool };
+        bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
+        stats: Stats = .{},
+
+        fn deinit(self: *Specialization, allocator: std.mem.Allocator) void {
+            self.bypass.deinit(allocator);
         }
+
+        fn visit(
+            self: *Specialization,
+            allocator: std.mem.Allocator,
+            block: *const Block,
+            instance: InstanceId,
+            id: OperationId,
+            known: bool,
+            work: *std.ArrayList(Fact),
+        ) !void {
+            self.stats.nodes += 1;
+            const operation = block.operations.items[@intFromEnum(id)];
+            if (!forwards(operation.action, known)) return;
+            if (operation.action == .require)
+                try self.bypass.put(allocator, .{ .instance = instance, .local = id }, {});
+            try work.append(allocator, .{ .value = .{ .instance = instance, .local = operation.result }, .known = known });
+        }
+    };
+
+    // Derive conditional reductions for a fixed entry fact of an already
+    // assembled graph. Keep them separate from its reusable base reductions.
+    fn specializeEntry(self: *const Composition, allocator: std.mem.Allocator, property: Property, known: bool) !Specialization {
+        var result: Specialization = .{ .stats = .{ .ports = 1 } };
+        errdefer result.deinit(allocator);
+        const port = self.boundary.get(property) orelse return result;
+        var work: std.ArrayList(Specialization.Fact) = .empty;
+        defer work.deinit(allocator);
+        try work.append(allocator, .{ .value = port.input, .known = known });
+        while (work.pop()) |fact| {
+            const value = fact.value;
+            const block = self.blocks.items[@intFromEnum(value.instance)];
+            const patch = self.repairs.get(value.instance);
+            var use_id = block.values.items[@intFromEnum(value.local)].uses;
+            while (use_id != .none) {
+                const use = block.uses.items[@intFromEnum(use_id)];
+                result.stats.links += 1;
+                if (patch == null or !patch.?.operands.contains(use.consumer))
+                    try result.visit(allocator, block, value.instance, use.consumer, fact.known, &work);
+                use_id = use.next;
+            }
+            if (patch) |repair| {
+                var added = repair.heads.get(value.local);
+                while (added) |index| {
+                    const edge = repair.edges.items[index];
+                    result.stats.links += 1;
+                    try result.visit(allocator, block, value.instance, edge.operation, fact.known, &work);
+                    added = edge.next;
+                }
+            }
+            var seam = self.seam_heads.get(value);
+            while (seam) |index| {
+                const edge = self.seam_uses.items[index];
+                result.stats.links += 1;
+                try work.append(allocator, .{ .value = edge.input, .known = fact.known });
+                seam = edge.next;
+            }
+        }
+        return result;
     }
 };
 
@@ -726,4 +802,36 @@ test "sparse compositional graph propagates across repaired reverse uses" {
     try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
     _ = try composed.append(allocator, &reader);
     try std.testing.expectEqual(@as(usize, 2), composed.bypass.count());
+}
+
+test "sparse compositional graph specializes an assembled boundary through persistent uses" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const c: Property = .{ .region = 3, .kind = .occupancy };
+    var middle: Block = .{};
+    defer middle.deinit(allocator);
+    try middle.emit(allocator, a, .{ .require = true });
+    try middle.emitFrom(allocator, c, b, .copy);
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, c, .{ .require = true });
+    var mapping: Composition.Substitution = .empty;
+    defer mapping.deinit(allocator);
+    try mapping.put(allocator, b.region, a.region);
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.appendSpecializing(allocator, &middle, &mapping);
+    _ = try composed.append(allocator, &reader);
+    try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
+
+    var success = try composed.specializeEntry(allocator, a, true);
+    defer success.deinit(allocator);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 1, .nodes = 3, .links = 4 }, success.stats);
+    try std.testing.expectEqual(@as(usize, 2), success.bypass.count());
+    var failure = try composed.specializeEntry(allocator, a, false);
+    defer failure.deinit(allocator);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 1, .nodes = 1, .links = 1 }, failure.stats);
+    try std.testing.expectEqual(@as(usize, 0), failure.bypass.count());
+    try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
 }
