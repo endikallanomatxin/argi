@@ -1218,8 +1218,8 @@ test "safety effect graph infers retirement from the real relocation implementat
                 defer round_trip.deinit(allocator);
                 const first: effects.Region = @enumFromInt(0);
                 const second: effects.Region = @enumFromInt(1);
-                try summary.stitch(allocator, &round_trip, .{ first, second });
-                try summary.stitch(allocator, &round_trip, .{ second, first });
+                try summary.stitch(allocator, &round_trip, &.{ first, second });
+                try summary.stitch(allocator, &round_trip, &.{ second, first });
                 var retired = [2]bool{ false, false };
                 try std.testing.expectEqual(null, round_trip.applyWithAccess(&input, &retired, &.{ true, true }));
                 try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, input);
@@ -1227,7 +1227,7 @@ test "safety effect graph infers retirement from the real relocation implementat
 
                 var effect: effects.CheckedWrites = .{};
                 defer effect.deinit(allocator);
-                try summary.stitch(allocator, &effect, .{ first, second });
+                try summary.stitch(allocator, &effect, &.{ first, second });
                 for ([_][2]bool{ .{ false, true }, .{ true, false } }, 0..) |writable, denied| {
                     var untouched = [2]effects.State{ .occupied, .vacant };
                     var no_retirement = [2]bool{ false, false };
@@ -1242,7 +1242,7 @@ test "safety effect graph infers retirement from the real relocation implementat
                 var aliased: effects.CheckedWrites = .{};
                 defer aliased.deinit(allocator);
                 const same: effects.Region = @enumFromInt(0);
-                try summary.stitch(allocator, &aliased, .{ same, same });
+                try summary.stitch(allocator, &aliased, &.{ same, same });
                 for ([_]effects.State{ .occupied, .vacant }) |state| {
                     var storage = [1]effects.State{state};
                     var no_retirement = [1]bool{false};
@@ -1275,7 +1275,7 @@ test "safety effect graph projects relocation from a Virtual contract" {
 
                 var effect: effects.CheckedWrites = .{};
                 defer effect.deinit(allocator);
-                try summary.stitch(allocator, &effect, .{ @enumFromInt(0), @enumFromInt(1) });
+                try summary.stitch(allocator, &effect, &.{ @enumFromInt(0), @enumFromInt(1) });
                 var storage = [2]effects.State{ .occupied, .vacant };
                 var retired = [2]bool{ false, false };
                 try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true }));
@@ -1284,6 +1284,38 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 return;
             }
             return error.MissingVirtualWrapper;
+        }
+    }.check);
+}
+
+test "safety effect graph derives a four-region interface from compiled calls" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            const effects = @import("safety/effect_graph.zig");
+            for (graph.functions.items, 0..) |function, index| {
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
+                    continue;
+
+                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                defer summaries.deinit();
+                const summary = try summaries.infer(@enumFromInt(index));
+                try std.testing.expectEqual(@as(usize, 4), summary.formals.len);
+                try std.testing.expectEqual(@as(usize, 3), summaries.entries.count());
+
+                var effect: effects.CheckedWrites = .{};
+                defer effect.deinit(allocator);
+                try summary.stitch(allocator, &effect, &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) });
+                var storage = [4]effects.State{ .occupied, .occupied, .vacant, .vacant };
+                var retired = [4]bool{ false, false, false, false };
+                try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true, true, true }));
+                try std.testing.expectEqual([4]effects.State{ .vacant, .vacant, .occupied, .occupied }, storage);
+                try std.testing.expectEqual([4]bool{ true, true, false, false }, retired);
+                return;
+            }
+            return error.MissingRelocationPair;
         }
     }.check);
 }

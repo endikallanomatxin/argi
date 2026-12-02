@@ -30,6 +30,15 @@ transfer_owned := (.mover: &Virtual#(Mover), .source: $&Resource, .destination: 
     transfer(mover, source, destination)
 }
 
+relocate_pair := (.first: $&Resource, .second: $&Resource, .left: $&Resource, .right: $&Resource) -> () {
+    relocate_helper(left, first)
+    relocate_helper(right, second)
+}
+
+forward_pair := (.first: $&Resource, .second: $&Resource, .left: $&Resource, .right: $&Resource) -> () {
+    relocate_pair(first, second, left, right)
+}
+
 main := () -> (.status_code: Int32 = 0) {
     manager ::= Manager(0)
     mover ::= Virtual#(Mover)(&manager)
@@ -41,5 +50,16 @@ main := () -> (.status_code: Int32 = 0) {
         transfer_owned(&mover, $&source, $&destination)
         if destination.value != 42 { status_code = 2 }
     }
-    if drops != 2 { status_code = 1 }
+    if true {
+        first ::= Resource(1)
+        second ::= Resource(2)
+        left ::= Resource(0)
+        right ::= Resource(0)
+        deinit($&left)
+        deinit($&right)
+        forward_pair($&first, $&second, $&left, $&right)
+        if left.value != 1 { status_code = 3 }
+        if right.value != 2 { status_code = 4 }
+    }
+    if drops != 6 { status_code = 1 }
 }

@@ -408,16 +408,17 @@ const move_lowering = @import("observation_store.zig");
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
         move: [2]Region,
-        call: struct { summary: *const RelocationSummary, mapping: [2]Region },
+        call: struct { summary: *const RelocationSummary, mapping: []const Region },
     };
 
+    formals: []const Graph.GlobalBindingId = &.{},
     operations: std.ArrayList(Operation) = .empty,
 
     pub fn stitch(
         self: *const RelocationSummary,
         allocator: std.mem.Allocator,
         target: *CheckedWrites,
-        mapping: [2]Region,
+        mapping: []const Region,
     ) (std.mem.Allocator.Error || error{TooManyRegions})!void {
         for (self.operations.items) |operation| switch (operation) {
             .move => |regions| try appendRelocation(
@@ -426,11 +427,25 @@ pub const RelocationSummary = struct {
                 mapping[@intFromEnum(regions[0])],
                 mapping[@intFromEnum(regions[1])],
             ),
-            .call => |call| try call.summary.stitch(allocator, target, .{
-                mapping[@intFromEnum(call.mapping[0])],
-                mapping[@intFromEnum(call.mapping[1])],
-            }),
+            .call => |call| {
+                var inline_mapping: [2]Region = undefined;
+                const composed = if (call.mapping.len <= inline_mapping.len)
+                    inline_mapping[0..call.mapping.len]
+                else
+                    try allocator.alloc(Region, call.mapping.len);
+                defer if (call.mapping.len > inline_mapping.len) allocator.free(composed);
+                for (composed, call.mapping) |*region, port| region.* = mapping[@intFromEnum(port)];
+                try call.summary.stitch(allocator, target, composed);
+            },
         };
+    }
+
+    fn deinitOwned(self: *RelocationSummary, allocator: std.mem.Allocator) void {
+        for (self.operations.items) |operation| {
+            if (operation == .call) allocator.free(operation.call.mapping);
+        }
+        self.operations.deinit(allocator);
+        allocator.free(self.formals);
     }
 };
 
@@ -445,7 +460,7 @@ pub const RelocationSummaries = struct {
         var entries = self.entries.valueIterator();
         while (entries.next()) |entry| {
             const summary = entry.* orelse continue;
-            summary.operations.deinit(self.allocator);
+            summary.deinitOwned(self.allocator);
             self.allocator.destroy(summary);
         }
         self.entries.deinit(self.allocator);
@@ -473,16 +488,27 @@ fn inferRelocationBody(
 ) !RelocationSummary {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
-    const interface = try move_lowering.moveFunctionInterface(graph, function);
-    const block = graph.blocks.items[@intFromEnum(interface.body)];
+    const signature = graph.function(function);
+    const body = signature.body orelse return error.UnsupportedBody;
+    if (signature.output.len != 0 or signature.input.len != signature.input_bindings.len)
+        return error.UnsupportedBody;
+    const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+    var formals: std.ArrayList(Graph.GlobalBindingId) = .empty;
+    defer formals.deinit(allocator);
+    for (inputs) |binding| {
+        const ty = graph.semanticType(graph.binding(binding).ty);
+        if (ty == .pointer and ty.pointer.mutability == .read_write)
+            try formals.append(allocator, binding);
+    }
+    const block = graph.blocks.items[@intFromEnum(body)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    var result: RelocationSummary = .{};
-    errdefer result.operations.deinit(allocator);
+    var result: RelocationSummary = .{ .formals = try formals.toOwnedSlice(allocator) };
+    errdefer result.deinitOwned(allocator);
     for (statements) |statement|
-        try lowerRelocation(summaries, &result, statement, interface.formals);
+        try lowerRelocation(summaries, &result, statement, result.formals);
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
-            try lowerRelocation(summaries, &result, result_node, interface.formals);
+            try lowerRelocation(summaries, &result, result_node, result.formals);
     }
     return result;
 }
@@ -491,7 +517,7 @@ fn lowerRelocation(
     summaries: *RelocationSummaries,
     effect: *RelocationSummary,
     statement: Graph.GlobalNodeId,
-    formals: [2]Graph.GlobalBindingId,
+    formals: []const Graph.GlobalBindingId,
 ) anyerror!void {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
@@ -524,9 +550,9 @@ fn lowerRelocation(
         const call = node.function_call;
         if (call.callee_value != null) return error.UnsupportedBody;
         if (graph.function(call.callee).safety_primitive == .none) {
-            const interface = try move_lowering.moveFunctionInterface(graph, call.callee);
-            const mapping = try resolveCallRegions(graph, call.input, interface.formals, formals);
             const callee = try summaries.infer(call.callee);
+            const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals);
+            errdefer allocator.free(mapping);
             return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping } });
         }
     }
@@ -537,11 +563,11 @@ fn lowerRelocation(
 fn recordRelocation(
     allocator: std.mem.Allocator,
     effect: *RelocationSummary,
-    formals: [2]Graph.GlobalBindingId,
+    formals: []const Graph.GlobalBindingId,
     operands: [2]Graph.GlobalBindingId,
 ) !void {
-    const source = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
-    const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
+    const source = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, operands[0]) orelse return error.UnsupportedBody;
+    const target = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, operands[1]) orelse return error.UnsupportedBody;
     try effect.operations.append(allocator, .{ .move = .{ @enumFromInt(source), @enumFromInt(target) } });
 }
 
@@ -581,27 +607,33 @@ fn appendRelocation(
 }
 
 fn resolveCallRegions(
+    allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
     input: Graph.GlobalNodeId,
-    callee: [2]Graph.GlobalBindingId,
-    caller: [2]Graph.GlobalBindingId,
-) ![2]Region {
+    callee: []const Graph.GlobalBindingId,
+    caller: []const Graph.GlobalBindingId,
+) ![]const Region {
     const node = graph.node(input).content;
     if (node != .struct_value_literal or node.struct_value_literal.assumed_fields.len != 0)
         return error.UnsupportedBody;
     const fields = node.struct_value_literal.fields;
     const arguments = graph.value_fields.items[fields.start..][0..fields.len];
-    var mapping: [2]?Region = .{ null, null };
     for (arguments) |argument| {
-        const value = graph.node(argument.value).content;
-        if (value != .binding_use) return error.UnsupportedBody;
-        for (callee, &mapping) |binding, *region| {
-            if (!std.mem.eql(u8, graph.text(graph.binding(binding).name), graph.text(argument.name))) continue;
-            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, &caller, value.binding_use) orelse return error.UnsupportedBody;
-            region.* = @enumFromInt(index);
-        }
+        if (graph.node(argument.value).content != .binding_use) return error.UnsupportedBody;
     }
-    return .{ mapping[0] orelse return error.UnsupportedBody, mapping[1] orelse return error.UnsupportedBody };
+    const mapping = try allocator.alloc(Region, callee.len);
+    errdefer allocator.free(mapping);
+    for (callee, mapping) |binding, *region| {
+        const name = graph.text(graph.binding(binding).name);
+        for (arguments) |argument| {
+            if (!std.mem.eql(u8, name, graph.text(argument.name))) continue;
+            const value = graph.node(argument.value).content.binding_use;
+            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, caller, value) orelse return error.UnsupportedBody;
+            region.* = @enumFromInt(index);
+            break;
+        } else return error.UnsupportedBody;
+    }
+    return mapping;
 }
 
 pub const CheckedWrites = struct {
@@ -1625,7 +1657,7 @@ const RelocationEvaluation = struct {
         for (summary.operations.items) |operation| {
             const ports = switch (operation) {
                 .move => |ports| ports,
-                .call => |call| call.mapping,
+                .call => |call| call.mapping[0..2].*,
             };
             const a: u1 = @intCast(@intFromEnum(ports[0]));
             const b: u1 = @intCast(@intFromEnum(ports[1]));
@@ -1705,7 +1737,7 @@ test "safety effect graph caches shared relocation evaluations across expanding 
     for (1..summaries.len) |index| {
         const call: RelocationSummary.Operation = .{ .call = .{
             .summary = &summaries[index - 1],
-            .mapping = .{ a, b },
+            .mapping = &.{ a, b },
         } };
         try summaries[index].operations.appendSlice(allocator, &.{ call, call });
     }
@@ -1730,7 +1762,7 @@ test "safety effect graph caches shared relocation evaluations across expanding 
     for ([_][2]Region{ .{ a, b }, .{ a, a } }) |mapping| {
         var stitched: CheckedWrites = .{};
         defer stitched.deinit(allocator);
-        try small.stitch(allocator, &stitched, mapping);
+        try small.stitch(allocator, &stitched, &mapping);
         for (0..16) |bits| {
             var occupancy = [2]State{ @enumFromInt(bits & 1), @enumFromInt((bits >> 1) & 1) };
             const writable = [2]bool{ bits & 4 != 0, bits & 8 != 0 };
@@ -1761,7 +1793,7 @@ test "safety effect graph retains updates preceding a failed cached call" {
     try callee.operations.append(allocator, .{ .move = .{ a, b } });
     var caller: RelocationSummary = .{};
     defer caller.operations.deinit(allocator);
-    const call: RelocationSummary.Operation = .{ .call = .{ .summary = &callee, .mapping = .{ a, b } } };
+    const call: RelocationSummary.Operation = .{ .call = .{ .summary = &callee, .mapping = &.{ a, b } } };
     try caller.operations.appendSlice(allocator, &.{ call, call });
     var evaluator: RelocationEvaluation = .{ .allocator = allocator };
     defer evaluator.deinit();

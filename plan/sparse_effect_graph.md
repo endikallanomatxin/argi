@@ -437,3 +437,20 @@ This prototype scans the rows of a summary. There can be at most 20
 different concrete entries for the two-port domain. A wider interface
 needs indexed matching and a bound on the number of interacting
 observations; the projection rule by itself gives neither.
+
+## Variable-width call boundaries
+
+Compiled relocation summaries now derive their writable-reference ports
+from the signature, with no fixed port count. Each elementary relocation
+still connects two ports. A direct call stores a substitution only for
+the callee's writable-reference interface. Nested substitutions compose
+before materialization. A compiled four-region wrapper exercises two
+calls to a shared helper on independent pairs and verifies both outputs
+and both retirements.
+
+The existing production checker rejected the alternative fixture that
+used a single intermediate reference as both a destination and a source
+across successive helper calls. This experiment uses independent pairs
+to exercise variable-width boundaries; it does not resolve that
+production limitation. The cached evaluator remains a two-port
+experiment, separate from variable-width materialization.
