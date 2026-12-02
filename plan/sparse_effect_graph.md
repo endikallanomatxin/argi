@@ -1385,3 +1385,11 @@ without visiting its interior. A contrasting case overwrites a live
 entry root and verifies that fallback removes the obsolete term.
 This certificate is sufficient and can conservatively miss sharing
 when an old root survives only as an internal dependency.
+
+Shared term pools now retain their immutable coordinate tables in
+the same allocation owner. Boundary composition allocates a new
+exit vector and diagnostic list without copying coordinates. Two
+summaries with the same coordinate slice can skip the elementwise
+interface comparison. The allocation accounting test tracks both
+shared arrays and verifies reclamation when the final result is
+released.

@@ -3896,15 +3896,15 @@ const AliasEffect = struct {
     checks: std.ArrayList(Check) = .empty,
     outputs: std.ArrayList(Id) = .empty,
     owner: ?*Owner = null,
-    node_owner: ?*Owner = null,
+    graph_owner: ?*Owner = null,
     identity: bool = false,
     checks_only: bool = false,
     boundary_only: bool = false,
 
     fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
-        if (self.node_owner == null) {
-            self.node_owner = try allocator.create(Owner);
-            self.node_owner.?.* = .{ .allocator = allocator };
+        if (self.graph_owner == null) {
+            self.graph_owner = try allocator.create(Owner);
+            self.graph_owner.?.* = .{ .allocator = allocator };
             self.boundary_only = true;
             for (self.nodes.items) |node| {
                 if (node == .select) {
@@ -3940,14 +3940,17 @@ const AliasEffect = struct {
             original.destroy(owner);
             break :blk original;
         } else allocator;
-        storage_allocator.free(self.ports);
-        if (self.node_owner) |owner| {
+        if (self.graph_owner) |owner| {
             owner.references -= 1;
             if (owner.references == 0) {
+                owner.allocator.free(self.ports);
                 self.nodes.deinit(owner.allocator);
                 owner.allocator.destroy(owner);
             }
-        } else self.nodes.deinit(storage_allocator);
+        } else {
+            storage_allocator.free(self.ports);
+            self.nodes.deinit(storage_allocator);
+        }
         self.checks.deinit(storage_allocator);
         self.outputs.deinit(storage_allocator);
     }
@@ -4137,9 +4140,9 @@ const AliasEffect = struct {
     }
 
     fn thenAtBoundary(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !?AliasEffect {
-        const node_owner = first.node_owner orelse return null;
+        const graph_owner = first.graph_owner orelse return null;
         if (!second.boundary_only or second.outputs.items.len != second.ports.len) return null;
-        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
+        var builder: Builder = .{};
         defer builder.passed.deinit(allocator);
         var published = false;
         defer if (!published) builder.effect.deinit(allocator);
@@ -4166,9 +4169,10 @@ const AliasEffect = struct {
 
         // Every old root still has a direct reference. If an old exit
         // has been cut, the general path discovers the remaining terms.
-        node_owner.references += 1;
-        builder.effect.node_owner = node_owner;
+        graph_owner.references += 1;
+        builder.effect.graph_owner = graph_owner;
         builder.effect.nodes = first.nodes;
+        builder.effect.ports = first.ports;
         builder.effect.boundary_only = first.boundary_only;
         builder.effect.checks_only = first.checks_only and second.checks_only;
         const result = try builder.effect.seal(allocator);
@@ -4180,8 +4184,10 @@ const AliasEffect = struct {
     // both operands. All suffix reads see the same prefix output vector.
     fn then(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
         if (first.ports.len != second.ports.len) return error.InvalidInterface;
-        for (first.ports, second.ports) |left_port, right_port| {
-            if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
+        if (first.ports.ptr != second.ports.ptr) {
+            for (first.ports, second.ports) |left_port, right_port| {
+                if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
+            }
         }
         if (first.identity and second.owner != null) return second.share();
         // Sealed publications have either a complete exit vector or no normal exit.
@@ -4933,8 +4939,10 @@ test "sparse compositional graph shares large term pools without retaining opera
                 var result = try prefix.then(composition_gpa, &suffix);
                 errdefer result.deinit(composition_gpa);
                 try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+                try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
                 const term_bytes = prefix.nodes.capacity * @sizeOf(AliasEffect.Node);
-                break :blk .{ result, term_bytes + @sizeOf(AliasEffect.Owner) };
+                const interface_bytes = prefix.ports.len * @sizeOf(Property);
+                break :blk .{ result, term_bytes + interface_bytes + @sizeOf(AliasEffect.Owner) };
             };
             defer composed.deinit(composition_gpa);
             try std.testing.expectEqual(retained_bytes, prefix_alloc.allocated_bytes - prefix_alloc.freed_bytes);
