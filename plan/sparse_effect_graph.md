@@ -588,3 +588,14 @@ copy facts to reduce subsequent blocks. A regression checks that an
 invalidated copy fact cannot bypass a check across the next seam.
 Rebuilding affected reverse links and propagating through them would
 recover precision while retaining the shared interiors.
+
+Repair now builds a temporary reverse-use delta as it redirects operands.
+The worklist skips displaced consumers on the immutable lists and follows
+new consumers through this delta. An entry fact can therefore cross the
+repaired instance and become a valid copy fact at its exit. The new
+test propagates through a check and a copy whose operand changes
+under aliasing, then folds a check in a third block. Static copy facts
+from the unspecialized block remain unavailable in repaired instances
+unless propagation has re-established them. The reverse delta currently
+lasts only for the append; recomposing a published composite with
+changed inputs will require retaining or rebuilding its reverse index.

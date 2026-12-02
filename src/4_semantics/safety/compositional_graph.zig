@@ -240,6 +240,25 @@ const Composition = struct {
             self.blocks.items[@intFromEnum(operation.instance)].operations.items[@intFromEnum(operation.local)].input;
     }
 
+    const Repairs = struct {
+        const Edge = struct { operation: OperationId, next: ?usize };
+        operands: std.AutoHashMapUnmanaged(OperationId, ValueId) = .empty,
+        heads: std.AutoHashMapUnmanaged(ValueId, usize) = .empty,
+        edges: std.ArrayList(Edge) = .empty,
+
+        fn deinit(self: *Repairs, allocator: std.mem.Allocator) void {
+            self.operands.deinit(allocator);
+            self.heads.deinit(allocator);
+            self.edges.deinit(allocator);
+        }
+
+        fn add(self: *Repairs, allocator: std.mem.Allocator, operation: OperationId, value: ValueId) !void {
+            try self.operands.put(allocator, operation, value);
+            try self.edges.append(allocator, .{ .operation = operation, .next = self.heads.get(value) });
+            try self.heads.put(allocator, value, self.edges.items.len - 1);
+        }
+    };
+
     fn repairAliased(
         self: *Composition,
         allocator: std.mem.Allocator,
@@ -263,7 +282,7 @@ const Composition = struct {
             }
         }
 
-        var repairs: std.ArrayList(struct { operation: OperationId, operand: ValueId }) = .empty;
+        var repairs: Repairs = .{};
         defer repairs.deinit(allocator);
         for (incident) |id| {
             const operation = right.operations.items[@intFromEnum(id)];
@@ -272,7 +291,7 @@ const Composition = struct {
             if (collided.contains(read)) {
                 const producer = ports.get(read).?.output;
                 if (producer != operation.input)
-                    try repairs.append(allocator, .{ .operation = id, .operand = producer });
+                    try repairs.add(allocator, id, producer);
             }
             if (collided.contains(write))
                 ports.getPtr(write).?.output = operation.result;
@@ -280,12 +299,13 @@ const Composition = struct {
 
         const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
         try self.repaired_instances.ensureUnusedCapacity(allocator, 1);
-        try self.repaired_operands.ensureUnusedCapacity(allocator, @intCast(repairs.items.len));
-        var stats = try self.appendWithBoundary(allocator, right, &ports, null, false);
+        try self.repaired_operands.ensureUnusedCapacity(allocator, repairs.operands.count());
+        var stats = try self.appendWithBoundary(allocator, right, &ports, null, &repairs);
         stats.alias_incident_nodes = incident.len;
         self.repaired_instances.putAssumeCapacityNoClobber(instance, {});
-        for (repairs.items) |repair|
-            self.repaired_operands.putAssumeCapacityNoClobber(.{ .instance = instance, .local = repair.operation }, repair.operand);
+        var operands = repairs.operands.iterator();
+        while (operands.next()) |repair|
+            self.repaired_operands.putAssumeCapacityNoClobber(.{ .instance = instance, .local = repair.key_ptr.* }, repair.value_ptr.*);
         return stats;
     }
 
@@ -297,7 +317,7 @@ const Composition = struct {
         right: *const Block,
         substitution: ?*const Substitution,
     ) !Stats {
-        return self.appendWithBoundary(allocator, right, &right.boundary, substitution, true);
+        return self.appendWithBoundary(allocator, right, &right.boundary, substitution, null);
     }
 
     fn appendWithBoundary(
@@ -306,7 +326,7 @@ const Composition = struct {
         right: *const Block,
         incoming: *const LocalBoundary,
         substitution: ?*const Substitution,
-        propagate: bool,
+        repairs: ?*const Repairs,
     ) !Stats {
         const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
         var stats: Stats = .{};
@@ -331,14 +351,13 @@ const Composition = struct {
             const source = (self.boundary.get(property) orelse continue).output;
             try connections.append(allocator, .{ .input = destination.input, .output = source });
             stats.links += 1;
-            if (!propagate) continue;
             const left = self.blocks.items[@intFromEnum(source.instance)];
             if (left.values.items[@intFromEnum(source.local)].producer) |producer| {
                 stats.nodes += 1;
-                // The shared consumer lists and derived copies are in
-                // original coordinates. Avoid using them after repair.
+                // Static copy facts can depend on pre-repair operands.
                 if (self.repaired_instances.contains(source.instance) and
-                    left.operations.items[@intFromEnum(producer)].action == .copy) continue;
+                    left.operations.items[@intFromEnum(producer)].action == .copy and
+                    !self.known_copies.contains(source)) continue;
             }
             if (self.known_copies.get(source) orelse left.known(source.local)) |known|
                 try work.append(allocator, .{ .value = destination.input, .known = known });
@@ -349,21 +368,18 @@ const Composition = struct {
             while (next != .none) {
                 const use = right.uses.items[@intFromEnum(next)];
                 stats.links += 1;
-                stats.nodes += 1;
-                const operation = right.operations.items[@intFromEnum(use.consumer)];
-                switch (operation.action) {
-                    .require => |expected| if (expected == item.known) {
-                        try bypass.append(allocator, use.consumer);
-                        try work.append(allocator, .{ .value = operation.result, .known = expected });
-                    },
-                    .copy => {
-                        const derived: Work = .{ .value = operation.result, .known = item.known };
-                        try known_copies.append(allocator, derived);
-                        try work.append(allocator, derived);
-                    },
-                    .set => {},
-                }
+                if (repairs == null or !repairs.?.operands.contains(use.consumer))
+                    try reduce(allocator, right, use.consumer, item.known, &work, &known_copies, &bypass, &stats);
                 next = use.next;
+            }
+            if (repairs) |patch| {
+                var added = patch.heads.get(item.value);
+                while (added) |index| {
+                    const edge = patch.edges.items[index];
+                    stats.links += 1;
+                    try reduce(allocator, right, edge.operation, item.known, &work, &known_copies, &bypass, &stats);
+                    added = edge.next;
+                }
             }
         }
         try self.blocks.ensureUnusedCapacity(allocator, 1);
@@ -396,6 +412,32 @@ const Composition = struct {
                 port.value_ptr.output = .{ .instance = instance, .local = destination.output };
         }
         return stats;
+    }
+
+    fn reduce(
+        allocator: std.mem.Allocator,
+        block: *const Block,
+        id: OperationId,
+        known: bool,
+        work: *std.ArrayList(Work),
+        copies: *std.ArrayList(Work),
+        bypass: *std.ArrayList(OperationId),
+        stats: *Stats,
+    ) !void {
+        stats.nodes += 1;
+        const operation = block.operations.items[@intFromEnum(id)];
+        const derived: Work = .{ .value = operation.result, .known = known };
+        switch (operation.action) {
+            .require => |expected| if (expected == known) {
+                try bypass.append(allocator, id);
+                try work.append(allocator, derived);
+            },
+            .copy => {
+                try copies.append(allocator, derived);
+                try work.append(allocator, derived);
+            },
+            .set => {},
+        }
     }
 };
 
@@ -657,4 +699,31 @@ test "sparse compositional graph does not publish copy facts invalidated by alia
     try std.testing.expectEqual(@as(?bool, false), writer.known(composed.operand(copy)));
     _ = try composed.append(allocator, &reader);
     try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
+}
+
+test "sparse compositional graph propagates across repaired reverse uses" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const c: Property = .{ .region = 3, .kind = .occupancy };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, a, .{ .set = false });
+    var middle: Block = .{};
+    defer middle.deinit(allocator);
+    try middle.emit(allocator, a, .{ .require = false });
+    try middle.emitFrom(allocator, c, b, .copy);
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, c, .{ .require = false });
+    var mapping: Composition.Substitution = .empty;
+    defer mapping.deinit(allocator);
+    try mapping.put(allocator, b.region, a.region);
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.append(allocator, &writer);
+    _ = try composed.appendSpecializing(allocator, &middle, &mapping);
+    try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
+    _ = try composed.append(allocator, &reader);
+    try std.testing.expectEqual(@as(usize, 2), composed.bypass.count());
 }
