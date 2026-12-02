@@ -3033,7 +3033,11 @@ const Domain = struct {
 
     fn spendStorageAuthorization(self: Domain, state: State, authorization: AuthorizationProjection, ready: decision.Formula) !State {
         // Retire observations only on the normal edge of the consume.
-        const prepared = try self.apply(state, ready, &.{});
+        // Availability belongs to the receipt. The evaluated address
+        // must independently observe a live authorization.
+        const live = try self.context.variable(authorization.live);
+        const permitted = try self.context.select(ready, live, .no);
+        const prepared = try self.apply(state, permitted, &.{});
         const consume = try Product.useAuthorization(&.{.{ .selected = .yes, .available = authorization.available }}, .consume, self.context, self.arena);
         const spent = try prepared.then(consume, self.context, self.arena);
         if (authorization.live == authorization.available) return self.retirePublishedAddressObservers(spent);
