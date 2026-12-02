@@ -1031,3 +1031,13 @@ transfer when the loop refreshes the snapshot. Entry equalities remain
 symbolic, so the same relation describes equal and unequal entries.
 This solver handles one straight-line body and uses linear search over
 prior powers. Guarded symbolic joins and factored recurrence remain open.
+
+The symbolic loop worklist now closes a set of path transformers under
+every unguarded arm. It uses the same composition and fresh-name
+equivalence as a single body and retains terminal rows without
+extending them. The correlated-renewal test publishes five symbolic
+outcomes, including identity. After any renewal exactly one snapshot
+matches the current generation. Adding a read arm exposes a terminal
+failure reached across iterations. The worklist still enumerates
+distinct symbolic paths up to this equivalence; guarded joins and
+independence recovery across paths remain separate work.

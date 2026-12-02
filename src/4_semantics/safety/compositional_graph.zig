@@ -2891,22 +2891,25 @@ const SymbolicTransfer = struct {
         }
     };
 
-    // Each row describes exactly one iteration count over symbolic entry.
-    // Once a row repeats modulo fresh names, its future repeats as well.
-    fn repeat(self: *const SymbolicTransfer, allocator: std.mem.Allocator) !Orbit {
+    // Each row is a path transformer from the original symbolic entry.
+    // Close the set under each arm, retaining terminal rows for diagnostics.
+    fn repeat(allocator: std.mem.Allocator, arms: []const SymbolicTransfer) !Orbit {
         var result: Orbit = .{};
         errdefer result.deinit(allocator);
         try result.transfers.append(allocator, .{});
-        while (result.transfers.getLast().has_normal_exit) {
-            var next = try result.transfers.getLast().then(allocator, self);
-            errdefer next.deinit(allocator);
-            for (result.transfers.items) |*prior| {
-                if (try prior.equivalent(allocator, &next)) {
-                    next.deinit(allocator);
-                    return result;
-                }
+        var cursor: usize = 0;
+        while (cursor < result.transfers.items.len) : (cursor += 1) {
+            if (!result.transfers.items[cursor].has_normal_exit) continue;
+            for (arms) |*arm| {
+                var next = try result.transfers.items[cursor].then(allocator, arm);
+                errdefer next.deinit(allocator);
+                for (result.transfers.items) |*prior| {
+                    if (try prior.equivalent(allocator, &next)) {
+                        next.deinit(allocator);
+                        break;
+                    }
+                } else try result.transfers.append(allocator, next);
             }
-            try result.transfers.append(allocator, next);
         }
         return result;
     }
@@ -3163,7 +3166,7 @@ test "sparse compositional graph closes symbolic transfers over all entries" {
     try body.emit(allocator, generation, .fresh);
     var transfer = try SymbolicTransfer.summarize(allocator, &body);
     defer transfer.deinit(allocator);
-    var orbit = try transfer.repeat(allocator);
+    var orbit = try SymbolicTransfer.repeat(allocator, &.{transfer});
     defer orbit.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), orbit.transfers.items.len);
     try std.testing.expectEqual(@as(usize, 0), orbit.transfers.items[0].checks.items.len);
@@ -3174,10 +3177,47 @@ test "sparse compositional graph closes symbolic transfers over all entries" {
     try body.emitFrom(allocator, snapshot, generation, .copy);
     var refreshed = try SymbolicTransfer.summarize(allocator, &body);
     defer refreshed.deinit(allocator);
-    var stable = try refreshed.repeat(allocator);
+    var stable = try SymbolicTransfer.repeat(allocator, &.{refreshed});
     defer stable.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), stable.transfers.items.len);
     try std.testing.expect(stable.transfers.items[1].has_normal_exit);
     try std.testing.expectEqual(@as(usize, 1), stable.transfers.items[1].checks.items.len);
     try std.testing.expectEqualDeep(stable.transfers.items[1].output(generation), stable.transfers.items[1].output(snapshot));
+}
+
+test "sparse compositional graph closes symbolic alternatives and preserves correlated renewals" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const left: Property = .{ .region = 2, .kind = .generation };
+    const right: Property = .{ .region = 3, .kind = .generation };
+    var blocks = [_]Block{.{}} ** 3;
+    defer for (&blocks) |*block| block.deinit(allocator);
+    for ([_]Property{ left, right }, 0..) |property, index| {
+        try blocks[index].emit(allocator, generation, .fresh);
+        try blocks[index].emitFrom(allocator, property, generation, .copy);
+    }
+    try blocks[2].emitOperands(allocator, generation, generation, left, .require_same);
+    var arms = [_]SymbolicTransfer{.{}} ** 3;
+    defer for (&arms) |*arm| arm.deinit(allocator);
+    for (&arms, &blocks) |*arm, *block|
+        arm.* = try SymbolicTransfer.summarize(allocator, block);
+
+    var normal = try SymbolicTransfer.repeat(allocator, arms[0..2]);
+    defer normal.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 5), normal.transfers.items.len);
+    for (normal.transfers.items[1..]) |*row| {
+        const current = row.output(generation);
+        const left_matches = std.meta.eql(current, row.output(left));
+        const right_matches = std.meta.eql(current, row.output(right));
+        try std.testing.expect(left_matches != right_matches);
+    }
+
+    var checked = try SymbolicTransfer.repeat(allocator, &arms);
+    defer checked.deinit(allocator);
+    for (checked.transfers.items) |row| {
+        if (!row.has_normal_exit) {
+            try std.testing.expectEqual(SymbolicTransfer.Comparison.distinct, SymbolicTransfer.compare(row.checks.getLast().left, row.checks.getLast().right));
+            break;
+        }
+    } else return error.MissingCrossIterationFailure;
 }
