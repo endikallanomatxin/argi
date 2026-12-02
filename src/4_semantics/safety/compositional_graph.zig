@@ -2782,7 +2782,7 @@ const SymbolicTransfer = struct {
     const Term = union(enum) {
         input: Property,
         boolean: bool,
-        fresh: ValueId,
+        fresh: u64,
     };
     const Check = struct { operation: OperationId, left: Term, right: Term };
     const Comparison = enum { equal, distinct, unknown };
@@ -2790,6 +2790,7 @@ const SymbolicTransfer = struct {
     outputs: std.AutoArrayHashMapUnmanaged(Property, Term) = .empty,
     checks: std.ArrayList(Check) = .empty,
     has_normal_exit: bool = true,
+    fresh_extent: u64 = 0,
 
     fn deinit(self: *SymbolicTransfer, allocator: std.mem.Allocator) void {
         self.outputs.deinit(allocator);
@@ -2806,6 +2807,47 @@ const SymbolicTransfer = struct {
         return self.outputs.get(property) orelse .{ .input = property };
     }
 
+    fn resolve(prefix: *const SymbolicTransfer, term: Term) Term {
+        return switch (term) {
+            .input => |property| prefix.output(property),
+            .fresh => |identity| .{ .fresh = prefix.fresh_extent + identity },
+            .boolean => term,
+        };
+    }
+
+    // Both summaries use the same exact property coordinates. Read every
+    // suffix input from the unchanged prefix interface simultaneously.
+    fn then(prefix: *const SymbolicTransfer, allocator: std.mem.Allocator, suffix: *const SymbolicTransfer) !SymbolicTransfer {
+        var result: SymbolicTransfer = .{ .has_normal_exit = prefix.has_normal_exit };
+        errdefer result.deinit(allocator);
+        try result.checks.appendSlice(allocator, prefix.checks.items);
+        if (!prefix.has_normal_exit) return result;
+        result.fresh_extent = std.math.add(u64, prefix.fresh_extent, suffix.fresh_extent) catch return error.GraphTooLarge;
+        for (suffix.checks.items) |check| {
+            const left = prefix.resolve(check.left);
+            const right = prefix.resolve(check.right);
+            const relation = compare(left, right);
+            if (relation != .equal)
+                try result.checks.append(allocator, .{ .operation = check.operation, .left = left, .right = right });
+            if (relation == .distinct) {
+                result.has_normal_exit = false;
+                return result;
+            }
+        }
+        result.has_normal_exit = suffix.has_normal_exit;
+        if (!result.has_normal_exit) return result;
+        result.outputs = try prefix.outputs.clone(allocator);
+        for (suffix.outputs.keys(), suffix.outputs.values()) |property, term| {
+            const value = prefix.resolve(term);
+            if (std.meta.eql(value, Term{ .input = property })) {
+                _ = result.outputs.swapRemove(property);
+            } else {
+                try result.outputs.put(allocator, property, value);
+            }
+        }
+        return result;
+    }
+
     // Interpret the same def-use block as the concrete oracle. Fresh
     // coordinates belong to this block; later instantiation must scope them.
     fn summarize(allocator: std.mem.Allocator, block: *const Block) !SymbolicTransfer {
@@ -2819,7 +2861,11 @@ const SymbolicTransfer = struct {
             const input = terms[@intFromEnum(operation.input)];
             const value: Term = switch (operation.action) {
                 .set => |value| .{ .boolean = value },
-                .fresh => .{ .fresh = operation.result },
+                .fresh => blk: {
+                    const identity = result.fresh_extent;
+                    result.fresh_extent += 1;
+                    break :blk .{ .fresh = identity };
+                },
                 .copy => input,
                 .require, .require_same => blk: {
                     const expected: Term = if (operation.action == .require)
@@ -2882,4 +2928,49 @@ test "sparse compositional graph transfers shared terms and drops overwritten de
     defer stale.deinit(allocator);
     try std.testing.expect(!stale.has_normal_exit);
     try std.testing.expectEqual(@as(usize, 1), stale.checks.items.len);
+}
+
+test "sparse compositional graph composes symbolic snapshot checks across renewal" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var save: Block = .{};
+    defer save.deinit(allocator);
+    try save.emitFrom(allocator, snapshot, generation, .copy);
+    var check: Block = .{};
+    defer check.deinit(allocator);
+    try check.emitOperands(allocator, generation, generation, snapshot, .require_same);
+
+    var fresh = try SymbolicTransfer.summarize(allocator, &renew);
+    defer fresh.deinit(allocator);
+    var capture = try SymbolicTransfer.summarize(allocator, &save);
+    defer capture.deinit(allocator);
+    var obligation = try SymbolicTransfer.summarize(allocator, &check);
+    defer obligation.deinit(allocator);
+
+    var captured = try fresh.then(allocator, &capture);
+    defer captured.deinit(allocator);
+    var live = try captured.then(allocator, &obligation);
+    defer live.deinit(allocator);
+    try std.testing.expect(live.has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 0), live.checks.items.len);
+
+    var renewed = try captured.then(allocator, &fresh);
+    defer renewed.deinit(allocator);
+    try std.testing.expect(renewed.output(generation).fresh != renewed.output(snapshot).fresh);
+    var stale = try renewed.then(allocator, &obligation);
+    defer stale.deinit(allocator);
+    try std.testing.expect(!stale.has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 1), stale.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stale.outputs.count());
+
+    var suffix = try fresh.then(allocator, &obligation);
+    defer suffix.deinit(allocator);
+    var regrouped = try captured.then(allocator, &suffix);
+    defer regrouped.deinit(allocator);
+    try std.testing.expectEqual(stale.has_normal_exit, regrouped.has_normal_exit);
+    try std.testing.expectEqualDeep(stale.checks.items[0], regrouped.checks.items[0]);
 }

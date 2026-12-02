@@ -985,3 +985,15 @@ The experiment still traverses a straight-line block once and does not
 yet compose symbolic terms across calls or compute a symbolic fixed
 point. Comparing that composition with the oracles is the next test
 before introducing a general constraint representation.
+
+Symbolic transfers now compose by simultaneous substitution of the
+suffix's inputs with the prefix's outputs. Each composition gives
+suffix fresh terms a disjoint range. Ordered checks are reduced after
+substitution: equality discharges an obligation, distinctness retains
+the failure and cuts off the normal exit, and unresolved checks remain
+in order. The test composes renewal, capture and access blocks, and
+checks the failure both before and after regrouping composition.
+This experiment still clones the prefix output index, preserves
+block-local diagnostic ordinals, and uses an increasing fresh extent.
+It is an exact-coordinate semantic baseline for integration with
+persistent frontiers and live-term projection.
