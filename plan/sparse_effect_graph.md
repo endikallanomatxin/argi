@@ -793,3 +793,15 @@ stabilizes after one transfer, although concrete generations keep
 changing. The algorithm exposes a finite oracle for this fragment.
 It does not yet factor independent ports, express custody of historical
 values, or compose nondeterministic loop summaries.
+
+Generation closure now uses a worklist of whole boundary partitions
+and a set of reachable failures. Each unguarded alternative is a
+shared graph with its own sparse footprint; omitted ports pass through.
+The loop stops when every reachable partition has been processed under
+every arm. The test renews a generation in either of two arms, each
+refreshing a different snapshot. It retains exactly the two correlated
+positive outcomes and the zero-iteration entry. Separate read arms
+report the two reachable stale-observation failures. This remains an
+explicit finite oracle. Guarded alternatives, independence across
+larger interfaces and publishing a reusable loop transformer remain
+open.

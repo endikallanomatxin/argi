@@ -1904,11 +1904,14 @@ fn GenerationClosure(comptime width: usize) type {
         const Labels = [width]u32;
         const Coordinate = StitchedCompositions.Value;
 
-        normal: std.AutoHashMapUnmanaged(Labels, void) = .empty,
-        failure: ?StitchedCompositions.Operation = null,
+        const Failure = struct { arm: usize, operation: StitchedCompositions.Operation };
+
+        normal: std.AutoArrayHashMapUnmanaged(Labels, void) = .empty,
+        failures: std.AutoHashMapUnmanaged(Failure, void) = .empty,
 
         fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             self.normal.deinit(allocator);
+            self.failures.deinit(allocator);
         }
 
         fn normalize(tokens: [width]Coordinate) Labels {
@@ -1933,36 +1936,54 @@ fn GenerationClosure(comptime width: usize) type {
             return .{ .instance = std.math.maxInt(u64), .local = @enumFromInt(label) };
         }
 
-        fn close(allocator: std.mem.Allocator, body: StitchedCompositions.Ref, ports: [width]Property, entry: Labels) !Self {
-            if (body.frontier() != width) return error.InvalidInterface;
-            var boundary: [width]StitchedCompositions.Port = undefined;
-            for (ports, &boundary, 0..) |property, *port, index| {
+        fn close(allocator: std.mem.Allocator, arms: []const StitchedCompositions.Ref, ports: [width]Property, entry: Labels) !Self {
+            for (ports, 0..) |property, index| {
                 if (property.kind != .generation) return error.InvalidInterface;
                 for (ports[0..index]) |previous| {
                     if (previous.region == property.region) return error.InvalidInterface;
                 }
-                port.* = body.port(property) orelse return error.InvalidInterface;
             }
-            var evaluation: Interpreter = .{ .root = body, .allocator = allocator };
-            defer evaluation.deinit();
+            const boundaries = try allocator.alloc([width]?StitchedCompositions.Port, arms.len);
+            defer allocator.free(boundaries);
+            for (arms, boundaries) |arm, *boundary| {
+                var count: usize = 0;
+                for (ports, boundary) |property, *port| {
+                    port.* = arm.port(property);
+                    if (port.* != null) count += 1;
+                }
+                if (arm.frontier() != count) return error.InvalidInterface;
+            }
+
             var result: Self = .{};
             errdefer result.deinit(allocator);
             var tokens: [width]Coordinate = undefined;
             for (entry, &tokens) |label, *token| token.* = external(label);
-            var state = normalize(tokens);
-
-            while (!(try result.normal.getOrPut(allocator, state)).found_existing) {
-                evaluation.values.clearRetainingCapacity();
-                for (boundary, state) |port, label| {
-                    try evaluation.values.put(allocator, port.input, .{ .generation = external(label) });
+            try result.normal.put(allocator, normalize(tokens), {});
+            if (arms.len == 0) return result;
+            var evaluation: Interpreter = .{ .root = arms[0], .allocator = allocator };
+            defer evaluation.deinit();
+            var cursor: usize = 0;
+            while (cursor < result.normal.count()) : (cursor += 1) {
+                const state = result.normal.keys()[cursor];
+                for (arms, boundaries, 0..) |arm, boundary, index| {
+                    evaluation.root = arm;
+                    evaluation.values.clearRetainingCapacity();
+                    for (boundary, state) |port, label| {
+                        if (port) |used|
+                            try evaluation.values.put(allocator, used.input, .{ .generation = external(label) });
+                    }
+                    if (try evaluation.run(arm, 0)) |failure| {
+                        try result.failures.put(allocator, .{ .arm = index, .operation = failure }, {});
+                        continue;
+                    }
+                    for (boundary, state, &tokens) |port, label, *token| {
+                        token.* = if (port) |used|
+                            evaluation.readValue(used.output).generation
+                        else
+                            external(label);
+                    }
+                    try result.normal.put(allocator, normalize(tokens), {});
                 }
-                if (try evaluation.run(body, 0)) |failure| {
-                    result.failure = failure;
-                    break;
-                }
-                for (boundary, &tokens) |port, *token|
-                    token.* = evaluation.readValue(port.output).generation;
-                state = normalize(tokens);
             }
             return result;
         }
@@ -1983,12 +2004,13 @@ test "sparse compositional graph closes generation loops by boundary equality" {
 
     const Closure = GenerationClosure(2);
     const root: StitchedCompositions.Ref = .{ .leaf = &graph };
-    var stale = try Closure.close(allocator, root, .{ generation, snapshot }, .{ 7, 7 });
+    var stale = try Closure.close(allocator, &.{root}, .{ generation, snapshot }, .{ 7, 7 });
     defer stale.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), stale.normal.count());
     try std.testing.expect(stale.normal.contains(.{ 0, 0 }));
     try std.testing.expect(stale.normal.contains(.{ 0, 1 }));
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(stale.failure.?.local));
+    var failures = stale.failures.keyIterator();
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(failures.next().?.operation.local));
 
     // Reacquiring the snapshot at the end of each iteration keeps
     // equality, although the concrete generation changes every time.
@@ -2000,8 +2022,43 @@ test "sparse compositional graph closes generation loops by boundary equality" {
     var refreshed_graph: Composition = .{};
     defer refreshed_graph.deinit(allocator);
     _ = try refreshed_graph.append(allocator, &refreshed);
-    var live = try Closure.close(allocator, .{ .leaf = &refreshed_graph }, .{ generation, snapshot }, .{ 7, 7 });
+    var live = try Closure.close(allocator, &.{.{ .leaf = &refreshed_graph }}, .{ generation, snapshot }, .{ 7, 7 });
     defer live.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), live.normal.count());
-    try std.testing.expectEqual(null, live.failure);
+    try std.testing.expectEqual(@as(usize, 0), live.failures.count());
+}
+
+test "sparse compositional graph closes alternatives without mixing their generation updates" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const left: Property = .{ .region = 2, .kind = .generation };
+    const right: Property = .{ .region = 3, .kind = .generation };
+    var blocks = [_]Block{.{}} ** 4;
+    defer for (&blocks) |*block| block.deinit(allocator);
+    for ([_]Property{ left, right }, 0..) |snapshot, index| {
+        try blocks[index].emit(allocator, generation, .fresh);
+        try blocks[index].emitFrom(allocator, snapshot, generation, .copy);
+        try blocks[index + 2].emitOperands(allocator, generation, generation, snapshot, .require_same);
+    }
+    var graphs = [_]Composition{.{}} ** 4;
+    defer for (&graphs) |*graph| graph.deinit(allocator);
+    var arms: [4]StitchedCompositions.Ref = undefined;
+    for (&graphs, &blocks, &arms) |*graph, *block, *arm| {
+        _ = try graph.append(allocator, block);
+        arm.* = .{ .leaf = graph };
+    }
+
+    var closure = try GenerationClosure(3).close(allocator, &arms, .{ generation, left, right }, .{ 0, 0, 0 });
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closure.normal.count());
+    try std.testing.expect(closure.normal.contains(.{ 0, 0, 0 }));
+    try std.testing.expect(closure.normal.contains(.{ 0, 0, 1 }));
+    try std.testing.expect(closure.normal.contains(.{ 0, 1, 0 }));
+    try std.testing.expectEqual(@as(usize, 2), closure.failures.count());
+    for (2..4) |arm| {
+        try std.testing.expect(closure.failures.contains(.{
+            .arm = arm,
+            .operation = .{ .instance = 0, .local = @enumFromInt(0) },
+        }));
+    }
 }
