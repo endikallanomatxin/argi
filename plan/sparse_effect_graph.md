@@ -1310,3 +1310,13 @@ Copy publication can leave temporary source terms allocated when
 a later write hides the copy. Context-sensitive translation may
 also revisit shared terms under different assumptions. These are
 open costs of the general DAG path.
+
+Publication now tracks which interned terms lack incoming edges or
+root references. In a finite DAG every unreachable component has
+such a term, so an empty set certifies that packing is unnecessary.
+Otherwise a topological sweep marks dependencies of exit and
+diagnostic roots and rebuilds an exactly sized term array. A
+regression with 512 unobserved, overwritten copies retains only the
+two reserved constants. The sweep still touches the whole temporary
+array when there is dead work, and the head index adds construction
+cost even when no sweep is needed.

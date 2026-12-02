@@ -3756,22 +3756,28 @@ const AliasEffect = struct {
         writes: std.ArrayList(Write) = .empty,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
+        unreferenced: std.AutoHashMapUnmanaged(Id, void) = .empty,
+
+        fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
+            try self.effect.checks.append(allocator, check);
+            _ = self.unreferenced.remove(check.operand);
+        }
 
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
             if (check.operand == (if (check.expected) Id.yes else Id.no)) return true;
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
-                try self.effect.checks.append(allocator, check);
+                try self.appendCheck(allocator, check);
                 return false;
             }
             const entry = try self.passed.getOrPut(allocator, check.operand);
             if (entry.found_existing) {
                 if (entry.value_ptr.* == check.expected) return true;
-                try self.effect.checks.append(allocator, check);
+                try self.appendCheck(allocator, check);
                 return false;
             }
             entry.value_ptr.* = check.expected;
-            try self.effect.checks.append(allocator, check);
+            try self.appendCheck(allocator, check);
             return true;
         }
 
@@ -3781,6 +3787,7 @@ const AliasEffect = struct {
             else
                 term;
             try self.effect.outputs.append(allocator, output);
+            _ = self.unreferenced.remove(output);
         }
 
         fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
@@ -3789,8 +3796,60 @@ const AliasEffect = struct {
                 const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
                 try self.effect.nodes.append(allocator, node);
                 result.value_ptr.* = @enumFromInt(index);
+                try self.unreferenced.put(allocator, result.value_ptr.*, {});
+                if (node == .select) {
+                    _ = self.unreferenced.remove(node.select.value);
+                    _ = self.unreferenced.remove(node.select.fallback);
+                }
             }
             return result.value_ptr.*;
+        }
+
+        fn seal(self: *Builder, allocator: std.mem.Allocator) !AliasEffect {
+            if (self.unreferenced.count() != 0) try self.compact(allocator);
+            return self.effect.seal(allocator);
+        }
+
+        // Edges always point to earlier terms. Walk backwards to mark
+        // live operands, then forwards to rebuild just the live array.
+        fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
+            const nodes = self.effect.nodes.items;
+            const remap = try allocator.alloc(?Id, nodes.len);
+            defer allocator.free(remap);
+            @memset(remap, null);
+            remap[0] = .no;
+            remap[1] = .yes;
+            for (self.effect.checks.items) |check| remap[@intFromEnum(check.operand)] = .no;
+            for (self.effect.outputs.items) |output| remap[@intFromEnum(output)] = .no;
+            var index = nodes.len;
+            var live: usize = 2;
+            while (index > 2) {
+                index -= 1;
+                if (remap[index] == null) continue;
+                live += 1;
+                if (nodes[index] == .select) {
+                    const select = nodes[index].select;
+                    remap[@intFromEnum(select.value)] = .no;
+                    remap[@intFromEnum(select.fallback)] = .no;
+                }
+            }
+            var packed_nodes: std.ArrayList(Node) = .empty;
+            try packed_nodes.ensureTotalCapacityPrecise(allocator, live);
+            packed_nodes.appendSliceAssumeCapacity(nodes[0..2]);
+            for (nodes[2..], remap[2..]) |node, *mapped| {
+                if (mapped.* == null) continue;
+                mapped.* = @enumFromInt(packed_nodes.items.len);
+                var updated = node;
+                if (node == .select) {
+                    updated.select.value = remap[@intFromEnum(node.select.value)].?;
+                    updated.select.fallback = remap[@intFromEnum(node.select.fallback)].?;
+                }
+                packed_nodes.appendAssumeCapacity(updated);
+            }
+            for (self.effect.checks.items) |*check| check.operand = remap[@intFromEnum(check.operand)].?;
+            for (self.effect.outputs.items) |*output| output.* = remap[@intFromEnum(output.*)].?;
+            self.effect.nodes.deinit(allocator);
+            self.effect.nodes = packed_nodes;
         }
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
@@ -3874,6 +3933,7 @@ const AliasEffect = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
+        defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -3909,14 +3969,14 @@ const AliasEffect = struct {
                         .operand = operand,
                         .expected = expected,
                         .origin = operation.diagnostic.?,
-                    })) return builder.effect.seal(allocator);
+                    })) return builder.seal(allocator);
                 },
                 else => return error.UnsupportedProjection,
             }
         }
         for (ports, 0..) |_, port|
             try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
-        return builder.effect.seal(allocator);
+        return builder.seal(allocator);
     }
 
     const Import = struct {
@@ -4043,21 +4103,22 @@ const AliasEffect = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
+        defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
         defer prefix.pending.deinit(allocator);
         defer prefix.assumptions.deinit(allocator);
-        if (!try prefix.checks(&builder, allocator)) return builder.effect.seal(allocator);
+        if (!try prefix.checks(&builder, allocator)) return builder.seal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.memo.deinit(allocator);
         defer suffix.pending.deinit(allocator);
         defer suffix.assumptions.deinit(allocator);
-        if (!try suffix.checks(&builder, allocator)) return builder.effect.seal(allocator);
+        if (!try suffix.checks(&builder, allocator)) return builder.seal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
-        return builder.effect.seal(allocator);
+        return builder.seal(allocator);
     }
 
     fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
@@ -4482,6 +4543,7 @@ test "sparse compositional graph imports a shared boundary producer once" {
     var builder: AliasEffect.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, left.nodes.items[0..2]);
     var prefix: AliasEffect.Import = .{ .effect = &left };
     defer prefix.memo.deinit(allocator);
@@ -4607,4 +4669,24 @@ test "sparse compositional graph composes copies of evaluated storage snapshots"
             try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
         }
     }
+}
+
+test "sparse compositional graph frees unobserved copy terms at publication" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    for (0..256) |_| {
+        try block.emitFrom(allocator, a, b, .copy);
+        try block.emitFrom(allocator, b, a, .copy);
+    }
+    try block.emit(allocator, a, .{ .set = false });
+    try block.emit(allocator, b, .{ .set = false });
+    var effect = try AliasEffect.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), effect.nodes.capacity);
+    try std.testing.expectEqualSlices(AliasEffect.Id, &.{ .no, .no }, effect.outputs.items);
 }
