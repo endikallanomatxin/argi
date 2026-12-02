@@ -1906,6 +1906,8 @@ fn GenerationClosure(comptime width: usize) type {
 
         const Failure = struct { arm: usize, operation: StitchedCompositions.Operation };
 
+        entry: Labels,
+        anchor_count: u32,
         normal: std.AutoArrayHashMapUnmanaged(Labels, void) = .empty,
         failures: std.AutoHashMapUnmanaged(Failure, void) = .empty,
 
@@ -1914,10 +1916,15 @@ fn GenerationClosure(comptime width: usize) type {
             self.failures.deinit(allocator);
         }
 
-        fn normalize(tokens: [width]Coordinate) Labels {
+        fn normalize(tokens: [width]Coordinate, anchors: u32) struct { labels: Labels, next: u32 } {
             var labels: Labels = undefined;
-            var count: u32 = 0;
+            var count = anchors;
             for (tokens, 0..) |token, index| {
+                const label = @intFromEnum(token.local);
+                if (token.instance == std.math.maxInt(u64) and label < anchors) {
+                    labels[index] = label;
+                    continue;
+                }
                 for (tokens[0..index], 0..) |previous, prior| {
                     if (std.meta.eql(token, previous)) {
                         labels[index] = labels[prior];
@@ -1928,7 +1935,7 @@ fn GenerationClosure(comptime width: usize) type {
                     count += 1;
                 }
             }
-            return labels;
+            return .{ .labels = labels, .next = count };
         }
 
         fn external(label: u32) Coordinate {
@@ -1954,11 +1961,12 @@ fn GenerationClosure(comptime width: usize) type {
                 if (arm.frontier() != count) return error.InvalidInterface;
             }
 
-            var result: Self = .{};
-            errdefer result.deinit(allocator);
             var tokens: [width]Coordinate = undefined;
             for (entry, &tokens) |label, *token| token.* = external(label);
-            try result.normal.put(allocator, normalize(tokens), {});
+            const canonical = normalize(tokens, 0);
+            var result: Self = .{ .entry = canonical.labels, .anchor_count = canonical.next };
+            errdefer result.deinit(allocator);
+            try result.normal.put(allocator, result.entry, {});
             if (arms.len == 0) return result;
             var evaluation: Interpreter = .{ .root = arms[0], .allocator = allocator };
             defer evaluation.deinit();
@@ -1982,7 +1990,7 @@ fn GenerationClosure(comptime width: usize) type {
                         else
                             external(label);
                     }
-                    try result.normal.put(allocator, normalize(tokens), {});
+                    try result.normal.put(allocator, normalize(tokens, result.anchor_count).labels, {});
                 }
             }
             return result;
@@ -2008,7 +2016,7 @@ test "sparse compositional graph closes generation loops by boundary equality" {
     defer stale.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), stale.normal.count());
     try std.testing.expect(stale.normal.contains(.{ 0, 0 }));
-    try std.testing.expect(stale.normal.contains(.{ 0, 1 }));
+    try std.testing.expect(stale.normal.contains(.{ 1, 0 }));
     var failures = stale.failures.keyIterator();
     try std.testing.expectEqual(@as(u32, 0), @intFromEnum(failures.next().?.operation.local));
 
@@ -2024,7 +2032,10 @@ test "sparse compositional graph closes generation loops by boundary equality" {
     _ = try refreshed_graph.append(allocator, &refreshed);
     var live = try Closure.close(allocator, &.{.{ .leaf = &refreshed_graph }}, .{ generation, snapshot }, .{ 7, 7 });
     defer live.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), live.normal.count());
+    try std.testing.expectEqual(@as(u32, 1), live.anchor_count);
+    try std.testing.expectEqual(@as(usize, 2), live.normal.count());
+    try std.testing.expect(live.normal.contains(live.entry));
+    try std.testing.expect(live.normal.contains(.{ 1, 1 }));
     try std.testing.expectEqual(@as(usize, 0), live.failures.count());
 }
 
@@ -2050,10 +2061,12 @@ test "sparse compositional graph closes alternatives without mixing their genera
 
     var closure = try GenerationClosure(3).close(allocator, &arms, .{ generation, left, right }, .{ 0, 0, 0 });
     defer closure.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 3), closure.normal.count());
+    try std.testing.expectEqual(@as(usize, 5), closure.normal.count());
     try std.testing.expect(closure.normal.contains(.{ 0, 0, 0 }));
-    try std.testing.expect(closure.normal.contains(.{ 0, 0, 1 }));
-    try std.testing.expect(closure.normal.contains(.{ 0, 1, 0 }));
+    try std.testing.expect(closure.normal.contains(.{ 1, 1, 0 }));
+    try std.testing.expect(closure.normal.contains(.{ 1, 0, 1 }));
+    try std.testing.expect(closure.normal.contains(.{ 1, 1, 2 }));
+    try std.testing.expect(closure.normal.contains(.{ 1, 2, 1 }));
     try std.testing.expectEqual(@as(usize, 2), closure.failures.count());
     for (2..4) |arm| {
         try std.testing.expect(closure.failures.contains(.{

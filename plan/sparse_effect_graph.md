@@ -805,3 +805,15 @@ report the two reachable stale-observation failures. This remains an
 explicit finite oracle. Guarded alternatives, independence across
 larger interfaces and publishing a reusable loop transformer remain
 open.
+
+Loop closure now anchors the distinct entry generations. Later states
+may keep a named entry token or introduce a fresh equivalence class.
+Only unnamed classes are renumbered when a state returns to the loop
+boundary. This distinguishes the zero-iteration output from a
+refreshed output even when both have the same internal equalities.
+The refreshed loop reaches two normalized states and then stabilizes.
+In the alternative-arm test, five anchored states refine the three
+unanchored partitions. This is the information another summary would
+need to compare the loop output against a caller's retained input
+snapshot. A reusable loop node still needs to instantiate the
+anchored classes and their fresh counterparts into the caller.
