@@ -1263,3 +1263,14 @@ Composition shares the reduced prefix directly, retaining its
 ordered diagnostic roots. Allocation accounting confirms that all
 suffix storage can be freed while the composed summary remains live,
 and a failing allocator verifies that composition reserves no memory.
+
+Alias decision chains now discard repeated predicates even when
+other decisions intervene. Traversing the fallback establishes
+that each earlier predicate was false, so later tests of those
+same unordered pairs can be bypassed before allocating terms.
+The importer caches only results computed without these path
+assumptions. Distinct roots with shared tails can therefore revisit
+nodes, a tradeoff to measure before adopting this representation.
+Two interleaved writes repeated across 4,096 compositions retain
+the original term count. A concrete storage oracle checks every
+alias partition and initial Boolean valuation for three ports.

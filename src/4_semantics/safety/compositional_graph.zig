@@ -3919,6 +3919,7 @@ const AliasEffect = struct {
         memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
         inputs: ?*Import = null,
         pending: std.ArrayList(Term) = .empty,
+        excluded: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
         const Term = struct {
             source: *Import,
@@ -3934,56 +3935,43 @@ const AliasEffect = struct {
         };
 
         fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) !Id {
+            if (self.memo.get(id)) |existing| return existing;
             self.pending.clearRetainingCapacity();
+            self.excluded.clearRetainingCapacity();
             var current: Term = .{ .source = self, .id = id };
             var result: Id = while (true) {
                 if (current.id == .no or current.id == .yes) break current.id;
-                if (current.source.memo.get(current.id)) |existing| break existing;
+                // A cached root is reusable only without path assumptions.
+                if (self.excluded.count() == 0) {
+                    if (current.source.memo.get(current.id)) |existing| break existing;
+                }
                 const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
                 switch (node) {
                     .constant => unreachable,
                     .input => {
                         const resolved = current.resolve();
-                        if (resolved.source == current.source) {
-                            const entry = try builder.intern(allocator, node);
-                            try current.source.memo.put(allocator, current.id, entry);
-                            break entry;
-                        }
-                        try self.pending.append(allocator, current);
+                        if (resolved.source == current.source)
+                            break try builder.intern(allocator, node);
                         current = resolved;
                     },
                     .select => |select| {
-                        try self.pending.append(allocator, current);
-                        current = (Term{ .source = current.source, .id = select.fallback }).resolve();
-                        while (true) {
-                            const previous = switch (current.source.effect.nodes.items[@intFromEnum(current.id)]) {
-                                .select => |candidate| candidate,
-                                else => break,
-                            };
-                            const same = previous.read == select.read and previous.write == select.write;
-                            const reversed = previous.read == select.write and previous.write == select.read;
-                            if (!same and !reversed) break;
-                            // The fallback is only reached when this alias test is false.
-                            current = (Term{ .source = current.source, .id = previous.fallback }).resolve();
-                        }
+                        const low: u64 = @min(select.read, select.write);
+                        const high: u64 = @max(select.read, select.write);
+                        const predicate = try self.excluded.getOrPut(allocator, (high << 32) | low);
+                        if (!predicate.found_existing) try self.pending.append(allocator, current);
+                        current = .{ .source = current.source, .id = select.fallback };
                     },
                 }
             };
             while (self.pending.pop()) |item| {
-                switch (item.source.effect.nodes.items[@intFromEnum(item.id)]) {
-                    .select => |select| {
-                        const constant: Id = if (select.value) .yes else .no;
-                        if (result != constant) {
-                            var reduced = select;
-                            reduced.fallback = result;
-                            result = try builder.intern(allocator, .{ .select = reduced });
-                        }
-                    },
-                    .input => {},
-                    .constant => unreachable,
+                var select = item.source.effect.nodes.items[@intFromEnum(item.id)].select;
+                const constant: Id = if (select.value) .yes else .no;
+                if (result != constant) {
+                    select.fallback = result;
+                    result = try builder.intern(allocator, .{ .select = select });
                 }
-                try item.source.memo.put(allocator, item.id, result);
             }
+            if (id != .no and id != .yes) try self.memo.put(allocator, id, result);
             return result;
         }
 
@@ -4020,10 +4008,12 @@ const AliasEffect = struct {
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
         defer prefix.pending.deinit(allocator);
+        defer prefix.excluded.deinit(allocator);
         if (!try prefix.checks(&builder, allocator)) return builder.effect.seal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.memo.deinit(allocator);
         defer suffix.pending.deinit(allocator);
+        defer suffix.excluded.deinit(allocator);
         if (!try suffix.checks(&builder, allocator)) return builder.effect.seal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
@@ -4383,4 +4373,42 @@ test "sparse compositional graph releases the suffix after a terminal prefix" {
     var output: [1]bool = undefined;
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), result.apply(&.{0}, &.{false}, &output));
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(23)), result.apply(&.{0}, &.{true}, &output));
+}
+
+test "sparse compositional graph bounds interleaved writes under all alias partitions" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+        .{ .region = 3, .kind = .occupancy },
+    };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, ports[0], .{ .set = false });
+    try block.emit(allocator, ports[1], .{ .set = true });
+    var body = try AliasEffect.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+
+    var result = body.share();
+    defer result.deinit(allocator);
+    for (0..4096) |_| {
+        const next = try result.then(allocator, &body);
+        result.deinit(allocator);
+        result = next;
+        try std.testing.expectEqual(body.nodes.items.len, result.nodes.items.len);
+    }
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (partitions) |mapping| {
+        for (0..8) |bits| {
+            var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            storage[mapping[0]] = false;
+            storage[mapping[1]] = true;
+            var output: [3]bool = undefined;
+            try std.testing.expectEqual(null, result.apply(&mapping, &input, &output));
+            try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+        }
+    }
 }
