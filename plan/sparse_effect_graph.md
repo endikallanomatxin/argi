@@ -863,3 +863,14 @@ validity preserves all five correlated states and removes both stale
 read diagnostics. Negating one guard recovers only that arm's diagnostic.
 These are boundary guards for the finite oracle. Lowering nested control
 from the Semantic Graph still requires shared control and value joins.
+
+For the loop model where each iteration chooses one atomic arm,
+the component experiment groups each arm's entire footprint with
+its guard operands and merges ports sharing an entry token. Disjoint
+components can interleave because each arm acts on only one component.
+Fresh generations cannot introduce equality between components.
+The test discovers 64 independent renewal components and then verifies
+that an equality guard and a shared entry token merge four of them.
+The discovery experiment currently probes every port for each arm.
+The existing closure still enumerates joint rows; the component
+partition is the input needed to replace that enumeration.

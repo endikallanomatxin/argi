@@ -2045,6 +2045,53 @@ fn GenerationClosure(comptime width: usize) type {
             guard: ?struct { left: usize, right: usize, equal: bool } = null,
         };
 
+        fn componentRoot(parents: *[width]usize, index: usize) usize {
+            var current = index;
+            while (parents[current] != current) {
+                parents[current] = parents[parents[current]];
+                current = parents[current];
+            }
+            return current;
+        }
+
+        // Every arm is atomic. Its whole footprint, including its guard,
+        // stays in one component. Equal entry tokens also stay together.
+        fn components(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) ![width]usize {
+            var parents: [width]usize = undefined;
+            var anchors: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+            defer anchors.deinit(allocator);
+            for (entry, 0..) |label, index| {
+                const anchor = try anchors.getOrPut(allocator, label);
+                if (!anchor.found_existing) anchor.value_ptr.* = index;
+                parents[index] = anchor.value_ptr.*;
+            }
+            for (arms) |arm| {
+                var first: ?usize = null;
+                if (arm.guard) |guard| {
+                    if (guard.left >= width or guard.right >= width) return error.InvalidInterface;
+                    first = guard.left;
+                    const left = componentRoot(&parents, guard.left);
+                    const right = componentRoot(&parents, guard.right);
+                    parents[right] = left;
+                }
+                var matched: usize = 0;
+                for (ports, 0..) |property, index| {
+                    if (arm.graph.port(property) == null) continue;
+                    matched += 1;
+                    if (first) |anchor| {
+                        const root = componentRoot(&parents, index);
+                        parents[root] = componentRoot(&parents, anchor);
+                    } else first = index;
+                }
+                if (matched != arm.graph.frontier()) return error.InvalidInterface;
+            }
+            for (0..width) |index| {
+                const root = componentRoot(&parents, index);
+                parents[index] = root;
+            }
+            return parents;
+        }
+
         fn close(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) !Self {
             for (ports, 0..) |property, index| {
                 if (property.kind != .generation) return error.InvalidInterface;
@@ -2303,4 +2350,32 @@ test "sparse compositional graph indexes generation classes across a wide bounda
     try std.testing.expectEqual(@as(u32, 5120), current.next);
     for (current.labels, 0..) |label, index|
         try std.testing.expectEqual(@as(u32, @intCast(if (index % 2 == 0) index else 4096 + index / 4)), label);
+}
+
+test "sparse compositional graph separates independent loop arms and joins correlated inputs" {
+    const allocator = std.testing.allocator;
+    const count = 64;
+    const Closure = GenerationClosure(count);
+    var ports: [count]Property = undefined;
+    var labels: [count]u32 = undefined;
+    var blocks = [_]Block{.{}} ** count;
+    defer for (&blocks) |*block| block.deinit(allocator);
+    var graphs = [_]Composition{.{}} ** count;
+    defer for (&graphs) |*graph| graph.deinit(allocator);
+    var arms: [count]Closure.Arm = undefined;
+    for (&ports, &labels, &blocks, &graphs, &arms, 0..) |*port, *label, *block, *graph, *arm, index| {
+        port.* = .{ .region = @intCast(index), .kind = .generation };
+        label.* = @intCast(index);
+        try block.emit(allocator, port.*, .fresh);
+        _ = try graph.append(allocator, block);
+        arm.* = .{ .graph = .{ .leaf = graph } };
+    }
+    const independent = try Closure.components(allocator, &arms, ports, labels);
+    for (independent, 0..) |component, index| try std.testing.expectEqual(index, component);
+
+    labels[3] = labels[5];
+    arms[0].guard = .{ .left = 3, .right = 4, .equal = true };
+    const merged = try Closure.components(allocator, &arms, ports, labels);
+    for ([_]usize{ 3, 4, 5 }) |index| try std.testing.expectEqual(merged[0], merged[index]);
+    try std.testing.expect(merged[6] != merged[0]);
 }
