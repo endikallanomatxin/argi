@@ -131,9 +131,25 @@ const Composition = struct {
         return self.control_connections.get(check);
     }
 
-    // Property coordinates must already be exact. Distinct keys of the
-    // same kind must denote disjoint locations for this operation.
+    const Substitution = std.AutoHashMapUnmanaged(u32, u32);
+
+    fn instantiate(property: Property, substitution: ?*const Substitution) Property {
+        const mapping = substitution orelse return property;
+        return .{ .region = mapping.get(property.region) orelse property.region, .kind = property.kind };
+    }
+
     fn append(self: *Composition, allocator: std.mem.Allocator, right: *const Block) !Stats {
+        return self.appendMapped(allocator, right, null);
+    }
+
+    // Distinct instantiated region IDs still require a separation proof.
+    // In particular, different IDs alone cannot discharge may-overlap.
+    fn appendMapped(
+        self: *Composition,
+        allocator: std.mem.Allocator,
+        right: *const Block,
+        substitution: ?*const Substitution,
+    ) !Stats {
         const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
         var stats: Stats = .{};
         var work: std.ArrayList(Work) = .empty;
@@ -145,8 +161,15 @@ const Composition = struct {
         var known_copies: std.ArrayList(Work) = .empty;
         defer known_copies.deinit(allocator);
 
-        for (right.boundary.keys(), right.boundary.values()) |property, destination| {
+        var instantiated: std.AutoHashMapUnmanaged(Property, void) = .empty;
+        defer instantiated.deinit(allocator);
+        for (right.boundary.keys(), right.boundary.values()) |local, destination| {
             stats.ports += 1;
+            const property = instantiate(local, substitution);
+            if (substitution != null) {
+                if ((try instantiated.getOrPut(allocator, property)).found_existing)
+                    return error.AliasRequiresSpecialization;
+            }
             const source = (self.boundary.get(property) orelse continue).output;
             try connections.append(allocator, .{ .input = destination.input, .output = source });
             stats.links += 1;
@@ -202,8 +225,8 @@ const Composition = struct {
             self.connections.putAssumeCapacityNoClobber(.{ .instance = instance, .local = link.input }, link.output);
         for (bypass.items) |operation|
             self.bypass.putAssumeCapacity(.{ .instance = instance, .local = operation }, {});
-        for (right.boundary.keys(), right.boundary.values()) |property, destination| {
-            const port = self.boundary.getOrPutAssumeCapacity(property);
+        for (right.boundary.keys(), right.boundary.values()) |local, destination| {
+            const port = self.boundary.getOrPutAssumeCapacity(instantiate(local, substitution));
             if (!port.found_existing) port.value_ptr.input = .{ .instance = instance, .local = destination.input };
             if (!port.found_existing or destination.output != destination.input)
                 port.value_ptr.output = .{ .instance = instance, .local = destination.output };
@@ -370,4 +393,34 @@ test "sparse compositional graph stitches control independently of property over
     try std.testing.expectEqual(Composition.Operation{ .instance = @enumFromInt(0), .local = @enumFromInt(0) }, first);
     try std.testing.expectEqual(null, composed.controlPredecessor(first));
     try std.testing.expectEqual(@as(usize, 0), composed.connections.count());
+}
+
+test "sparse compositional graph substitutes boundaries before committing rewrites" {
+    const allocator = std.testing.allocator;
+    var left: Block = .{};
+    defer left.deinit(allocator);
+    try left.emit(allocator, .{ .region = 1, .kind = .occupancy }, .{ .set = false });
+    var right: Block = .{};
+    defer right.deinit(allocator);
+    try right.emit(allocator, .{ .region = 9, .kind = .occupancy }, .{ .set = true });
+    try right.emit(allocator, .{ .region = 10, .kind = .occupancy }, .{ .require = false });
+
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.append(allocator, &left);
+    var substitution: Composition.Substitution = .empty;
+    defer substitution.deinit(allocator);
+    try substitution.put(allocator, 9, 1);
+    try substitution.put(allocator, 10, 1);
+    // Folding the check from the left's constant would be unsound here:
+    // the right block's first write actually precedes that check.
+    try std.testing.expectError(error.AliasRequiresSpecialization, composed.appendMapped(allocator, &right, &substitution));
+    try std.testing.expectEqual(@as(usize, 1), composed.blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), composed.connections.count());
+    try std.testing.expectEqual(@as(usize, 0), composed.bypass.count());
+
+    try substitution.put(allocator, 9, 2);
+    const stats = try composed.appendMapped(allocator, &right, &substitution);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 2, .links = 2 }, stats);
+    try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
 }

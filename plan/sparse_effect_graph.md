@@ -541,3 +541,17 @@ the predecessor order. The test composes disjoint properties and checks
 that it creates one control seam and zero data seams. This models
 straight-line normal continuation; branches and control join are still
 outside the core.
+
+Deferred region substitution now remaps property keys at the boundary.
+An injective mapping can expose seams while sharing the existing indexed
+interior. Before processing the worklist, composition detects collisions
+between instantiated keys. The test uses a write and check through
+different symbolic ports: identifying them would make it unsound to
+fold the check using the caller's entry value. The builder rejects that
+case without committing any links or rewrite decisions. With distinct
+mapped keys it folds the check after visiting the producer and consumer.
+
+This is a fail-closed fast path. Unknown overlap still needs a caller
+proof or conservative dependency representation. The next comparison
+is whether rebuilding only the collided use chains can recover
+the exact semantics while retaining unchanged interiors.
