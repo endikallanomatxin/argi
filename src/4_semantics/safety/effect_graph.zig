@@ -488,46 +488,21 @@ const CheckedWrites = struct {
     const Overlay = struct {
         allocator: std.mem.Allocator,
         input: []const State,
+        parent: ?*const Overlay = null,
         writes: std.AutoHashMapUnmanaged(Region, State) = .empty,
 
         fn read(self: *const Overlay, region: Region) State {
-            return self.writes.get(region) orelse self.input[@intFromEnum(region)];
+            var layer: ?*const Overlay = self;
+            while (layer) |current| : (layer = current.parent) {
+                if (current.writes.get(region)) |value| return value;
+            }
+            return self.input[@intFromEnum(region)];
         }
 
         fn write(self: *Overlay, region: Region, value: State) !void {
             try self.writes.put(self.allocator, region, value);
         }
     };
-
-    // Visitor receives violations from the prefix of either path and normal
-    // returns from the continuation. An overlay is valid only for the call.
-    fn continueClosure(
-        loop: Closure,
-        continuation: *const CheckedWrites,
-        allocator: std.mem.Allocator,
-        input: []const State,
-        visitor: anytype,
-    ) !void {
-        var storage: Overlay = .{ .allocator = allocator, .input = input };
-        defer storage.writes.deinit(allocator);
-        if (try continuation.interpret(&storage)) |region| {
-            try visitor.violation(region);
-        } else {
-            try visitor.normal(&storage);
-        }
-
-        storage.writes.clearRetainingCapacity();
-        if (try loop.body.interpret(&storage)) |region| {
-            try visitor.violation(region);
-            return;
-        }
-        if (loop.repeated_violation) |region| try visitor.violation(region);
-        if (try continuation.interpret(&storage)) |region| {
-            try visitor.violation(region);
-        } else {
-            try visitor.normal(&storage);
-        }
-    }
 
     // Compile after exact alias substitution. A check before its region's
     // first write is the only kind whose result can change after success.
@@ -762,6 +737,60 @@ test "safety effect graph checked overwrite loops stabilize without a state prod
     }
 }
 
+const ControlGraph = struct {
+    const Id = enum(u32) { _ };
+    const Node = union(enum) {
+        exit,
+        linear: struct { body: *const CheckedWrites, next: Id },
+        choice: struct { left: Id, right: Id },
+        repeat: struct { loop: CheckedWrites.Closure, next: Id },
+    };
+
+    // Each successor is an earlier node, allowing immutable shared tails.
+    nodes: []const Node,
+
+    fn run(self: ControlGraph, root: Id, storage: *CheckedWrites.Overlay, visitor: anytype) !void {
+        var current = root;
+        while (true) {
+            switch (self.nodes[@intFromEnum(current)]) {
+                .exit => return visitor.normal(storage),
+                .linear => |linear| {
+                    if (try linear.body.interpret(storage)) |region|
+                        return visitor.violation(region);
+                    current = successor(current, linear.next);
+                },
+                .choice => |choice| {
+                    try self.fork(successor(current, choice.left), storage, visitor);
+                    current = successor(current, choice.right);
+                },
+                .repeat => |repeat| {
+                    const next = successor(current, repeat.next);
+                    try self.fork(next, storage, visitor);
+                    if (try repeat.loop.body.interpret(storage)) |region|
+                        return visitor.violation(region);
+                    if (repeat.loop.repeated_violation) |region| try visitor.violation(region);
+                    current = next;
+                },
+            }
+        }
+    }
+
+    fn fork(self: ControlGraph, root: Id, parent: *const CheckedWrites.Overlay, visitor: anytype) anyerror!void {
+        var storage: CheckedWrites.Overlay = .{
+            .allocator = parent.allocator,
+            .input = parent.input,
+            .parent = parent,
+        };
+        defer storage.writes.deinit(storage.allocator);
+        return self.run(root, &storage, visitor);
+    }
+
+    fn successor(current: Id, next: Id) Id {
+        std.debug.assert(@intFromEnum(next) < @intFromEnum(current));
+        return next;
+    }
+};
+
 test "safety effect graph loop composition preserves normal exits and both sources of violations" {
     const allocator = std.testing.allocator;
     const a: Region = @enumFromInt(0);
@@ -797,9 +826,54 @@ test "safety effect graph loop composition preserves normal exits and both sourc
 
     const loop = try body.closure(allocator);
     var events: Events = .{};
-    try CheckedWrites.continueClosure(loop, &continuation, allocator, input, &events);
+    const graph: ControlGraph = .{ .nodes = &.{
+        .exit,
+        .{ .linear = .{ .body = &continuation, .next = @enumFromInt(0) } },
+        .{ .repeat = .{ .loop = loop, .next = @enumFromInt(1) } },
+    } };
+    var storage: CheckedWrites.Overlay = .{ .allocator = allocator, .input = input };
+    defer storage.writes.deinit(allocator);
+    try graph.run(@enumFromInt(2), &storage, &events);
     try std.testing.expectEqual(@as(u8, 3), events.failures);
     try std.testing.expectEqual(@as(usize, 1), events.exits);
     try std.testing.expectEqual(State.occupied, input[0]);
     try std.testing.expectEqual(State.vacant, input[1]);
+}
+
+test "safety effect graph shares nested choice tails without mixing branch writes" {
+    const allocator = std.testing.allocator;
+    const a: Region = @enumFromInt(0);
+    const b: Region = @enumFromInt(1);
+    var writer: CheckedWrites = .{};
+    defer writer.deinit(allocator);
+    try writer.tail.write(allocator, a, .occupied);
+    try writer.tail.write(allocator, b, .occupied);
+
+    const graph: ControlGraph = .{ .nodes = &.{
+        .exit,
+        .{ .linear = .{ .body = &writer, .next = @enumFromInt(0) } },
+        .{ .choice = .{ .left = @enumFromInt(1), .right = @enumFromInt(0) } },
+        .{ .choice = .{ .left = @enumFromInt(2), .right = @enumFromInt(0) } },
+    } };
+    const Events = struct {
+        vacant: usize = 0,
+        occupied: usize = 0,
+
+        fn violation(_: *@This(), _: Region) !void {
+            return error.UnexpectedViolation;
+        }
+
+        fn normal(self: *@This(), storage: *const CheckedWrites.Overlay) !void {
+            try std.testing.expectEqual(storage.read(a), storage.read(b));
+            switch (storage.read(a)) {
+                .vacant => self.vacant += 1,
+                .occupied => self.occupied += 1,
+            }
+        }
+    };
+    var storage: CheckedWrites.Overlay = .{ .allocator = allocator, .input = &.{ .vacant, .vacant } };
+    defer storage.writes.deinit(allocator);
+    var events: Events = .{};
+    try graph.run(@enumFromInt(3), &storage, &events);
+    try std.testing.expectEqual(Events{ .vacant = 2, .occupied = 1 }, events);
 }

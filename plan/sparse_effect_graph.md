@@ -257,3 +257,18 @@ that together retain only two overlay entries. This measures overlay
 size, not elapsed time. The experiment composes one specialized loop with
 a straight-line continuation; arbitrary nested choices and compact
 publication of their outputs are separate problems.
+
+## Shared control tails
+
+An immutable array of control nodes now connects linear effects, choices
+and specialized loop closures by 32-bit successor IDs. A loop's zero and
+positive exits target the same successor. A branch borrows its parent's
+sparse overlay and records only its own writes, so evaluating another
+branch cannot observe the first branch's changes. The test publishes two
+correlated writes as one outcome through nested choices, alongside the
+unchanged outcome. The loop test uses the same graph interpreter.
+
+Control sharing bounds the representation of common tails. Interpretation
+still enumerates paths and each overlay read may search its parent chain.
+This establishes a compact graph representation for the experiment,
+without claiming that evaluating arbitrary branching graphs is cheap.
