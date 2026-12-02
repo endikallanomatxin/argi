@@ -4260,8 +4260,7 @@ const Domain = struct {
         if (self.runtimeProof(statement)) |proof|
             try retired.append(self.context.allocator, .{ .slot = proof, .value = .no });
         const moved = try self.applyRetirements(try self.applyEffect(state, move), retired.items);
-        try self.validateRetention(evidence.dependencies, &coordinates);
-        return moved.then(try Product.retention(evidence.dependencies, self.context, self.arena), self.context, self.arena);
+        return self.retainMovedDependencies(moved, evidence.dependencies, &coordinates);
     }
 
     fn checkedBackingSeparation(self: Domain, bindings: [2]graph.GlobalBindingId, pointer: graph.GlobalNodeId) !decision.Formula {
@@ -4337,7 +4336,7 @@ const Domain = struct {
         }
         const retention = projection orelse return error.UnrepresentedObservation;
 
-        const transferred = if (retention.index) |indices| blk: {
+        if (retention.index) |indices| {
             if (indices.written != null and destination == null) return error.InvalidEvidenceCoordinate;
             const written = if (indices.written != null)
                 indices.written.?
@@ -4356,16 +4355,19 @@ const Domain = struct {
             const coordinates = [3]Slot{ indices.write, indices.other_vacant, abstract orelse indices.write };
             const reserved = coordinates[0..if (abstract == null) 2 else 3];
             for (reserved) |slot| try self.validateIndependentEvidenceSlot(slot, &.{});
-            try self.validateRetention(retention.dependencies, reserved);
             const authorized_entry = try self.apply(ready, try self.evidenceBit(indices.write), &.{});
-            break :blk try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, moved_value, source.binding_use, indices.queried, written, indices.other_vacant);
-        } else blk: {
-            try self.validateRetention(retention.dependencies, &.{});
-            break :blk try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, moved_value);
-        };
-        if (retention.dependencies.len == 0) return transferred;
-        const retain = try Product.retention(retention.dependencies, self.context, self.arena);
-        return transferred.then(retain, self.context, self.arena);
+            const moved_state = try self.moveIntoProjectedSlot(authorized_entry, destination, abstract, moved_value, source.binding_use, indices.queried, written, indices.other_vacant);
+            return self.retainMovedDependencies(moved_state, retention.dependencies, reserved);
+        }
+        const moved_state = try self.custodyMove(state, destination orelse return error.UnsupportedTransformerNode, moved_value);
+        return self.retainMovedDependencies(moved_state, retention.dependencies, &.{});
+    }
+
+    fn retainMovedDependencies(self: Domain, state: State, dependencies: []const decision.Relation.Dependency, reserved: []const Slot) !State {
+        if (dependencies.len == 0) return state;
+        try self.validateRetention(dependencies, reserved);
+        const effect = try Product.retention(dependencies, self.context, self.arena);
+        return state.then(effect, self.context, self.arena);
     }
 
     fn moveIntoProjectedSlot(
