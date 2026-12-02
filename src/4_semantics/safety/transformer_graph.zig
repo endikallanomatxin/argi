@@ -156,7 +156,6 @@ pub const Evidence = struct {
     /// Provenance classes share the same order in every represented place.
     custody_origins: []const CustodyOrigins = &.{},
     track_owner_fields: bool = false,
-    custody_observations: []const CustodyObservation = &.{},
     choice_payloads: []const ChoicePayload = &.{},
     /// Materialized plain values at a fragment entry. Their binding
     /// coordinates describe initialization rather than payload bits.
@@ -267,12 +266,6 @@ pub const Evidence = struct {
     pub const CustodyOrigins = struct {
         binding: graph.GlobalBindingId,
         classes: []const Slot,
-    };
-
-    pub const CustodyObservation = struct {
-        binding: graph.GlobalBindingId,
-        target: graph.GlobalBindingId,
-        live: Slot,
     };
 
     pub const VirtualHandle = struct {
@@ -544,9 +537,8 @@ fn inferProductFlow(
     const headers = try allocator.alloc(?Product, flow.blocks.len);
     defer allocator.free(headers);
     @memset(headers, null);
-    var observations: std.ArrayList(Evidence.CustodyObservation) = .empty;
+    var observations: std.ArrayList(CustodyObservation) = .empty;
     defer observations.deinit(allocator);
-    try observations.appendSlice(allocator, evidence.custody_observations);
     if (evidence.result_prefix_slots > evidence.extra_slots or
         (evidence.result_prefix_slots != 0 and bindings.len == 0)) return error.InvalidEvidenceCoordinate;
     const unsigned_start = try std.math.add(usize, bindings.len, evidence.extra_slots);
@@ -701,7 +693,6 @@ fn inferProductFlow(
         defer copies.deinit(allocator);
         var seen: std.AutoHashMapUnmanaged(graph.GlobalBindingId, void) = .empty;
         defer seen.deinit(allocator);
-        for (observations.items) |observation| try seen.put(allocator, observation.binding, {});
 
         for (flow.blocks) |block| {
             if (block.action != .statement) continue;
@@ -844,7 +835,6 @@ fn inferProductFlow(
         .storage_authorizations = storage_authorizations.items,
         .observed_backings = evidence.observed_backings,
         .reservation_checks = reservation_checks.items,
-        .explicit_custody_observations = evidence.custody_observations.len,
         .authority = evidence.authority,
         .virtual_handles = evidence.virtual_handles,
         .virtual_methods = evidence.virtual_methods,
@@ -1949,6 +1939,12 @@ fn unsignedWidth(semantic: *const graph.GlobalSemanticGraph, id: graph.GlobalTyp
     };
 }
 
+const CustodyObservation = struct {
+    binding: graph.GlobalBindingId,
+    target: graph.GlobalBindingId,
+    live: Slot,
+};
+
 const Domain = struct {
     pub const State = Product;
     arena: std.mem.Allocator,
@@ -1976,7 +1972,7 @@ const Domain = struct {
     local_start: usize,
     scalar_start: usize,
     scalar_locals: []const graph.GlobalBindingId,
-    custody_observations: []const Evidence.CustodyObservation,
+    custody_observations: []const CustodyObservation,
     custody_origins: []const Evidence.CustodyOrigins,
     track_owner_fields: bool = false,
     explicit_custody_origins: usize,
@@ -1991,7 +1987,6 @@ const Domain = struct {
     storage_authorizations: []const StorageAuthorization = &.{},
     observed_backings: []const Evidence.ObservedBacking,
     reservation_checks: []const ReservationCheck,
-    explicit_custody_observations: usize,
 
     authority: []const Evidence.Authority,
     virtual_handles: []const Evidence.VirtualHandle,
@@ -2091,11 +2086,10 @@ const Domain = struct {
             }
         }
         for (self.custody_observations, 0..) |observation, index| {
-            if (index < self.explicit_custody_observations) _ = try self.coordinate(observation.binding);
             try self.validateEvidenceSlot(observation.live);
             const binding = self.semantic.binding(observation.binding);
             const ty = self.semantic.semanticType(binding.ty);
-            const receiver = if (ty == .virtual and index >= self.explicit_custody_observations) blk: {
+            const receiver = if (ty == .virtual) blk: {
                 const value = localVirtualReceiver(self.semantic, binding.initialization orelse return error.InvalidEvidenceCoordinate, binding.ty) orelse
                     return error.InvalidEvidenceCoordinate;
                 break :blk self.semantic.semanticType(self.semantic.node(value).ty orelse return error.InvalidEvidenceCoordinate);
@@ -2427,7 +2421,7 @@ const Domain = struct {
     fn bindCustodyObservation(
         self: Domain,
         state: State,
-        observation: Evidence.CustodyObservation,
+        observation: CustodyObservation,
         rhs: graph.GlobalNodeId,
         permission: decision.Formula,
     ) !State {
@@ -2463,10 +2457,6 @@ const Domain = struct {
             return self.storeOpaqueUnsigned(state, binding, rhs, permission);
         if (std.mem.indexOfScalar(graph.GlobalBindingId, self.custody, binding) != null)
             return self.custodyMove(state, .{ .binding = binding }, rhs);
-        for (self.custody_observations) |observation| {
-            if (observation.binding == binding)
-                return self.bindCustodyObservation(state, observation, rhs, permission);
-        }
         for (self.choice_payloads) |payload| {
             if (payload.binding == binding) return self.packChoice(state, payload, rhs, permission);
         }
@@ -4659,7 +4649,7 @@ const Domain = struct {
                         break;
                     }
                 }
-                for (self.custody_observations[self.explicit_custody_observations..]) |local| {
+                for (self.custody_observations) |local| {
                     for (statements) |id| {
                         const node = self.semantic.node(id).content;
                         if (node != .binding_declaration or node.binding_declaration != local.binding) continue;
@@ -5721,6 +5711,7 @@ test "safety graph moves consume custody through the decision relation" {
         .source = location,
         .ty = reference_type,
         .mutability = .constant,
+        .initialization = @enumFromInt(5),
     });
     try semantic.nodes.appendSlice(a, &.{
         .{ .source = location, .ty = owner_type, .content = .{ .move_value = @enumFromInt(3) } },
@@ -5729,23 +5720,23 @@ test "safety graph moves consume custody through the decision relation" {
     });
     semantic.nodes.items[6].content.dereference.pointer = @enumFromInt(11);
     semantic.nodes.items[8].content.pointer_assignment.pointer = @enumFromInt(4);
-    const observed: Evidence = .{
-        .extra_slots = 1,
-        .custody = &.{ source, target },
-        .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(3) }},
-    };
-    const through_saved = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
-    const live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .input));
+    const declare_saved: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
+    try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .binding_declaration = saved } });
+    try semantic.node_refs.insert(a, 0, declare_saved);
+    semantic.blocks.items[0].nodes.len = 2;
+    const bindings = &.{ source, target };
+    const both: Evidence = .{ .custody = bindings };
+    const through_saved = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     const owned = try context.variable(decision.Relation.coordinate(@enumFromInt(0), .input));
     const vacant = try context.select(try context.variable(decision.Relation.coordinate(@enumFromInt(1), .input)), .no, .yes);
-    const ready = try context.select(live, try context.select(owned, vacant, .no), .no);
+    const ready = try context.select(owned, vacant, .no);
     try std.testing.expectEqual(ready, try through_saved.returnDomain(&context));
 
     try semantic.node_refs.append(a, @enumFromInt(8));
-    semantic.node_refs.items[0] = @enumFromInt(2);
-    semantic.node_refs.items[1] = @enumFromInt(10);
-    semantic.blocks.items[0].nodes.len = 3;
-    const stale = (try inferWithEvidence(&semantic, @enumFromInt(0), &.{ source, target, saved }, &.{}, observed, &context, .{})).?;
+    semantic.node_refs.items[1] = @enumFromInt(2);
+    semantic.node_refs.items[2] = @enumFromInt(10);
+    semantic.blocks.items[0].nodes.len = 4;
+    const stale = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     try std.testing.expectEqual(.no, stale.returns);
     try std.testing.expectEqual(.yes, stale.violates);
 
@@ -5763,27 +5754,21 @@ test "safety graph moves consume custody through the decision relation" {
     try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .binding_declaration = fresh } });
     const fresh_use: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
     try semantic.nodes.append(a, .{ .source = location, .ty = reference_type, .content = .{ .binding_use = fresh } });
-    semantic.node_refs.items[2] = declare;
-    const both: Evidence = .{
-        .extra_slots = 1,
-        .custody = &.{ source, target },
-        .custody_observations = &.{.{ .binding = saved, .target = source, .live = @enumFromInt(3) }},
-    };
-    const bindings = &.{ source, target, saved };
+    semantic.node_refs.items[3] = declare;
     var inspect = both;
     inspect.retain_local_observations = true;
     const rebound = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, inspect, &context, .{})).?;
-    const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .output));
-    const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(4), .output));
+    const old_live = try context.variable(decision.Relation.coordinate(@enumFromInt(2), .output));
+    const new_live = try context.variable(decision.Relation.coordinate(@enumFromInt(3), .output));
     try std.testing.expectEqual(.no, try context.select(old_live, rebound.returns, .no));
     try std.testing.expectEqual(.no, try context.select(new_live, rebound.returns, .no));
 
     const published = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
-    const published_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const published_cells: []const Slot = &.{ @enumFromInt(0), @enumFromInt(1) };
     try std.testing.expectEqualDeep(published, try published.instantiate(published_cells, published_cells, &context));
 
     try semantic.node_refs.append(a, @enumFromInt(8));
-    semantic.blocks.items[0].nodes.len = 4;
+    semantic.blocks.items[0].nodes.len = 5;
     const old_after_reborrow = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     try std.testing.expectEqual(.no, old_after_reborrow.returns);
     try std.testing.expectEqual(.yes, old_after_reborrow.violates);
@@ -5793,7 +5778,7 @@ test "safety graph moves consume custody through the decision relation" {
     const owned_and_vacant = try context.select(owned, vacant, .no);
     try std.testing.expectEqual(owned_and_vacant, try refreshed.returnDomain(&context));
     try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(3), &context, a));
-    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(4), &context, a));
+    try std.testing.expect(!try refreshed.readsEntry(@enumFromInt(2), &context, a));
 
     // Copying a saved handle after a move out and back cannot renew it.
     semantic.bindings.items[@intFromEnum(fresh)].initialization = @enumFromInt(11);
@@ -5802,14 +5787,14 @@ test "safety graph moves consume custody through the decision relation" {
     try std.testing.expectEqual(.yes, copied_stale.violates);
 
     // Copying before any move reflects the source's entry observation.
-    semantic.node_refs.items[0] = declare;
-    semantic.node_refs.items[1] = @enumFromInt(8);
-    semantic.blocks.items[0].nodes.len = 2;
+    semantic.node_refs.items[1] = declare;
+    semantic.node_refs.items[2] = @enumFromInt(8);
+    semantic.blocks.items[0].nodes.len = 3;
     const copied_live = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     try std.testing.expectEqual(ready, try copied_live.returnDomain(&context));
-    semantic.node_refs.items[0] = @enumFromInt(2);
-    semantic.node_refs.items[1] = @enumFromInt(10);
-    semantic.blocks.items[0].nodes.len = 4;
+    semantic.node_refs.items[1] = @enumFromInt(2);
+    semantic.node_refs.items[2] = @enumFromInt(10);
+    semantic.blocks.items[0].nodes.len = 5;
     semantic.bindings.items[@intFromEnum(fresh)].initialization = @enumFromInt(5);
 
     // Observing the same resident resource through a read-only handle
@@ -5827,7 +5812,7 @@ test "safety graph moves consume custody through the decision relation" {
         &context,
         .{},
     ));
-    semantic.blocks.items[0].nodes.len = 3;
+    semantic.blocks.items[0].nodes.len = 4;
     const ro_input: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
     const ro_call: graph.GlobalNodeId = @enumFromInt(@intFromEnum(ro_input) + 1);
     const ro_result: graph.GlobalNodeId = @enumFromInt(@intFromEnum(ro_input) + 2);
@@ -5859,7 +5844,7 @@ test "safety graph moves consume custody through the decision relation" {
     semantic.bindings.items[@intFromEnum(fresh)].initialization = @enumFromInt(5);
     semantic.bindings.items[@intFromEnum(fresh)].ty = reference_type;
     semantic.nodes.items[@intFromEnum(fresh_use)].ty = reference_type;
-    semantic.blocks.items[0].nodes.len = 4;
+    semantic.blocks.items[0].nodes.len = 5;
 
     const inner: graph.GlobalBlockId = @enumFromInt(semantic.blocks.items.len);
     const inner_start: u32 = @intCast(semantic.node_refs.items.len);
@@ -5867,10 +5852,12 @@ test "safety graph moves consume custody through the decision relation" {
     try semantic.blocks.append(a, .{ .nodes = .{ .start = inner_start, .len = 1 } });
     const nested: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
     try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .code_block = inner } });
-    semantic.node_refs.items[2] = nested;
+    semantic.node_refs.items[3] = nested;
     const after_scope = (try inferWithEvidence(&semantic, @enumFromInt(0), bindings, &.{}, both, &context, .{})).?;
     try std.testing.expectEqual(.no, after_scope.returns);
     try std.testing.expectEqual(.yes, after_scope.violates);
+
+    _ = semantic.node_refs.orderedRemove(0);
 
     const input_id: graph.GlobalNodeId = @enumFromInt(semantic.nodes.items.len);
     try semantic.nodes.append(a, .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{
