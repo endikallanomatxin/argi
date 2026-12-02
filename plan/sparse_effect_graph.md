@@ -1234,3 +1234,10 @@ later diagnostic survives and the summary has no normal exits. These
 facts are keyed by term identity after substitution, so a write that
 changes the operand does not reuse an earlier check of a different
 term. Repeating one check 4,096 times retains a single diagnostic.
+
+Successful checks also specialize normal exit values. If an exit
+root is identical to a checked term, the exit can use the expected
+constant and the diagnostic keeps the original term. Composition
+can consume that constant at the seam. A later write through a
+potentially aliased port builds a new value and a later check can
+still fail with its own diagnostic.

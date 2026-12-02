@@ -3775,6 +3775,14 @@ const AliasEffect = struct {
             return true;
         }
 
+        fn appendOutput(self: *Builder, allocator: std.mem.Allocator, term: Id) !void {
+            const output: Id = if (self.passed.get(term)) |value|
+                if (value) .yes else .no
+            else
+                term;
+            try self.effect.outputs.append(allocator, output);
+        }
+
         fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             const result = try self.interned.getOrPut(allocator, node);
             if (!result.found_existing) {
@@ -3867,7 +3875,7 @@ const AliasEffect = struct {
             }
         }
         for (ports, 0..) |_, port|
-            try builder.effect.outputs.append(allocator, try builder.read(allocator, @intCast(port), ports));
+            try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
         return builder.effect;
     }
 
@@ -3955,7 +3963,7 @@ const AliasEffect = struct {
         defer suffix.memo.deinit(allocator);
         if (!try suffix.checks(&builder, allocator)) return builder.effect;
         for (second.outputs.items) |output|
-            try builder.effect.outputs.append(allocator, try suffix.term(&builder, allocator, output));
+            try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
         return builder.effect;
     }
 
@@ -4168,4 +4176,45 @@ test "sparse compositional graph reduces obligations on paths that passed earlie
     try std.testing.expectEqual(@as(usize, 0), terminal.outputs.items.len);
     try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), terminal.apply(&.{0}, &.{false}, &output).?);
     try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(23)), terminal.apply(&.{0}, &.{true}, &output).?);
+}
+
+test "sparse compositional graph projects checked values only on normal exits" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var clear_block: Block = .{};
+    defer clear_block.deinit(allocator);
+    try clear_block.emit(allocator, a, .{ .set = false });
+    var clear = try AliasEffect.publish(allocator, &clear_block, &ports);
+    defer clear.deinit(allocator);
+
+    var check_block: Block = .{};
+    defer check_block.deinit(allocator);
+    try check_block.emit(allocator, b, .{ .require = true });
+    check_block.operations.items[0].diagnostic = @enumFromInt(17);
+    var check = try AliasEffect.publish(allocator, &check_block, &ports);
+    defer check.deinit(allocator);
+
+    try std.testing.expectEqual(AliasEffect.Id.yes, check.outputs.items[1]);
+    var result = try check.then(allocator, &clear);
+    defer result.deinit(allocator);
+    // A write to a can change b after the check when the ports alias.
+    try std.testing.expect(result.outputs.items[1] != .yes);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), result.apply(&mapping, &.{ false, false }, &output).?);
+        try std.testing.expectEqual(null, result.apply(&mapping, &.{ true, true }, &output));
+        try std.testing.expectEqual([2]bool{ false, mapping[1] != 0 }, output);
+    }
+
+    check_block.operations.items[0].diagnostic = @enumFromInt(23);
+    var later = try AliasEffect.publish(allocator, &check_block, &ports);
+    defer later.deinit(allocator);
+    var composed = try result.then(allocator, &later);
+    defer composed.deinit(allocator);
+    try std.testing.expectEqual(AliasEffect.Id.yes, composed.outputs.items[1]);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(23)), composed.apply(&.{ 0, 0 }, &.{ true, true }, &output).?);
 }
