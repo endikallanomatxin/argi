@@ -286,3 +286,35 @@ test "safety sparse store keeps validity independently of exact reference target
     try left.move(first, unrelated);
     try std.testing.expectError(error.NotDefinitelyLive, left.read(handle));
 }
+
+test "safety sparse store region join covers concrete destinations under retirement" {
+    const places = [_]Place{
+        .{ .root = @enumFromInt(0) },
+        .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 0 }} },
+        .{ .root = @enumFromInt(0), .projections = &.{.{ .field = 1 }} },
+        .{ .root = @enumFromInt(0), .projections = &.{ .{ .field = 1 }, .{ .static_index = 0 } } },
+        .{ .root = @enumFromInt(1) },
+    };
+    for (places) |first| for (places) |second| for (places) |third| {
+        for (0..8) |bits| {
+            const a: Observation = .{ .region = first, .live = bits & 1 != 0 };
+            const b: Observation = .{ .region = second, .live = bits & 2 != 0 };
+            const c: Observation = .{ .region = third, .live = bits & 4 != 0 };
+            try std.testing.expectEqualDeep(a, a.join(a));
+            try std.testing.expectEqualDeep(a.join(b), b.join(a));
+            const joined = a.join(b).join(c);
+            try std.testing.expectEqualDeep(joined, a.join(b.join(c)));
+
+            for (places) |retired| {
+                const handle: Place = .{ .root = @enumFromInt(2) };
+                var cell: Store.Cell = .{ .place = handle, .value = .{ .reference = joined } };
+                var store: Store = .{ .cells = .{ .items = @as(*[1]Store.Cell, &cell), .capacity = 1 } };
+                store.retire(retired);
+                const guarantees_live = cell.value.reference.live;
+                const all_concrete_live = a.live and b.live and c.live and
+                    !first.mayOverlap(retired) and !second.mayOverlap(retired) and !third.mayOverlap(retired);
+                try std.testing.expect(!guarantees_live or all_concrete_live);
+            }
+        }
+    };
+}
