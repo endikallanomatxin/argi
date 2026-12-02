@@ -95,3 +95,32 @@ after alias classification. Measure boundary preparation, copying, index
 growth and semantic revisits independently before building a general-purpose
 graph builder. A finite unary leaf establishes neither whole-program
 convergence nor the precision of joins for correlated choices.
+
+## Substitution experiment
+
+Two ordered fragments can have identical reduced boundaries and yield
+different results after identifying two ports. For example, compare
+fill(a); fill(b); clear(a) with fill(a); clear(a); fill(b).
+Both publish clear(a) and fill(b) under separation. When a and b identify
+the same partition, the first leaves it vacant and the second occupied.
+Consequently, a generic substitution into a product of port summaries
+cannot recover the result from that product alone.
+
+The witness experiment stores immutable steps per port with fragment-wide
+ordinals. Specialization indexes ports by their instantiated partition and
+copies and sorts steps only for groups whose ports collide. Singleton groups
+use their precomputed transfer. This costs a scan over the incoming
+interface and sorting linearized witnesses for collided groups. Retaining
+witnesses requires space proportional to the original operations in this
+experiment. Repeated composition needs either witness sharing, a bounded
+alternative for the alias-sensitive fragment, or an earlier proof of
+separation. Deferring all reduction until classification avoids storing both
+forms but revisits every incoming operation on each instantiation.
+
+The test compares both orderings against direct Boolean execution across
+all assignments of three ports to two partitions and all four entry states.
+It also checks that a fully separated instantiation replays zero steps.
+The result applies to total unary effects and exact partitions. A
+non-total operation introduces reachability dependencies across otherwise
+disjoint groups, and a may-overlap footprint cannot be treated as an exact
+partition.

@@ -70,6 +70,70 @@ const Builder = struct {
     }
 };
 
+const Step = struct {
+    ordinal: u32,
+    effect: Effect,
+};
+
+// Immutable per-port witnesses keep cross-port ordering available even when
+// the common, separated case needs only the reduced effects.
+const Port = struct {
+    reduced: Effect,
+    witness: []const Step,
+};
+
+const Specialization = struct {
+    const Group = struct {
+        reduced: Effect,
+        first_port: usize,
+        witness: std.ArrayList(Step) = .empty,
+    };
+
+    groups: std.AutoArrayHashMapUnmanaged(Region, Group) = .empty,
+    replayed: usize = 0,
+
+    fn deinit(self: *Specialization, allocator: std.mem.Allocator) void {
+        for (self.groups.values()) |*group| group.witness.deinit(allocator);
+        self.groups.deinit(allocator);
+    }
+
+    // The publication format must guarantee globally unique step ordinals
+    // and total unary effects. Coordinates are exact storage partitions.
+    fn init(allocator: std.mem.Allocator, ports: []const Port, mapping: []const Region) !Specialization {
+        std.debug.assert(ports.len == mapping.len);
+        var result: Specialization = .{};
+        errdefer result.deinit(allocator);
+        for (ports, mapping, 0..) |port, region, index| {
+            const entry = try result.groups.getOrPut(allocator, region);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .{ .reduced = port.reduced, .first_port = index };
+                continue;
+            }
+
+            const group = entry.value_ptr;
+            if (group.witness.items.len == 0) {
+                try group.witness.appendSlice(allocator, ports[group.first_port].witness);
+            }
+            try group.witness.appendSlice(allocator, port.witness);
+        }
+
+        for (result.groups.values()) |*group| {
+            if (group.witness.items.len == 0) continue;
+            std.mem.sortUnstable(Step, group.witness.items, {}, byOrdinal);
+            group.reduced = .{};
+            for (group.witness.items) |step| group.reduced = group.reduced.then(step.effect);
+            result.replayed += group.witness.items.len;
+            group.witness.deinit(allocator);
+            group.witness = .empty;
+        }
+        return result;
+    }
+
+    fn byOrdinal(_: void, left: Step, right: Step) bool {
+        return left.ordinal < right.ordinal;
+    }
+};
+
 test "safety effect graph composition agrees with a bounded sequential oracle" {
     const operations = [_]Effect{
         .{},
@@ -126,4 +190,55 @@ test "safety effect graph preserves control order across disjoint footprints" {
         &.{ .{ .region = @enumFromInt(0), .effect = stop }, .{ .region = @enumFromInt(1), .effect = read } },
     ));
     try std.testing.expectEqual(@as(usize, 0), builder.boundaries.count());
+}
+
+test "safety effect graph replays only the ports that become aliases" {
+    const allocator = std.testing.allocator;
+    const fill: Effect = .{ .outcomes = .{ .occupied, .occupied } };
+    const clear: Effect = .{ .outcomes = .{ .vacant, .vacant } };
+    // Two linearizations have identical independent reductions. Once a and
+    // b alias, moving b's fill across a's clear changes the final value.
+    for ([_]u32{ 1, 3 }) |fill_b| {
+        const ports = [_]Port{
+            .{ .reduced = clear, .witness = &.{ .{ .ordinal = 0, .effect = fill }, .{ .ordinal = 2, .effect = clear } } },
+            .{ .reduced = fill, .witness = &.{.{ .ordinal = fill_b, .effect = fill }} },
+            .{ .reduced = fill, .witness = &.{.{ .ordinal = 4, .effect = fill }} },
+        };
+        // Enumerate all mappings into two storage partitions and all
+        // initial occupancy states. The oracle executes the original order.
+        for (0..8) |mapping_bits| {
+            var mapping: [3]Region = undefined;
+            for (&mapping, 0..) |*region, index|
+                region.* = @enumFromInt((mapping_bits >> @intCast(index)) & 1);
+            var specialized = try Specialization.init(allocator, &ports, &mapping);
+            defer specialized.deinit(allocator);
+            var expected_replays: usize = 0;
+            for (mapping, ports, 0..) |region, port, index| {
+                for (mapping, 0..) |other, other_index| {
+                    if (index != other_index and region == other) {
+                        expected_replays += port.witness.len;
+                        break;
+                    }
+                }
+            }
+            try std.testing.expectEqual(expected_replays, specialized.replayed);
+            for (0..4) |entry| {
+                var expected = [2]bool{ entry & 1 != 0, entry & 2 != 0 };
+                expected[@intFromEnum(mapping[0])] = true;
+                if (fill_b == 1) expected[@intFromEnum(mapping[1])] = true;
+                expected[@intFromEnum(mapping[0])] = false;
+                if (fill_b == 3) expected[@intFromEnum(mapping[1])] = true;
+                expected[@intFromEnum(mapping[2])] = true;
+                for (expected, 0..) |occupied, region| {
+                    const initial = (entry >> @intCast(region)) & 1;
+                    const group = specialized.groups.get(@enumFromInt(region));
+                    const actual = if (group) |g| g.reduced.outcomes[initial] else (Effect{}).outcomes[initial];
+                    try std.testing.expectEqual(if (occupied) Outcome.occupied else .vacant, actual);
+                }
+            }
+        }
+        var separated = try Specialization.init(allocator, &ports, &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) });
+        defer separated.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), separated.replayed);
+    }
 }
