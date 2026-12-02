@@ -1201,3 +1201,14 @@ partitions and eight Boolean inputs. Publication does not enumerate
 those partitions. This is still a reference builder: each retained
 read scans pending writers, and an owned DAG-to-DAG substitution
 and live-root reclamation are needed for general composition.
+
+Alias decision DAGs now compose directly on matching ordered interfaces.
+The composer visits diagnostic and exit roots, substitutes suffix entry
+leaves through the prefix outputs, and interns translated nodes once.
+It removes locally proved conditions and retains checks in execution
+order. A definite failure cuts off subsequent checks and outputs.
+The regression releases both operand summaries before evaluating
+the result and compares normal exits and two distinct diagnostic
+origins with direct execution. Translation still allocates dense
+memo arrays over both inputs and copies surviving nodes. It is an
+owned correctness baseline for selective persistent sharing.

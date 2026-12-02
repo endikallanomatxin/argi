@@ -3795,12 +3795,13 @@ const AliasEffect = struct {
         }
     };
 
-    arity: usize = 0,
+    ports: []const Property = &.{},
     nodes: std.ArrayList(Node) = .empty,
     checks: std.ArrayList(Check) = .empty,
     outputs: std.ArrayList(Id) = .empty,
 
     fn deinit(self: *AliasEffect, allocator: std.mem.Allocator) void {
+        allocator.free(self.ports);
         self.nodes.deinit(allocator);
         self.checks.deinit(allocator);
         self.outputs.deinit(allocator);
@@ -3808,7 +3809,7 @@ const AliasEffect = struct {
 
     fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !AliasEffect {
         if (block.separation_footprint != null) return error.UnsupportedProjection;
-        var builder: Builder = .{ .effect = .{ .arity = ports.len } };
+        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
         defer builder.writes.deinit(allocator);
@@ -3847,6 +3848,74 @@ const AliasEffect = struct {
         return builder.effect;
     }
 
+    const Import = struct {
+        effect: *const AliasEffect,
+        memo: []?Id,
+        inputs: ?*Import = null,
+
+        fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
+            const slot = &self.memo[@intFromEnum(id)];
+            if (slot.*) |existing| return existing;
+            const result = switch (self.effect.nodes.items[@intFromEnum(id)]) {
+                .constant => |value| if (value) Id.yes else Id.no,
+                .input => |port| if (self.inputs) |prefix|
+                    try prefix.term(builder, allocator, prefix.effect.outputs.items[port])
+                else
+                    try builder.intern(allocator, .{ .input = port }),
+                .select => |select| blk: {
+                    var reduced = select;
+                    reduced.fallback = try self.term(builder, allocator, select.fallback);
+                    const constant: Id = if (select.value) .yes else .no;
+                    if (reduced.fallback == constant) break :blk constant;
+                    break :blk try builder.intern(allocator, .{ .select = reduced });
+                },
+            };
+            slot.* = result;
+            return result;
+        }
+
+        // A terminal check cuts off later checks and normal outputs.
+        fn checks(self: *Import, builder: *Builder, allocator: std.mem.Allocator) !bool {
+            for (self.effect.checks.items) |check| {
+                const operand = try self.term(builder, allocator, check.operand);
+                if (operand == (if (check.expected) Id.yes else Id.no)) continue;
+                try builder.effect.checks.append(allocator, .{
+                    .operand = operand,
+                    .expected = check.expected,
+                    .origin = check.origin,
+                });
+                if (operand == (if (check.expected) Id.no else Id.yes)) return false;
+            }
+            return true;
+        }
+    };
+
+    // The positional interface and its alias predicates are shared by
+    // both operands. All suffix reads see the same prefix output vector.
+    fn then(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
+        if (first.ports.len != second.ports.len) return error.InvalidInterface;
+        for (first.ports, second.ports) |left_port, right_port| {
+            if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
+        }
+        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        const left = try allocator.alloc(?Id, first.nodes.items.len);
+        defer allocator.free(left);
+        @memset(left, null);
+        var prefix: Import = .{ .effect = first, .memo = left };
+        if (!try prefix.checks(&builder, allocator)) return builder.effect;
+        const right = try allocator.alloc(?Id, second.nodes.items.len);
+        defer allocator.free(right);
+        @memset(right, null);
+        var suffix: Import = .{ .effect = second, .memo = right, .inputs = &prefix };
+        if (!try suffix.checks(&builder, allocator)) return builder.effect;
+        for (second.outputs.items) |output|
+            try builder.effect.outputs.append(allocator, try suffix.term(&builder, allocator, output));
+        return builder.effect;
+    }
+
     fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
@@ -3862,7 +3931,7 @@ const AliasEffect = struct {
 
     // Inputs to aliased ports of the same kind must agree.
     fn apply(self: *const AliasEffect, mapping: []const u32, input: []const bool, output: []bool) ?DiagnosticId {
-        std.debug.assert(mapping.len == self.arity and input.len == self.arity and output.len == self.arity);
+        std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
             if (self.evaluate(check.operand, mapping, input) != check.expected) return check.origin;
         }
@@ -3905,6 +3974,48 @@ test "sparse compositional graph checks alias conditions without enumerating par
             try std.testing.expectEqual(expected, effect.apply(&mapping, &input, &output));
             if (expected == null)
                 try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+        }
+    }
+}
+
+test "sparse compositional graph composes alias DAG roots and releases both operands" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var effect = effect: {
+        var prefix: Block = .{};
+        defer prefix.deinit(allocator);
+        try prefix.emit(allocator, a, .{ .require = false });
+        try prefix.emit(allocator, a, .{ .set = true });
+        var suffix: Block = .{};
+        defer suffix.deinit(allocator);
+        try suffix.emit(allocator, b, .{ .require = true });
+        suffix.operations.items[0].diagnostic = @enumFromInt(7);
+        try suffix.emit(allocator, a, .{ .set = false });
+        var left = try AliasEffect.publish(allocator, &prefix, &ports);
+        defer left.deinit(allocator);
+        var right = try AliasEffect.publish(allocator, &suffix, &ports);
+        defer right.deinit(allocator);
+        break :effect try left.then(allocator, &right);
+    };
+    defer effect.deinit(allocator);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        for (0..4) |bits| {
+            const values = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+            const input = [2]bool{ values[mapping[0]], values[mapping[1]] };
+            var output: [2]bool = undefined;
+            var expected = values;
+            const failure: ?DiagnosticId = failure: {
+                if (expected[mapping[0]]) break :failure @enumFromInt(0);
+                expected[mapping[0]] = true;
+                if (!expected[mapping[1]]) break :failure @enumFromInt(7);
+                expected[mapping[0]] = false;
+                break :failure null;
+            };
+            try std.testing.expectEqual(failure, effect.apply(&mapping, &input, &output));
+            if (failure == null)
+                try std.testing.expectEqual([2]bool{ expected[mapping[0]], expected[mapping[1]] }, output);
         }
     }
 }
