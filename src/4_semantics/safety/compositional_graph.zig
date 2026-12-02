@@ -67,42 +67,49 @@ const Block = struct {
     }
 };
 
-// The two published blocks remain borrowed. Only changed links and
-// reductions are stored here. Control order is left block then right
-// block, and within each block by operation index.
+// Blocks remain borrowed. Each append has its own instance coordinate,
+// even when two instances share a block's immutable arrays.
 const Composition = struct {
+    const InstanceId = enum(u32) { _ };
+    const Value = struct { instance: InstanceId, local: ValueId };
+    const Operation = struct { instance: InstanceId, local: OperationId };
+    const Port = struct { input: Value, output: Value };
     const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
-    left: *const Block,
-    right: *const Block,
-    connections: std.AutoArrayHashMapUnmanaged(ValueId, ValueId) = .empty,
-    bypass: std.AutoHashMapUnmanaged(OperationId, void) = .empty,
-    stats: Stats = .{},
+    blocks: std.ArrayList(*const Block) = .empty,
+    boundary: std.AutoArrayHashMapUnmanaged(Property, Port) = .empty,
+    connections: std.AutoArrayHashMapUnmanaged(Value, Value) = .empty,
+    bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
 
     fn deinit(self: *Composition, allocator: std.mem.Allocator) void {
+        self.blocks.deinit(allocator);
+        self.boundary.deinit(allocator);
         self.connections.deinit(allocator);
         self.bypass.deinit(allocator);
     }
 
     // Property coordinates must already be exact. Distinct keys of the
     // same kind must denote disjoint locations for this operation.
-    fn init(allocator: std.mem.Allocator, left: *const Block, right: *const Block) !Composition {
-        var result: Composition = .{ .left = left, .right = right };
-        errdefer result.deinit(allocator);
+    fn append(self: *Composition, allocator: std.mem.Allocator, right: *const Block) !Stats {
+        const instance: InstanceId = @enumFromInt(std.math.cast(u32, self.blocks.items.len) orelse return error.GraphTooLarge);
+        var stats: Stats = .{};
         var work: std.ArrayList(Work) = .empty;
         defer work.deinit(allocator);
+        var connections: std.ArrayList(struct { input: ValueId, output: Value }) = .empty;
+        defer connections.deinit(allocator);
+        var bypass: std.ArrayList(OperationId) = .empty;
+        defer bypass.deinit(allocator);
 
-        const smaller = if (left.boundary.count() < right.boundary.count()) left else right;
-        for (smaller.boundary.keys()) |property| {
-            result.stats.ports += 1;
-            const source = left.boundary.get(property) orelse continue;
-            const destination = right.boundary.get(property) orelse continue;
-            try result.connections.put(allocator, destination.input, source.output);
-            result.stats.links += 1;
-            if (left.values.items[@intFromEnum(source.output)].producer != null)
-                result.stats.nodes += 1;
-            if (left.known(source.output)) |known|
+        for (right.boundary.keys(), right.boundary.values()) |property, destination| {
+            stats.ports += 1;
+            const source = (self.boundary.get(property) orelse continue).output;
+            try connections.append(allocator, .{ .input = destination.input, .output = source });
+            stats.links += 1;
+            const left = self.blocks.items[@intFromEnum(source.instance)];
+            if (left.values.items[@intFromEnum(source.local)].producer != null)
+                stats.nodes += 1;
+            if (left.known(source.local)) |known|
                 try work.append(allocator, .{ .value = destination.input, .known = known });
         }
 
@@ -110,12 +117,12 @@ const Composition = struct {
             var next = right.values.items[@intFromEnum(item.value)].uses;
             while (next != .none) {
                 const use = right.uses.items[@intFromEnum(next)];
-                result.stats.links += 1;
-                result.stats.nodes += 1;
+                stats.links += 1;
+                stats.nodes += 1;
                 const operation = right.operations.items[@intFromEnum(use.consumer)];
                 switch (operation.action) {
                     .require => |expected| if (expected == item.known) {
-                        try result.bypass.put(allocator, use.consumer, {});
+                        try bypass.append(allocator, use.consumer);
                         try work.append(allocator, .{ .value = operation.result, .known = expected });
                     },
                     .set => {},
@@ -123,7 +130,21 @@ const Composition = struct {
                 next = use.next;
             }
         }
-        return result;
+        try self.blocks.ensureUnusedCapacity(allocator, 1);
+        try self.boundary.ensureUnusedCapacity(allocator, right.boundary.count() - connections.items.len);
+        try self.connections.ensureUnusedCapacity(allocator, connections.items.len);
+        try self.bypass.ensureUnusedCapacity(allocator, @intCast(bypass.items.len));
+        self.blocks.appendAssumeCapacity(right);
+        for (connections.items) |link|
+            self.connections.putAssumeCapacityNoClobber(.{ .instance = instance, .local = link.input }, link.output);
+        for (bypass.items) |operation|
+            self.bypass.putAssumeCapacity(.{ .instance = instance, .local = operation }, {});
+        for (right.boundary.keys(), right.boundary.values()) |property, destination| {
+            const port = self.boundary.getOrPutAssumeCapacity(property);
+            if (!port.found_existing) port.value_ptr.input = .{ .instance = instance, .local = destination.input };
+            port.value_ptr.output = .{ .instance = instance, .local = destination.output };
+        }
+        return stats;
     }
 };
 
@@ -144,13 +165,15 @@ test "sparse compositional graph visits only the shared property and its consume
     try right.emit(allocator, shared, .{ .set = true });
     try right.emit(allocator, shared, .{ .require = true });
 
-    var composed = try Composition.init(allocator, &left, &right);
+    var composed: Composition = .{};
     defer composed.deinit(allocator);
-    try std.testing.expectEqual(Composition.Stats{ .ports = 4097, .nodes = 4, .links = 4 }, composed.stats);
+    _ = try composed.append(allocator, &left);
+    const stats = try composed.append(allocator, &right);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 4097, .nodes = 4, .links = 4 }, stats);
     try std.testing.expectEqual(@as(usize, 1), composed.connections.count());
     try std.testing.expectEqual(@as(usize, 2), composed.bypass.count());
-    try std.testing.expect(composed.bypass.contains(@enumFromInt(4096)));
-    try std.testing.expect(composed.bypass.contains(@enumFromInt(4097)));
+    try std.testing.expect(composed.bypass.contains(.{ .instance = @enumFromInt(1), .local = @enumFromInt(4096) }));
+    try std.testing.expect(composed.bypass.contains(.{ .instance = @enumFromInt(1), .local = @enumFromInt(4097) }));
 }
 
 test "sparse compositional graph does not bypass a failing obligation" {
@@ -168,8 +191,10 @@ test "sparse compositional graph does not bypass a failing obligation" {
             var right: Block = .{};
             defer right.deinit(allocator);
             for (sequence) |action| try right.emit(allocator, property, action);
-            var composed = try Composition.init(allocator, &left, &right);
+            var composed: Composition = .{};
             defer composed.deinit(allocator);
+            _ = try composed.append(allocator, &left);
+            _ = try composed.append(allocator, &right);
 
             var expected = initial;
             var expected_failure: ?usize = null;
@@ -190,7 +215,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
             for (right.operations.items, 0..) |operation, index| {
                 const input = values[@intFromEnum(operation.input)];
                 actual = input;
-                if (!composed.bypass.contains(@enumFromInt(index))) {
+                if (!composed.bypass.contains(.{ .instance = @enumFromInt(1), .local = @enumFromInt(index) })) {
                     switch (operation.action) {
                         .set => |value| actual = value,
                         .require => |value| if (input != value) {
@@ -205,4 +230,28 @@ test "sparse compositional graph does not bypass a failing obligation" {
             try std.testing.expectEqual(expected, actual);
         };
     }
+}
+
+test "sparse compositional graph reuses a boundary through repeated instances" {
+    const allocator = std.testing.allocator;
+    const property: Property = .{ .region = 42, .kind = .authority };
+    var producer: Block = .{};
+    defer producer.deinit(allocator);
+    try producer.emit(allocator, property, .{ .set = true });
+    var consumer: Block = .{};
+    defer consumer.deinit(allocator);
+    try consumer.emit(allocator, property, .{ .require = true });
+
+    var composed: Composition = .{};
+    defer composed.deinit(allocator);
+    _ = try composed.append(allocator, &producer);
+    for (1..1001) |index| {
+        const stats = try composed.append(allocator, &consumer);
+        try std.testing.expectEqual(Composition.Stats{ .ports = 1, .nodes = 2, .links = 2 }, stats);
+        const port = composed.boundary.get(property).?;
+        try std.testing.expectEqual(@as(u32, 0), @intFromEnum(port.input.instance));
+        try std.testing.expectEqual(index, @intFromEnum(port.output.instance));
+    }
+    try std.testing.expectEqual(@as(usize, 1000), composed.bypass.count());
+    try std.testing.expectEqual(@as(usize, 1), consumer.operations.items.len);
 }

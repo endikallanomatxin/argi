@@ -504,3 +504,19 @@ substitution. The pairwise overlay is a starting point for nested
 composition; it does not yet publish the next indexed boundary.
 The relocation-specific alias worklist was superseded by this generic
 producer-consumer experiment before publication.
+
+The composition now keeps a property-indexed boundary across appends.
+For each property it retains the first external input and current output.
+Each appended block gets an instance coordinate, so many instances
+share arrays without sharing their connections or rewrite decisions.
+The builder stages seam discovery before publishing the links, bypass
+entries and boundary updates. Each append probes and updates only the
+incoming boundary and follows its affected consumers. The probe counter
+counts discovery lookups; boundary publication makes a second pass.
+
+A test appends the same one-check block 1,000 times. Each append consults
+one property and visits two nodes and two links, independently of prior
+depth. The shared consumer still has a single operation in memory. The
+instance and bypass metadata do grow per append. Composing two already
+assembled compositions without splicing their instance metadata remains
+open, as do branching control and alias-dependent rewrites.
