@@ -656,3 +656,28 @@ siblings does not add routing hops when that source is stitched to a
 fresh reader. The test visits one reader operation and takes two hops,
 both on the destination side. A deep destination can still incur
 routing proportional to depth.
+
+## Physical reduction at publication
+
+Publication now returns a shared operand directly for identity, or when
+the right operand is a total constant overwrite whose outputs already
+hold on normal return from the left. The certificate is computed while
+building blocks and cached on stitches. This drops the entire right
+instance and adds no bypass, seam or frontier allocation. The rule
+assumes exact region coordinates. It does not apply to a renaming that
+can merge regions, to observable writes, or to operations carrying
+obligations or other effects.
+
+A ReleaseSafe run of the focused overwrite test measured 10,000
+publications at 1.80 ms with zero allocations and a single retained
+instance. For comparison, 10,000 independent unreduced stitches of the
+same inputs, each released before the next, took 164.26 ms, used
+50,000 allocations and requested 13,040,000 bytes cumulatively.
+Each unreduced result retained 1,160 bytes before deallocation,
+excluding its borrowed inputs. The difference between cumulative
+allocation and retained bytes was 144 bytes per stitch, not a peak
+scratch measurement. These are small synthetic measurements with a
+counting test allocator; they do not represent compiler build speed.
+
+Run the comparison with:
+`zig test -O ReleaseSafe src/4_semantics/safety/compositional_graph.zig --test-filter 'physically drops'`

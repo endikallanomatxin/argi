@@ -36,6 +36,7 @@ const Block = struct {
     values: std.ArrayList(Value) = .empty,
     uses: std.ArrayList(Use) = .empty,
     boundary: std.AutoArrayHashMapUnmanaged(Property, Boundary) = .empty,
+    total_overwrite: bool = true,
     first_check: ?OperationId = null,
     last_check: ?OperationId = null,
 
@@ -69,6 +70,7 @@ const Block = struct {
             .result = result,
             .control_predecessor = if (action == .require) self.last_check else null,
         });
+        self.total_overwrite = self.total_overwrite and action == .set;
         if (action == .require) {
             if (self.first_check == null) self.first_check = producer;
             self.last_check = producer;
@@ -151,6 +153,7 @@ const Composition = struct {
     bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
     known_copies: std.AutoHashMapUnmanaged(Value, bool) = .empty,
     control_connections: std.AutoHashMapUnmanaged(Operation, Operation) = .empty,
+    total_overwrite: bool = true,
     first_check: ?Operation = null,
     last_check: ?Operation = null,
 
@@ -400,6 +403,7 @@ const Composition = struct {
         if (needs_control_link) try self.control_connections.ensureUnusedCapacity(allocator, 1);
 
         self.blocks.appendAssumeCapacity(right);
+        self.total_overwrite = self.total_overwrite and right.total_overwrite;
         if (needs_control_link) {
             self.control_connections.putAssumeCapacityNoClobber(
                 .{ .instance = instance, .local = right.first_check.? },
@@ -544,6 +548,13 @@ const StitchedCompositions = struct {
             };
         }
 
+        fn totalOverwrite(self: Ref) bool {
+            return switch (self) {
+                .leaf => |leaf| leaf.total_overwrite,
+                .stitch => |stitch| stitch.total_overwrite,
+            };
+        }
+
         fn frontier(self: Ref) usize {
             return switch (self) {
                 .leaf => |leaf| leaf.boundary.count(),
@@ -576,6 +587,7 @@ const StitchedCompositions = struct {
     right: Ref,
     split: u64,
     instances: u64,
+    total_overwrite: bool,
     ports: Ports = .empty,
     connections: std.AutoHashMapUnmanaged(Value, Value) = .empty,
     reverse: std.AutoHashMapUnmanaged(Value, Value) = .empty,
@@ -622,10 +634,59 @@ const StitchedCompositions = struct {
         self.stats.boundary_entries += 1;
     }
 
+    const Publication = union(enum) {
+        shared: Ref,
+        stitched: StitchedCompositions,
+
+        fn deinit(self: *Publication, allocator: std.mem.Allocator) void {
+            if (self.* == .stitched) self.stitched.deinit(allocator);
+        }
+
+        fn ref(self: *const Publication) Ref {
+            return switch (self.*) {
+                .shared => |graph| graph,
+                .stitched => |*graph| .{ .stitch = graph },
+            };
+        }
+    };
+
+    // Exact property coordinates are a premise. A total overwrite can be
+    // dropped when every value it writes already holds on normal return.
+    fn publish(allocator: std.mem.Allocator, left: Ref, right: Ref) !Publication {
+        if (right.count() == 0) return .{ .shared = left };
+        if (left.count() == 0) return .{ .shared = right };
+        if (right.totalOverwrite() and right.frontier() <= left.frontier()) {
+            const redundant = switch (right) {
+                .leaf => |leaf| blk: {
+                    for (leaf.boundary.keys()) |key| {
+                        if (!sameOutput(left, right, key)) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .stitch => |stitch| blk: {
+                    var keys = stitch.ports.keyIterator();
+                    while (keys.next()) |key| {
+                        if (!sameOutput(left, right, key.*)) break :blk false;
+                    }
+                    break :blk true;
+                },
+            };
+            if (redundant) return .{ .shared = left };
+        }
+        return .{ .stitched = try init(allocator, left, right) };
+    }
+
+    fn sameOutput(left: Ref, right: Ref, key: Property) bool {
+        const lhs = left.port(key) orelse return false;
+        const rhs = right.port(key) orelse unreachable;
+        const expected = rhs.known orelse return false;
+        return lhs.known == expected;
+    }
+
     fn init(allocator: std.mem.Allocator, left: Ref, right: Ref) !StitchedCompositions {
         const split = left.count();
         const count = std.math.add(u64, split, right.count()) catch return error.GraphTooLarge;
-        var result: StitchedCompositions = .{ .left = left, .right = right, .split = split, .instances = count };
+        var result: StitchedCompositions = .{ .left = left, .right = right, .split = split, .instances = count, .total_overwrite = left.totalOverwrite() and right.totalOverwrite() };
         errdefer result.deinit(allocator);
         var first_right = right.control(true);
         if (first_right) |*check| check.instance += split;
@@ -1274,4 +1335,57 @@ test "sparse compositional graph reads published seam facts without descending a
         .routing_hops = 2,
     }, composed.stats);
     try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
+}
+
+test "sparse compositional graph physically drops redundant total writes on publication" {
+    const allocator = std.testing.allocator;
+    const occupancy: Property = .{ .region = 1, .kind = .occupancy };
+    const authority: Property = .{ .region = 2, .kind = .authority };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, occupancy, .{ .set = false });
+    try writer.emit(allocator, authority, .{ .set = true });
+    var graph: Composition = .{};
+    defer graph.deinit(allocator);
+    _ = try graph.append(allocator, &writer);
+    const original: StitchedCompositions.Ref = .{ .leaf = &graph };
+    var current = original;
+    var fail = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    for (0..10000) |_| {
+        var next = try StitchedCompositions.publish(fail.allocator(), current, original);
+        defer next.deinit(allocator);
+        try std.testing.expect(next == .shared);
+        current = next.ref();
+    }
+    const folded_ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+    try std.testing.expectEqual(@as(usize, 0), fail.allocations);
+
+    var baseline = std.testing.FailingAllocator.init(allocator, .{});
+    const baseline_start = std.Io.Clock.awake.now(std.testing.io);
+    var live_bytes: usize = 0;
+    for (0..10000) |_| {
+        var stitched = try StitchedCompositions.init(baseline.allocator(), original, original);
+        live_bytes = baseline.allocated_bytes - baseline.freed_bytes;
+        stitched.deinit(baseline.allocator());
+    }
+    const baseline_ns = baseline_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+    try std.testing.expectEqual(baseline.allocated_bytes, baseline.freed_bytes);
+    std.debug.print("overwrite stitch (10000): folded {d} ns, 0 allocations; ordinary {d} ns, {d} allocations, {d} total bytes, {d} live bytes per result\n", .{
+        folded_ns, baseline_ns, baseline.allocations, baseline.allocated_bytes, live_bytes,
+    });
+
+    try std.testing.expectEqual(&graph, current.leaf);
+    try std.testing.expectEqual(@as(u64, 1), current.count());
+
+    var changed: Block = .{};
+    defer changed.deinit(allocator);
+    try changed.emit(allocator, occupancy, .{ .set = true });
+    var update: Composition = .{};
+    defer update.deinit(allocator);
+    _ = try update.append(allocator, &changed);
+    var result = try StitchedCompositions.publish(allocator, current, .{ .leaf = &update });
+    defer result.deinit(allocator);
+    try std.testing.expect(result == .stitched);
+    try std.testing.expectEqual(@as(?bool, true), result.ref().port(occupancy).?.known);
 }
