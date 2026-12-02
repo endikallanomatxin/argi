@@ -3027,10 +3027,12 @@ const Domain = struct {
         const root = self.semantic.value_fields.items[fields.start + 1].value;
         const readable = (try self.opaqueUnsignedAccess(address)) orelse return error.UnsupportedTransformerNode;
         const authorization = self.storageAuthorization(address) orelse return error.UnrepresentedStorageCapability;
-        // A receipt field carries the authorization directly. When a
-        // lexical acquisition was published, its former scalar observers
-        // must be retired before they can check it again.
         const ready = try self.context.select(readable, try self.liveReceiptAccess(root), .no);
+        return self.spendStorageAuthorization(state, authorization, ready);
+    }
+
+    fn spendStorageAuthorization(self: Domain, state: State, authorization: AuthorizationProjection, ready: decision.Formula) !State {
+        // Retire observations only on the normal edge of the consume.
         const prepared = try self.apply(state, ready, &.{});
         const consume = try Product.useAuthorization(&.{.{ .selected = .yes, .available = authorization.available }}, .consume, self.context, self.arena);
         const spent = try prepared.then(consume, self.context, self.arena);
