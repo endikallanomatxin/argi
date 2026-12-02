@@ -4197,3 +4197,15 @@ dependencies kept separately. A new owner alone would neither account
 for the spent receipt nor preserve the borrowed cleanup dependencies.
 This is the same transfer required for any caller of the registered
 operation, regardless of which allocator acquired the storage.
+
+The projected borrow and opaque record changes move fixture 28 beyond
+the call to `_trusted_uninit_slot`. A serial trace at `3ce107e8d` reaches
+the declaration of `destination` in `_trusted_uninit_write`, whose
+initializer calls `trusted_establish_allocation_slot`. The interpreter
+can recover a checked slot for certain consumers, but does not execute
+this reference-producing operation as a declaration transfer. The
+subsequent move into opaque storage is therefore unreachable in the
+analysis. The missing result must carry the allocation observation,
+anchor dependency and logical index. The move must still check its own
+access and occupancy obligations. In particular, successful slot
+establishment grants no proof that an element has been initialized.
