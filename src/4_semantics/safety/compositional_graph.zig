@@ -3574,3 +3574,97 @@ test "sparse compositional graph publishes repeated unobserved renewals without 
     try std.testing.expectEqual(@as(u64, 1), input.count());
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }
+
+// An owned projection for two Boolean ports and one obligation. Each
+// operand selects between exact alias partitions; the source block is
+// needed only while publishing. Both outcomes use the same diagnostic.
+const ConditionalEffects = struct {
+    const Term = union(enum) {
+        input: u1,
+        constant: bool,
+
+        fn evaluate(self: Term, input: [2]bool) bool {
+            return switch (self) {
+                .input => |port| input[port],
+                .constant => |value| value,
+            };
+        }
+    };
+    const Partition = enum(u1) { separate, same };
+    const Projection = struct {
+        outputs: [2]Term,
+        operand: ?Term = null,
+    };
+    const Result = union(enum) { normal: [2]bool, violation: DiagnosticId };
+
+    ports: [2]Property,
+    projections: [2]Projection,
+    check: ?struct { expected: bool, diagnostic: DiagnosticId } = null,
+
+    fn publish(block: *const Block, ports: [2]Property) !ConditionalEffects {
+        if (std.meta.eql(ports[0], ports[1]) or ports[0].kind != ports[1].kind or
+            ports[0].kind == .generation or block.separation_footprint != null)
+            return error.UnsupportedProjection;
+        var result: ConditionalEffects = .{
+            .ports = ports,
+            .projections = .{
+                .{ .outputs = .{ .{ .input = 0 }, .{ .input = 1 } } },
+                .{ .outputs = .{ .{ .input = 0 }, .{ .input = 0 } } },
+            },
+        };
+        for (block.operations.items) |operation| {
+            const property = block.propertyOf(operation.result);
+            const port: u1 = if (std.meta.eql(property, ports[0])) 0 else if (std.meta.eql(property, ports[1])) 1 else return error.UnsupportedProjection;
+            switch (operation.action) {
+                .set => |value| {
+                    result.projections[0].outputs[port] = .{ .constant = value };
+                    result.projections[1].outputs = .{ .{ .constant = value }, .{ .constant = value } };
+                },
+                .require => |expected| {
+                    if (result.check != null or !std.meta.eql(property, block.propertyOf(operation.input)))
+                        return error.UnsupportedProjection;
+                    result.check = .{ .expected = expected, .diagnostic = operation.diagnostic.? };
+                    result.projections[0].operand = result.projections[0].outputs[port];
+                    result.projections[1].operand = result.projections[1].outputs[0];
+                },
+                else => return error.UnsupportedProjection,
+            }
+        }
+        return result;
+    }
+
+    fn apply(self: ConditionalEffects, partition: Partition, input: [2]bool) Result {
+        const projection = self.projections[@intFromEnum(partition)];
+        if (self.check) |check| {
+            if (projection.operand.?.evaluate(input) != check.expected)
+                return .{ .violation = check.diagnostic };
+        }
+        return .{ .normal = .{ projection.outputs[0].evaluate(input), projection.outputs[1].evaluate(input) } };
+    }
+};
+
+test "sparse compositional graph publishes conditional operands without retaining overwrite history" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const effect = effect: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        for (0..4096) |_| try block.emit(allocator, a, .{ .set = true });
+        try block.emit(allocator, b, .{ .require = true });
+        try block.emit(allocator, a, .{ .set = false });
+        break :effect try ConditionalEffects.publish(&block, .{ a, b });
+    };
+    try std.testing.expect(@sizeOf(ConditionalEffects) <= 64);
+    for ([_]bool{ false, true }) |first| {
+        for ([_]bool{ false, true }) |second| {
+            const separate = effect.apply(.separate, .{ first, second });
+            if (second) {
+                try std.testing.expectEqualDeep(ConditionalEffects.Result{ .normal = .{ false, true } }, separate);
+            } else {
+                try std.testing.expectEqualDeep(ConditionalEffects.Result{ .violation = @enumFromInt(4096) }, separate);
+            }
+        }
+        try std.testing.expectEqualDeep(ConditionalEffects.Result{ .normal = .{ false, false } }, effect.apply(.same, .{ first, first }));
+    }
+}

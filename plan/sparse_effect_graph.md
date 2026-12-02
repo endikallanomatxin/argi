@@ -1162,3 +1162,14 @@ retaining a conditional alias operand as a root, then discharging its
 condition at a caller without retaining historical layers. A reduction
 that relies on separation must either carry that premise in its interface
 or preserve the relevant alternative until the premise is known.
+
+The two-port conditional operand experiment publishes an owned value
+containing normal outputs and the input to one safety obligation.
+The incoming alias partition selects the operand. The source block can
+be freed before application. The test reduces 4,098 operations to a
+value of at most 64 bytes with no owned heap storage and checks all
+consistent Boolean inputs under both exact partitions. A diagnostic
+retains its original ID. This is a bounded reference for the alias
+counterexample. Enumerating all alias partitions would not scale;
+the general representation should share conditions and retain only
+interference that changes an observable operand or exit.
