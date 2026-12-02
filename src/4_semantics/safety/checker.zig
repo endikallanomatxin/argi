@@ -2097,6 +2097,11 @@ pub const SafetyChecker = struct {
             if (!try self.validateSummaryRequiredLive(input_node.source, summary, values, state, null)) return .{};
         }
 
+        if (callee.safety_primitive == .establish_allocation_slot and
+            !try self.validateSummaryRequiredLive(input_node.source, .{
+                .required_live_inputs = primitive_transfer.AllocationSlotTransfer.required_live_inputs,
+            }, values, state, null)) return .{};
+
         if (callee.safety_primitive != .none) {
             if (self.active_summaries) |engine| if (engine.summaryFor(call.callee)) |summary| {
                 if (!try self.validateSummaryRequiredOpaque(input_node.source, summary, values, state)) return .{};
