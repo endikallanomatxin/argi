@@ -3888,13 +3888,19 @@ const AliasEffect = struct {
             const property = block.propertyOf(operation.result);
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             switch (operation.action) {
-                .set => |value| {
+                .set, .copy => {
+                    const value: Id = switch (operation.action) {
+                        .set => |value| if (value) .yes else .no,
+                        .copy => try builder.read(allocator, coordinates.get(block.propertyOf(operation.input)) orelse
+                            return error.InvalidInterface, ports),
+                        else => unreachable,
+                    };
                     for (builder.writes.items, 0..) |write, index| {
                         if (write.port != port) continue;
                         _ = builder.writes.orderedRemove(index);
                         break;
                     }
-                    try builder.writes.append(allocator, .{ .port = port, .value = if (value) .yes else .no });
+                    try builder.writes.append(allocator, .{ .port = port, .value = value });
                 },
                 .require => |expected| {
                     if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
@@ -3917,8 +3923,8 @@ const AliasEffect = struct {
         effect: *const AliasEffect,
         memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
         inputs: ?*Import = null,
-        pending: std.ArrayList(Term) = .empty,
-        excluded: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        pending: std.ArrayList(Frame) = .empty,
+        assumptions: std.AutoHashMapUnmanaged(u64, bool) = .empty,
         visited: usize = 0,
 
         const Term = struct {
@@ -3934,6 +3940,12 @@ const AliasEffect = struct {
             }
         };
 
+        const Frame = struct {
+            term: Term,
+            predicate: u64,
+            fallback: ?Id = null,
+        };
+
         fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
             if (id == .no or id == .yes) return id;
             if (self.memo.get(id)) |existing| return existing;
@@ -3947,41 +3959,57 @@ const AliasEffect = struct {
                 return value;
             }
             self.pending.clearRetainingCapacity();
-            self.excluded.clearRetainingCapacity();
+            self.assumptions.clearRetainingCapacity();
             var current = root;
-            var result: Id = while (true) {
-                if (current.id == .no or current.id == .yes) break current.id;
-                // A cached root is reusable only without path assumptions.
-                if (self.excluded.count() == 0) {
-                    if (current.source.memo.get(current.id)) |existing| break existing;
+            var result: Id = undefined;
+            traverse: while (true) {
+                result = descend: while (true) {
+                    if (current.id == .no or current.id == .yes) break :descend current.id;
+                    if (self.assumptions.count() == 0) {
+                        if (current.source.memo.get(current.id)) |existing| break :descend existing;
+                    }
+                    if (@import("builtin").is_test) self.visited += 1;
+                    const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
+                    switch (node) {
+                        .constant => unreachable,
+                        .input => {
+                            const resolved = current.resolve();
+                            if (resolved.source == current.source)
+                                break :descend try builder.intern(allocator, node);
+                            current = resolved;
+                        },
+                        .select => |select| {
+                            const low: u64 = @min(select.read, select.write);
+                            const high: u64 = @max(select.read, select.write);
+                            const key = (high << 32) | low;
+                            const decision = try self.assumptions.getOrPut(allocator, key);
+                            if (!decision.found_existing) {
+                                decision.value_ptr.* = false;
+                                try self.pending.append(allocator, .{ .term = current, .predicate = key });
+                            }
+                            current.id = if (decision.value_ptr.*) select.value else select.fallback;
+                        },
+                    }
+                };
+                while (self.pending.items.len != 0) {
+                    const frame = &self.pending.items[self.pending.items.len - 1];
+                    var select = frame.term.source.effect.nodes.items[@intFromEnum(frame.term.id)].select;
+                    if (frame.fallback == null) {
+                        frame.fallback = result;
+                        self.assumptions.getPtr(frame.predicate).?.* = true;
+                        current = .{ .source = frame.term.source, .id = select.value };
+                        continue :traverse;
+                    }
+                    select.value = result;
+                    select.fallback = frame.fallback.?;
+                    _ = self.assumptions.remove(frame.predicate);
+                    _ = self.pending.pop();
+                    result = if (select.value == select.fallback)
+                        select.value
+                    else
+                        try builder.intern(allocator, .{ .select = select });
                 }
-                if (@import("builtin").is_test) self.visited += 1;
-                const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
-                switch (node) {
-                    .constant => unreachable,
-                    .input => {
-                        const resolved = current.resolve();
-                        if (resolved.source == current.source)
-                            break try builder.intern(allocator, node);
-                        current = resolved;
-                    },
-                    .select => |select| {
-                        const low: u64 = @min(select.read, select.write);
-                        const high: u64 = @max(select.read, select.write);
-                        const predicate = try self.excluded.getOrPut(allocator, (high << 32) | low);
-                        if (!predicate.found_existing) try self.pending.append(allocator, current);
-                        current = .{ .source = current.source, .id = select.fallback };
-                    },
-                }
-            };
-            while (self.pending.pop()) |item| {
-                var select = item.source.effect.nodes.items[@intFromEnum(item.id)].select;
-                // The current publisher only emits constant selected arms.
-                std.debug.assert(select.value == .yes or select.value == .no);
-                if (result != select.value) {
-                    select.fallback = result;
-                    result = try builder.intern(allocator, .{ .select = select });
-                }
+                break;
             }
             try self.memo.put(allocator, id, result);
             return result;
@@ -4020,12 +4048,12 @@ const AliasEffect = struct {
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
         defer prefix.pending.deinit(allocator);
-        defer prefix.excluded.deinit(allocator);
+        defer prefix.assumptions.deinit(allocator);
         if (!try prefix.checks(&builder, allocator)) return builder.effect.seal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.memo.deinit(allocator);
         defer suffix.pending.deinit(allocator);
-        defer suffix.excluded.deinit(allocator);
+        defer suffix.assumptions.deinit(allocator);
         if (!try suffix.checks(&builder, allocator)) return builder.effect.seal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
@@ -4458,7 +4486,7 @@ test "sparse compositional graph imports a shared boundary producer once" {
     var prefix: AliasEffect.Import = .{ .effect = &left };
     defer prefix.memo.deinit(allocator);
     defer prefix.pending.deinit(allocator);
-    defer prefix.excluded.deinit(allocator);
+    defer prefix.assumptions.deinit(allocator);
     var suffix: AliasEffect.Import = .{ .effect = &right, .inputs = &prefix };
     defer suffix.memo.deinit(allocator);
     const expected = try suffix.term(&builder, allocator, @enumFromInt(2));
@@ -4541,6 +4569,42 @@ test "sparse compositional graph agrees with concrete execution under either gro
                         try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
                 }
             }
+        }
+    }
+}
+
+test "sparse compositional graph composes copies of evaluated storage snapshots" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const c: Property = .{ .region = 3, .kind = .occupancy };
+    const ports = [_]Property{ a, b, c };
+
+    var initialize: Block = .{};
+    defer initialize.deinit(allocator);
+    try initialize.emit(allocator, c, .{ .set = true });
+    var first = try AliasEffect.publish(allocator, &initialize, &ports);
+    defer first.deinit(allocator);
+
+    var copy: Block = .{};
+    defer copy.deinit(allocator);
+    try copy.emitFrom(allocator, b, a, .copy);
+    try copy.emit(allocator, a, .{ .set = false });
+    var second = try AliasEffect.publish(allocator, &copy, &ports);
+    defer second.deinit(allocator);
+    var result = try first.then(allocator, &second);
+    defer result.deinit(allocator);
+
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 } }) |mapping| {
+        for (0..8) |bits| {
+            var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            storage[mapping[2]] = true;
+            storage[mapping[1]] = storage[mapping[0]];
+            storage[mapping[0]] = false;
+            var output: [3]bool = undefined;
+            try std.testing.expectEqual(null, result.apply(&mapping, &input, &output));
+            try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
         }
     }
 }

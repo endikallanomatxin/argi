@@ -1297,3 +1297,16 @@ emits constant write values, and the importer explicitly requires
 that invariant until it can translate both edges under their
 respective path assumptions. The exhaustive Boolean oracle covers
 the storage change.
+
+Copies now capture an evaluated symbolic source before updating the
+destination. The same alias decision graph represents writes of
+constants and writes of snapshots. The iterative importer translates
+both branches under the corresponding true or false assumptions
+and restores the assumptions before visiting sibling paths. A
+storage oracle checks initialization, copy and source overwrite for
+every three-port alias partition and initial Boolean valuation.
+
+Copy publication can leave temporary source terms allocated when
+a later write hides the copy. Context-sensitive translation may
+also revisit shared terms under different assumptions. These are
+open costs of the general DAG path.
