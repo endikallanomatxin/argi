@@ -1660,9 +1660,8 @@ pub fn checkedByteRanges(semantic: *const graph.GlobalSemanticGraph, statement: 
 pub const EstablishedSlot = struct {
     allocation: graph.GlobalNodeId,
     raw_slot: graph.GlobalNodeId,
-    index_evaluation: graph.GlobalNodeId,
     evaluation: graph.GlobalNodeId,
-    index: graph.GlobalNodeId,
+    index: ?graph.GlobalNodeId = null,
     /// No other statement can execute between acquisition and use.
     uninterrupted: bool,
 };
@@ -1687,7 +1686,7 @@ pub fn establishedSlot(
 }
 
 fn stableIndexExpression(semantic: *const graph.GlobalSemanticGraph, witness: EstablishedSlot) bool {
-    const snapshot = semantic.node(witness.index).content;
+    const snapshot = semantic.node(witness.index orelse return false).content;
     switch (snapshot) {
         .int_literal => {},
         .binding_use => |binding| if (semantic.binding(binding).mutability != .constant) return false,
@@ -1745,6 +1744,16 @@ pub fn slotAcquisition(
     const allocation = arguments[roles.backing_input].value;
     const index = arguments[roles.index_input].value;
     const evaluation = evaluationAnchor(semantic, body, consumer, operand) orelse return null;
+    return .{
+        .allocation = allocation,
+        .raw_slot = arguments[roles.raw_slot_input].value,
+        .index = checkedSlotIndex(semantic, body, evaluation, index),
+        .evaluation = evaluation,
+        .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
+    };
+}
+
+fn checkedSlotIndex(semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, evaluation: graph.GlobalNodeId, index: graph.GlobalNodeId) ?graph.GlobalNodeId {
     const choice = semantic.node(slotInitializer(semantic, body, evaluation, index)).content;
     if (choice != .choice_literal) return null;
     const payload = semantic.node(choice.choice_literal.payload orelse return null).content;
@@ -1752,15 +1761,7 @@ pub fn slotAcquisition(
         return null;
     const result = semantic.value_fields.items[payload.struct_value_literal.fields.start].value;
     if (!types.isBuiltin(semantic, semantic.node(result).ty orelse return null, .UIntNative)) return null;
-    const index_evaluation = evaluationAnchor(semantic, body, evaluation, index) orelse return null;
-    return .{
-        .allocation = allocation,
-        .raw_slot = arguments[roles.raw_slot_input].value,
-        .index = result,
-        .index_evaluation = index_evaluation,
-        .evaluation = evaluation,
-        .uninterrupted = evaluation == consumer or @import("lexical_forwarding.zig").consecutiveStatements(semantic, body, evaluation, consumer),
-    };
+    return result;
 }
 
 /// Match a range check whose two extents contain the nonempty slots at
@@ -4307,7 +4308,7 @@ const Domain = struct {
         // Byte disjointness cannot distinguish the custody of zero-size values.
         if ((types.sizeOf(self.semantic, left_type.pointer.child) catch return error.UnprovedSeparation) == 0)
             return error.UnprovedSeparation;
-        const equal = try self.comparison(.{ .operator = .equal, .left = slots[0].index, .right = slots[1].index });
+        const equal = try self.comparison(.{ .operator = .equal, .left = slots[0].index.?, .right = slots[1].index.? });
         return self.context.select(equal.safe, try self.context.select(equal.value, .no, .yes), .no);
     }
 
@@ -4344,7 +4345,7 @@ const Domain = struct {
                 const slot = establishedSlot(self.semantic, self.body, consumer, destination_value, anchor.binding_use) orelse
                     return error.UnresolvedReferenceTarget;
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
-                break :capture slot.index;
+                break :capture slot.index.?;
             };
             const backing = try self.findObservedBacking(anchor.binding_use, null);
             const ready = try self.apply(state, try self.evidenceBit(backing.live), &.{});
@@ -7194,12 +7195,14 @@ test "safety checked indices prove separation only within the same backing snaps
         .raw_slot = @enumFromInt(2),
         .allocation = @enumFromInt(2),
         .index = @enumFromInt(0),
-        .index_evaluation = @enumFromInt(2),
         .evaluation = @enumFromInt(2),
         .uninterrupted = true,
     };
     var second = first;
     second.index = @enumFromInt(1);
+    var unindexed = first;
+    unindexed.index = null;
+    try std.testing.expectError(error.UnprovedSeparation, domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ unindexed, second }));
     try std.testing.expectEqual(decision.Formula.yes, try domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ first, second }));
     try std.testing.expectEqual(decision.Formula.no, try domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, backing }, .{ first, first }));
     try std.testing.expectError(error.UnprovedSeparation, domain.separateIndexedSlots(&.{ actual, actual }, .{ backing, @enumFromInt(1) }, .{ first, second }));
