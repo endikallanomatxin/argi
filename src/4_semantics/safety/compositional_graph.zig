@@ -139,7 +139,7 @@ const Composition = struct {
     const Value = struct { instance: InstanceId, local: ValueId };
     const Operation = struct { instance: InstanceId, local: OperationId };
     const Port = struct { input: Value, output: Value };
-    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, alias_incident_nodes: usize = 0 };
+    const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, alias_incident_nodes: usize = 0, boundary_entries: usize = 0, routing_hops: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
     blocks: std.ArrayList(*const Block) = .empty,
@@ -530,7 +530,7 @@ const Composition = struct {
 const StitchedCompositions = struct {
     const Value = struct { instance: u64, local: ValueId };
     const Operation = struct { instance: u64, local: OperationId };
-    const Port = struct { input: Value, output: Value };
+    const Port = struct { input: Value, output: Value, known: ?bool };
     const Fact = struct { value: Value, known: bool };
     const Ports = std.AutoHashMapUnmanaged(Property, Port);
     const Ref = union(enum) {
@@ -554,7 +554,7 @@ const StitchedCompositions = struct {
         fn port(self: Ref, property: Property) ?Port {
             return switch (self) {
                 .leaf => |leaf| if (leaf.boundary.get(property)) |entry|
-                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0) }
+                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0), .known = leaf.knownValue(entry.output) }
                 else
                     null,
                 .stitch => |stitch| stitch.ports.get(property),
@@ -568,23 +568,6 @@ const StitchedCompositions = struct {
                 else
                     null,
                 .stitch => |stitch| if (first) stitch.first_check else stitch.last_check,
-            };
-        }
-
-        fn known(self: Ref, coordinate: Value) ?bool {
-            var graph = self;
-            var value = coordinate;
-            while (true) switch (graph) {
-                .leaf => |leaf| return leaf.knownValue(.{ .instance = @enumFromInt(value.instance), .local = value.local }),
-                .stitch => |stitch| {
-                    if (stitch.facts.get(value)) |fact| return fact;
-                    if (value.instance < stitch.split) {
-                        graph = stitch.left;
-                    } else {
-                        value.instance -= stitch.split;
-                        graph = stitch.right;
-                    }
-                },
             };
         }
     };
@@ -635,6 +618,8 @@ const StitchedCompositions = struct {
         const entry = try self.ports.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.input = shift(port.input, base);
         entry.value_ptr.output = shift(port.output, base);
+        entry.value_ptr.known = self.facts.get(entry.value_ptr.output) orelse port.known;
+        self.stats.boundary_entries += 1;
     }
 
     fn init(allocator: std.mem.Allocator, left: Ref, right: Ref) !StitchedCompositions {
@@ -654,8 +639,6 @@ const StitchedCompositions = struct {
                 result.stats.control_links = 1;
             }
         }
-        try result.addBoundary(allocator, left, 0);
-        try result.addBoundary(allocator, right, split);
         var work: std.ArrayList(Fact) = .empty;
         defer work.deinit(allocator);
         const smaller = if (left.frontier() < right.frontier()) left else right;
@@ -667,17 +650,19 @@ const StitchedCompositions = struct {
             },
         }
         while (work.pop()) |fact| try result.propagate(allocator, fact, &work);
+        try result.addBoundary(allocator, left, 0);
+        try result.addBoundary(allocator, right, split);
         return result;
     }
 
     fn connect(self: *StitchedCompositions, allocator: std.mem.Allocator, key: Property, work: *std.ArrayList(Fact)) !void {
         self.stats.ports += 1;
-        const source = (self.left.port(key) orelse return).output;
+        const source = self.left.port(key) orelse return;
         const target = shift((self.right.port(key) orelse return).input, self.split);
-        try self.connections.put(allocator, target, source);
-        try self.reverse.put(allocator, source, target);
+        try self.connections.put(allocator, target, source.output);
+        try self.reverse.put(allocator, source.output, target);
         self.stats.links += 1;
-        if (self.left.known(source)) |known|
+        if (source.known) |known|
             try work.append(allocator, .{ .value = target, .known = known });
     }
 
@@ -692,6 +677,7 @@ const StitchedCompositions = struct {
         var base: u64 = 0;
         while (true) switch (graph) {
             .stitch => |stitch| {
+                self.stats.routing_hops += 1;
                 const relative = fact.value.instance - base;
                 if (stitch.reverse.get(.{ .instance = relative, .local = fact.value.local })) |next| {
                     self.stats.links += 1;
@@ -1101,7 +1087,7 @@ test "sparse compositional graph stitches two published composites without copyi
     try std.testing.expectEqual(&right, composed.right.leaf);
     try std.testing.expectEqual(@as(usize, 1), composed.connections.count());
     try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
-    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 2, .links = 4, .control_links = 1 }, composed.stats);
+    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 2, .links = 4, .control_links = 1, .boundary_entries = 5, .routing_hops = 4 }, composed.stats);
 
     var repeated = try StitchedCompositions.init(allocator, .{ .stitch = &composed }, .{ .stitch = &composed });
     defer repeated.deinit(allocator);
@@ -1250,4 +1236,42 @@ test "sparse compositional graph nested stitches agree with sequential outcomes"
             }
         }
     }
+}
+
+test "sparse compositional graph reads published seam facts without descending a skewed source" {
+    const allocator = std.testing.allocator;
+    const property: Property = .{ .region = 1, .kind = .occupancy };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, property, .{ .set = true });
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, property, .{ .require = true });
+    var left: Composition = .{};
+    defer left.deinit(allocator);
+    _ = try left.append(allocator, &writer);
+    var right: Composition = .{};
+    defer right.deinit(allocator);
+    _ = try right.append(allocator, &reader);
+    const empty: Composition = .{};
+
+    var chain: [128]StitchedCompositions = undefined;
+    var initialized: usize = 0;
+    defer for (chain[0..initialized]) |*stitch| stitch.deinit(allocator);
+    var source: StitchedCompositions.Ref = .{ .leaf = &left };
+    for (&chain) |*stitch| {
+        stitch.* = try StitchedCompositions.init(allocator, source, .{ .leaf = &empty });
+        initialized += 1;
+        source = .{ .stitch = stitch };
+    }
+    var composed = try StitchedCompositions.init(allocator, source, .{ .leaf = &right });
+    defer composed.deinit(allocator);
+    try std.testing.expectEqual(Composition.Stats{
+        .ports = 1,
+        .nodes = 1,
+        .links = 2,
+        .boundary_entries = 2,
+        .routing_hops = 2,
+    }, composed.stats);
+    try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
 }

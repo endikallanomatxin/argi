@@ -645,3 +645,14 @@ against the direct predicate, including the first instance's diagnostic
 coordinate and the final output of the second instance on success.
 The interpreter deliberately traverses the interior and serves as a
 correctness oracle for the sparse composition algorithm.
+
+Published ports now carry the known value of their output, conditional
+on normal return. A new seam reads this fact directly from the source
+frontier. Boundary publication also picks up facts discovered in the
+current stitch. The counters distinguish boundary probes, boundary
+entries copied into the published index, and tree routing hops while
+following affected values. Wrapping a source in 128 stitches with empty
+siblings does not add routing hops when that source is stitched to a
+fresh reader. The test visits one reader operation and takes two hops,
+both on the destination side. A deep destination can still incur
+routing proportional to depth.
