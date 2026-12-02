@@ -89,6 +89,11 @@ const Store = struct {
         try self.requireAccess(target, false);
         const index = self.get(target) orelse return error.Vacant;
         if (!self.cells.items[index].definite) return error.MaybeVacant;
+        try self.address(allocator, target, into);
+    }
+
+    fn address(self: *Store, allocator: std.mem.Allocator, target: Place, into: Place) !void {
+        _ = try self.exactType(target);
         try self.initialize(allocator, into, .{ .reference = .{ .region = target } });
     }
 
@@ -435,6 +440,15 @@ const MoveEffect = struct {
         return result;
     }
 
+    fn applyThroughReferences(self: MoveEffect, state: *Store, handles: [2]Place) !void {
+        const source = try state.resolveReference(handles[self.entry_owner]) orelse return error.UnresolvedPlace;
+        const destination = try state.resolveReference(handles[1 - self.entry_owner]) orelse return error.UnresolvedPlace;
+        var operands: [2]Place = undefined;
+        operands[self.entry_owner] = source;
+        operands[1 - self.entry_owner] = destination;
+        return self.apply(state, operands);
+    }
+
     fn apply(self: MoveEffect, state: *Store, operands: [2]Place) !void {
         const index = try state.checkMove(operands[self.entry_owner], operands[1 - self.entry_owner]);
         var retired = self.retired.iterator();
@@ -571,4 +585,25 @@ test "safety sparse store separates loan authority from live custody" {
     store.loans = &.{};
     try MoveEffect.start(.first).apply(&store, .{ source, destination });
     try std.testing.expectError(error.NotDefinitelyLive, store.resolveReference(handle));
+}
+
+test "safety sparse store applies move effects through evaluated handles" {
+    const allocator = std.testing.allocator;
+    const source: Place = .{ .root = @enumFromInt(0) };
+    const destination: Place = .{ .root = @enumFromInt(1) };
+    const source_handle: Place = .{ .root = @enumFromInt(2) };
+    const destination_handle: Place = .{ .root = @enumFromInt(3) };
+    var store: Store = .{};
+    defer store.cells.deinit(allocator);
+    try store.initialize(allocator, source, .owner);
+    try store.observe(allocator, source, source_handle);
+    try store.address(allocator, destination, destination_handle);
+    const effect = MoveEffect.start(.first);
+    try std.testing.expectError(error.UnresolvedOverlap, effect.applyThroughReferences(&store, .{ source_handle, source_handle }));
+    store.loans = &.{.{ .region = destination, .mode = .shared }};
+    try std.testing.expectError(error.AccessReserved, effect.applyThroughReferences(&store, .{ source_handle, destination_handle }));
+    store.loans = &.{};
+    try effect.applyThroughReferences(&store, .{ source_handle, destination_handle });
+    try std.testing.expect(store.get(destination) != null);
+    try std.testing.expectError(error.NotDefinitelyLive, effect.applyThroughReferences(&store, .{ source_handle, destination_handle }));
 }
