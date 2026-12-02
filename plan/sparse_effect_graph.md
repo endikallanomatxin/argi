@@ -619,3 +619,19 @@ entries, visits three operation nodes and four data links, and adds
 one control seam. Both interiors remain shared. This pair view is not
 yet a recursively composable summary type; deeper composition needs a
 coordinate scheme that keeps boundary and seam resolution bounded.
+
+Published stitches can now be reused as operands of another stitch.
+Each child occupies an instance range, so two references to the same
+child have distinct coordinates without copying its instances.
+The parent indexes the union of boundary ports and only its own seam
+links, facts and bypasses. Propagation resolves a value by descending
+the instance ranges and checking indexed reverse seams on that route.
+Control keeps indexed first and last checks and adds one edge between
+the child control chains.
+
+The scaling test still shares both large interiors and now stitches the
+result with itself, checking the shifted coordinates and control edge.
+The published boundary is rebuilt at each stitch, and resolving a
+visited coordinate takes time proportional to tree depth. Neither cost
+is captured by the semantic node counter. A skewed tree can therefore
+still be expensive despite sparse node visits.

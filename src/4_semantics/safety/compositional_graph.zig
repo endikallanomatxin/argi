@@ -525,65 +525,225 @@ const Composition = struct {
     }
 };
 
-// A published pair scopes the internal coordinates by side and overlays
-// only the new links. Both inputs must outlive the pair.
+// A published stitch shares both operands and indexes their combined
+// frontier. Instance ranges distinguish repeated uses of the same graph.
 const StitchedCompositions = struct {
-    const Side = enum { left, right };
-    const Value = struct { side: Side, coordinate: Composition.Value };
+    const Value = struct { instance: u64, local: ValueId };
+    const Operation = struct { instance: u64, local: OperationId };
     const Port = struct { input: Value, output: Value };
+    const Fact = struct { value: Value, known: bool };
+    const Ports = std.AutoHashMapUnmanaged(Property, Port);
+    const Ref = union(enum) {
+        leaf: *const Composition,
+        stitch: *const StitchedCompositions,
 
-    left: *const Composition,
-    right: *const Composition,
-    connections: std.AutoHashMapUnmanaged(Composition.Value, Composition.Value) = .empty,
-    right_bypass: std.AutoHashMapUnmanaged(Composition.Operation, void) = .empty,
-    control_seam: ?struct { previous: Composition.Operation, next: Composition.Operation } = null,
+        fn count(self: Ref) u64 {
+            return switch (self) {
+                .leaf => |leaf| leaf.blocks.items.len,
+                .stitch => |stitch| stitch.instances,
+            };
+        }
+
+        fn frontier(self: Ref) usize {
+            return switch (self) {
+                .leaf => |leaf| leaf.boundary.count(),
+                .stitch => |stitch| stitch.ports.count(),
+            };
+        }
+
+        fn port(self: Ref, property: Property) ?Port {
+            return switch (self) {
+                .leaf => |leaf| if (leaf.boundary.get(property)) |entry|
+                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0) }
+                else
+                    null,
+                .stitch => |stitch| stitch.ports.get(property),
+            };
+        }
+
+        fn control(self: Ref, first: bool) ?Operation {
+            return switch (self) {
+                .leaf => |leaf| if (if (first) leaf.first_check else leaf.last_check) |check|
+                    .{ .instance = @intFromEnum(check.instance), .local = check.local }
+                else
+                    null,
+                .stitch => |stitch| if (first) stitch.first_check else stitch.last_check,
+            };
+        }
+
+        fn known(self: Ref, coordinate: Value) ?bool {
+            var graph = self;
+            var value = coordinate;
+            while (true) switch (graph) {
+                .leaf => |leaf| return leaf.knownValue(.{ .instance = @enumFromInt(value.instance), .local = value.local }),
+                .stitch => |stitch| {
+                    if (stitch.facts.get(value)) |fact| return fact;
+                    if (value.instance < stitch.split) {
+                        graph = stitch.left;
+                    } else {
+                        value.instance -= stitch.split;
+                        graph = stitch.right;
+                    }
+                },
+            };
+        }
+    };
+
+    left: Ref,
+    right: Ref,
+    split: u64,
+    instances: u64,
+    ports: Ports = .empty,
+    connections: std.AutoHashMapUnmanaged(Value, Value) = .empty,
+    reverse: std.AutoHashMapUnmanaged(Value, Value) = .empty,
+    bypass: std.AutoHashMapUnmanaged(Operation, void) = .empty,
+    facts: std.AutoHashMapUnmanaged(Value, bool) = .empty,
+    first_check: ?Operation = null,
+    last_check: ?Operation = null,
+    control_seam: ?struct { previous: Operation, next: Operation } = null,
     stats: Composition.Stats = .{},
 
     fn deinit(self: *StitchedCompositions, allocator: std.mem.Allocator) void {
+        self.ports.deinit(allocator);
         self.connections.deinit(allocator);
-        self.right_bypass.deinit(allocator);
+        self.reverse.deinit(allocator);
+        self.bypass.deinit(allocator);
+        self.facts.deinit(allocator);
     }
 
-    fn boundary(self: *const StitchedCompositions, property: Property) ?Port {
-        const left = self.left.boundary.get(property);
-        const right = self.right.boundary.get(property);
-        return .{
-            .input = if (left) |port| .{ .side = .left, .coordinate = port.input } else .{ .side = .right, .coordinate = (right orelse return null).input },
-            .output = if (right) |port| .{ .side = .right, .coordinate = port.output } else .{ .side = .left, .coordinate = (left orelse return null).output },
-        };
+    fn lift(value: Composition.Value, base: u64) Value {
+        return .{ .instance = base + @intFromEnum(value.instance), .local = value.local };
     }
 
-    fn init(allocator: std.mem.Allocator, left: *const Composition, right: *const Composition) !StitchedCompositions {
-        var result: StitchedCompositions = .{ .left = left, .right = right };
-        errdefer result.deinit(allocator);
-        const smaller = if (left.boundary.count() < right.boundary.count()) left else right;
-        for (smaller.boundary.keys()) |property| {
-            result.stats.ports += 1;
-            const source = (left.boundary.get(property) orelse continue).output;
-            const target = (right.boundary.get(property) orelse continue).input;
-            try result.connections.put(allocator, target, source);
-            result.stats.links += 1;
-            const block = left.blocks.items[@intFromEnum(source.instance)];
-            if (block.values.items[@intFromEnum(source.local)].producer != null)
-                result.stats.nodes += 1;
-            const known = left.knownValue(source) orelse continue;
-            var delta = try right.specializeEntry(allocator, property, known);
-            defer delta.deinit(allocator);
-            result.stats.nodes += delta.stats.nodes;
-            result.stats.links += delta.stats.links;
-            var checks = delta.bypass.keyIterator();
-            while (checks.next()) |check| {
-                if (!right.bypass.contains(check.*))
-                    try result.right_bypass.put(allocator, check.*, {});
-            }
+    fn shift(value: Value, base: u64) Value {
+        return .{ .instance = value.instance + base, .local = value.local };
+    }
+
+    fn addBoundary(self: *StitchedCompositions, allocator: std.mem.Allocator, source: Ref, base: u64) !void {
+        switch (source) {
+            .leaf => |leaf| for (leaf.boundary.keys()) |key| {
+                try self.addPort(allocator, key, source.port(key).?, base);
+            },
+            .stitch => |stitch| {
+                var entries = stitch.ports.iterator();
+                while (entries.next()) |entry| try self.addPort(allocator, entry.key_ptr.*, entry.value_ptr.*, base);
+            },
         }
-        if (left.last_check) |previous| {
-            if (right.first_check) |next| {
+    }
+
+    fn addPort(self: *StitchedCompositions, allocator: std.mem.Allocator, key: Property, port: Port, base: u64) !void {
+        const entry = try self.ports.getOrPut(allocator, key);
+        if (!entry.found_existing) entry.value_ptr.input = shift(port.input, base);
+        entry.value_ptr.output = shift(port.output, base);
+    }
+
+    fn init(allocator: std.mem.Allocator, left: Ref, right: Ref) !StitchedCompositions {
+        const split = left.count();
+        const count = std.math.add(u64, split, right.count()) catch return error.GraphTooLarge;
+        var result: StitchedCompositions = .{ .left = left, .right = right, .split = split, .instances = count };
+        errdefer result.deinit(allocator);
+        var first_right = right.control(true);
+        if (first_right) |*check| check.instance += split;
+        var last_right = right.control(false);
+        if (last_right) |*check| check.instance += split;
+        result.first_check = left.control(true) orelse first_right;
+        result.last_check = last_right orelse left.control(false);
+        if (left.control(false)) |previous| {
+            if (first_right) |next| {
                 result.control_seam = .{ .previous = previous, .next = next };
                 result.stats.control_links = 1;
             }
         }
+        try result.addBoundary(allocator, left, 0);
+        try result.addBoundary(allocator, right, split);
+        var work: std.ArrayList(Fact) = .empty;
+        defer work.deinit(allocator);
+        const smaller = if (left.frontier() < right.frontier()) left else right;
+        switch (smaller) {
+            .leaf => |leaf| for (leaf.boundary.keys()) |key| try result.connect(allocator, key, &work),
+            .stitch => |stitch| {
+                var keys = stitch.ports.keyIterator();
+                while (keys.next()) |key| try result.connect(allocator, key.*, &work);
+            },
+        }
+        while (work.pop()) |fact| try result.propagate(allocator, fact, &work);
         return result;
+    }
+
+    fn connect(self: *StitchedCompositions, allocator: std.mem.Allocator, key: Property, work: *std.ArrayList(Fact)) !void {
+        self.stats.ports += 1;
+        const source = (self.left.port(key) orelse return).output;
+        const target = shift((self.right.port(key) orelse return).input, self.split);
+        try self.connections.put(allocator, target, source);
+        try self.reverse.put(allocator, source, target);
+        self.stats.links += 1;
+        if (self.left.known(source)) |known|
+            try work.append(allocator, .{ .value = target, .known = known });
+    }
+
+    fn propagate(self: *StitchedCompositions, allocator: std.mem.Allocator, fact: Fact, work: *std.ArrayList(Fact)) !void {
+        const entry = try self.facts.getOrPut(allocator, fact.value);
+        if (entry.found_existing) {
+            std.debug.assert(entry.value_ptr.* == fact.known);
+            return;
+        }
+        entry.value_ptr.* = fact.known;
+        var graph: Ref = .{ .stitch = self };
+        var base: u64 = 0;
+        while (true) switch (graph) {
+            .stitch => |stitch| {
+                const relative = fact.value.instance - base;
+                if (stitch.reverse.get(.{ .instance = relative, .local = fact.value.local })) |next| {
+                    self.stats.links += 1;
+                    try work.append(allocator, .{ .value = shift(next, base), .known = fact.known });
+                }
+                if (relative < stitch.split) {
+                    graph = stitch.left;
+                } else {
+                    base += stitch.split;
+                    graph = stitch.right;
+                }
+            },
+            .leaf => |leaf| {
+                const instance: Composition.InstanceId = @enumFromInt(fact.value.instance - base);
+                const block = leaf.blocks.items[@intFromEnum(instance)];
+                const patch = leaf.repairs.get(instance);
+                var use_id = block.values.items[@intFromEnum(fact.value.local)].uses;
+                while (use_id != .none) {
+                    const use = block.uses.items[@intFromEnum(use_id)];
+                    self.stats.links += 1;
+                    if (patch == null or !patch.?.operands.contains(use.consumer))
+                        try self.visit(allocator, block, fact, use.consumer, work);
+                    use_id = use.next;
+                }
+                if (patch) |repair| {
+                    var head = repair.heads.get(fact.value.local);
+                    while (head) |index| {
+                        const edge = repair.edges.items[index];
+                        self.stats.links += 1;
+                        try self.visit(allocator, block, fact, edge.operation, work);
+                        head = edge.next;
+                    }
+                }
+                var head = leaf.seam_heads.get(.{ .instance = instance, .local = fact.value.local });
+                while (head) |index| {
+                    const edge = leaf.seam_uses.items[index];
+                    self.stats.links += 1;
+                    try work.append(allocator, .{ .value = lift(edge.input, base), .known = fact.known });
+                    head = edge.next;
+                }
+                return;
+            },
+        };
+    }
+
+    fn visit(self: *StitchedCompositions, allocator: std.mem.Allocator, block: *const Block, fact: Fact, id: OperationId, work: *std.ArrayList(Fact)) !void {
+        self.stats.nodes += 1;
+        const operation = block.operations.items[@intFromEnum(id)];
+        if (!Composition.forwards(operation.action, fact.known)) return;
+        const output: Value = .{ .instance = fact.value.instance, .local = operation.result };
+        if (operation.action == .require) try self.bypass.put(allocator, .{ .instance = output.instance, .local = id }, {});
+        try work.append(allocator, .{ .value = output, .known = fact.known });
     }
 };
 
@@ -935,13 +1095,18 @@ test "sparse compositional graph stitches two published composites without copyi
     _ = try right.append(allocator, &forward);
     _ = try right.append(allocator, &reader);
 
-    var composed = try StitchedCompositions.init(allocator, &left, &right);
+    var composed = try StitchedCompositions.init(allocator, .{ .leaf = &left }, .{ .leaf = &right });
     defer composed.deinit(allocator);
-    try std.testing.expectEqual(&left, composed.left);
-    try std.testing.expectEqual(&right, composed.right);
+    try std.testing.expectEqual(&left, composed.left.leaf);
+    try std.testing.expectEqual(&right, composed.right.leaf);
     try std.testing.expectEqual(@as(usize, 1), composed.connections.count());
-    try std.testing.expectEqual(@as(usize, 1), composed.right_bypass.count());
-    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 3, .links = 4, .control_links = 1 }, composed.stats);
-    try std.testing.expectEqual(StitchedCompositions.Side.left, composed.boundary(shared).?.input.side);
-    try std.testing.expectEqual(StitchedCompositions.Side.right, composed.boundary(output).?.output.side);
+    try std.testing.expectEqual(@as(usize, 1), composed.bypass.count());
+    try std.testing.expectEqual(Composition.Stats{ .ports = 2, .nodes = 2, .links = 4, .control_links = 1 }, composed.stats);
+
+    var repeated = try StitchedCompositions.init(allocator, .{ .stitch = &composed }, .{ .stitch = &composed });
+    defer repeated.deinit(allocator);
+    try std.testing.expectEqual(composed.instances * 2, repeated.instances);
+    try std.testing.expectEqual(composed.instances + composed.first_check.?.instance, repeated.control_seam.?.next.instance);
+    try std.testing.expectEqual(composed.ports.get(shared).?.input, repeated.ports.get(shared).?.input);
+    try std.testing.expectEqual(composed.instances + composed.ports.get(output).?.output.instance, repeated.ports.get(output).?.output.instance);
 }
