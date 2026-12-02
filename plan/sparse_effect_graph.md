@@ -373,15 +373,22 @@ the same stitch operation used by the experiments. The compiled Virtual
 implementation calls a helper with reversed formal order. The caller's
 substitution derives from the semantic argument fields and their binding
 identities; the experimental test supplies no mapping for that internal
-call. The helper is reduced in its own coordinates before stitching.
+call. The helper is inferred in its own coordinates before stitching.
 Only direct calls with resolved, effect-free binding arguments and the
 existing two-region interface are handled. The cache owns one immutable
 summary per function in the Semantic Graph. A pending entry detects
 recursive inference and is removed on failure. Completed summaries keep
 stable addresses as the index grows. The fixture checks that a second
 query reuses the same summary and that the caller and callee each occupy
-one cache entry. Stitching still copies the callee's reduced effects
-into each caller; cache reuse does not bound that copy cost.
+one cache entry. A cached caller now keeps an immutable reference to the callee plus
+the two-entry substitution. Publishing the caller therefore takes
+space proportional to its own operations and call sites. The fixture
+checks that the caller stores one call edge and the callee stores one
+move. When requested, stitching follows call edges and composes their
+coordinate maps before reducing the instantiated checked writes. This
+still traverses expanded call paths during materialization. A shared
+evaluator or a bounded summary for interacting effects is needed to
+avoid that work.
 
 The compiled caller of a Virtual method now projects the registry's
 unconditional relocation declaration through the same operation builder

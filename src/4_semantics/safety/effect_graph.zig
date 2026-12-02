@@ -405,30 +405,59 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
+pub const RelocationSummary = struct {
+    const Operation = union(enum) {
+        move: [2]Region,
+        call: struct { summary: *const RelocationSummary, mapping: [2]Region },
+    };
+
+    operations: std.ArrayList(Operation) = .empty,
+
+    pub fn stitch(
+        self: *const RelocationSummary,
+        allocator: std.mem.Allocator,
+        target: *CheckedWrites,
+        mapping: [2]Region,
+    ) (std.mem.Allocator.Error || error{TooManyRegions})!void {
+        for (self.operations.items) |operation| switch (operation) {
+            .move => |regions| try appendRelocation(
+                allocator,
+                target,
+                mapping[@intFromEnum(regions[0])],
+                mapping[@intFromEnum(regions[1])],
+            ),
+            .call => |call| try call.summary.stitch(allocator, target, .{
+                mapping[@intFromEnum(call.mapping[0])],
+                mapping[@intFromEnum(call.mapping[1])],
+            }),
+        };
+    }
+};
+
 // Cache belongs to one immutable Semantic Graph. Each allocated summary
 // keeps its address when the index grows during recursive inference.
 pub const RelocationSummaries = struct {
     allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
-    entries: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*CheckedWrites) = .empty,
+    entries: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*RelocationSummary) = .empty,
 
     pub fn deinit(self: *RelocationSummaries) void {
         var entries = self.entries.valueIterator();
         while (entries.next()) |entry| {
             const summary = entry.* orelse continue;
-            summary.deinit(self.allocator);
+            summary.operations.deinit(self.allocator);
             self.allocator.destroy(summary);
         }
         self.entries.deinit(self.allocator);
     }
 
-    pub fn infer(self: *RelocationSummaries, function: Graph.GlobalFunctionId) !*const CheckedWrites {
+    pub fn infer(self: *RelocationSummaries, function: Graph.GlobalFunctionId) !*const RelocationSummary {
         if (self.entries.get(function)) |entry|
             return entry orelse error.RecursiveEffect;
 
         try self.entries.put(self.allocator, function, null);
         errdefer _ = self.entries.remove(function);
-        const summary = try self.allocator.create(CheckedWrites);
+        const summary = try self.allocator.create(RelocationSummary);
         errdefer self.allocator.destroy(summary);
         summary.* = try inferRelocationBody(self, function);
         self.entries.getPtr(function).?.* = summary;
@@ -441,14 +470,14 @@ pub const RelocationSummaries = struct {
 fn inferRelocationBody(
     summaries: *RelocationSummaries,
     function: Graph.GlobalFunctionId,
-) !CheckedWrites {
+) !RelocationSummary {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const interface = try move_lowering.moveFunctionInterface(graph, function);
     const block = graph.blocks.items[@intFromEnum(interface.body)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    var result: CheckedWrites = .{};
-    errdefer result.deinit(allocator);
+    var result: RelocationSummary = .{};
+    errdefer result.operations.deinit(allocator);
     for (statements) |statement|
         try lowerRelocation(summaries, &result, statement, interface.formals);
     if (block.ret_val) |result_node| {
@@ -460,7 +489,7 @@ fn inferRelocationBody(
 
 fn lowerRelocation(
     summaries: *RelocationSummaries,
-    effect: *CheckedWrites,
+    effect: *RelocationSummary,
     statement: Graph.GlobalNodeId,
     formals: [2]Graph.GlobalBindingId,
 ) anyerror!void {
@@ -489,7 +518,7 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         const source = graph.node(values[move.source].value).content.binding_use;
         const target = graph.node(values[move.destination].value).content.binding_use;
-        return appendRelocation(allocator, effect, formals, .{ source, target });
+        return recordRelocation(allocator, effect, formals, .{ source, target });
     }
     if (node == .function_call) {
         const call = node.function_call;
@@ -498,27 +527,36 @@ fn lowerRelocation(
             const interface = try move_lowering.moveFunctionInterface(graph, call.callee);
             const mapping = try resolveCallRegions(graph, call.input, interface.formals, formals);
             const callee = try summaries.infer(call.callee);
-            return effect.stitch(allocator, callee, &mapping);
+            return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping } });
         }
     }
 
-    return appendRelocation(allocator, effect, formals, try move_lowering.moveOperands(graph, statement));
+    return recordRelocation(allocator, effect, formals, try move_lowering.moveOperands(graph, statement));
 }
 
-fn appendRelocation(
+fn recordRelocation(
     allocator: std.mem.Allocator,
-    effect: *CheckedWrites,
+    effect: *RelocationSummary,
     formals: [2]Graph.GlobalBindingId,
     operands: [2]Graph.GlobalBindingId,
 ) !void {
     const source = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
     const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
-    try effect.requireState(allocator, @enumFromInt(source), null);
-    try effect.requireState(allocator, @enumFromInt(target), null);
-    try effect.requireState(allocator, @enumFromInt(source), .occupied);
-    try effect.requireState(allocator, @enumFromInt(target), .vacant);
-    try effect.tail.update(allocator, @enumFromInt(source), .vacant, true);
-    try effect.tail.write(allocator, @enumFromInt(target), .occupied);
+    try effect.operations.append(allocator, .{ .move = .{ @enumFromInt(source), @enumFromInt(target) } });
+}
+
+fn appendRelocation(
+    allocator: std.mem.Allocator,
+    effect: *CheckedWrites,
+    source: Region,
+    target: Region,
+) !void {
+    try effect.requireState(allocator, source, null);
+    try effect.requireState(allocator, target, null);
+    try effect.requireState(allocator, source, .occupied);
+    try effect.requireState(allocator, target, .vacant);
+    try effect.tail.update(allocator, source, .vacant, true);
+    try effect.tail.write(allocator, target, .occupied);
 }
 
 fn resolveCallRegions(
