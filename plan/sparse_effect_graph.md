@@ -349,3 +349,12 @@ restores entry occupancy while retiring snapshots from both regions.
 This is a projection for observations already present at entry.
 Snapshots created between moves still need their own identities and
 validity rules. Authority is also outside this projection.
+
+The compiled move now checks write authority on both operands before
+changing occupancy or retiring entry observations. These obligations
+are ordered segments and are remapped by stitching. The caller supplies
+exact per-region permission; the fixture independently denies the source
+and the destination and checks that both failures leave storage and
+observations unchanged. Permissions are immutable for this fragment.
+Loan acquisition, completion and symbolic permission conditions in
+published outcome clauses still require representation.

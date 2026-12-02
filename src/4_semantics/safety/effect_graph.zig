@@ -406,7 +406,7 @@ const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
 // Relocation updates occupancy and retires snapshots of the source.
-// Authority and snapshots created inside the body are outside this model.
+// Snapshots created inside the body are outside this model.
 pub fn inferRelocation(
     allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
@@ -436,6 +436,8 @@ fn lowerRelocation(
     const operands = try move_lowering.moveOperands(graph, statement);
     const source = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[0]) orelse return error.UnsupportedBody;
     const target = std.mem.indexOfScalar(Graph.GlobalBindingId, &formals, operands[1]) orelse return error.UnsupportedBody;
+    try effect.requireState(allocator, @enumFromInt(source), null);
+    try effect.requireState(allocator, @enumFromInt(target), null);
     try effect.requireState(allocator, @enumFromInt(source), .occupied);
     try effect.requireState(allocator, @enumFromInt(target), .vacant);
     try effect.tail.update(allocator, @enumFromInt(source), .vacant, true);
@@ -446,7 +448,8 @@ pub const CheckedWrites = struct {
     const Segment = struct {
         writes: OrderedWrites,
         check: Region,
-        expected: State,
+        // Null denotes a write-authority obligation.
+        expected: ?State,
     };
 
     segments: std.ArrayList(Segment) = .empty,
@@ -462,7 +465,7 @@ pub const CheckedWrites = struct {
         try self.requireState(allocator, region, .occupied);
     }
 
-    fn requireState(self: *CheckedWrites, allocator: std.mem.Allocator, region: Region, expected: State) !void {
+    fn requireState(self: *CheckedWrites, allocator: std.mem.Allocator, region: Region, expected: ?State) !void {
         if (self.tail.last != .none) {
             // The final write is also final after any identification of
             // symbolic regions. An earlier write to this region would not
@@ -496,23 +499,31 @@ pub const CheckedWrites = struct {
         return self.interpret(DenseStorage{ .values = storage }) catch unreachable;
     }
 
-    pub fn applyWithRetirement(self: *const CheckedWrites, storage: []State, retired: []bool) ?Region {
-        std.debug.assert(storage.len == retired.len);
-        return self.interpret(DenseStorage{ .values = storage, .retired = retired }) catch unreachable;
+    pub fn applyWithAccess(self: *const CheckedWrites, storage: []State, retired: []bool, writable: []const bool) ?Region {
+        std.debug.assert(storage.len == retired.len and storage.len == writable.len);
+        return self.interpret(DenseStorage{ .values = storage, .retired = retired, .writable = writable }) catch unreachable;
     }
 
     fn interpret(self: *const CheckedWrites, storage: anytype) !?Region {
         for (self.segments.items) |segment| {
             try applyWrites(&segment.writes, storage);
-            if (storage.read(segment.check) != segment.expected) return segment.check;
+            if (segment.expected) |expected| {
+                if (storage.read(segment.check) != expected) return segment.check;
+            } else if (!mayWrite(storage.writable, segment.check)) return segment.check;
         }
         try applyWrites(&self.tail, storage);
         return null;
     }
 
+    fn mayWrite(writable: []const bool, region: Region) bool {
+        const index = @intFromEnum(region);
+        return index < writable.len and writable[index];
+    }
+
     const DenseStorage = struct {
         values: []State,
         retired: ?[]bool = null,
+        writable: []const bool = &.{},
 
         fn read(self: DenseStorage, region: Region) State {
             return self.values[@intFromEnum(region)];
@@ -550,6 +561,7 @@ pub const CheckedWrites = struct {
         allocator: std.mem.Allocator,
         input: []const State,
         parent: ?*const Overlay = null,
+        writable: []const bool = &.{},
         writes: std.AutoHashMapUnmanaged(Region, State) = .empty,
 
         facts: std.AutoHashMapUnmanaged(Region, State) = .empty,
@@ -606,8 +618,10 @@ pub const CheckedWrites = struct {
         for (self.segments.items) |segment| {
             for (segment.writes.nodes.items) |entry|
                 try final.put(allocator, entry.region, entry.value);
-            if (!final.contains(segment.check))
-                try entry_checks.append(allocator, .{ .region = segment.check, .expected = segment.expected });
+            if (segment.expected) |expected| {
+                if (!final.contains(segment.check))
+                    try entry_checks.append(allocator, .{ .region = segment.check, .expected = expected });
+            }
         }
         for (self.tail.nodes.items) |entry|
             try final.put(allocator, entry.region, entry.value);
@@ -916,8 +930,13 @@ const ControlGraph = struct {
     fn interpret(body: *const CheckedWrites, storage: *CheckedWrites.Overlay, visitor: anytype) !bool {
         for (body.segments.items) |segment| {
             try CheckedWrites.applyWrites(&segment.writes, storage);
+            const expected = segment.expected orelse {
+                if (CheckedWrites.mayWrite(storage.writable, segment.check)) continue;
+                try visitor.violation(segment.check, storage);
+                return false;
+            };
             const state = storage.read(segment.check);
-            if (state == segment.expected) continue;
+            if (state == expected) continue;
             if (state != null) {
                 try visitor.violation(segment.check, storage);
                 return false;
@@ -925,9 +944,9 @@ const ControlGraph = struct {
             // Report the opposite refinement, then continue on success.
             const fact = try storage.facts.getOrPut(storage.allocator, segment.check);
             std.debug.assert(!fact.found_existing);
-            fact.value_ptr.* = if (segment.expected == .occupied) .vacant else .occupied;
+            fact.value_ptr.* = if (expected == .occupied) .vacant else .occupied;
             try visitor.violation(segment.check, storage);
-            fact.value_ptr.* = segment.expected;
+            fact.value_ptr.* = expected;
         }
         try CheckedWrites.applyWrites(&body.tail, storage);
         return true;
@@ -946,6 +965,7 @@ const ControlGraph = struct {
             .allocator = parent.allocator,
             .input = parent.input,
             .parent = parent,
+            .writable = parent.writable,
         };
         defer storage.deinit();
         if (assumption) |fact| try storage.facts.put(storage.allocator, fact.region, fact.value);
@@ -1246,7 +1266,7 @@ const PublishedOutcomes = struct {
     fn capture(self: *PublishedOutcomes, path: *const CheckedWrites.Overlay, failure: ?Region) !void {
         // Publication starts from wholly symbolic entry. Fixed inputs would
         // also have to appear in the clause predicates.
-        std.debug.assert(path.input.len == 0);
+        std.debug.assert(path.input.len == 0 and path.writable.len == 0);
         const first = self.bindings.items.len;
         errdefer self.bindings.shrinkRetainingCapacity(first);
         var layer: ?*const CheckedWrites.Overlay = path;

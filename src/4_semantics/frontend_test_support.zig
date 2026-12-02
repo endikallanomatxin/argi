@@ -1215,9 +1215,20 @@ test "safety effect graph infers retirement from the real relocation implementat
                 try round_trip.stitch(allocator, &effect, &.{ first, second });
                 try round_trip.stitch(allocator, &effect, &.{ second, first });
                 var retired = [2]bool{ false, false };
-                try std.testing.expectEqual(null, round_trip.applyWithRetirement(&input, &retired));
+                try std.testing.expectEqual(null, round_trip.applyWithAccess(&input, &retired, &.{ true, true }));
                 try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, input);
                 try std.testing.expectEqual([2]bool{ true, true }, retired);
+
+                for ([_][2]bool{ .{ false, true }, .{ true, false } }, 0..) |writable, denied| {
+                    var untouched = [2]effects.State{ .occupied, .vacant };
+                    var no_retirement = [2]bool{ false, false };
+                    try std.testing.expectEqual(
+                        @as(?effects.Region, @enumFromInt(denied)),
+                        effect.applyWithAccess(&untouched, &no_retirement, &writable),
+                    );
+                    try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, untouched);
+                    try std.testing.expectEqual([2]bool{ false, false }, no_retirement);
+                }
 
                 var aliased: effects.CheckedWrites = .{};
                 defer aliased.deinit(allocator);
@@ -1225,7 +1236,9 @@ test "safety effect graph infers retirement from the real relocation implementat
                 try aliased.stitch(allocator, &effect, &.{ same, same });
                 for ([_]effects.State{ .occupied, .vacant }) |state| {
                     var storage = [1]effects.State{state};
-                    try std.testing.expectEqual(@as(?effects.Region, same), aliased.apply(&storage));
+                    var no_retirement = [1]bool{false};
+                    try std.testing.expectEqual(@as(?effects.Region, same), aliased.applyWithAccess(&storage, &no_retirement, &.{true}));
+                    try std.testing.expectEqual([1]bool{false}, no_retirement);
                     try std.testing.expectEqual(state, storage[0]);
                 }
                 return;
