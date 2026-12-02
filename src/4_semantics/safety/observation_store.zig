@@ -55,10 +55,27 @@ const Store = struct {
         self.cells.items[index].place = destination;
     }
 
+    /// Join a fragment whose initialized places and reference targets agree.
+    /// The caller needs a richer domain when either can vary across branches.
+    fn joinValidity(self: *Store, other: Store) !void {
+        if (self.cells.items.len != other.cells.items.len) return error.DifferentStorageShape;
+        for (self.cells.items) |cell| {
+            const peer = other.cells.items[other.get(cell.place) orelse return error.DifferentStorageShape].value;
+            if (std.meta.activeTag(cell.value) != std.meta.activeTag(peer)) return error.DifferentStorageShape;
+            if (peer == .reference and !peer.reference.target.eql(cell.value.reference.target))
+                return error.DifferentStorageShape;
+        }
+        for (self.cells.items) |*cell| {
+            if (cell.value != .reference) continue;
+            const peer = other.cells.items[other.get(cell.place).?].value;
+            cell.value.reference.live = cell.value.reference.live and peer.reference.live;
+        }
+    }
+
     fn read(self: Store, handle: Place) !Place {
         const value = self.cells.items[self.get(handle) orelse return error.Vacant].value;
         if (value != .reference) return error.ExpectedReference;
-        if (!value.reference.live) return error.Stale;
+        if (!value.reference.live) return error.NotDefinitelyLive;
         return value.reference.target;
     }
 };
@@ -87,7 +104,7 @@ test "safety sparse store keeps only extant observations across repeated replace
         try state.observe(allocator, source, renewed);
         try std.testing.expectEqual(@as(usize, 4), state.cells.items.len);
         if (aliases) {
-            try std.testing.expectError(error.Stale, state.read(saved));
+            try std.testing.expectError(error.NotDefinitelyLive, state.read(saved));
         } else {
             try std.testing.expect(observed.eql(try state.read(saved)));
         }
@@ -154,13 +171,13 @@ test "safety sparse store agrees with explicit generations on bounded traces" {
                 if (generations[initial_target] == 0) {
                     try std.testing.expect(places[initial_target].eql(try state.read(saved)));
                 } else {
-                    try std.testing.expectError(error.Stale, state.read(saved));
+                    try std.testing.expectError(error.NotDefinitelyLive, state.read(saved));
                 }
                 if (captured) |observation| {
                     if (generations[observation.target] == observation.generation) {
                         try std.testing.expect(places[observation.target].eql(try state.read(handle)));
                     } else {
-                        try std.testing.expectError(error.Stale, state.read(handle));
+                        try std.testing.expectError(error.NotDefinitelyLive, state.read(handle));
                     }
                 } else {
                     try std.testing.expectError(error.Vacant, state.read(handle));
@@ -168,4 +185,29 @@ test "safety sparse store agrees with explicit generations on bounded traces" {
             }
         }
     }
+}
+
+test "safety sparse store joins conditional retirement without reviving observations" {
+    const allocator = std.testing.allocator;
+    const source: Place = .{ .root = @enumFromInt(0) };
+    const temporary: Place = .{ .root = @enumFromInt(1) };
+    const saved: Place = .{ .root = @enumFromInt(2) };
+    const fresh: Place = .{ .root = @enumFromInt(3) };
+    var unchanged: Store = .{};
+    defer unchanged.cells.deinit(allocator);
+    try unchanged.initialize(allocator, source, .owner);
+    try unchanged.observe(allocator, source, saved);
+
+    var replaced: Store = .{ .cells = try unchanged.cells.clone(allocator) };
+    defer replaced.cells.deinit(allocator);
+    try replaced.move(source, temporary);
+    try std.testing.expectError(error.DifferentStorageShape, unchanged.joinValidity(replaced));
+    try std.testing.expect(source.eql(try unchanged.read(saved)));
+    try replaced.move(temporary, source);
+
+    try unchanged.joinValidity(replaced);
+    try unchanged.joinValidity(unchanged);
+    try std.testing.expectError(error.NotDefinitelyLive, unchanged.read(saved));
+    try unchanged.observe(allocator, source, fresh);
+    try std.testing.expect(source.eql(try unchanged.read(fresh)));
 }
