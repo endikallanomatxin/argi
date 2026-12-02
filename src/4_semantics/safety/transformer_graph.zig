@@ -2365,19 +2365,19 @@ const Domain = struct {
     }
 
     fn retireCustodyObservations(self: Domain, state: State, source: graph.GlobalBindingId, destination: graph.GlobalBindingId, when: decision.Formula) !State {
-        const storage: ?[2]Slot = if (self.value_observations.len == 0 and self.custody_observations.len == 0)
-            null
-        else
-            .{ try self.coordinate(source), try self.coordinate(destination) };
-        return self.retireMovedStorage(state, storage, .{ source, destination }, when);
+        return self.retireMovedStorage(state, .{ try self.coordinate(source), try self.coordinate(destination) }, when);
     }
 
-    fn retireMovedStorage(self: Domain, state: State, storage: ?[2]Slot, bindings: [2]graph.GlobalBindingId, when: decision.Formula) !State {
+    fn retireMovedStorage(self: Domain, state: State, storage: [2]Slot, when: decision.Formula) !State {
         var retired: std.ArrayList(decision.Write) = .empty;
         defer retired.deinit(self.context.allocator);
-        if (storage) |slots| try self.collectRetiredValueObservations(&retired, slots, when);
-        try self.collectRetiredReservations(&retired, .{ .move = bindings }, when);
+        try self.collectMovedStorageRetirements(&retired, storage, when);
         return self.applyRetirements(state, retired.items);
+    }
+
+    fn collectMovedStorageRetirements(self: Domain, retired: *std.ArrayList(decision.Write), storage: [2]Slot, when: decision.Formula) !void {
+        try self.collectRetiredValueObservations(retired, storage, when);
+        try self.collectRetiredReservations(retired, .{ .move = storage }, when);
     }
 
     fn collectRetiredValueObservations(self: Domain, retired: *std.ArrayList(decision.Write), storage: [2]Slot, when: decision.Formula) !void {
@@ -3888,7 +3888,7 @@ const Domain = struct {
     }
 
     const ReservationChange = union(enum) {
-        move: [2]graph.GlobalBindingId,
+        move: [2]Slot,
         generation: Slot,
         shared_call,
         sparse_call: []const ?Slot,
@@ -3909,8 +3909,7 @@ const Domain = struct {
                     .generation => unreachable,
                     .shared_call => true,
                     .sparse_call => |slots| std.mem.indexOfScalar(?Slot, slots, observation.storage) != null,
-                    .move => |bindings| try self.coordinate(bindings[0]) == observation.storage or
-                        try self.coordinate(bindings[1]) == observation.storage,
+                    .move => |slots| slots[0] == observation.storage or slots[1] == observation.storage,
                 };
                 if (changed) break true;
             } else false;
@@ -4248,7 +4247,7 @@ const Domain = struct {
         const move = try decision.Relation.custodyMoveEffect(evidence.source, evidence.destination, ready, &writes, self.context);
         var retired: std.ArrayList(decision.Write) = .empty;
         defer retired.deinit(self.context.allocator);
-        try self.collectRetiredValueObservations(&retired, .{ evidence.source, evidence.destination }, .yes);
+        try self.collectMovedStorageRetirements(&retired, .{ evidence.source, evidence.destination }, .yes);
         if (self.runtimeProof(statement)) |proof|
             try retired.append(self.context.allocator, .{ .slot = proof, .value = .no });
         const moved = try self.applyRetirements(try self.applyEffect(state, move), retired.items);
@@ -4387,7 +4386,7 @@ const Domain = struct {
             var writes: [2]decision.Write = undefined;
             const move = try decision.Relation.custodyMoveEffect(source_slot, resident.?, authority, &writes, self.context);
             const transferred = try self.applyEffect(matching, move);
-            break :blk try self.retireMovedStorage(transferred, .{ source_slot, resident.? }, .{ source, source }, .yes);
+            break :blk try self.retireMovedStorage(transferred, .{ source_slot, resident.? }, .yes);
         };
 
         const separate = try self.applyEffect(checked, .{ .returns = try self.context.select(comparison_result.value, .no, .yes) });
@@ -4396,7 +4395,7 @@ const Domain = struct {
             .{ .slot = source_slot, .value = .no },
             .{ .slot = other_vacant, .value = .no },
         });
-        const retired = try self.retireMovedStorage(consumed, .{ source_slot, other_vacant }, .{ source, source }, .yes);
+        const retired = try self.retireMovedStorage(consumed, .{ source_slot, other_vacant }, .yes);
         return into_slot.join(retired, self.context, self.arena);
     }
 
