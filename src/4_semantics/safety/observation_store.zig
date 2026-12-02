@@ -5,7 +5,7 @@ const Place = @import("facts.zig").Place;
 
 const Value = union(enum) {
     owner,
-    reference: struct { target: Place, live: bool = true },
+    reference: struct { target: ?Place, live: bool = true },
 };
 
 const Store = struct {
@@ -43,8 +43,12 @@ const Store = struct {
 
     fn retire(self: *Store, place: Place) void {
         for (self.cells.items) |*cell| {
-            if (cell.value == .reference and cell.value.reference.target.mayOverlap(place))
-                cell.value.reference.live = false;
+            if (cell.value != .reference) continue;
+            const observation = &cell.value.reference;
+            if (observation.target) |target| {
+                if (!target.mayOverlap(place)) continue;
+            }
+            observation.live = false;
         }
     }
 
@@ -75,9 +79,12 @@ const Store = struct {
             if (std.meta.activeTag(cell.value) != std.meta.activeTag(peer.value))
                 return error.DifferentStorageShape;
             if (cell.value == .reference) {
-                if (!cell.value.reference.target.eql(peer.value.reference.target))
-                    return error.DifferentStorageShape;
-                cell.value.reference.live = cell.value.reference.live and peer.value.reference.live;
+                const observation = &cell.value.reference;
+                if (observation.target) |target| {
+                    if (peer.value.reference.target == null or !target.eql(peer.value.reference.target.?))
+                        observation.target = null;
+                }
+                observation.live = observation.live and peer.value.reference.live;
             }
         }
         for (other.cells.items) |cell| {
@@ -90,7 +97,7 @@ const Store = struct {
         self.* = merged;
     }
 
-    fn read(self: Store, handle: Place) !Place {
+    fn read(self: Store, handle: Place) !?Place {
         const cell = self.cells.items[self.get(handle) orelse return error.Vacant];
         if (!cell.definite) return error.MaybeVacant;
         const value = cell.value;
@@ -126,9 +133,9 @@ test "safety sparse store keeps only extant observations across repeated replace
         if (aliases) {
             try std.testing.expectError(error.NotDefinitelyLive, state.read(saved));
         } else {
-            try std.testing.expect(observed.eql(try state.read(saved)));
+            try std.testing.expect(observed.eql((try state.read(saved)).?));
         }
-        try std.testing.expect(source.eql(try state.read(renewed)));
+        try std.testing.expect(source.eql((try state.read(renewed)).?));
     }
 }
 
@@ -189,13 +196,13 @@ test "safety sparse store agrees with explicit generations on bounded traces" {
                 try std.testing.expect(state.get(places[occupied]) != null);
                 try std.testing.expect(state.get(places[1 - occupied]) == null);
                 if (generations[initial_target] == 0) {
-                    try std.testing.expect(places[initial_target].eql(try state.read(saved)));
+                    try std.testing.expect(places[initial_target].eql((try state.read(saved)).?));
                 } else {
                     try std.testing.expectError(error.NotDefinitelyLive, state.read(saved));
                 }
                 if (captured) |observation| {
                     if (generations[observation.target] == observation.generation) {
-                        try std.testing.expect(places[observation.target].eql(try state.read(handle)));
+                        try std.testing.expect(places[observation.target].eql((try state.read(handle)).?));
                     } else {
                         try std.testing.expectError(error.NotDefinitelyLive, state.read(handle));
                     }
@@ -228,12 +235,33 @@ test "safety sparse store joins conditional retirement without reviving observat
     try std.testing.expectError(error.MaybeVacant, conditional.move(source, fresh));
     try std.testing.expectError(error.Occupied, conditional.initialize(allocator, temporary, .owner));
     try std.testing.expectError(error.NotDefinitelyLive, conditional.read(saved));
-    try std.testing.expect(source.eql(try unchanged.read(saved)));
+    try std.testing.expect(source.eql((try unchanged.read(saved)).?));
     try replaced.move(temporary, source);
 
     try unchanged.join(allocator, replaced);
     try unchanged.join(allocator, unchanged);
     try std.testing.expectError(error.NotDefinitelyLive, unchanged.read(saved));
     try unchanged.observe(allocator, source, fresh);
-    try std.testing.expect(source.eql(try unchanged.read(fresh)));
+    try std.testing.expect(source.eql((try unchanged.read(fresh)).?));
+}
+
+test "safety sparse store keeps validity independently of exact reference targets" {
+    const allocator = std.testing.allocator;
+    const first: Place = .{ .root = @enumFromInt(0) };
+    const second: Place = .{ .root = @enumFromInt(1) };
+    const handle: Place = .{ .root = @enumFromInt(2) };
+    const destination: Place = .{ .root = @enumFromInt(3) };
+    var left: Store = .{};
+    defer left.cells.deinit(allocator);
+    try left.initialize(allocator, first, .owner);
+    try left.initialize(allocator, second, .owner);
+    var right: Store = .{ .cells = try left.cells.clone(allocator) };
+    defer right.cells.deinit(allocator);
+    try left.observe(allocator, first, handle);
+    try right.observe(allocator, second, handle);
+
+    try left.join(allocator, right);
+    try std.testing.expectEqual(@as(?Place, null), try left.read(handle));
+    try left.move(first, destination);
+    try std.testing.expectError(error.NotDefinitelyLive, left.read(handle));
 }
