@@ -952,3 +952,36 @@ independent factors, checks that their four pairings reduce to two
 outputs, and confirms that a third factor remains separate. Only the
 two interacting factors are enumerated. The temporary row slab still
 has product capacity even when the copy collapses most combinations.
+
+## Symbolic dependencies instead of eager products
+
+The existing generation closure is a finite reference model. A transfer
+describes what an operation does to symbolic inputs. A set of abstract
+states describes which input combinations are reachable. Give both the
+same property keys, token identities and check semantics, while allowing
+a transfer to use def-use terms and a state set to use guarded
+constraints over those terms.
+
+The first straight-line transfer experiment reuses the common block
+operations and publishes changed outputs plus ordered residual checks.
+A copy forwards the same term and never joins state tables. Overwriting
+an output removes its old dependency unless another output or a residual
+check still uses it. Fresh terms remain distinct; checks over the same
+term disappear. Sixty-four dependent copies become independent again
+after renewal. A comparison with their old source then fails. The terms
+currently assume the block's exact region coordinates.
+
+For control flow, retain constraints over the values used by each
+branch, with joins sharing untouched bindings. Independence should
+follow the connected live constraints after projection, rather than a
+permanent union of all properties ever accessed together. Diagnostic
+reachability must retain prior checks even if their values no longer
+appear at normal exit. A loop transfer must preserve symbolic entry
+anchors and close over relevant constraints. A concrete-entry closure
+only exercises one slice of that relation. The factored generation
+solver remains the oracle for checking these choices.
+
+The experiment still traverses a straight-line block once and does not
+yet compose symbolic terms across calls or compute a symbolic fixed
+point. Comparing that composition with the oracles is the next test
+before introducing a general constraint representation.

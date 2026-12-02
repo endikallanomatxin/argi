@@ -2775,3 +2775,111 @@ test "sparse compositional graph separates independent loop arms and joins corre
     for ([_]usize{ 3, 4, 5 }) |index| try std.testing.expectEqual(merged[0], merged[index]);
     try std.testing.expect(merged[6] != merged[0]);
 }
+
+// A straight-line symbolic transformer. Unmentioned properties are framed.
+// Outputs share terms, and obligations retain the terms seen at the check.
+const SymbolicTransfer = struct {
+    const Term = union(enum) {
+        input: Property,
+        boolean: bool,
+        fresh: ValueId,
+    };
+    const Check = struct { operation: OperationId, left: Term, right: Term };
+    const Comparison = enum { equal, distinct, unknown };
+
+    outputs: std.AutoArrayHashMapUnmanaged(Property, Term) = .empty,
+    checks: std.ArrayList(Check) = .empty,
+    has_normal_exit: bool = true,
+
+    fn deinit(self: *SymbolicTransfer, allocator: std.mem.Allocator) void {
+        self.outputs.deinit(allocator);
+        self.checks.deinit(allocator);
+    }
+
+    fn compare(a: Term, b: Term) Comparison {
+        if (std.meta.eql(a, b)) return .equal;
+        if (a == .fresh or b == .fresh or (a == .boolean and b == .boolean)) return .distinct;
+        return .unknown;
+    }
+
+    fn output(self: *const SymbolicTransfer, property: Property) Term {
+        return self.outputs.get(property) orelse .{ .input = property };
+    }
+
+    // Interpret the same def-use block as the concrete oracle. Fresh
+    // coordinates belong to this block; later instantiation must scope them.
+    fn summarize(allocator: std.mem.Allocator, block: *const Block) !SymbolicTransfer {
+        var result: SymbolicTransfer = .{};
+        errdefer result.deinit(allocator);
+        const terms = try allocator.alloc(Term, block.values.items.len);
+        defer allocator.free(terms);
+        for (block.boundary.keys(), block.boundary.values()) |property, port|
+            terms[@intFromEnum(port.input)] = .{ .input = property };
+        for (block.operations.items, 0..) |operation, ordinal| {
+            const input = terms[@intFromEnum(operation.input)];
+            const value: Term = switch (operation.action) {
+                .set => |value| .{ .boolean = value },
+                .fresh => .{ .fresh = operation.result },
+                .copy => input,
+                .require, .require_same => blk: {
+                    const expected: Term = if (operation.action == .require)
+                        .{ .boolean = operation.action.require }
+                    else
+                        terms[@intFromEnum(operation.other.?)];
+                    const comparison = compare(input, expected);
+                    if (comparison != .equal)
+                        try result.checks.append(allocator, .{ .operation = @enumFromInt(ordinal), .left = input, .right = expected });
+                    if (comparison == .distinct) {
+                        result.has_normal_exit = false;
+                        return result;
+                    }
+                    break :blk if (operation.action == .require) expected else input;
+                },
+            };
+            terms[@intFromEnum(operation.result)] = value;
+        }
+        for (block.boundary.keys(), block.boundary.values()) |property, port| {
+            const term = terms[@intFromEnum(port.output)];
+            if (!std.meta.eql(term, Term{ .input = property }))
+                try result.outputs.put(allocator, property, term);
+        }
+        return result;
+    }
+};
+
+test "sparse compositional graph transfers shared terms and drops overwritten dependencies" {
+    const allocator = std.testing.allocator;
+    const source: Property = .{ .region = 0, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    for (1..65) |index| {
+        const destination: Property = .{ .region = @intCast(index), .kind = .generation };
+        try block.emitFrom(allocator, destination, source, .copy);
+        try block.emitOperands(allocator, destination, destination, source, .require_same);
+    }
+    var shared = try SymbolicTransfer.summarize(allocator, &block);
+    defer shared.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 64), shared.outputs.count());
+    try std.testing.expectEqual(@as(usize, 0), shared.checks.items.len);
+    for (shared.outputs.values()) |term| try std.testing.expectEqualDeep(SymbolicTransfer.Term{ .input = source }, term);
+
+    for (1..65) |index|
+        try block.emit(allocator, .{ .region = @intCast(index), .kind = .generation }, .fresh);
+    var separated = try SymbolicTransfer.summarize(allocator, &block);
+    defer separated.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 64), separated.outputs.count());
+    try std.testing.expectEqual(@as(usize, 0), separated.checks.items.len);
+    try std.testing.expectEqualDeep(SymbolicTransfer.Term{ .input = source }, separated.output(source));
+    for (separated.outputs.values(), 0..) |term, index| {
+        try std.testing.expect(term == .fresh);
+        for (separated.outputs.values()[0..index]) |previous|
+            try std.testing.expect(previous.fresh != term.fresh);
+    }
+
+    const overwritten: Property = .{ .region = 1, .kind = .generation };
+    try block.emitOperands(allocator, overwritten, overwritten, source, .require_same);
+    var stale = try SymbolicTransfer.summarize(allocator, &block);
+    defer stale.deinit(allocator);
+    try std.testing.expect(!stale.has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 1), stale.checks.items.len);
+}
