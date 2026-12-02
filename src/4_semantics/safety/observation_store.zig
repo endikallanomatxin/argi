@@ -440,6 +440,32 @@ const MoveEffect = struct {
         return result;
     }
 
+    fn applyCall(self: MoveEffect, state: *Store, graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalNodeId, callee: Graph.GlobalFunctionId) !void {
+        const node = graph.node(id).content;
+        if (node != .function_call or node.function_call.callee != callee or node.function_call.callee_value != null)
+            return error.UnsupportedBody;
+        const function = graph.function(callee);
+        if (function.input.len != 2 or function.output.len != 0) return error.UnsupportedBody;
+        const input = graph.node(node.function_call.input).content;
+        if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or input.struct_value_literal.assumed_fields.len != 0)
+            return error.UnsupportedBody;
+        const fields = input.struct_value_literal.fields;
+        var handles: [2]Place = undefined;
+        for (graph.value_fields.items[fields.start..][0..2], &handles, 0..) |field, *handle, index| {
+            const value = graph.node(field.value);
+            if (value.content != .binding_use) return error.UnsupportedBody;
+            const ty = value.ty orelse return error.UnsupportedBody;
+            const formal = graph.fields.items[function.input.start + index].ty;
+            const types = @import("../global/types.zig");
+            if (!types.equal(graph, ty, formal)) return error.UnsupportedBody;
+            const pointer = graph.semanticType(ty);
+            if (pointer != .pointer or pointer.pointer.mutability != .read_write)
+                return error.AccessReserved;
+            handle.* = .{ .root = value.content.binding_use };
+        }
+        return self.applyThroughReferences(state, handles);
+    }
+
     fn applyThroughReferences(self: MoveEffect, state: *Store, handles: [2]Place) !void {
         const source = try state.resolveReference(handles[self.entry_owner]) orelse return error.UnresolvedPlace;
         const destination = try state.resolveReference(handles[1 - self.entry_owner]) orelse return error.UnresolvedPlace;
@@ -599,11 +625,40 @@ test "safety sparse store applies move effects through evaluated handles" {
     try store.observe(allocator, source, source_handle);
     try store.address(allocator, destination, destination_handle);
     const effect = MoveEffect.start(.first);
+    var graph: Graph.GlobalSemanticGraph = .{};
+    defer graph.deinit(allocator);
+    const location: @FieldType(Graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const name: @FieldType(Graph.ValueField, "name") = .{ .start = 0, .len = 0 };
+    const callee: Graph.GlobalFunctionId = @enumFromInt(0);
+    const pointer: Graph.GlobalTypeId = @enumFromInt(1);
+    try graph.types.appendSlice(allocator, &.{
+        .{ .builtin = .UInt8 },
+        .{ .pointer = .{ .child = @enumFromInt(0), .mutability = .read_write } },
+    });
+    try graph.functions.append(allocator, .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 2 },
+        .output = .{ .start = 0, .len = 0 },
+    });
+    for ([_]Place{ source_handle, destination_handle }, 0..) |handle, index| {
+        try graph.fields.append(allocator, .{ .name = name, .source = location, .ty = pointer });
+        try graph.value_fields.append(allocator, .{ .name = name, .value = @enumFromInt(index) });
+        try graph.nodes.append(allocator, .{ .source = location, .ty = pointer, .content = .{ .binding_use = handle.root } });
+    }
+    try graph.nodes.appendSlice(allocator, &.{
+        .{ .source = location, .ty = null, .content = .{ .struct_value_literal = .{ .fields = .{ .start = 0, .len = 2 } } } },
+        .{ .source = location, .ty = null, .content = .{ .function_call = .{ .callee = callee, .input = @enumFromInt(2) } } },
+    });
+    const call: Graph.GlobalNodeId = @enumFromInt(3);
+    graph.types.items[1].pointer.mutability = .read_only;
+    try std.testing.expectError(error.AccessReserved, effect.applyCall(&store, &graph, call, callee));
+    graph.types.items[1].pointer.mutability = .read_write;
+
     try std.testing.expectError(error.UnresolvedOverlap, effect.applyThroughReferences(&store, .{ source_handle, source_handle }));
     store.loans = &.{.{ .region = destination, .mode = .shared }};
-    try std.testing.expectError(error.AccessReserved, effect.applyThroughReferences(&store, .{ source_handle, destination_handle }));
+    try std.testing.expectError(error.AccessReserved, effect.applyCall(&store, &graph, call, callee));
     store.loans = &.{};
-    try effect.applyThroughReferences(&store, .{ source_handle, destination_handle });
+    try effect.applyCall(&store, &graph, call, callee);
     try std.testing.expect(store.get(destination) != null);
-    try std.testing.expectError(error.NotDefinitelyLive, effect.applyThroughReferences(&store, .{ source_handle, destination_handle }));
+    try std.testing.expectError(error.NotDefinitelyLive, effect.applyCall(&store, &graph, call, callee));
 }
