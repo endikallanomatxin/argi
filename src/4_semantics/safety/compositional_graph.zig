@@ -233,7 +233,7 @@ const Composition = struct {
     const InstanceId = enum(u32) { _ };
     const Value = struct { instance: InstanceId, local: ValueId };
     const Operation = struct { instance: InstanceId, local: OperationId };
-    const Port = struct { input: Value, output: Value };
+    const Port = struct { input: Value, output: Value, reads_input: bool };
     const Stats = struct { ports: usize = 0, nodes: usize = 0, links: usize = 0, control_links: usize = 0, alias_incident_nodes: usize = 0, boundary_entries: usize = 0, routing_hops: usize = 0, frontier_nodes: usize = 0 };
     const Work = struct { value: ValueId, known: bool };
 
@@ -447,6 +447,18 @@ const Composition = struct {
         return self.appendWithBoundary(allocator, right, &right.boundary, substitution, null);
     }
 
+    fn readsInput(block: *const Block, input: ValueId, repairs: ?*const Repairs) bool {
+        var next = block.values.items[@intFromEnum(input)].uses;
+        const patch = repairs orelse return next != .none;
+        if (patch.heads.contains(input)) return true;
+        while (next != .none) {
+            const use = block.uses.items[@intFromEnum(next)];
+            if (!patch.operands.contains(.{ .operation = use.consumer, .slot = use.slot })) return true;
+            next = use.next;
+        }
+        return false;
+    }
+
     fn appendWithBoundary(
         self: *Composition,
         allocator: std.mem.Allocator,
@@ -470,6 +482,7 @@ const Composition = struct {
 
         var instantiated: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer instantiated.deinit(allocator);
+        var new_ports: usize = 0;
         for (incoming.keys(), incoming.values()) |local, destination| {
             stats.ports += 1;
             const property = instantiate(local, substitution);
@@ -477,9 +490,13 @@ const Composition = struct {
                 if ((try instantiated.getOrPut(allocator, property)).found_existing)
                     return error.AliasRequiresSpecialization;
             }
-            const source = (self.boundary.get(property) orelse continue).output;
+            const source = (self.boundary.get(property) orelse {
+                new_ports += 1;
+                continue;
+            }).output;
             if (certificate == .checks and self.knownValue(source) != right.known(destination.output))
                 certificate = .none;
+            if (!readsInput(right, destination.input, repairs)) continue;
             try connections.append(allocator, .{ .input = destination.input, .output = source });
             stats.links += 1;
             const left = self.blocks.items[@intFromEnum(source.instance)];
@@ -509,7 +526,7 @@ const Composition = struct {
             }
         }
         try self.blocks.ensureUnusedCapacity(allocator, 1);
-        try self.boundary.ensureUnusedCapacity(allocator, incoming.count() - connections.items.len);
+        try self.boundary.ensureUnusedCapacity(allocator, new_ports);
         try self.connections.ensureUnusedCapacity(allocator, connections.items.len);
         try self.seam_heads.ensureUnusedCapacity(allocator, @intCast(connections.items.len));
         try self.seam_uses.ensureUnusedCapacity(allocator, connections.items.len);
@@ -543,7 +560,10 @@ const Composition = struct {
             self.bypass.putAssumeCapacity(.{ .instance = instance, .local = operation }, {});
         for (incoming.keys(), incoming.values()) |local, destination| {
             const port = self.boundary.getOrPutAssumeCapacity(instantiate(local, substitution));
-            if (!port.found_existing) port.value_ptr.input = .{ .instance = instance, .local = destination.input };
+            if (!port.found_existing) {
+                port.value_ptr.input = .{ .instance = instance, .local = destination.input };
+                port.value_ptr.reads_input = readsInput(right, destination.input, repairs);
+            }
             if (!port.found_existing or destination.output != destination.input)
                 port.value_ptr.output = .{ .instance = instance, .local = destination.output };
         }
@@ -609,6 +629,7 @@ const Composition = struct {
         var result: Specialization = .{ .stats = .{ .ports = 1 } };
         errdefer result.deinit(allocator);
         const port = self.boundary.get(property) orelse return result;
+        if (!port.reads_input) return result;
         var work: std.ArrayList(Specialization.Fact) = .empty;
         defer work.deinit(allocator);
         try work.append(allocator, .{ .value = port.input, .known = known });
@@ -661,7 +682,7 @@ const StitchedCompositions = struct {
             };
         }
     };
-    const Port = struct { input: Value, output: Value, known: ?Known };
+    const Port = struct { input: Value, output: Value, known: ?Known, reads_input: bool };
     const Fact = struct { value: Value, known: Known };
     const Ports = struct {
         const Entry = struct { key: Property, port: Port };
@@ -803,7 +824,7 @@ const StitchedCompositions = struct {
         fn port(self: Ref, property: Property) ?Port {
             return switch (self) {
                 .leaf => |leaf| if (leaf.boundary.get(property)) |entry|
-                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0), .known = knownOutput(leaf, entry.output) }
+                    .{ .input = lift(entry.input, 0), .output = lift(entry.output, 0), .known = knownOutput(leaf, entry.output), .reads_input = entry.reads_input }
                 else
                     null,
                 .stitch => |stitch| stitch.ports.get(property),
@@ -896,6 +917,7 @@ const StitchedCompositions = struct {
             .input = if (previous) |old| old.input else shift(port.input, base),
             .output = output,
             .known = self.facts.get(output) orelse if (port.known) |known| known.shifted(base) else null,
+            .reads_input = if (previous) |old| old.reads_input else port.reads_input,
         } };
     }
 
@@ -1018,6 +1040,7 @@ const StitchedCompositions = struct {
         const destination = self.right.port(key) orelse return;
         if (self.certificate == .checks and !std.meta.eql(source.known, destination.known))
             self.certificate = .none;
+        if (!destination.reads_input) return;
         const target = shift(destination.input, self.split);
         try self.connections.put(allocator, target, source.output);
         try self.reverse.put(allocator, source.output, target);
@@ -3450,4 +3473,35 @@ test "sparse compositional graph indexes overwrites as definitions without input
     defer incident.deinit(allocator);
     try renew.appendPropertyUsers(allocator, port, &incident);
     try std.testing.expectEqualSlices(OperationId, &.{@enumFromInt(0)}, incident.items);
+}
+
+test "sparse compositional graph skips unused seam inputs but reconnects repaired reads" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    var writer: Block = .{};
+    defer writer.deinit(allocator);
+    try writer.emit(allocator, a, .{ .set = true });
+    var prefix: Composition = .{};
+    defer prefix.deinit(allocator);
+    _ = try prefix.append(allocator, &writer);
+    var overwrite: Composition = .{};
+    defer overwrite.deinit(allocator);
+    _ = try overwrite.append(allocator, &writer);
+    var stitched = try StitchedCompositions.init(allocator, .{ .leaf = &prefix }, .{ .leaf = &overwrite });
+    defer stitched.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), stitched.connections.count());
+    try std.testing.expectEqual(@as(usize, 0), stitched.stats.nodes);
+    try std.testing.expect(!stitched.ports.get(a).?.reads_input);
+
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, b, .{ .require = true });
+    try reader.emit(allocator, a, .{ .set = false });
+    var mapping: Composition.Substitution = .empty;
+    defer mapping.deinit(allocator);
+    try mapping.put(allocator, b.region, a.region);
+    const stats = try prefix.appendSpecializing(allocator, &reader, &mapping);
+    try std.testing.expectEqual(@as(usize, 2), stats.links);
+    try std.testing.expectEqual(@as(usize, 1), prefix.bypass.count());
 }

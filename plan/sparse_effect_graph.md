@@ -1107,3 +1107,12 @@ seam experiment this reduces the visit count from four nodes and
 four links to three nodes and three links, with the same two discharged
 checks. The boundary still records input coordinates for overwrite-only
 ports, so pruning seams to such ports remains possible.
+
+Published boundaries now record whether each external input is read.
+Both block appends and published stitches omit connections to unused
+inputs. Exact alias repair derives the flag from effective reverse uses,
+including redirected operands. A regression checks that two overwrites
+need no seam or propagation and that a read through a merged port does
+connect and reduce. This does not yet remove the unused coordinate
+from the frontier index, where it also identifies the property updated
+by an overwrite.
