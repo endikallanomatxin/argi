@@ -1659,6 +1659,7 @@ pub fn checkedByteRanges(semantic: *const graph.GlobalSemanticGraph, statement: 
 
 pub const EstablishedSlot = struct {
     allocation: graph.GlobalNodeId,
+    anchor: ?graph.GlobalNodeId = null,
     raw_slot: graph.GlobalNodeId,
     evaluation: graph.GlobalNodeId,
     index: ?graph.GlobalNodeId = null,
@@ -1746,6 +1747,7 @@ pub fn slotAcquisition(
     const evaluation = evaluationAnchor(semantic, body, consumer, operand) orelse return null;
     return .{
         .allocation = allocation,
+        .anchor = arguments[roles.anchor_input].value,
         .raw_slot = arguments[roles.raw_slot_input].value,
         .index = checkedSlotIndex(semantic, body, evaluation, index),
         .evaluation = evaluation,
@@ -4344,16 +4346,18 @@ const Domain = struct {
 
         if (retention.index) |indices| {
             if (indices.written != null and destination == null) return error.InvalidEvidenceCoordinate;
-            const written = if (indices.written != null)
-                indices.written.?
-            else capture: {
+            const backing = try self.findObservedBacking(anchor.binding_use, null);
+            var usable = try self.evidenceBit(backing.live);
+            const written = if (indices.written) |index| index else capture: {
                 const slot = establishedSlot(self.semantic, self.body, consumer, destination_value, anchor.binding_use) orelse
                     return error.UnresolvedReferenceTarget;
                 if (!slot.uninterrupted) return error.UnresolvedReferenceTarget;
+                // Within this uninterrupted fragment the anchor and backing
+                // still describe the observation evaluated by establishment.
+                usable = try self.context.select(usable, try self.liveReceiptAccess(slot.anchor orelse return error.UnrepresentedObservation), .no);
                 break :capture slot.index.?;
             };
-            const backing = try self.findObservedBacking(anchor.binding_use, null);
-            const ready = try self.apply(state, try self.evidenceBit(backing.live), &.{});
+            const ready = try self.apply(state, usable, &.{});
             const abstract = indices.resident;
             if ((destination == null) != (abstract != null)) return error.InvalidEvidenceCoordinate;
             if (abstract == indices.write or indices.write == indices.other_vacant or abstract == indices.other_vacant)
