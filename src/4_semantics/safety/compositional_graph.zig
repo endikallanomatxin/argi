@@ -2061,17 +2061,28 @@ fn GenerationClosure(comptime width: usize) type {
 
         // Every arm is atomic. Its whole footprint, including its guard,
         // stays in one component. Equal entry tokens also stay together.
-        fn validatePorts(ports: []const Property) !void {
-            for (ports, 0..) |property, index| {
+        fn indexPorts(allocator: std.mem.Allocator, ports: []const Property) !std.AutoHashMapUnmanaged(Property, usize) {
+            var index: std.AutoHashMapUnmanaged(Property, usize) = .empty;
+            errdefer index.deinit(allocator);
+            for (ports, 0..) |property, ordinal| {
                 if (property.kind != .generation) return error.InvalidInterface;
-                for (ports[0..index]) |previous| {
-                    if (previous.region == property.region) return error.InvalidInterface;
-                }
+                const entry = try index.getOrPut(allocator, property);
+                if (entry.found_existing) return error.InvalidInterface;
+                entry.value_ptr.* = ordinal;
             }
+            return index;
+        }
+
+        fn joinPort(parents: *[width]usize, first: *?usize, index: usize) void {
+            if (first.*) |anchor| {
+                const root = componentRoot(parents, index);
+                parents[root] = componentRoot(parents, anchor);
+            } else first.* = index;
         }
 
         fn components(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) ![width]usize {
-            try validatePorts(&ports);
+            var index_ports = try indexPorts(allocator, &ports);
+            defer index_ports.deinit(allocator);
             var parents: [width]usize = undefined;
             var anchors: std.AutoHashMapUnmanaged(u32, usize) = .empty;
             defer anchors.deinit(allocator);
@@ -2089,16 +2100,16 @@ fn GenerationClosure(comptime width: usize) type {
                     const right = componentRoot(&parents, guard.right);
                     parents[right] = left;
                 }
-                var matched: usize = 0;
-                for (ports, 0..) |property, index| {
-                    if (arm.graph.port(property) == null) continue;
-                    matched += 1;
-                    if (first) |anchor| {
-                        const root = componentRoot(&parents, index);
-                        parents[root] = componentRoot(&parents, anchor);
-                    } else first = index;
+                switch (arm.graph) {
+                    .leaf => |leaf| for (leaf.boundary.keys()) |property| {
+                        joinPort(&parents, &first, index_ports.get(property) orelse return error.InvalidInterface);
+                    },
+                    .stitch => |stitch| {
+                        var iterator = stitch.ports.iterator();
+                        while (iterator.next()) |port|
+                            joinPort(&parents, &first, index_ports.get(port.key) orelse return error.InvalidInterface);
+                    },
                 }
-                if (matched != arm.graph.frontier()) return error.InvalidInterface;
             }
             for (0..width) |index| {
                 const root = componentRoot(&parents, index);
@@ -2138,35 +2149,56 @@ fn GenerationClosure(comptime width: usize) type {
             defer local_arms.deinit(allocator);
             var indices: std.ArrayList(usize) = .empty;
             defer indices.deinit(allocator);
-            const assigned = try allocator.alloc(?usize, arms.len);
-            defer allocator.free(assigned);
-            for (arms, assigned) |arm, *component| {
-                component.* = if (arm.guard) |guard| partition[guard.left] else null;
-                if (component.* != null) continue;
-                for (ports, partition) |property, root| {
-                    if (arm.graph.port(property) == null) continue;
-                    component.* = root;
-                    break;
-                }
+            var index_ports = try indexPorts(allocator, &ports);
+            defer index_ports.deinit(allocator);
+            var first_arm = [_]?usize{null} ** width;
+            const next_arm = try allocator.alloc(?usize, arms.len);
+            defer allocator.free(next_arm);
+            var ordinal = arms.len;
+            while (ordinal != 0) {
+                ordinal -= 1;
+                const arm = arms[ordinal];
+                const port = if (arm.guard) |guard| guard.left else blk: {
+                    const property = switch (arm.graph) {
+                        .leaf => |leaf| if (leaf.boundary.count() != 0) leaf.boundary.keys()[0] else continue,
+                        .stitch => |stitch| key: {
+                            var iterator = stitch.ports.iterator();
+                            break :key (iterator.next() orelse continue).key;
+                        },
+                    };
+                    break :blk index_ports.get(property).?;
+                };
+                const root = partition[port];
+                next_arm[ordinal] = first_arm[root];
+                first_arm[root] = ordinal;
+            }
+            var first_column = [_]?usize{null} ** width;
+            var next_column: [width]?usize = undefined;
+            var counts = [_]usize{0} ** width;
+            var column = width;
+            while (column != 0) {
+                column -= 1;
+                const root = partition[column];
+                next_column[column] = first_column[root];
+                first_column[root] = column;
+                counts[root] += 1;
             }
 
-            for (partition, 0..) |root, index| {
-                if (root != index) continue;
+            for (counts, 0..) |column_count, root| {
+                if (column_count == 0) continue;
                 local_arms.clearRetainingCapacity();
                 indices.clearRetainingCapacity();
-                for (arms, assigned, 0..) |arm, component, ordinal| {
-                    if (component != root) continue;
-                    try local_arms.append(allocator, arm);
-                    try indices.append(allocator, ordinal);
+                var arm_index = first_arm[root];
+                while (arm_index) |index| : (arm_index = next_arm[index]) {
+                    try local_arms.append(allocator, arms[index]);
+                    try indices.append(allocator, index);
                 }
-                const column_count = std.mem.countScalar(usize, &partition, root);
                 const columns = try allocator.alloc(usize, column_count);
                 errdefer allocator.free(columns);
-                var column: usize = 0;
-                for (partition, 0..) |candidate, port| {
-                    if (candidate != root) continue;
-                    columns[column] = port;
-                    column += 1;
+                var port_index = first_column[root];
+                for (columns) |*output| {
+                    output.* = port_index.?;
+                    port_index = next_column[output.*];
                 }
                 const local_ports = try allocator.alloc(Property, column_count);
                 defer allocator.free(local_ports);
@@ -2202,7 +2234,8 @@ fn GenerationClosure(comptime width: usize) type {
         }
 
         fn close(allocator: std.mem.Allocator, arms: []const Arm, ports: [width]Property, entry: Labels) !Self {
-            try validatePorts(&ports);
+            var index_ports = try indexPorts(allocator, &ports);
+            index_ports.deinit(allocator);
             var classes: Classes = .empty;
             defer classes.deinit(allocator);
             var tokens: Tokens = undefined;

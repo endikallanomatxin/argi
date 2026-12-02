@@ -897,3 +897,11 @@ global anchor numbering. The joint oracle still uses the same solver
 over the full interface, so its semantics cannot drift from the
 factored path. Component discovery and assignment still scan global
 ports and arms; this change bounds solver storage, not discovery cost.
+
+Component discovery now visits each arm's published footprint and
+looks up columns in an index of the loop interface. The factor
+builder groups arm IDs and column IDs in two linear passes, with
+indexed lists that preserve source order. Closing a factor no longer
+scans all global ports and arms to find its members. The solver
+still builds per-arm bindings against the local width and can
+enumerate many states within a connected component.
