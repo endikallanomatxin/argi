@@ -74,13 +74,18 @@ pub fn isPlainValue(semantic: *const graph.GlobalSemanticGraph, ty: graph.Global
     return plain(semantic, ty, .payload, 0);
 }
 
+/// A regular record whose leaves can be evaluated as opaque unsigned data.
+pub fn isUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return types.fields(semantic, ty) != null and plain(semantic, ty, .unsigned_record, 0);
+}
+
 /// Execution may transfer plain arrays and native layouts. Payload elision
 /// has its own representation limits and only handles regular records.
 pub fn isPlainExecutionStorage(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return plain(semantic, ty, .execution, 0);
 }
 
-const PlainUse = enum { payload, execution };
+const PlainUse = enum { payload, execution, unsigned_record };
 
 fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, comptime use: PlainUse, depth: usize) bool {
     const shape = if (use == .execution) blk: {
@@ -93,6 +98,10 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
         .definition => if (use == .execution) return false,
         .builtin => |builtin| {
             if (use == .execution) return builtin != .Any and builtin != .Type;
+            if (use == .unsigned_record) return switch (builtin) {
+                .UInt8, .UInt16, .UInt32, .UInt64, .UIntNative => !types.hasDestructor(semantic, ty),
+                else => false,
+            };
             if (builtin == .Void or isPlainScalar(shape)) return true;
         },
         else => {},
@@ -102,13 +111,15 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
     }
     const next_depth = if (use == .execution) depth + 1 else 0;
     if (types.fields(semantic, ty)) |fields| {
-        if (use == .payload and (!isRegularRecord(semantic, ty) or types.hasDestructor(semantic, ty))) return false;
+        if (use != .execution and (!isRegularRecord(semantic, ty) or types.hasDestructor(semantic, ty))) return false;
+        if (use == .unsigned_record and fields.len == 0) return false;
         for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
             if (!plain(semantic, field.ty, use, next_depth)) return false;
         }
         return true;
     }
     if (types.variants(semantic, ty)) |variants| {
+        if (use == .unsigned_record) return false;
         if (use == .payload and types.hasDestructor(semantic, ty)) return false;
         for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
             const payload = variant.payload_type orelse continue;

@@ -631,7 +631,7 @@ fn inferProductFlow(
                     try scalar_locals.append(allocator, id);
                 continue;
             }
-            if (node == .binding_declaration and opaqueUnsignedRecord(semantic, local.ty)) {
+            if (node == .binding_declaration and value_shape.isUnsignedRecord(semantic, local.ty)) {
                 if (std.mem.indexOfScalar(graph.GlobalBindingId, scalar_locals.items, id) == null)
                     try scalar_locals.append(allocator, id);
                 continue;
@@ -1907,18 +1907,8 @@ fn unsignedCellType(semantic: *const graph.GlobalSemanticGraph, cell: Evidence.U
     return value_shape.projectedType(semantic, record, .{ .field = field }) orelse error.UnsupportedTransformerNode;
 }
 
-fn opaqueUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    if (!value_shape.isPlainValue(semantic, ty)) return false;
-    const fields = types.fields(semantic, ty) orelse return false;
-    if (fields.len == 0) return false;
-    for (semantic.fields.items[fields.start..][0..fields.len]) |field| {
-        if (!opaqueResultType(semantic, field.ty)) return false;
-    }
-    return true;
-}
-
 fn opaqueResultType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return untrackedUnsigned(semantic, ty) or opaqueUnsignedRecord(semantic, ty);
+    return untrackedUnsigned(semantic, ty) or value_shape.isUnsignedRecord(semantic, ty);
 }
 
 fn untrackedUnsigned(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
@@ -2958,11 +2948,11 @@ const Domain = struct {
     fn isOpaqueUnsignedRecordLocal(self: Domain, binding: graph.GlobalBindingId) bool {
         return (self.fresh_unsigned_result == binding or
             std.mem.indexOfScalar(graph.GlobalBindingId, self.scalar_locals, binding) != null) and
-            opaqueUnsignedRecord(self.semantic, self.semantic.binding(binding).ty);
+            value_shape.isUnsignedRecord(self.semantic, self.semantic.binding(binding).ty);
     }
 
     fn opaqueRecordBindingAccess(self: Domain, binding: graph.GlobalBindingId) !?decision.Formula {
-        if (!opaqueUnsignedRecord(self.semantic, self.semantic.binding(binding).ty)) return null;
+        if (!value_shape.isUnsignedRecord(self.semantic, self.semantic.binding(binding).ty)) return null;
         if (self.isOpaqueUnsignedRecordLocal(binding)) {
             const slot = try self.coordinate(binding);
             return try self.context.select(try self.context.variable(slot), try self.access(slot, false), .no);
@@ -2991,7 +2981,7 @@ const Domain = struct {
             .binding_use => |binding| return self.apply(state, (try self.opaqueRecordBindingAccess(binding)) orelse return error.UnsupportedTransformerNode, &.{}),
             .struct_field_access => |field| {
                 const parent_type = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
-                if (!opaqueUnsignedRecord(self.semantic, parent_type) or types.isCUnion(self.semantic, parent_type))
+                if (!value_shape.isUnsignedRecord(self.semantic, parent_type) or types.isCUnion(self.semantic, parent_type))
                     return error.UnsupportedTransformerNode;
                 const field_type = value_shape.projectedType(self.semantic, parent_type, .{ .field = field.field_index }) orelse
                     return error.UnsupportedTransformerNode;
@@ -3201,7 +3191,7 @@ const Domain = struct {
                     const parent_ty = self.semantic.node(projection.value).ty orelse break :blk null;
                     if (types.isCUnion(self.semantic, parent_ty)) break :blk null;
                     const projected_ty = value_shape.projectedType(self.semantic, parent_ty, .{ .field = projection.field_index }) orelse break :blk null;
-                    if (!opaqueUnsignedRecord(self.semantic, projected_ty)) break :blk null;
+                    if (!value_shape.isUnsignedRecord(self.semantic, projected_ty)) break :blk null;
                     first_field = projection.field_index;
                     root = self.semantic.node(projection.value).content;
                 }
@@ -3604,7 +3594,7 @@ const Domain = struct {
                     }
                     if (std.mem.indexOfScalar(usize, resolved.untracked_scalar_arguments, argument_index) != null) {
                         const ty = self.semantic.node(field.value).ty orelse return error.UnsupportedTransformerNode;
-                        const readable = if (opaqueUnsignedRecord(self.semantic, ty)) blk: {
+                        const readable = if (value_shape.isUnsignedRecord(self.semantic, ty)) blk: {
                             if (argument != .binding_use) return error.UnsupportedTransformerNode;
                             break :blk (try self.opaqueRecordBindingAccess(argument.binding_use)) orelse return error.UnsupportedTransformerNode;
                         } else (try self.opaqueUnsignedAccess(field.value)) orelse return error.UnsupportedTransformerNode;
