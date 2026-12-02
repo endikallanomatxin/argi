@@ -302,22 +302,13 @@ pub const Infer = struct {
             }
             if (function.safety_primitive != .none) {
                 const primitive = primitive_transfer.forPrimitive(function.safety_primitive);
-                if (primitive.normal_return_fact) |check| switch (check) {
-                    .disjoint_byte_ranges => {},
-                    .disjoint_allocations => |roles| {
-                        const summary = self.engine.summaries.getPtr(id).?;
-                        const live = try self.allocator.alloc(facts.InputPath, roles.len);
-                        for (roles, live) |input, *path| path.* = .{ .input_index = input };
-                        summary.required_live_inputs = live;
-                    },
-                };
                 const summary = self.engine.summaries.getPtr(id).?;
+                summary.required_live_inputs = primitive.required_live_inputs;
                 if (summary.outputs.len == 1) {
                     if (primitive.value == .allocation_slot) {
                         // Slot establishment has no call-local fresh result.
                         // Publish the same input-relative effect as direct calls.
                         summary.outputs = &.{primitive_transfer.AllocationSlotTransfer.effect};
-                        summary.required_live_inputs = primitive_transfer.AllocationSlotTransfer.required_live_inputs;
                     } else if (self.primitiveReferenceRelation(function)) |relation| {
                         const outputs = try self.allocator.dupe(facts.ValueEffect, summary.outputs);
                         outputs[0].reference_relation = relation;

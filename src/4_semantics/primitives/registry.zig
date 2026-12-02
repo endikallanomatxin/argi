@@ -208,6 +208,7 @@ pub const Transfer = struct {
     value: Value,
     consumes_storage_input: ?u32 = null,
     requires_storage_input: ?u32 = null,
+    required_live_inputs: []const safety.InputPath = &.{},
     input: Input = .none,
     opaque_state: Opaque = .none,
     normal_return_fact: ?NormalReturnFact = null,
@@ -271,8 +272,12 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .establish_inherited_reference => .{ .value = .inherited_reference },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
         .establish_allocation => .{ .value = .allocation, .consumes_storage_input = AllocationTransfer.origin_input },
-        .establish_allocation_slot => .{ .value = .allocation_slot },
-        .trust_disjoint_allocations => .{ .value = .empty, .normal_return_fact = .{ .disjoint_allocations = .{ 0, 1 } } },
+        .establish_allocation_slot => .{ .value = .allocation_slot, .required_live_inputs = AllocationSlotTransfer.required_live_inputs },
+        .trust_disjoint_allocations => .{
+            .value = .empty,
+            .normal_return_fact = .{ .disjoint_allocations = .{ 0, 1 } },
+            .required_live_inputs = &.{ .{ .input_index = 0 }, .{ .input_index = 1 } },
+        },
         .require_disjoint_byte_ranges => .{ .value = .empty, .normal_return_fact = .{ .disjoint_byte_ranges = .{
             .{ .address_input = 0, .length_input = 1 },
             .{ .address_input = 2, .length_input = 3 },
