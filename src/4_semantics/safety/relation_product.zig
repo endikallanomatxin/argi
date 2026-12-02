@@ -356,11 +356,20 @@ pub const Product = struct {
     /// The changing factors must be joined together because the choice
     /// of predecessor can correlate otherwise disjoint coordinates.
     pub fn join(first: Product, second: Product, context: *decision.Context, arena: std.mem.Allocator) !Product {
+        const violations = try context.select(first.violates, .yes, second.violates);
+        // A branch without a normal outcome contributes only its failures.
+        // Its coordinates cannot correlate the surviving branch's factors.
+        if (!first.hasNormalReturn() or !second.hasNormalReturn()) {
+            const surviving = if (first.hasNormalReturn()) first else second;
+            if (!surviving.hasNormalReturn())
+                return fromRelation(.{ .violates = violations }, &.{}, context, arena);
+            return .{ .factors = try surviving.factors.clone(arena), .violates = violations };
+        }
         const scratch = context.allocator;
         const matched = try scratch.alloc(bool, second.factors.items.len);
         defer scratch.free(matched);
         @memset(matched, false);
-        var result: Product = .{ .violates = try context.select(first.violates, .yes, second.violates) };
+        var result: Product = .{ .violates = violations };
         var left: Product = .{};
         defer left.factors.deinit(scratch);
         var right: Product = .{};
@@ -1108,6 +1117,12 @@ test "safety a factored loop stops at semantic coverage across partitions" {
     try std.testing.expect(!try bottom.covers(identity, &context));
     try std.testing.expect(!try bottom.covers(failing, &context));
     try std.testing.expect(try failing.covers(bottom, &context));
+    const returning_or_failing = try body.join(failing, &context, allocator);
+    try std.testing.expectEqualDeep(body.factors.items, returning_or_failing.factors.items);
+    try std.testing.expectEqual(failing.violates, returning_or_failing.violates);
+    const failures_only = try failing.join(bottom, &context, allocator);
+    try std.testing.expect(!failures_only.hasNormalReturn());
+    try std.testing.expectEqual(failing.violates, failures_only.violates);
 }
 
 test "safety selecting an outcome preserves its frame and earlier violations" {
