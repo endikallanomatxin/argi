@@ -1719,3 +1719,10 @@ off construction of the remaining body. In the same Debug fixture,
 construction fell from 114 to 67 allocations and 23,152 to
 15,264 requested bytes. The publication still retains 1,432 bytes.
 The frontend differential test covers exact and aliased bindings.
+
+The relocation builder now clears and reuses a single elementary
+block across nested calls. Reduced publications own their terms,
+so reusing the block does not retain or invalidate earlier effects.
+In the same Debug fixture this reduced allocation traffic again,
+from 67 allocations and 15,264 bytes to 61 and 13,308 bytes.
+Retained storage remains 1,432 bytes.

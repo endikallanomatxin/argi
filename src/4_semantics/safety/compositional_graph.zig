@@ -76,6 +76,18 @@ const Block = struct {
         self.boundary.deinit(allocator);
     }
 
+    fn clearRetainingCapacity(self: *Block, allocator: std.mem.Allocator) void {
+        if (self.separation_footprint) |footprint| allocator.free(footprint);
+        self.separation_footprint = null;
+        self.operations.clearRetainingCapacity();
+        self.values.clearRetainingCapacity();
+        self.uses.clearRetainingCapacity();
+        self.boundary.clearRetainingCapacity();
+        self.certificate = .empty;
+        self.first_check = null;
+        self.last_check = null;
+    }
+
     fn emit(self: *Block, allocator: std.mem.Allocator, property: Property, action: Action) !void {
         try self.emitFrom(allocator, property, property, action);
     }
@@ -4828,11 +4840,13 @@ pub const ReducedRelocations = struct {
                 .{ .region = id, .kind = .observation },
             };
         }
+        var block: Block = .{};
+        defer block.deinit(allocator);
         var next_diagnostic: u32 = 0;
-        return .{ .effect = try compile(allocator, summary, ports, mapping, &next_diagnostic) };
+        return .{ .effect = try compile(allocator, summary, ports, mapping, &block, &next_diagnostic) };
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, next_diagnostic: *u32) anyerror!AliasEffect {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, next_diagnostic: *u32) anyerror!AliasEffect {
         var result: ?AliasEffect = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         for (summary.operations.items) |operation| {
@@ -4841,16 +4855,15 @@ pub const ReducedRelocations = struct {
             }
             var next = switch (operation) {
                 .move => |local| move: {
-                    var block: Block = .{};
-                    defer block.deinit(allocator);
-                    try CompiledRelocations.emitMove(&block, allocator, .{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] });
+                    block.clearRetainingCapacity(allocator);
+                    try CompiledRelocations.emitMove(block, allocator, .{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] });
                     for (block.operations.items) |*step| {
                         if (step.diagnostic == null) continue;
                         const origin = next_diagnostic.*;
                         next_diagnostic.* = std.math.add(u32, origin, 1) catch return error.GraphTooLarge;
                         step.diagnostic = @enumFromInt(origin);
                     }
-                    break :move try AliasEffect.publish(allocator, &block, ports);
+                    break :move try AliasEffect.publish(allocator, block, ports);
                 },
                 .call => |call| call: {
                     var small: [8]relocation.Region = undefined;
@@ -4860,7 +4873,7 @@ pub const ReducedRelocations = struct {
                         try allocator.alloc(relocation.Region, call.mapping.len);
                     defer if (call.mapping.len > small.len) allocator.free(nested);
                     for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
-                    break :call try compile(allocator, call.summary, ports, nested, next_diagnostic);
+                    break :call try compile(allocator, call.summary, ports, nested, block, next_diagnostic);
                 },
             };
             if (result) |*prefix| {
