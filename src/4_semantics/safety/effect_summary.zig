@@ -128,13 +128,17 @@ pub const EffectSummary = struct {
             if (check.other) |other| _ = self.unreferenced.remove(other);
         }
 
+        fn aliasRegion(self: *const Builder, port: u32) u32 {
+            return if (port < self.effect.ports.len) self.effect.ports[port].region else port;
+        }
+
         fn followKnownAlias(self: *const Builder, term: Id) Id {
             var current = term;
             while (@intFromEnum(current) < self.effect.nodes.items.len) {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                const aliases = self.known_alias.get(select.read, select.write) orelse break;
+                const aliases = self.known_alias.get(self.aliasRegion(select.read), self.aliasRegion(select.write)) orelse break;
                 current = if (aliases) select.value else select.fallback;
             }
             return current;
@@ -172,7 +176,7 @@ pub const EffectSummary = struct {
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh) return .no;
             if (left_node == .input and right_node == .input and
-                self.known_alias.get(left_node.input, right_node.input) == true) return .yes;
+                self.known_alias.get(self.aliasRegion(left_node.input), self.aliasRegion(right_node.input)) == true) return .yes;
             return null;
         }
 
@@ -267,8 +271,8 @@ pub const EffectSummary = struct {
                         if (self.knownValue(select.fallback)) |fallback| {
                             if (selected != fallback) try self.known_alias.establish(
                                 allocator,
-                                select.read,
-                                select.write,
+                                self.aliasRegion(select.read),
+                                self.aliasRegion(select.write),
                                 check.expected == selected,
                             );
                         }
@@ -1183,6 +1187,7 @@ pub const EffectSummary = struct {
         return self.applyValues(mapping, input, output, 0);
     }
 
+    // All properties of one formal region use the same mapping.
     // Aliased inputs of the same kind agree. For a typed invocation,
     // the caller supplies a namespace unused by all entry generations.
     fn applyValues(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64) ?DiagnosticId {
@@ -2907,4 +2912,48 @@ test "sparse compositional graph propagates generation equality across a call bo
     defer combined.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), combined.checks.items.len);
     try std.testing.expect(try first.sameEffect(allocator, &combined));
+}
+
+test "sparse compositional graph shares separation across properties of a region" {
+    const allocator = std.testing.allocator;
+    const occupancy_a: Property = .{ .region = 1, .kind = .occupancy };
+    const occupancy_b: Property = .{ .region = 2, .kind = .occupancy };
+    const authority_a: Property = .{ .region = 1, .kind = .authority };
+    const authority_b: Property = .{ .region = 2, .kind = .authority };
+    const ports = [_]Property{ occupancy_a, occupancy_b, authority_a, authority_b };
+
+    const Stream = struct {
+        remaining: []const effect_block.Instruction,
+        fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+            if (self.remaining.len == 0) return null;
+            const instruction = self.remaining[0];
+            self.remaining = self.remaining[1..];
+            return instruction;
+        }
+    };
+    const instructions = [_]effect_block.Instruction{
+        .{ .operation = .{ .distinct = .{ occupancy_a, occupancy_b } }, .diagnostic = @enumFromInt(0) },
+        .{ .operation = .{ .property = .{ .target = authority_b, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(1) },
+        .{ .operation = .{ .property = .{ .target = authority_a, .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = authority_b, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(2) },
+    };
+    var stream: Stream = .{ .remaining = &instructions };
+    var summary = try EffectSummary.publishInstructions(allocator, &ports, &stream);
+    defer summary.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), summary.checks.items.len);
+    var before: Stream = .{ .remaining = instructions[0..2] };
+    var prefix = try EffectSummary.publishInstructions(allocator, &ports, &before);
+    defer prefix.deinit(allocator);
+    var after: Stream = .{ .remaining = instructions[2..] };
+    var suffix = try EffectSummary.publishInstructions(allocator, &ports, &after);
+    defer suffix.deinit(allocator);
+    var composed = try prefix.then(allocator, &suffix);
+    defer composed.deinit(allocator);
+    try std.testing.expect(try summary.sameEffect(allocator, &composed));
+
+    var output: [4]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), summary.apply(&.{ 0, 0, 0, 0 }, &.{ false, false, true, true }, &output));
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(1)), summary.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, false }, &output));
+    try std.testing.expectEqual(null, summary.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, true }, &output));
+    try std.testing.expectEqual([4]bool{ false, false, false, true }, output);
 }

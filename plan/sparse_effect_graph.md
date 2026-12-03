@@ -1846,3 +1846,11 @@ generations. Generation equality never establishes storage aliasing.
 The call-boundary test discharges a third equality from two
 retained checks and confirms that the composed publication keeps
 the original diagnostics.
+
+Alias evidence is indexed by formal region rather than property
+ordinal. All properties of a region use the same caller mapping.
+A separation requirement over occupancy therefore also constrains
+writes and checks of authority on those regions. The regression
+proves that this removes a redundant authority obligation both
+within a block and across a composition boundary, without losing
+the separation or authority diagnostics.
