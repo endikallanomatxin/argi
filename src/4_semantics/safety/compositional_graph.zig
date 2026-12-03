@@ -4833,9 +4833,12 @@ pub const ReducedRelocations = struct {
     }
 
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, next_diagnostic: *u32) anyerror!AliasEffect {
-        var result = try AliasEffect.publish(allocator, &.{}, ports);
-        errdefer result.deinit(allocator);
+        var result: ?AliasEffect = null;
+        errdefer if (result) |*effect| effect.deinit(allocator);
         for (summary.operations.items) |operation| {
+            if (result) |effect| {
+                if (effect.outputs.items.len != ports.len) break;
+            }
             var next = switch (operation) {
                 .move => |local| move: {
                     var block: Block = .{};
@@ -4850,18 +4853,26 @@ pub const ReducedRelocations = struct {
                     break :move try AliasEffect.publish(allocator, &block, ports);
                 },
                 .call => |call| call: {
-                    const nested = try allocator.alloc(relocation.Region, call.mapping.len);
-                    defer allocator.free(nested);
+                    var small: [8]relocation.Region = undefined;
+                    const nested = if (call.mapping.len <= small.len)
+                        small[0..call.mapping.len]
+                    else
+                        try allocator.alloc(relocation.Region, call.mapping.len);
+                    defer if (call.mapping.len > small.len) allocator.free(nested);
                     for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
                     break :call try compile(allocator, call.summary, ports, nested, next_diagnostic);
                 },
             };
-            defer next.deinit(allocator);
-            const composed = try result.then(allocator, &next);
-            result.deinit(allocator);
-            result = composed;
+            if (result) |*prefix| {
+                defer next.deinit(allocator);
+                const composed = try prefix.then(allocator, &next);
+                prefix.deinit(allocator);
+                result = composed;
+            } else {
+                result = next;
+            }
         }
-        return result;
+        return result orelse try AliasEffect.publish(allocator, &.{}, ports);
     }
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {

@@ -1711,3 +1711,11 @@ publication took about 41 microseconds for the stitched path and
 231 microseconds for the reduced path, with allocator tracking
 enabled. This is a single fixture and timing sample, not a
 throughput benchmark.
+
+Reduced relocation construction now uses the first effect as the
+accumulator and publishes an identity only for an empty body.
+Small call bindings use local scratch, and a terminal prefix cuts
+off construction of the remaining body. In the same Debug fixture,
+construction fell from 114 to 67 allocations and 23,152 to
+15,264 requested bytes. The publication still retains 1,432 bytes.
+The frontend differential test covers exact and aliased bindings.
