@@ -109,11 +109,13 @@ pub const EffectSummary = struct {
     };
 
     const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null };
-    const Write = struct { port: u32, value: Id };
+    const Write = struct { value: Id, previous: ?u32, next: ?u32 = null };
+    const WriteOrder = struct { first: ?u32 = null, last: ?u32 = null };
     const Builder = struct {
         effect: EffectSummary = .{},
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
-        writes: std.EnumArray(Property.Kind, std.ArrayList(Write)) = .initFill(.empty),
+        writes: std.AutoHashMapUnmanaged(u32, Write) = .empty,
+        write_order: std.EnumArray(Property.Kind, WriteOrder) = .initFill(.{}),
         next_fresh: u32 = 0,
         diagnostic_binding: ?DiagnosticBinding = null,
 
@@ -422,32 +424,36 @@ pub const EffectSummary = struct {
             self.effect.nodes = .fromOwnedSlice(packed_nodes);
         }
 
-        fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
-            // All writes before the most recent direct write are hidden
-            // under every substitution of this particular operand.
-            const writes = self.writes.get(ports[port].kind).items;
-            var start: usize = 0;
-            var fallback: ?Id = null;
-            var index = writes.len;
-            while (index != 0) {
-                index -= 1;
-                const write = writes[index];
-                if (write.port != port) continue;
-                fallback = write.value;
-                start = index + 1;
-                break;
+        fn write(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, value: Id) !void {
+            const order = self.write_order.getPtr(kind);
+            const entry = try self.writes.getOrPut(allocator, port);
+            if (entry.found_existing) {
+                const old = entry.value_ptr.*;
+                if (old.previous) |previous| self.writes.getPtr(previous).?.next = old.next else order.first = old.next;
+                if (old.next) |next| self.writes.getPtr(next).?.previous = old.previous else order.last = old.previous;
             }
-            var value = fallback orelse try self.intern(allocator, .{ .input = port });
-            for (writes[start..]) |write| {
-                if (self.known_alias.get(ports[port].region, ports[write.port].region)) |identical| {
-                    if (identical) value = write.value;
+            entry.value_ptr.* = .{ .value = value, .previous = order.last };
+            if (order.last) |last| self.writes.getPtr(last).?.next = port else order.first = port;
+            order.last = port;
+        }
+
+        fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
+            // Earlier writes are hidden by the latest direct write.
+            const direct = self.writes.get(port);
+            var candidate = if (direct) |write_entry| write_entry.next else self.write_order.get(ports[port].kind).first;
+            var value = if (direct) |write_entry| write_entry.value else try self.intern(allocator, .{ .input = port });
+            while (candidate) |write_port| {
+                const write_entry = self.writes.get(write_port).?;
+                candidate = write_entry.next;
+                if (self.known_alias.get(ports[port].region, ports[write_port].region)) |identical| {
+                    if (identical) value = write_entry.value;
                     continue;
                 }
-                if (value == write.value) continue;
+                if (value == write_entry.value) continue;
                 value = try self.intern(allocator, .{ .select = .{
                     .read = port,
-                    .write = write.port,
-                    .value = write.value,
+                    .write = write_port,
+                    .value = write_entry.value,
                     .fallback = value,
                 } });
             }
@@ -615,7 +621,7 @@ pub const EffectSummary = struct {
         defer builder.generation_equality.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
-        defer for (&builder.writes.values) |*writes| writes.deinit(allocator);
+        defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
         defer coordinates.deinit(allocator);
@@ -674,13 +680,7 @@ pub const EffectSummary = struct {
                         },
                         else => unreachable,
                     };
-                    const writes = builder.writes.getPtr(property.kind);
-                    for (writes.items, 0..) |write, index| {
-                        if (write.port != port) continue;
-                        _ = writes.orderedRemove(index);
-                        break;
-                    }
-                    try writes.append(allocator, .{ .port = port, .value = value });
+                    try builder.write(allocator, port, property.kind, value);
                 },
                 .require => |expected| {
                     if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
@@ -705,9 +705,7 @@ pub const EffectSummary = struct {
         }
         for (ports, 0..) |_, port|
             try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
-        builder.effect.checks_only = for (builder.writes.values) |writes| {
-            if (writes.items.len != 0) break false;
-        } else true;
+        builder.effect.checks_only = builder.writes.count() == 0;
         return builder.seal(allocator);
     }
 
@@ -3589,9 +3587,9 @@ test "sparse compositional graph reduces separated writes before building read t
     defer builder.interned.deinit(allocator);
     defer builder.unreferenced.deinit(allocator);
     defer builder.known_alias.deinit(allocator);
-    defer for (&builder.writes.values) |*writes| writes.deinit(allocator);
+    defer builder.writes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    try builder.writes.getPtr(.occupancy).append(allocator, .{ .port = 0, .value = .yes });
+    try builder.write(allocator, 0, .occupancy, .yes);
 
     try builder.known_alias.establish(allocator, a.region, b.region, false);
     const separated = try builder.read(allocator, 1, builder.effect.ports);
