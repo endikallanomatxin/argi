@@ -1880,3 +1880,11 @@ an existing nearest call site and filling it only for diagnostics
 that lack one. An identity binding can share the publication when
 it needs no metadata changes. The frontend differential cases cover
 wider caller interfaces, aliasing and distinct diagnostic origins.
+
+Call binding and sequential composition now share the root-driven
+term importer. Binding can resolve a predicate immediately when
+two ports become the same caller region, and a terminal obligation
+cuts off translation before normal exits are visited. Binding a
+one-node or a 4,096-node unreachable exit requests the same bytes
+and publishes the same diagnostic. Normal bindings still enumerate
+the caller exit vector.

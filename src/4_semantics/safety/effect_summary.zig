@@ -645,9 +645,20 @@ pub const EffectSummary = struct {
         effect: *const EffectSummary,
         memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
         inputs: ?*Import = null,
+        binding: ?[]const u32 = null,
         pending: std.ArrayList(Frame) = .empty,
         assumptions: std.AutoHashMapUnmanaged(u64, bool) = .empty,
         visited: usize = 0,
+
+        fn deinit(self: *Import, allocator: std.mem.Allocator) void {
+            self.memo.deinit(allocator);
+            self.pending.deinit(allocator);
+            self.assumptions.deinit(allocator);
+        }
+
+        fn coordinate(self: *const Import, port: u32) u32 {
+            return if (self.binding) |binding| binding[port] else port;
+        }
 
         const Term = struct {
             source: *Import,
@@ -700,14 +711,20 @@ pub const EffectSummary = struct {
                             try current.source.memo.put(allocator, current.id, translated);
                             break :descend translated;
                         },
-                        .input => {
+                        .input => |port| {
                             const resolved = current.resolve();
                             if (resolved.source == current.source)
-                                break :descend try builder.intern(allocator, node);
+                                break :descend try builder.intern(allocator, .{ .input = current.source.coordinate(port) });
                             current = resolved;
                         },
                         .select => |select| {
-                            const key = predicateKey(builder.effect.ports, select.read, select.write);
+                            const left = aliasRegion(builder.effect.ports, current.source.coordinate(select.read));
+                            const right = aliasRegion(builder.effect.ports, current.source.coordinate(select.write));
+                            if (left == right) {
+                                current.id = select.value;
+                                continue;
+                            }
+                            const key = aliasKey(left, right);
                             const decision = try self.assumptions.getOrPut(allocator, key);
                             if (!decision.found_existing) {
                                 decision.value_ptr.* = false;
@@ -726,6 +743,8 @@ pub const EffectSummary = struct {
                         current = .{ .source = frame.term.source, .id = select.value };
                         continue :traverse;
                     }
+                    select.read = frame.term.source.coordinate(select.read);
+                    select.write = frame.term.source.coordinate(select.write);
                     select.value = result;
                     select.fallback = frame.fallback.?;
                     _ = self.assumptions.remove(frame.predicate);
@@ -864,46 +883,21 @@ pub const EffectSummary = struct {
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        const translated = try allocator.alloc(Id, self.nodes.items.len);
-        defer allocator.free(translated);
-        for (self.nodes.items, translated) |node, *term| {
-            term.* = switch (node) {
-                .constant => |value| if (value) .yes else .no,
-                .input => |port| try builder.intern(allocator, .{ .input = binding[port] }),
-                .fresh => try builder.fresh(allocator),
-                .select => |select| decision: {
-                    const read = binding[select.read];
-                    const write = binding[select.write];
-                    const value = translated[@intFromEnum(select.value)];
-                    const fallback = translated[@intFromEnum(select.fallback)];
-                    if (ports[read].region == ports[write].region or value == fallback) break :decision value;
-                    break :decision try builder.intern(allocator, .{ .select = .{
-                        .read = read,
-                        .write = write,
-                        .value = value,
-                        .fallback = fallback,
-                    } });
-                },
-            };
-        }
-        for (self.checks.items) |check| {
-            var bound = check;
-            bound.operand = translated[@intFromEnum(check.operand)];
-            if (check.other) |other| bound.other = translated[@intFromEnum(other)];
-            if (!try builder.recordCheck(allocator, bound)) return builder.seal(allocator);
-        }
+        var imported: Import = .{ .effect = self, .binding = binding };
+        defer imported.deinit(allocator);
+        if (!try imported.checks(&builder, allocator)) return builder.seal(allocator);
 
         const exits = try allocator.alloc(?Id, ports.len);
         defer allocator.free(exits);
         @memset(exits, null);
-        for (binding, self.outputs.items) |port, output| exits[port] = translated[@intFromEnum(output)];
+        for (binding, self.outputs.items) |port, output| exits[port] = try imported.term(&builder, allocator, output);
         for (ports, 0..) |property, index| {
             const output = exits[index] orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
                 var value = try builder.intern(allocator, .{ .input = port });
-                for (binding, self.outputs.items) |bound_port, output| {
+                for (binding) |bound_port| {
                     if (ports[bound_port].kind != property.kind) continue;
-                    const candidate = translated[@intFromEnum(output)];
+                    const candidate = exits[bound_port].?;
                     const node = builder.effect.nodes.items[@intFromEnum(candidate)];
                     if (node == .input and node.input == bound_port) continue;
                     if (value == candidate or builder.known_alias.get(property.region, ports[bound_port].region) == false) continue;
@@ -966,14 +960,10 @@ pub const EffectSummary = struct {
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
-        defer prefix.memo.deinit(allocator);
-        defer prefix.pending.deinit(allocator);
-        defer prefix.assumptions.deinit(allocator);
+        defer prefix.deinit(allocator);
         if (!try prefix.checks(&builder, allocator)) return builder.seal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
-        defer suffix.memo.deinit(allocator);
-        defer suffix.pending.deinit(allocator);
-        defer suffix.assumptions.deinit(allocator);
+        defer suffix.deinit(allocator);
         if (!try suffix.checks(&builder, allocator)) return builder.seal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
@@ -3118,4 +3108,43 @@ test "sparse compositional graph rebinds a callee and preserves extra caller ali
             try std.testing.expectEqual([3]bool{ cells[mapping[0]], cells[mapping[1]], cells[mapping[2]] }, actual);
         }
     }
+}
+
+test "sparse compositional graph rebinding skips exits after a definite diagnostic" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    var requested: [2]usize = undefined;
+    for ([_]usize{ 1, 4096 }, &requested) |depth, *bytes| {
+        var effect: EffectSummary = .{ .ports = try allocator.dupe(Property, &.{ a, b }) };
+        defer effect.deinit(allocator);
+        try effect.nodes.appendSlice(allocator, &.{
+            .{ .constant = false },
+            .{ .constant = true },
+            .{ .select = .{ .read = 0, .write = 1, .value = .no, .fallback = .yes } },
+        });
+        try effect.checks.append(allocator, .{ .operand = @enumFromInt(2), .expected = true, .origin = @enumFromInt(17) });
+        var output: EffectSummary.Id = .no;
+        for (0..depth) |_| {
+            const next: EffectSummary.Id = @enumFromInt(effect.nodes.items.len);
+            try effect.nodes.append(allocator, .{ .select = .{
+                .read = 0,
+                .write = 1,
+                .value = .yes,
+                .fallback = output,
+            } });
+            output = next;
+        }
+        try effect.outputs.appendSlice(allocator, &.{ output, output });
+
+        var tracking = std.testing.FailingAllocator.init(allocator, .{});
+        const gpa = tracking.allocator();
+        var bound = try effect.rebind(gpa, &.{a}, &.{ 0, 0 });
+        defer bound.deinit(gpa);
+        bytes.* = tracking.allocated_bytes;
+        try std.testing.expectEqual(@as(usize, 2), bound.nodes.items.len);
+        var values: [1]bool = undefined;
+        try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), bound.apply(&.{0}, &.{false}, &values));
+    }
+    try std.testing.expectEqual(requested[0], requested[1]);
 }
