@@ -3711,3 +3711,34 @@ test "sparse compositional graph keeps diagnostic fingerprints local to publishe
     try closure.appendDistinct(allocator, &index, rebound.share());
     try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
 }
+
+test "sparse compositional graph bounds write storage by distinct ports" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+    };
+    var tracker = std.testing.FailingAllocator.init(allocator, .{});
+    const tracked = tracker.allocator();
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(tracked);
+    defer builder.writes.deinit(tracked);
+    defer builder.interned.deinit(tracked);
+    defer builder.unreferenced.deinit(tracked);
+
+    for (0..ports.len) |port| try builder.write(tracked, @intCast(port), .occupancy, .no);
+    const allocated = tracker.allocated_bytes;
+    for (0..4096) |_| {
+        try builder.write(tracked, 0, .occupancy, .yes);
+        try builder.write(tracked, 2, .occupancy, .yes);
+        try builder.write(tracked, 1, .occupancy, .no);
+    }
+    try std.testing.expectEqual(ports.len, builder.writes.count());
+    try std.testing.expectEqual(allocated, tracker.allocated_bytes);
+
+    try builder.effect.nodes.appendSlice(tracked, &.{ .{ .constant = false }, .{ .constant = true } });
+    const output = try builder.read(tracked, 0, &ports);
+    try std.testing.expectEqualDeep(EffectSummary.Node{ .constant = false }, builder.effect.resolveLeaf(output, &.{ 0, 0, 1 }, null));
+    try std.testing.expectEqualDeep(EffectSummary.Node{ .constant = true }, builder.effect.resolveLeaf(output, &.{ 0, 1, 0 }, null));
+}
