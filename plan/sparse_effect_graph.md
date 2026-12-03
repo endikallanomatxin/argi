@@ -1474,3 +1474,11 @@ in the two-arm case and three representatives for the periodic case.
 The bound may still be enormous, and the worklist scans known
 representatives linearly for each candidate. Generations and control
 outside this Boolean fragment need separate validation.
+
+The Boolean worklist now indexes structural effects by their
+root hashes. Hashing follows dependency order, using the published
+checks and exits and ignoring term numbering. Structural equality
+still verifies matching hashes, including collisions. One scratch
+array is reused across candidates. Hashing currently visits every
+term in the candidate pool, so it remains a cost to measure on
+large summaries that share most of their terms.

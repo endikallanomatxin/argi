@@ -4299,23 +4299,66 @@ const AliasEffect = struct {
         }
     };
 
+    // Numbering and physical sharing do not contribute to this hash.
+    // The closure has one fixed interface, validated by composition.
+    fn rootHash(self: *const AliasEffect, allocator: std.mem.Allocator, scratch: *std.ArrayList(u64)) !u64 {
+        try scratch.resize(allocator, self.nodes.items.len);
+        const hashes = scratch.items;
+        for (self.nodes.items, 0..) |node, index| {
+            const tag = std.meta.activeTag(node);
+            var hash = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hash, tag);
+            switch (node) {
+                .constant => |value| std.hash.autoHash(&hash, value),
+                .input => |port| std.hash.autoHash(&hash, port),
+                .select => |select| {
+                    std.hash.autoHash(&hash, aliasKey(select.read, select.write));
+                    std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
+                    std.hash.autoHash(&hash, hashes[@intFromEnum(select.fallback)]);
+                },
+            }
+            hashes[index] = hash.final();
+        }
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, self.checks.items.len);
+        for (self.checks.items) |check| {
+            std.hash.autoHash(&hash, check.expected);
+            std.hash.autoHash(&hash, check.origin);
+            std.hash.autoHash(&hash, hashes[@intFromEnum(check.operand)]);
+        }
+        std.hash.autoHash(&hash, self.outputs.items.len);
+        for (self.outputs.items) |output|
+            std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
+        return hash.final();
+    }
+
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
         try closure.effects.ensureUnusedCapacity(allocator, 1);
         closure.effects.appendAssumeCapacity(try publish(allocator, &.{}, ports));
+        const Key = struct { hash: u64, collision: usize = 0 };
+        var index: std.AutoHashMapUnmanaged(Key, usize) = .empty;
+        defer index.deinit(allocator);
+        var scratch: std.ArrayList(u64) = .empty;
+        defer scratch.deinit(allocator);
+        try index.put(allocator, .{ .hash = try closure.effects.items[0].rootHash(allocator, &scratch) }, 0);
         var head: usize = 0;
         while (head < closure.effects.items.len) : (head += 1) {
             for (arms) |arm| {
                 try closure.effects.ensureUnusedCapacity(allocator, 1);
                 var next = try closure.effects.items[head].then(allocator, arm);
                 errdefer next.deinit(allocator);
-                for (closure.effects.items) |*candidate| {
-                    if (try next.sameEffect(allocator, candidate)) {
+                var key: Key = .{ .hash = try next.rootHash(allocator, &scratch) };
+                while (index.get(key)) |candidate| : (key.collision += 1) {
+                    if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
                         next.deinit(allocator);
                         break;
                     }
-                } else closure.effects.appendAssumeCapacity(next);
+                } else {
+                    try index.put(allocator, key, closure.effects.items.len);
+                    closure.effects.appendAssumeCapacity(next);
+                }
             }
         }
         return closure;
