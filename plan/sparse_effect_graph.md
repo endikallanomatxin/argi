@@ -1633,3 +1633,11 @@ keys. In the 1,024-obligation regression, distinct pairs require no
 exact comparisons and an appended reversed pair requires one
 candidate comparison. Fresh names are omitted from the hash, so
 fresh-heavy collisions and index memory still need measurement.
+
+A published check can also act as a control guard. Its false edge
+disables the arm without a diagnostic. Both outcomes cut off later
+checks and exits, and composition preserves which one occurred.
+The regression folds a second iteration into the same summary:
+if the two ports alias, the first write disables the next arm;
+otherwise the later safety check fails. The interface still
+represents one guarded arm at a time.

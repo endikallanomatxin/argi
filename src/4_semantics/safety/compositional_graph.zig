@@ -3764,7 +3764,7 @@ const AliasEffect = struct {
         return (high << 32) | @min(read, write);
     }
 
-    const Check = struct { operand: Id, expected: bool, origin: DiagnosticId, other: ?Id = null };
+    const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null };
     const Write = struct { port: u32, value: Id };
     const Builder = struct {
         effect: AliasEffect = .{},
@@ -4171,6 +4171,14 @@ const AliasEffect = struct {
     }
 
     fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !AliasEffect {
+        return publishBlock(allocator, block, ports, null);
+    }
+
+    fn publishBlock(allocator: std.mem.Allocator, block: *const Block, ports: []const Property, guard_operation: ?usize) !AliasEffect {
+        if (guard_operation) |index| {
+            if (index >= block.operations.items.len or block.operations.items[index].diagnostic == null)
+                return error.InvalidGuard;
+        }
         if (block.separation_footprint != null) return error.UnsupportedProjection;
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
@@ -4189,7 +4197,7 @@ const AliasEffect = struct {
             if (entry.found_existing) return error.InvalidInterface;
             entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
         }
-        for (block.operations.items) |operation| {
+        for (block.operations.items, 0..) |operation, operation_index| {
             const property = block.propertyOf(operation.result);
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             switch (operation.action) {
@@ -4219,7 +4227,7 @@ const AliasEffect = struct {
                     if (!try builder.recordCheck(allocator, .{
                         .operand = operand,
                         .expected = expected,
-                        .origin = operation.diagnostic.?,
+                        .origin = if (guard_operation == operation_index) null else operation.diagnostic.?,
                     })) return builder.seal(allocator);
                 },
                 .require_same => {
@@ -4228,7 +4236,7 @@ const AliasEffect = struct {
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
                         .expected = true,
-                        .origin = operation.diagnostic.?,
+                        .origin = if (guard_operation == operation_index) null else operation.diagnostic.?,
                         .other = try builder.read(allocator, other, ports),
                     })) return builder.seal(allocator);
                 },
@@ -4720,6 +4728,16 @@ const AliasEffect = struct {
     // Aliased inputs of the same kind agree. For a typed invocation,
     // the caller supplies a namespace unused by all entry generations.
     fn applyValues(self: *const AliasEffect, mapping: []const u32, input: anytype, output: anytype, invocation: u64) ?DiagnosticId {
+        return switch (self.execute(mapping, input, output, invocation)) {
+            .normal => null,
+            .failure => |origin| origin,
+            .disabled => unreachable,
+        };
+    }
+
+    const Outcome = union(enum) { normal, disabled, failure: DiagnosticId };
+
+    fn execute(self: *const AliasEffect, mapping: []const u32, input: anytype, output: anytype, invocation: u64) Outcome {
         std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
             const operand = self.valueAt(check.operand, mapping, input, invocation);
@@ -4727,13 +4745,13 @@ const AliasEffect = struct {
                 std.meta.eql(operand.generation, self.valueAt(other, mapping, input, invocation).generation)
             else
                 operand.boolean == check.expected;
-            if (!passed) return check.origin;
+            if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
         }
         for (self.outputs.items, output) |id, *value| {
             const result = self.valueAt(id, mapping, input, invocation);
             value.* = if (@TypeOf(value.*) == bool) result.boolean else result;
         }
-        return null;
+        return .normal;
     }
 };
 
@@ -6189,4 +6207,30 @@ test "sparse compositional graph indexes distinct generation obligations" {
     }));
     try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
     try std.testing.expectEqual(@as(usize, 1), builder.generation_comparisons);
+}
+
+test "sparse compositional graph composes guarded control with ordered diagnostics" {
+    const allocator = std.testing.allocator;
+    const decision: Property = .{ .region = 1, .kind = .occupancy };
+    const resource: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ decision, resource };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, decision, .{ .require = true });
+    try block.emit(allocator, resource, .{ .require = true });
+    try block.emit(allocator, resource, .{ .set = false });
+    var arm = try AliasEffect.publishBlock(allocator, &block, &ports, 0);
+    defer arm.deinit(allocator);
+
+    var output: [2]bool = undefined;
+    const mapping = [2]u32{ 0, 1 };
+    try std.testing.expectEqualDeep(AliasEffect.Outcome.disabled, arm.execute(&mapping, &[_]bool{ false, false }, &output, 0));
+    try std.testing.expectEqualDeep(AliasEffect.Outcome{ .failure = @enumFromInt(1) }, arm.execute(&mapping, &[_]bool{ true, false }, &output, 0));
+    try std.testing.expectEqualDeep(AliasEffect.Outcome.normal, arm.execute(&mapping, &[_]bool{ true, true }, &output, 0));
+
+    var twice = try arm.then(allocator, &arm);
+    defer twice.deinit(allocator);
+    try std.testing.expectEqualDeep(AliasEffect.Outcome.disabled, twice.execute(&.{ 0, 0 }, &[_]bool{ true, true }, &output, 0));
+    try std.testing.expectEqualDeep(AliasEffect.Outcome{ .failure = @enumFromInt(1) }, twice.execute(&mapping, &[_]bool{ true, true }, &output, 0));
 }
