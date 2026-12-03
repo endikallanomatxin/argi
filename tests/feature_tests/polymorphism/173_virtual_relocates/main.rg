@@ -22,7 +22,10 @@ relocate_helper := (.destination: $&Resource, .source: $&Resource) -> () {
         abort
     }
     if true {
-        relocate(source, destination)
+        while true {
+            relocate(source, destination)
+            break
+        }
         return
     } else {
         abort

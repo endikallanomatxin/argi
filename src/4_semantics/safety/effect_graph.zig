@@ -534,7 +534,7 @@ fn inferRelocationBody(
     errdefer result.deinitOwned(allocator);
     var aliases: InputAliases = .empty;
     defer aliases.deinit(allocator);
-    _ = try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases);
+    if (try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases) == .break_loop) return error.UnsupportedBody;
     try compactRelocationBoundary(allocator, &result);
     result.can_memoize = result.can_memoize and result.formals.len == 2;
     return result;
@@ -587,26 +587,29 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
 
 const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
 
+const Flow = enum { next, leave_function, break_loop };
+
 fn lowerRelocationBlock(
     summaries: *RelocationSummaries,
     effect: *RelocationSummary,
     block_id: Graph.GlobalBlockId,
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
-) anyerror!bool {
+) anyerror!Flow {
     const incoming_aliases = aliases.count();
     defer aliases.shrinkRetainingCapacity(incoming_aliases);
     const graph = summaries.graph;
     const block = graph.blocks.items[@intFromEnum(block_id)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     for (statements) |statement| {
-        if (try lowerRelocation(summaries, effect, statement, formals, aliases)) return true;
+        const flow = try lowerRelocation(summaries, effect, statement, formals, aliases);
+        if (flow != .next) return flow;
     }
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
             return lowerRelocation(summaries, effect, result_node, formals, aliases);
     }
-    return false;
+    return .next;
 }
 
 fn lowerRelocation(
@@ -615,7 +618,7 @@ fn lowerRelocation(
     statement: Graph.GlobalNodeId,
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
-) anyerror!bool {
+) anyerror!Flow {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const node = graph.node(statement).content;
@@ -623,7 +626,7 @@ fn lowerRelocation(
         .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
         .if_statement => |branch| {
             const take_then = @import("finite_dataflow.zig").constantCondition(graph, branch.condition) orelse return error.UnsupportedBody;
-            const selected = (if (take_then) branch.then_block else branch.else_block) orelse return false;
+            const selected = (if (take_then) branch.then_block else branch.else_block) orelse return .next;
             return lowerRelocationBlock(summaries, effect, selected, formals, aliases);
         },
         .while_statement, .for_statement => {
@@ -631,24 +634,32 @@ fn lowerRelocation(
             const incoming_aliases = aliases.count();
             defer aliases.shrinkRetainingCapacity(incoming_aliases);
             if (loop.initializer) |initializer| {
-                if (try lowerRelocation(summaries, effect, initializer, formals, aliases)) return true;
+                const flow = try lowerRelocation(summaries, effect, initializer, formals, aliases);
+                if (flow != .next) return flow;
             }
-            if (!loop.bodyIsUnreachable(graph)) return error.UnsupportedBody;
-            return false;
+            const enters = loop.literalCondition(graph) orelse return error.UnsupportedBody;
+            if (!enters) return .next;
+            return switch (try lowerRelocationBlock(summaries, effect, loop.body, formals, aliases)) {
+                .break_loop => .next,
+                .leave_function => .leave_function,
+                .next => error.UnsupportedBody,
+            };
         },
+        .break_statement => return .break_loop,
         .abort_statement => {
             effect.has_normal_exit = false;
             effect.can_memoize = false;
             try effect.operations.append(allocator, .stop);
-            return true;
+            return .leave_function;
         },
         .return_statement => |ret| {
             if (ret.expression != null) return error.UnsupportedBody;
             const cleanup = graph.node_refs.items[ret.cleanup.start..][0..ret.cleanup.len];
             for (cleanup) |node_id| {
-                if (try lowerRelocation(summaries, effect, node_id, formals, aliases)) return true;
+                const flow = try lowerRelocation(summaries, effect, node_id, formals, aliases);
+                if (flow != .next) return flow;
             }
-            return true;
+            return .leave_function;
         },
         .binding_declaration => |binding| {
             const local = graph.binding(binding);
@@ -659,7 +670,7 @@ fn lowerRelocation(
             const input = aliases.get(initializer.binding_use) orelse initializer.binding_use;
             if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, input) == null) return error.UnsupportedBody;
             try aliases.putNoClobber(allocator, binding, input);
-            return false;
+            return .next;
         },
         else => {},
     }
@@ -687,7 +698,7 @@ fn lowerRelocation(
                 });
             }
             effect.can_memoize = false;
-            return false;
+            return .next;
         }
         const move = contract.relocations[0];
         if (move.source >= values.len or move.destination >= values.len or
@@ -696,7 +707,7 @@ fn lowerRelocation(
         const source = graph.node(values[move.source].value).content.binding_use;
         const target = graph.node(values[move.destination].value).content.binding_use;
         try recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
-        return false;
+        return .next;
     }
     if (node != .function_call) return error.UnsupportedBody;
     const call = node.function_call;
@@ -704,7 +715,7 @@ fn lowerRelocation(
     switch (graph.function(call.callee).safety_primitive) {
         .relocate => {
             try recordRelocation(allocator, effect, formals, statement, try relocation_semantics.resolveOperands(graph, call), aliases);
-            return false;
+            return .next;
         },
         .none => {
             const callee = try summaries.infer(call.callee);
@@ -713,7 +724,7 @@ fn lowerRelocation(
             effect.has_normal_exit = callee.has_normal_exit;
             effect.can_memoize = effect.can_memoize and callee.can_memoize;
             try effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
-            return !callee.has_normal_exit;
+            return if (callee.has_normal_exit) .next else .leave_function;
         },
         else => return error.UnsupportedBody,
     }
