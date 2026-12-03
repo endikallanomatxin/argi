@@ -4827,6 +4827,26 @@ pub const ReducedRelocations = struct {
     const Site = @import("../global/graph.zig").GlobalNodeId;
     pub const DiagnosticSite = struct { move: ?Site, call: ?Site, step: u32 };
 
+    const CacheKey = struct {
+        summary: *const relocation.RelocationSummary,
+        mapping: []const relocation.Region,
+        call: ?Site,
+    };
+    const CacheContext = struct {
+        pub fn hash(_: CacheContext, key: CacheKey) u64 {
+            var state = std.hash.Wyhash.init(@intFromPtr(key.summary));
+            std.hash.autoHash(&state, key.call);
+            state.update(std.mem.sliceAsBytes(key.mapping));
+            return state.final();
+        }
+
+        pub fn eql(_: CacheContext, left: CacheKey, right: CacheKey) bool {
+            return left.summary == right.summary and left.call == right.call and
+                std.mem.eql(relocation.Region, left.mapping, right.mapping);
+        }
+    };
+    const Cache = std.HashMapUnmanaged(CacheKey, AliasEffect, CacheContext, std.hash_map.default_max_load_percentage);
+
     effect: AliasEffect,
     diagnostic_sites: []DiagnosticSite,
 
@@ -4848,7 +4868,18 @@ pub const ReducedRelocations = struct {
         defer block.deinit(allocator);
         var sites: std.ArrayList(DiagnosticSite) = .empty;
         defer sites.deinit(allocator);
-        var effect = try compile(allocator, summary, ports, mapping, &block, &sites, null);
+        var effect = compiled: {
+            var cache: Cache = .empty;
+            defer {
+                var entries = cache.iterator();
+                while (entries.next()) |entry| {
+                    allocator.free(entry.key_ptr.mapping);
+                    entry.value_ptr.deinit(allocator);
+                }
+                cache.deinit(allocator);
+            }
+            break :compiled try compile(allocator, summary, ports, mapping, &block, &sites, null, &cache);
+        };
         errdefer effect.deinit(allocator);
         std.debug.assert(effect.owner.?.references == 1);
         const live_sites = try allocator.alloc(DiagnosticSite, effect.checks.items.len);
@@ -4859,7 +4890,7 @@ pub const ReducedRelocations = struct {
         return .{ .effect = effect, .diagnostic_sites = live_sites };
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site) anyerror!AliasEffect {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site, cache: *Cache) anyerror!AliasEffect {
         var result: ?AliasEffect = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         for (summary.operations.items) |operation| {
@@ -4890,7 +4921,14 @@ pub const ReducedRelocations = struct {
                         try allocator.alloc(relocation.Region, call.mapping.len);
                     defer if (call.mapping.len > small.len) allocator.free(nested);
                     for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
-                    break :call try compile(allocator, call.summary, ports, nested, block, sites, call.site orelse call_site);
+                    var key: CacheKey = .{ .summary = call.summary, .mapping = nested, .call = call.site orelse call_site };
+                    if (cache.getPtr(key)) |cached| break :call cached.share();
+                    var compiled = try compile(allocator, call.summary, ports, nested, block, sites, key.call, cache);
+                    errdefer compiled.deinit(allocator);
+                    key.mapping = try allocator.dupe(relocation.Region, nested);
+                    errdefer allocator.free(key.mapping);
+                    try cache.put(allocator, key, compiled);
+                    break :call compiled.share();
                 },
             };
             if (result) |*prefix| {
@@ -6572,4 +6610,32 @@ test "sparse compositional graph skips contradicted successor guards without los
         &output,
         0,
     ));
+}
+
+test "sparse compositional graph reuses reduced effects in a repeated relocation call graph" {
+    const allocator = std.testing.allocator;
+    const formals = [_]@import("../global/graph.zig").GlobalBindingId{ @enumFromInt(0), @enumFromInt(1) };
+    const binding = [_]relocation.Region{ @enumFromInt(0), @enumFromInt(1) };
+    var summaries = [_]relocation.RelocationSummary{.{ .formals = &formals }} ** 13;
+    defer for (&summaries) |*summary| summary.operations.deinit(allocator);
+    try summaries[0].operations.append(allocator, .{ .move = .{ .regions = binding } });
+    try summaries[0].operations.append(allocator, .{ .move = .{ .regions = .{ binding[1], binding[0] } } });
+    for (1..summaries.len) |index| {
+        for (0..2) |_| try summaries[index].operations.append(allocator, .{
+            .call = .{ .summary = &summaries[index - 1], .mapping = &binding },
+        });
+    }
+    var tracker = std.testing.FailingAllocator.init(allocator, .{});
+    const gpa = tracker.allocator();
+    {
+        var reduced = try ReducedRelocations.init(gpa, &summaries[summaries.len - 1]);
+        defer reduced.deinit(gpa);
+        try std.testing.expect(tracker.allocations < 1_000);
+        var occupancy = [2]bool{ true, false };
+        var observations = [2]bool{ true, true };
+        try std.testing.expect(try reduced.evaluate(allocator, &occupancy, &.{ true, true }, &observations));
+        try std.testing.expectEqual([2]bool{ true, false }, occupancy);
+        try std.testing.expectEqual([2]bool{ false, false }, observations);
+    }
+    try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
 }

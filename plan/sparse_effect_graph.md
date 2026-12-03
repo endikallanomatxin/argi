@@ -1733,3 +1733,12 @@ for surviving checks. Each entry identifies the move, its nearest
 call site and the elementary check. The frontend fixture verifies
 that the two failing authority checks refer to distinct call
 nodes. The metadata keeps one call site rather than a call trace.
+
+Relocation publication now caches reduced callees during construction.
+The key includes the inferred summary, bound coordinates and nearest
+call site so reuse keeps diagnostic provenance. The cache is released
+before diagnostic metadata is compacted and never enters the published
+summary. A synthetic graph of twelve doubling wrappers represents
+4,096 calls to a two-move leaf. Construction takes fewer than 1,000
+allocations and preserves occupancy and observation retirement.
+Distinct bindings or call sites can still require distinct reductions.
