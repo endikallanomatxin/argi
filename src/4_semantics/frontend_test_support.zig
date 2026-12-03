@@ -1541,6 +1541,21 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                         try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
                     }
                 }
+                // A caller can bind both formal targets to the same storage.
+                // The reduced effect must preserve occupancy and renew that
+                // one generation, regardless of how many formals observe it.
+                const aliased: [2]effects.Region = .{ @enumFromInt(0), @enumFromInt(0) };
+                for (0..8) |bits| {
+                    const initialized = bits & 1 != 0;
+                    const writable = bits & 2 != 0;
+                    const observed = bits & 4 != 0;
+                    var occupancy = [1]bool{initialized};
+                    var observation = [1]bool{observed};
+                    const accepted = try publication.evaluateMapped(allocator, &aliased, &occupancy, &.{writable}, &observation);
+                    try std.testing.expectEqual(initialized and writable, accepted);
+                    try std.testing.expectEqual(initialized, occupancy[0]);
+                    try std.testing.expectEqual(observed and !accepted, observation[0]);
+                }
                 const core = @import("safety/effect_summary.zig").EffectSummary;
                 const entry = [_]core.Value{
                     .{ .boolean = true },
