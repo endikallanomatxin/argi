@@ -1950,3 +1950,9 @@ target through the same renewal operation. The two-target frontend
 fixture checks all 64 occupancy, authority and observation inputs.
 An invalid call publishes no updates. Successful calls preserve
 occupancy and produce distinct renewals for distinct storage.
+
+A publication session now reuses reduced function summaries across entry
+points in the same Semantic Graph. A direct query and a call reuse the same
+callee publication. Call-site diagnostics are bound during composition
+without modifying the cached callee. The frontend differential adapter still
+compacts diagnostic identifiers for its standalone result.

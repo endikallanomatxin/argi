@@ -1213,6 +1213,26 @@ test "safety effect graph infers retirement from the real relocation implementat
                 try std.testing.expectEqual(@as(usize, 1), summary.operations.items.len);
                 const call = summary.operations.items[0].call;
                 try std.testing.expectEqual(@as(usize, 1), call.summary.operations.items.len);
+                const reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const callee_id = graph.node(call.site.?).content.function_call.callee;
+                var callee = try publisher.infer(callee_id);
+                defer callee.deinit(allocator);
+                var caller = try publisher.infer(@enumFromInt(index));
+                defer caller.deinit(allocator);
+                const site_count = publisher.sites.items.len;
+                var repeated = try publisher.infer(@enumFromInt(index));
+                defer repeated.deinit(allocator);
+                try std.testing.expectEqual(caller.nodes.items.ptr, repeated.nodes.items.ptr);
+                try std.testing.expectEqual(@as(usize, 2), publisher.cache.count());
+                try std.testing.expectEqual(site_count, publisher.sites.items.len);
+                const callee_site = publisher.diagnosticSite(callee.checks.items[0].origin.?);
+                const caller_site = publisher.diagnosticSite(caller.checks.items[0].origin.?);
+                try std.testing.expectEqual(null, callee_site.call);
+                try std.testing.expectEqual(call.site, caller_site.call);
+                try std.testing.expectEqual(callee_site.operation, caller_site.operation);
+
                 var input = [2]effects.State{ .occupied, .vacant };
                 var round_trip: effects.CheckedWrites = .{};
                 defer round_trip.deinit(allocator);

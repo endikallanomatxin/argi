@@ -20,6 +20,32 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, EffectSummary);
 
+    /// One publication session per immutable Semantic Graph.
+    pub const Publisher = struct {
+        lowering: relocation.RelocationSummaries,
+        sites: std.ArrayList(DiagnosticSite) = .empty,
+        cache: Cache = .empty,
+
+        pub fn init(allocator: std.mem.Allocator, graph: *const @import("../global/graph.zig").GlobalSemanticGraph) Publisher {
+            return .{ .lowering = .{ .allocator = allocator, .graph = graph } };
+        }
+
+        pub fn deinit(self: *Publisher) void {
+            deinitCache(self.lowering.allocator, &self.cache);
+            self.sites.deinit(self.lowering.allocator);
+            self.lowering.deinit();
+        }
+
+        pub fn infer(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !EffectSummary {
+            const summary = try self.lowering.infer(function);
+            return (try publishCached(self.lowering.allocator, summary, &self.sites, &self.cache)).share();
+        }
+
+        pub fn diagnosticSite(self: *const Publisher, origin: DiagnosticId) DiagnosticSite {
+            return self.sites.items[@intFromEnum(origin)];
+        }
+    };
+
     effect: EffectSummary,
     diagnostic_sites: []DiagnosticSite,
 
@@ -28,13 +54,7 @@ pub const ReducedRelocations = struct {
         defer sites.deinit(allocator);
         var effect = compiled: {
             var cache: Cache = .empty;
-            defer {
-                var entries = cache.iterator();
-                while (entries.next()) |entry| {
-                    entry.value_ptr.deinit(allocator);
-                }
-                cache.deinit(allocator);
-            }
+            defer deinitCache(allocator, &cache);
             break :compiled try compile(allocator, summary, &sites, &cache);
         };
         errdefer effect.deinit(allocator);
@@ -129,6 +149,20 @@ pub const ReducedRelocations = struct {
         return effect.composeBound(allocator, ports, binding, prefix, diagnostics);
     }
 
+    fn deinitCache(allocator: std.mem.Allocator, cache: *Cache) void {
+        var entries = cache.valueIterator();
+        while (entries.next()) |entry| entry.deinit(allocator);
+        cache.deinit(allocator);
+    }
+
+    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache) anyerror!EffectSummary {
+        if (cache.get(summary)) |effect| return effect;
+        var compiled = try compile(allocator, summary, sites, cache);
+        errdefer compiled.deinit(allocator);
+        try cache.put(allocator, summary, compiled);
+        return compiled;
+    }
+
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache) anyerror!EffectSummary {
         const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
         defer allocator.free(ports);
@@ -160,12 +194,7 @@ pub const ReducedRelocations = struct {
                 },
                 .call => |call| {
                     index += 1;
-                    const callee = cache.get(call.summary) orelse infer: {
-                        var compiled = try compile(allocator, call.summary, sites, cache);
-                        errdefer compiled.deinit(allocator);
-                        try cache.put(allocator, call.summary, compiled);
-                        break :infer compiled;
-                    };
+                    const callee = try publishCached(allocator, call.summary, sites, cache);
                     const bound = try bindCall(allocator, &callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, sites);
                     if (result) |*prefix| prefix.deinit(allocator);
                     result = bound;
