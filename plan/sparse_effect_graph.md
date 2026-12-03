@@ -1854,3 +1854,10 @@ writes and checks of authority on those regions. The regression
 proves that this removes a redundant authority obligation both
 within a block and across a composition boundary, without losing
 the separation or authority diagnostics.
+
+Alias decision fingerprints and structural comparison now use the
+same region coordinates as the proof facts. Import and generation
+comparison also recognize the same predicate when different
+property ports name its regions. The regression publishes the
+same separation through occupancy and authority ports, reversing
+operand order, and obtains equal fingerprints and summaries.

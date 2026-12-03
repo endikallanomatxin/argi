@@ -21,6 +21,14 @@ pub const EffectSummary = struct {
         return (high << 32) | @min(read, write);
     }
 
+    fn aliasRegion(ports: []const Property, port: u32) u32 {
+        return if (port < ports.len) ports[port].region else port;
+    }
+
+    fn predicateKey(ports: []const Property, read: u32, write: u32) u64 {
+        return aliasKey(aliasRegion(ports, read), aliasRegion(ports, write));
+    }
+
     const Equivalence = struct {
         parents: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
@@ -105,7 +113,7 @@ pub const EffectSummary = struct {
             const start = self.check_hashes.items.len;
             try self.check_hashes.resize(allocator, self.effect.nodes.items.len);
             for (self.effect.nodes.items[start..], start..) |node, index|
-                self.check_hashes.items[index] = hashNode(node, self.check_hashes.items[0..index]);
+                self.check_hashes.items[index] = hashNode(node, self.check_hashes.items[0..index], self.effect.ports);
             const left = self.check_hashes.items[@intFromEnum(check.operand)];
             const right = self.check_hashes.items[@intFromEnum(check.other.?)];
             var key: CheckKey = .{ .left = @min(left, right), .right = @max(left, right) };
@@ -128,17 +136,13 @@ pub const EffectSummary = struct {
             if (check.other) |other| _ = self.unreferenced.remove(other);
         }
 
-        fn aliasRegion(self: *const Builder, port: u32) u32 {
-            return if (port < self.effect.ports.len) self.effect.ports[port].region else port;
-        }
-
         fn followKnownAlias(self: *const Builder, term: Id) Id {
             var current = term;
             while (@intFromEnum(current) < self.effect.nodes.items.len) {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                const aliases = self.known_alias.get(self.aliasRegion(select.read), self.aliasRegion(select.write)) orelse break;
+                const aliases = self.known_alias.get(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write)) orelse break;
                 current = if (aliases) select.value else select.fallback;
             }
             return current;
@@ -176,7 +180,7 @@ pub const EffectSummary = struct {
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh) return .no;
             if (left_node == .input and right_node == .input and
-                self.known_alias.get(self.aliasRegion(left_node.input), self.aliasRegion(right_node.input)) == true) return .yes;
+                self.known_alias.get(aliasRegion(self.effect.ports, left_node.input), aliasRegion(self.effect.ports, right_node.input)) == true) return .yes;
             return null;
         }
 
@@ -198,8 +202,8 @@ pub const EffectSummary = struct {
                 }
                 const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
                 const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
-                const left_key: ?u64 = if (lhs == .select) aliasKey(lhs.select.read, lhs.select.write) else null;
-                const right_key: ?u64 = if (rhs == .select) aliasKey(rhs.select.read, rhs.select.write) else null;
+                const left_key: ?u64 = if (lhs == .select) predicateKey(self.effect.ports, lhs.select.read, lhs.select.write) else null;
+                const right_key: ?u64 = if (rhs == .select) predicateKey(self.effect.ports, rhs.select.read, rhs.select.write) else null;
                 const key = if (left_key) |key|
                     @min(key, right_key orelse key)
                 else
@@ -271,8 +275,8 @@ pub const EffectSummary = struct {
                         if (self.knownValue(select.fallback)) |fallback| {
                             if (selected != fallback) try self.known_alias.establish(
                                 allocator,
-                                self.aliasRegion(select.read),
-                                self.aliasRegion(select.write),
+                                aliasRegion(self.effect.ports, select.read),
+                                aliasRegion(self.effect.ports, select.write),
                                 check.expected == selected,
                             );
                         }
@@ -703,7 +707,7 @@ pub const EffectSummary = struct {
                             current = resolved;
                         },
                         .select => |select| {
-                            const key = aliasKey(select.read, select.write);
+                            const key = predicateKey(builder.effect.ports, select.read, select.write);
                             const decision = try self.assumptions.getOrPut(allocator, key);
                             if (!decision.found_existing) {
                                 decision.value_ptr.* = false;
@@ -931,7 +935,7 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn hashNode(node: Node, hashes: []const u64) u64 {
+    fn hashNode(node: Node, hashes: []const u64, ports: []const Property) u64 {
         const tag = std.meta.activeTag(node);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, tag);
@@ -941,7 +945,7 @@ pub const EffectSummary = struct {
             // The exact comparison checks the identity relation.
             .fresh => {},
             .select => |select| {
-                std.hash.autoHash(&hash, aliasKey(select.read, select.write));
+                std.hash.autoHash(&hash, predicateKey(ports, select.read, select.write));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.fallback)]);
             },
@@ -954,7 +958,7 @@ pub const EffectSummary = struct {
         if (graph.hashes) |hashes| return hashes;
         const hashes = try graph.owner.allocator.alloc(u64, self.nodes.items.len);
         for (self.nodes.items, 0..) |node, index|
-            hashes[index] = hashNode(node, hashes[0..index]);
+            hashes[index] = hashNode(node, hashes[0..index], self.ports);
         graph.hashes = hashes;
         return hashes;
     }
@@ -1081,6 +1085,7 @@ pub const EffectSummary = struct {
         // fail, so only their predicates participate in equivalence.
         right_check[0].origin = previous.origin;
         const left: EffectSummary = .{
+            .ports = self.ports,
             .nodes = self.nodes,
             .checks = .fromOwnedSlice(&left_check),
             .boolean_interface = false,
@@ -1142,8 +1147,8 @@ pub const EffectSummary = struct {
                 },
                 .select => |select| {
                     const rhs = right.select;
-                    if (@min(select.read, select.write) != @min(rhs.read, rhs.write) or
-                        @max(select.read, select.write) != @max(rhs.read, rhs.write)) return false;
+                    if (predicateKey(self.ports, select.read, select.write) !=
+                        predicateKey(other.ports, rhs.read, rhs.write)) return false;
                     try pending.append(allocator, .{ .left = select.value, .right = rhs.value });
                     try pending.append(allocator, .{ .left = select.fallback, .right = rhs.fallback });
                 },
@@ -2956,4 +2961,36 @@ test "sparse compositional graph shares separation across properties of a region
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(1)), summary.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, false }, &output));
     try std.testing.expectEqual(null, summary.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, true }, &output));
     try std.testing.expectEqual([4]bool{ false, false, false, true }, output);
+}
+
+test "sparse compositional graph compares alias predicates by region instead of property" {
+    const allocator = std.testing.allocator;
+    const occupancy_a: Property = .{ .region = 1, .kind = .occupancy };
+    const occupancy_b: Property = .{ .region = 2, .kind = .occupancy };
+    const authority_a: Property = .{ .region = 1, .kind = .authority };
+    const authority_b: Property = .{ .region = 2, .kind = .authority };
+    const ports = [_]Property{ occupancy_a, occupancy_b, authority_a, authority_b };
+
+    const Stream = struct {
+        instruction: ?effect_block.Instruction,
+        fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+            const instruction = self.instruction;
+            self.instruction = null;
+            return instruction;
+        }
+    };
+    var occupancy: Stream = .{ .instruction = .{
+        .operation = .{ .distinct = .{ occupancy_a, occupancy_b } },
+        .diagnostic = @enumFromInt(0),
+    } };
+    var authority: Stream = .{ .instruction = .{
+        .operation = .{ .distinct = .{ authority_b, authority_a } },
+        .diagnostic = @enumFromInt(0),
+    } };
+    var left = try EffectSummary.publishInstructions(allocator, &ports, &occupancy);
+    defer left.deinit(allocator);
+    var right = try EffectSummary.publishInstructions(allocator, &ports, &authority);
+    defer right.deinit(allocator);
+    try std.testing.expectEqual(try left.rootHash(), try right.rootHash());
+    try std.testing.expect(try left.sameEffect(allocator, &right));
 }
