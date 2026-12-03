@@ -426,7 +426,7 @@ pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
         const region = @intFromEnum(operands[step.port]);
         switch (step.action) {
             .require_distinct => instructions.appendAssumeCapacity(.{
-                .operation = .{ .distinct = .{
+                .operation = .{ .disjoint = .{
                     .{ .region = @intFromEnum(operands[0]), .kind = .occupancy },
                     .{ .region = @intFromEnum(operands[1]), .kind = .occupancy },
                 } },

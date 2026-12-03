@@ -1961,3 +1961,10 @@ Concrete relocation now checks typed storage overlap for both the primitive
 and outcome guards. Distinct projection identities can denote overlapping
 storage, as with C union fields. A future symbolic boundary for projected
 operands must represent that relation separately from coordinate equality.
+
+Reduced relocation now emits a storage disjointness predicate. It shares the
+symbolic select representation with coordinate equality but has a distinct
+predicate key during substitution, reduction, and effect comparison. The
+evaluation boundary can query a caller-provided overlap relation without
+identifying the two cells or merging their abstract values. The atomic-cell
+oracle still interprets overlap as identity.

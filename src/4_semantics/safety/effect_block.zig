@@ -33,6 +33,7 @@ pub const Instruction = struct {
             other: ?Property = null,
         },
         distinct: [2]Property,
+        disjoint: [2]Property,
     },
     diagnostic: ?DiagnosticId = null,
 };

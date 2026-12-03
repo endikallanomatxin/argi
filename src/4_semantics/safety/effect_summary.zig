@@ -14,7 +14,7 @@ pub const EffectSummary = struct {
         constant: bool,
         input: u32,
         fresh: u32,
-        select: struct { read: u32, write: u32, value: Id, fallback: Id },
+        select: struct { read: u32, write: u32, value: Id, fallback: Id, overlap: bool = false },
     };
     fn aliasKey(read: u32, write: u32) u64 {
         const high: u64 = @max(read, write);
@@ -25,8 +25,12 @@ pub const EffectSummary = struct {
         return if (port < ports.len) ports[port].region else port;
     }
 
-    fn predicateKey(ports: []const Property, read: u32, write: u32) u64 {
-        return aliasKey(aliasRegion(ports, read), aliasRegion(ports, write));
+    fn predicateKey(ports: []const Property, select: @FieldType(Node, "select")) u65 {
+        return relationKey(aliasRegion(ports, select.read), aliasRegion(ports, select.write), select.overlap);
+    }
+
+    fn relationKey(left: u32, right: u32, overlap: bool) u65 {
+        return (@as(u65, @intFromBool(overlap)) << 64) | aliasKey(left, right);
     }
 
     const Equivalence = struct {
@@ -152,6 +156,7 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
+                if (select.overlap) break;
                 const aliases = self.known_alias.get(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write)) orelse break;
                 current = if (aliases) select.value else select.fallback;
             }
@@ -212,8 +217,8 @@ pub const EffectSummary = struct {
                 }
                 const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
                 const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
-                const left_key: ?u64 = if (lhs == .select) predicateKey(self.effect.ports, lhs.select.read, lhs.select.write) else null;
-                const right_key: ?u64 = if (rhs == .select) predicateKey(self.effect.ports, rhs.select.read, rhs.select.write) else null;
+                const left_key: ?u65 = if (lhs == .select) predicateKey(self.effect.ports, lhs.select) else null;
+                const right_key: ?u65 = if (rhs == .select) predicateKey(self.effect.ports, rhs.select) else null;
                 const key = if (left_key) |key|
                     @min(key, right_key orelse key)
                 else
@@ -237,6 +242,7 @@ pub const EffectSummary = struct {
                     continue;
                 };
                 const result = if (yes == no) yes else try self.intern(allocator, .{ .select = .{
+                    .overlap = decision.overlap,
                     .read = decision.read,
                     .write = decision.write,
                     .value = yes,
@@ -279,7 +285,7 @@ pub const EffectSummary = struct {
             entry.value_ptr.* = check.expected;
             if (@intFromEnum(check.operand) < self.effect.nodes.items.len) {
                 const node = self.effect.nodes.items[@intFromEnum(check.operand)];
-                if (node == .select) {
+                if (node == .select and !node.select.overlap) {
                     const select = node.select;
                     if (self.knownValue(select.value)) |selected| {
                         if (self.knownValue(select.fallback)) |fallback| {
@@ -573,15 +579,16 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
-                .distinct => |pair| {
+                .distinct, .disjoint => |pair| {
                     const left = coordinates.get(pair[0]) orelse return error.InvalidInterface;
                     const right = coordinates.get(pair[1]) orelse return error.InvalidInterface;
-                    const condition = if (left == right)
+                    const condition = if (ports[left].region == ports[right].region)
                         Id.no
                     else
                         try builder.intern(allocator, .{ .select = .{
                             .read = left,
                             .write = right,
+                            .overlap = instruction.operation == .disjoint,
                             .value = .no,
                             .fallback = .yes,
                         } });
@@ -657,7 +664,7 @@ pub const EffectSummary = struct {
         inputs: ?*Import = null,
         binding: ?[]const u32 = null,
         pending: std.ArrayList(Frame) = .empty,
-        assumptions: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+        assumptions: std.AutoHashMapUnmanaged(u65, bool) = .empty,
         visited: usize = 0,
 
         fn deinit(self: *Import, allocator: std.mem.Allocator) void {
@@ -685,7 +692,7 @@ pub const EffectSummary = struct {
 
         const Frame = struct {
             term: Term,
-            predicate: u64,
+            predicate: u65,
             fallback: ?Id = null,
         };
 
@@ -734,7 +741,7 @@ pub const EffectSummary = struct {
                                 current.id = select.value;
                                 continue;
                             }
-                            const key = aliasKey(left, right);
+                            const key = relationKey(left, right, select.overlap);
                             const decision = try self.assumptions.getOrPut(allocator, key);
                             if (!decision.found_existing) {
                                 decision.value_ptr.* = false;
@@ -1065,7 +1072,7 @@ pub const EffectSummary = struct {
             // The exact comparison checks the identity relation.
             .fresh => {},
             .select => |select| {
-                std.hash.autoHash(&hash, predicateKey(ports, select.read, select.write));
+                std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.fallback)]);
             },
@@ -1267,8 +1274,8 @@ pub const EffectSummary = struct {
                 },
                 .select => |select| {
                     const rhs = right.select;
-                    if (predicateKey(self.ports, select.read, select.write) !=
-                        predicateKey(other.ports, rhs.read, rhs.write)) return false;
+                    if (predicateKey(self.ports, select) !=
+                        predicateKey(other.ports, rhs)) return false;
                     try pending.append(allocator, .{ .left = select.value, .right = rhs.value });
                     try pending.append(allocator, .{ .left = select.fallback, .right = rhs.fallback });
                 },
@@ -1277,12 +1284,21 @@ pub const EffectSummary = struct {
         return true;
     }
 
-    fn resolveLeaf(self: *const EffectSummary, id: Id, mapping: []const u32) Node {
+    /// Symmetric query on bound storage identities. Equality is always overlap.
+    pub const StorageOverlap = struct {
+        context: *const anyopaque,
+        mayOverlap: *const fn (*const anyopaque, u32, u32) bool,
+    };
+
+    fn resolveLeaf(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap) Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
             .constant, .input, .fresh => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
-                current = if (mapping[select.read] == mapping[select.write])
+                const left = mapping[select.read];
+                const right = mapping[select.write];
+                const selected = left == right or (select.overlap and overlap != null and overlap.?.mayOverlap(overlap.?.context, left, right));
+                current = if (selected)
                     select.value
                 else
                     select.fallback;
@@ -1295,8 +1311,8 @@ pub const EffectSummary = struct {
         generation: struct { invocation: u64, name: u64 },
     };
 
-    fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64) Value {
-        return switch (self.resolveLeaf(id, mapping)) {
+    fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
+        return switch (self.resolveLeaf(id, mapping, overlap)) {
             .constant => |value| .{ .boolean = value },
             .input => |port| if (@TypeOf(input[port]) == bool) .{ .boolean = input[port] } else input[port],
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
@@ -1305,7 +1321,7 @@ pub const EffectSummary = struct {
     }
 
     fn evaluate(self: *const EffectSummary, id: Id, mapping: []const u32, input: []const bool) bool {
-        return self.valueAt(id, mapping, input, 0).boolean;
+        return self.valueAt(id, mapping, input, 0, null).boolean;
     }
 
     pub fn apply(self: *const EffectSummary, mapping: []const u32, input: []const bool, output: []bool) ?DiagnosticId {
@@ -1325,7 +1341,12 @@ pub const EffectSummary = struct {
 
     pub const Outcome = union(enum) { normal, disabled, failure: DiagnosticId };
 
+    /// Execute on atomic cells, whose overlap is exactly their identity.
     pub fn executeChecked(self: *const EffectSummary, allocator: std.mem.Allocator, mapping: []const u32, input: []const Value, output: []Value, invocation: u64) !Outcome {
+        return self.executeCheckedWithOverlap(allocator, mapping, input, output, invocation, null);
+    }
+
+    pub fn executeCheckedWithOverlap(self: *const EffectSummary, allocator: std.mem.Allocator, mapping: []const u32, input: []const Value, output: []Value, invocation: u64, overlap: ?StorageOverlap) !Outcome {
         if (mapping.len != self.ports.len or input.len != self.ports.len or output.len != self.ports.len)
             return error.InvalidInterface;
 
@@ -1347,21 +1368,25 @@ pub const EffectSummary = struct {
         // Capture the entry before any caller-visible output is written.
         const snapshot = try allocator.dupe(Value, input);
         defer allocator.free(snapshot);
-        return self.execute(mapping, snapshot, output, invocation);
+        return self.executeWithOverlap(mapping, snapshot, output, invocation, overlap);
     }
 
     pub fn execute(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64) Outcome {
+        return self.executeWithOverlap(mapping, input, output, invocation, null);
+    }
+
+    fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
         std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
-            const operand = self.valueAt(check.operand, mapping, input, invocation);
+            const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
             const passed = if (check.other) |other|
-                std.meta.eql(operand.generation, self.valueAt(other, mapping, input, invocation).generation)
+                std.meta.eql(operand.generation, self.valueAt(other, mapping, input, invocation, overlap).generation)
             else
                 operand.boolean == check.expected;
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
         }
         for (self.outputs.items, output) |id, *value| {
-            const result = self.valueAt(id, mapping, input, invocation);
+            const result = self.valueAt(id, mapping, input, invocation, overlap);
             value.* = if (@TypeOf(value.*) == bool) result.boolean else result;
         }
         return .normal;
@@ -2513,14 +2538,14 @@ test "sparse compositional graph scopes fresh leaves by composition operand" {
     const distinct = [2]u32{ 0, 1 };
     const aliased = [2]u32{ 0, 0 };
     try std.testing.expectEqualDeep(
-        captured.resolveLeaf(captured.outputs.items[0], &distinct),
-        captured.resolveLeaf(captured.outputs.items[1], &distinct),
+        captured.resolveLeaf(captured.outputs.items[0], &distinct, null),
+        captured.resolveLeaf(captured.outputs.items[1], &distinct, null),
     );
-    try std.testing.expect(replaced.resolveLeaf(replaced.outputs.items[0], &distinct).fresh !=
-        replaced.resolveLeaf(replaced.outputs.items[1], &distinct).fresh);
+    try std.testing.expect(replaced.resolveLeaf(replaced.outputs.items[0], &distinct, null).fresh !=
+        replaced.resolveLeaf(replaced.outputs.items[1], &distinct, null).fresh);
     try std.testing.expectEqualDeep(
-        replaced.resolveLeaf(replaced.outputs.items[0], &aliased),
-        replaced.resolveLeaf(replaced.outputs.items[1], &aliased),
+        replaced.resolveLeaf(replaced.outputs.items[0], &aliased, null),
+        replaced.resolveLeaf(replaced.outputs.items[1], &aliased, null),
     );
 }
 
@@ -3300,4 +3325,50 @@ test "sparse compositional graph validates evaluated region bindings and snapsho
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeChecked(allocator, &.{ 0, 0, 2 }, &values, &values, 1));
     try std.testing.expect(!values[0].boolean);
     try std.testing.expect(values[1].boolean);
+}
+
+test "sparse compositional graph separates storage overlap from coordinate equality" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 0, .kind = .occupancy };
+    const b: Property = .{ .region = 1, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    const Stream = struct {
+        instruction: ?effect_block.Instruction,
+
+        pub fn next(self: *@This(), _: std.mem.Allocator) !?effect_block.Instruction {
+            const instruction = self.instruction;
+            self.instruction = null;
+            return instruction;
+        }
+    };
+    var distinct: Stream = .{ .instruction = .{ .operation = .{ .distinct = .{ a, b } }, .diagnostic = @enumFromInt(0) } };
+    var disjoint: Stream = .{ .instruction = .{ .operation = .{ .disjoint = .{ a, b } }, .diagnostic = @enumFromInt(1) } };
+    var first = try EffectSummary.publishInstructions(allocator, &ports, &distinct);
+    defer first.deinit(allocator);
+    var second = try EffectSummary.publishInstructions(allocator, &ports, &disjoint);
+    defer second.deinit(allocator);
+    var effect = try first.thenBound(allocator, &second, &.{ 1, 0 });
+    defer effect.deinit(allocator);
+    const Relation = struct {
+        fn mayOverlap(context: *const anyopaque, left: u32, right: u32) bool {
+            const overlapping: *const bool = @ptrCast(@alignCast(context));
+            return overlapping.* and @min(left, right) == 10 and @max(left, right) == 11;
+        }
+    };
+    const values = [_]EffectSummary.Value{ .{ .boolean = true }, .{ .boolean = true } };
+    const cases = [_]struct { mapping: [2]u32, overlaps: bool, expected: EffectSummary.Outcome }{
+        .{ .mapping = .{ 10, 10 }, .overlaps = true, .expected = .{ .failure = @enumFromInt(0) } },
+        .{ .mapping = .{ 10, 11 }, .overlaps = true, .expected = .{ .failure = @enumFromInt(1) } },
+        .{ .mapping = .{ 10, 11 }, .overlaps = false, .expected = .normal },
+    };
+    for (&cases) |*case| {
+        var output = [_]EffectSummary.Value{ .{ .boolean = false }, .{ .boolean = false } };
+        const before = output;
+        const outcome = try effect.executeCheckedWithOverlap(allocator, &case.mapping, &values, &output, 1, .{
+            .context = &case.overlaps,
+            .mayOverlap = Relation.mayOverlap,
+        });
+        try std.testing.expectEqualDeep(case.expected, outcome);
+        try std.testing.expectEqualDeep(if (outcome == .normal) values else before, output);
+    }
 }
