@@ -18,6 +18,8 @@ const primitive_transfer = @import("../primitives/registry.zig");
 /// `inferExpression` layer. Runtime validation must not be used to discover
 /// recursive effects: this pass describes outputs in terms of function inputs
 /// and lets `summaries.Engine` iterate callers/SCCs to a fixed point.
+const relocation_semantics = @import("relocation_semantics.zig");
+
 pub const Infer = struct {
     pub const BodyOutputAlternative = struct {
         output_index: u32,
@@ -62,6 +64,7 @@ pub const Infer = struct {
     allocator: std.mem.Allocator,
     // Persistent effects and cached descriptors are independent of the
     // current evaluation's disposable fact arena and the engine's tables.
+    relocation_projection: ?[2]relocation_semantics.PostState = null,
     storage_allocator: std.mem.Allocator,
     scratch_allocator: ?std.mem.Allocator = null,
     graph: *const graph_mod.GlobalSemanticGraph,
@@ -607,27 +610,32 @@ pub const Infer = struct {
         return .{ .unknown_access = !contract.bounded_access, .input_accesses = try access_bounds.toOwnedSlice(self.allocator), .outputs = outputs, .required_live_inputs = required_paths, .storage_observations = required_paths, .input_post_states = try states.toOwnedSlice(), .invalidated_domains = contract.invalidated_domains, .opaque_storage_empties = contract.emptied_inputs, .completed_executions = contract.completed_executions, .opaque_storage_effects = try retained.toOwnedSlice(self.allocator) };
     }
 
-    fn relocationPostState(step: @import("relocation_semantics.zig").RelocationStep, target: facts.InputPath, transferred: facts.ValueEffect) facts.PlacePostState {
-        return switch (step.action.update.value) {
-            .vacant => .{ .target = target, .initializedness = .moved },
-            .occupied => .{
-                .target = target,
-                .initializedness = .initialized,
-                .value = transferred,
-                .requires_available_destination = true,
-                .refreshes_storage_generation = true,
-            },
+    fn relocationPostState(self: *Infer, port: u1, targets: [2]facts.InputPath) !facts.PlacePostState {
+        if (self.relocation_projection == null)
+            self.relocation_projection = try relocation_semantics.projectPostStates(self.storage_allocator);
+        const target = targets[port];
+        const post = self.relocation_projection.?[port];
+        if (!post.occupied) {
+            std.debug.assert(post.custody_input == null);
+            return .{ .target = target, .initializedness = .moved };
+        }
+        // The legacy boundary expresses entry custody as a place-value effect.
+        const custody_input = post.custody_input orelse return error.InvalidRelocationEffect;
+        return .{
+            .target = target,
+            .initializedness = .initialized,
+            .value = try self.inputPlaceValueEffect(targets[custody_input]),
+            .requires_available_destination = true,
+            .refreshes_storage_generation = true,
         };
     }
 
     fn appendContractPostStates(self: *Infer, states: *std.array_list.Managed(facts.PlacePostState), contract: contracts.Contract) !void {
         for (contract.invalidates) |path| try states.append(.{ .target = path, .initializedness = .initialized, .refreshes_storage_generation = true });
         for (contract.consumed_inputs) |path| try states.append(.{ .target = path, .initializedness = .deinitialized, .ends_previous_roots = true });
-        const semantics = @import("relocation_semantics.zig");
         for (contract.relocations) |relocation| {
-            const transferred = try self.inputPlaceValueEffect(relocation.source);
-            try states.append(relocationPostState(semantics.retire_source, relocation.source, .{}));
-            try states.append(relocationPostState(semantics.initialize_destination, relocation.destination, transferred));
+            try states.append(try self.relocationPostState(0, .{ relocation.source, relocation.destination }));
+            try states.append(try self.relocationPostState(1, .{ relocation.source, relocation.destination }));
         }
     }
 
@@ -3970,13 +3978,11 @@ pub const Infer = struct {
             if (arguments.len != 2) return;
             const source_targets = try self.inferInputPaths(function_id, arguments[0].value);
             const destination_targets = try self.inferInputPaths(function_id, arguments[1].value);
-            const relocation = @import("relocation_semantics.zig");
             for (source_targets) |source| {
-                const retired = relocationPostState(relocation.retire_source, source, .{});
+                const retired = try self.relocationPostState(0, .{ source, source });
                 try self.recordInputPostState(states, &.{retired.target}, value_state.Initialization.fromLegacy(retired.initializedness), retired.value, false, false, false, false, .preserved);
-                const transferred = try self.inputPlaceValueEffect(source);
                 for (destination_targets) |destination| {
-                    const initialized = relocationPostState(relocation.initialize_destination, destination, transferred);
+                    const initialized = try self.relocationPostState(1, .{ source, destination });
                     try self.recordInputPostState(
                         states,
                         &.{initialized.target},

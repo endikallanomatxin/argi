@@ -2034,3 +2034,9 @@ shared entry checks. The term identifies which entry place supplies the
 destination payload, for both direct and outcome-guarded relocation. The
 checker still materializes that payload and performs the ordered lifetime
 tracker updates, while avoiding evaluation of unrelated exits.
+
+Summary inference now caches the primitive's normal occupancy and custody
+exits projected from its reduced publication. The direct primitive path
+and Virtual contract translation use that same projection to populate
+their legacy post-state boundary. Availability and storage-generation
+materialization at that boundary retain their existing contract semantics.

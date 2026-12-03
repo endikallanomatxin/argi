@@ -97,11 +97,13 @@ pub fn regionPorts(region: u32) [properties_per_region]effect_block.Property {
 }
 
 pub const ports = regionPorts(0) ++ regionPorts(1);
-pub const destination_custody_port = blk: {
+fn portIndex(region: u32, kind: effect_block.Property.Kind) usize {
     for (ports, 0..) |port, index|
-        if (port.region == 1 and port.kind == .custody) break :blk index;
+        if (port.region == region and port.kind == kind) return index;
     unreachable;
-};
+}
+
+pub const destination_custody_port = portIndex(1, .custody);
 pub const mapping = [_]u32{0} ** properties_per_region ++ [_]u32{1} ** properties_per_region;
 
 pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").EffectSummary {
@@ -117,6 +119,40 @@ pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").Effe
     };
     var stream: Stream = .{};
     return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, &ports, &stream);
+}
+
+pub const PostState = struct {
+    occupied: bool,
+    custody_input: ?u32,
+};
+
+/// Project the normal exit for the valid entry of this primitive. The input
+/// tokens name positions, while occupancy and authority satisfy the recipe.
+pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
+    const Summary = @import("effect_summary.zig").EffectSummary;
+    const Entry = struct {
+        pub fn load(_: @This(), property: effect_block.Property) Summary.Value {
+            return switch (property.kind) {
+                .occupancy => .{ .boolean = property.region == 0 },
+                .authority => .{ .boolean = true },
+                .custody => .{ .custody = if (property.region == 0) property.region else null },
+                else => unreachable,
+            };
+        }
+    };
+    var effect = try publish(allocator);
+    defer effect.deinit(allocator);
+    const input: Entry = .{};
+    std.debug.assert(effect.checkEntry(&mapping, input, 1, null) == .normal);
+    var result: [2]PostState = undefined;
+    for (&result, 0..) |*post, index| {
+        const region: u32 = @intCast(index);
+        post.* = .{
+            .occupied = effect.readExit(portIndex(region, .occupancy), &mapping, input, 1, null).boolean,
+            .custody_input = effect.readExit(portIndex(region, .custody), &mapping, input, 1, null).custody,
+        };
+    }
+    return result;
 }
 
 test "sparse compositional graph transfers custody without renewing the resource identity" {
