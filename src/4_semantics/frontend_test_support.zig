@@ -1281,8 +1281,7 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true }));
                 try std.testing.expectEqual([2]effects.State{ .vacant, .occupied }, storage);
                 try std.testing.expectEqual([2]bool{ true, false }, retired);
-                const common = @import("safety/compositional_graph.zig");
-                var reduced = try common.ReducedRelocations.init(allocator, summary);
+                var reduced = try @import("safety/relocation_effects.zig").ReducedRelocations.init(allocator, summary);
                 defer reduced.deinit(allocator);
                 for ([_][2]effects.Region{
                     .{ @enumFromInt(0), @enumFromInt(1) },
@@ -1401,7 +1400,7 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 var reduced_memory = std.testing.FailingAllocator.init(allocator, .{});
                 const reduced_allocator = reduced_memory.allocator();
                 const reduced_start = std.Io.Clock.awake.now(std.testing.io);
-                var reduced = try common.ReducedRelocations.init(reduced_allocator, summary);
+                var reduced = try @import("safety/relocation_effects.zig").ReducedRelocations.init(reduced_allocator, summary);
                 const reduced_time = reduced_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
                 defer {
                     reduced.deinit(reduced_allocator);

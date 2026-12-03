@@ -1771,3 +1771,21 @@ An empty successor set now composes as an unconditional disabled
 continuation. Earlier failures still survive, while normal exits
 from the prefix disappear. The regression compares this result
 with a successor guard known to fail on every normal prefix exit.
+
+## Checker migration
+
+The reduced effect summary is now the shared semantic core in
+`effect_summary.zig`. `effect_block.zig` owns the elementary
+definition-use representation and `relocation_effects.zig` is the
+adapter for inferred direct and Virtual relocations. The old
+stitched interpreter still supplies a differential baseline, using
+the same lowering for elementary relocation effects. The fixed
+two-port conditional publisher was removed. Its aliasing and
+diagnostic cases are covered by the exhaustive concrete oracle and
+the reduced summary composition tests.
+
+The closure worklist treats an unconditionally disabled path as
+the empty relation. It skips those work items and omits them from
+the coverage certificate, while retaining reachable diagnostics.
+The guarded loop regression verifies closure without a disabled
+representative.

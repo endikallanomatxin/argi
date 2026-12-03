@@ -405,6 +405,21 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
+pub fn emitRelocationEffects(block: *@import("effect_block.zig").Block, allocator: std.mem.Allocator, operands: [2]Region) !void {
+    for (relocation_steps) |step| {
+        const region = @intFromEnum(operands[step.port]);
+        switch (step.action) {
+            .require_write => try block.emit(allocator, .{ .region = region, .kind = .authority }, .{ .require = true }),
+            .require_occupancy => |expected| try block.emit(allocator, .{ .region = region, .kind = .occupancy }, .{ .require = expected == .occupied }),
+            .update => |update| {
+                try block.emit(allocator, .{ .region = region, .kind = .occupancy }, .{ .set = update.value == .occupied });
+                if (update.retires_entry)
+                    try block.emit(allocator, .{ .region = region, .kind = .observation }, .{ .set = false });
+            },
+        }
+    }
+}
+
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },

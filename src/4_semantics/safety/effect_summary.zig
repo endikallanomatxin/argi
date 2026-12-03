@@ -1,0 +1,2737 @@
+//! Reduced symbolic safety effects with ordered normal and diagnostic outcomes.
+const std = @import("std");
+const effect_block = @import("effect_block.zig");
+const Block = effect_block.Block;
+const Property = effect_block.Property;
+const DiagnosticId = effect_block.DiagnosticId;
+
+// A read retains only writes that can reach it under a later exact
+// substitution. Predicates compare coordinates directly, without
+// enumerating partitions. Node indices are local to the published DAG.
+pub const EffectSummary = struct {
+    const Id = enum(u32) { no = 0, yes = 1, _ };
+    const Node = union(enum) {
+        constant: bool,
+        input: u32,
+        fresh: u32,
+        select: struct { read: u32, write: u32, value: Id, fallback: Id },
+    };
+    fn aliasKey(read: u32, write: u32) u64 {
+        const high: u64 = @max(read, write);
+        return (high << 32) | @min(read, write);
+    }
+
+    const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null };
+    const Write = struct { port: u32, value: Id };
+    const Builder = struct {
+        effect: EffectSummary = .{},
+        interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
+        writes: std.ArrayList(Write) = .empty,
+        next_fresh: u32 = 0,
+
+        passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
+        known_alias: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+        checked_generations: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
+        check_hashes: std.ArrayList(u64) = .empty,
+        generation_comparisons: usize = 0,
+
+        unreferenced: std.AutoHashMapUnmanaged(Id, void) = .empty,
+
+        const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
+
+        fn seenGenerationCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
+            const start = self.check_hashes.items.len;
+            try self.check_hashes.resize(allocator, self.effect.nodes.items.len);
+            for (self.effect.nodes.items[start..], start..) |node, index|
+                self.check_hashes.items[index] = hashNode(node, self.check_hashes.items[0..index]);
+            const left = self.check_hashes.items[@intFromEnum(check.operand)];
+            const right = self.check_hashes.items[@intFromEnum(check.other.?)];
+            var key: CheckKey = .{ .left = @min(left, right), .right = @max(left, right) };
+            while (self.checked_generations.get(key)) |index| : (key.collision += 1) {
+                if (@import("builtin").is_test) self.generation_comparisons += 1;
+                const previous = self.effect.checks.items[index];
+                if (try self.effect.sameGenerationCheck(allocator, previous, check)) return true;
+                var reversed = check;
+                reversed.operand = check.other.?;
+                reversed.other = check.operand;
+                if (try self.effect.sameGenerationCheck(allocator, previous, reversed)) return true;
+            }
+            try self.checked_generations.put(allocator, key, self.effect.checks.items.len);
+            return false;
+        }
+
+        fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
+            try self.effect.checks.append(allocator, check);
+            _ = self.unreferenced.remove(check.operand);
+            if (check.other) |other| _ = self.unreferenced.remove(other);
+        }
+
+        fn followKnownAlias(self: *const Builder, term: Id) Id {
+            var current = term;
+            while (@intFromEnum(current) < self.effect.nodes.items.len) {
+                const node = self.effect.nodes.items[@intFromEnum(current)];
+                if (node != .select) break;
+                const select = node.select;
+                const aliases = self.known_alias.get(aliasKey(select.read, select.write)) orelse break;
+                current = if (aliases) select.value else select.fallback;
+            }
+            return current;
+        }
+
+        fn knownValue(self: *const Builder, term: Id) ?bool {
+            return switch (self.followKnownAlias(term)) {
+                .no => false,
+                .yes => true,
+                else => |resolved| self.passed.get(resolved),
+            };
+        }
+
+        fn proves(self: *const Builder, operand: Id, expected: bool) bool {
+            const constant: Id = if (expected) .yes else .no;
+            var current = operand;
+            while (true) {
+                current = self.followKnownAlias(current);
+                if (current == constant) return true;
+                if (self.passed.get(current)) |value| return value == expected;
+                if (@intFromEnum(current) >= self.effect.nodes.items.len) return false;
+                const node = self.effect.nodes.items[@intFromEnum(current)];
+                if (node != .select) return false;
+                const select = node.select;
+                if (select.value != constant and self.passed.get(select.value) != expected) return false;
+                current = select.fallback;
+            }
+        }
+
+        fn compareGenerationLeaves(self: *const Builder, left: Id, right: Id) ?Id {
+            if (left == right) return .yes;
+            const left_node = self.effect.nodes.items[@intFromEnum(left)];
+            const right_node = self.effect.nodes.items[@intFromEnum(right)];
+            if (left_node == .select or right_node == .select) return null;
+            if (left_node == .fresh or right_node == .fresh) return .no;
+            return null;
+        }
+
+        fn reduceGenerationCheck(self: *Builder, allocator: std.mem.Allocator, left: Id, right: Id) !?Id {
+            if (self.compareGenerationLeaves(left, right)) |result| return result;
+            const Pair = struct { left: Id, right: Id };
+            const root: Pair = .{ .left = left, .right = right };
+            var pending: std.ArrayList(Pair) = .empty;
+            defer pending.deinit(allocator);
+            var results: std.AutoHashMapUnmanaged(Pair, Id) = .empty;
+            defer results.deinit(allocator);
+            try pending.append(allocator, root);
+            while (pending.items.len != 0) {
+                const pair = pending.items[pending.items.len - 1];
+                if (self.compareGenerationLeaves(pair.left, pair.right)) |result| {
+                    try results.put(allocator, pair, result);
+                    _ = pending.pop();
+                    continue;
+                }
+                const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
+                const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
+                const left_key: ?u64 = if (lhs == .select) aliasKey(lhs.select.read, lhs.select.write) else null;
+                const right_key: ?u64 = if (rhs == .select) aliasKey(rhs.select.read, rhs.select.write) else null;
+                const key = if (left_key) |key|
+                    @min(key, right_key orelse key)
+                else
+                    right_key orelse return null;
+                const decision = if (left_key == key) lhs.select else rhs.select;
+
+                const selected: Pair = .{
+                    .left = if (left_key == key) lhs.select.value else pair.left,
+                    .right = if (right_key == key) rhs.select.value else pair.right,
+                };
+                const fallback: Pair = .{
+                    .left = if (left_key == key) lhs.select.fallback else pair.left,
+                    .right = if (right_key == key) rhs.select.fallback else pair.right,
+                };
+                const yes = results.get(selected) orelse {
+                    try pending.append(allocator, selected);
+                    continue;
+                };
+                const no = results.get(fallback) orelse {
+                    try pending.append(allocator, fallback);
+                    continue;
+                };
+                const result = if (yes == no) yes else try self.intern(allocator, .{ .select = .{
+                    .read = decision.read,
+                    .write = decision.write,
+                    .value = yes,
+                    .fallback = no,
+                } });
+                try results.put(allocator, pair, result);
+                _ = pending.pop();
+            }
+            return results.get(root).?;
+        }
+
+        // Earlier checks constrain only paths that reach this check.
+        fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
+            var check = original;
+            check.operand = self.followKnownAlias(check.operand);
+            if (check.other) |raw_other| {
+                const other = self.followKnownAlias(raw_other);
+                if (try self.reduceGenerationCheck(allocator, check.operand, other)) |condition| {
+                    check.operand = condition;
+                    check.other = null;
+                } else {
+                    check.other = other;
+                    if (try self.seenGenerationCheck(allocator, check)) return true;
+                    try self.appendCheck(allocator, check);
+                    return true;
+                }
+            }
+            if (self.proves(check.operand, check.expected)) return true;
+            if (check.operand == (if (check.expected) Id.no else Id.yes)) {
+                try self.appendCheck(allocator, check);
+                return false;
+            }
+            const entry = try self.passed.getOrPut(allocator, check.operand);
+            if (entry.found_existing) {
+                if (entry.value_ptr.* == check.expected) return true;
+                try self.appendCheck(allocator, check);
+                return false;
+            }
+            entry.value_ptr.* = check.expected;
+            if (@intFromEnum(check.operand) < self.effect.nodes.items.len) {
+                const node = self.effect.nodes.items[@intFromEnum(check.operand)];
+                if (node == .select) {
+                    const select = node.select;
+                    if (self.knownValue(select.value)) |selected| {
+                        if (self.knownValue(select.fallback)) |fallback| {
+                            if (selected != fallback) try self.known_alias.put(
+                                allocator,
+                                aliasKey(select.read, select.write),
+                                check.expected == selected,
+                            );
+                        }
+                    }
+                }
+            }
+            try self.appendCheck(allocator, check);
+            return true;
+        }
+
+        fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
+            const term = self.followKnownAlias(original);
+            const output: Id = if (self.passed.get(term)) |value|
+                if (value) .yes else .no
+            else
+                term;
+            try self.effect.outputs.append(allocator, output);
+            _ = self.unreferenced.remove(output);
+        }
+
+        fn fresh(self: *Builder, allocator: std.mem.Allocator) !Id {
+            const name = self.next_fresh;
+            self.next_fresh = std.math.add(u32, name, 1) catch return error.GraphTooLarge;
+            return self.intern(allocator, .{ .fresh = name });
+        }
+
+        fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            const result = try self.interned.getOrPut(allocator, node);
+            if (!result.found_existing) {
+                const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
+                try self.effect.nodes.append(allocator, node);
+                result.value_ptr.* = @enumFromInt(index);
+                try self.unreferenced.put(allocator, result.value_ptr.*, {});
+                if (node == .select) {
+                    _ = self.unreferenced.remove(node.select.value);
+                    _ = self.unreferenced.remove(node.select.fallback);
+                }
+            }
+            return result.value_ptr.*;
+        }
+
+        fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            var needs_packing = self.unreferenced.count() != 0;
+            const checks = self.effect.checks.items;
+            if (self.effect.outputs.items.len == 0 and checks.len != 0) {
+                const origin = checks[0].origin;
+                for (checks[1..]) |check| {
+                    if (check.origin != origin) break;
+                } else {
+                    // There is no normal path, and every failure has
+                    // the same observable diagnostic.
+                    checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
+                    self.effect.checks.shrinkAndFree(allocator, 1);
+                    needs_packing = self.effect.nodes.items.len > 2;
+                }
+            }
+            if (needs_packing) try self.compact(allocator);
+            return self.effect.seal(allocator);
+        }
+
+        const Packing = struct {
+            remap: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+            pending: std.ArrayList(Id) = .empty,
+            nodes: std.ArrayList(Node) = .empty,
+
+            fn visit(self: *Packing, allocator: std.mem.Allocator, source: []const Node, root: Id) !void {
+                if (self.remap.contains(root)) return;
+                try self.pending.append(allocator, root);
+                while (self.pending.items.len != 0) {
+                    const id = self.pending.items[self.pending.items.len - 1];
+                    var node = source[@intFromEnum(id)];
+                    if (node == .select) {
+                        node.select.value = self.remap.get(node.select.value) orelse {
+                            try self.pending.append(allocator, node.select.value);
+                            continue;
+                        };
+                        node.select.fallback = self.remap.get(node.select.fallback) orelse {
+                            try self.pending.append(allocator, node.select.fallback);
+                            continue;
+                        };
+                    }
+                    const packed_id: Id = @enumFromInt(self.nodes.items.len);
+                    try self.remap.put(allocator, id, packed_id);
+                    try self.nodes.append(allocator, node);
+                    _ = self.pending.pop();
+                }
+            }
+        };
+
+        fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
+            const nodes = self.effect.nodes.items;
+            var packing: Packing = .{};
+            defer packing.remap.deinit(allocator);
+            defer packing.pending.deinit(allocator);
+            defer packing.nodes.deinit(allocator);
+            try packing.visit(allocator, nodes, .no);
+            try packing.visit(allocator, nodes, .yes);
+            for (self.effect.checks.items) |check| {
+                try packing.visit(allocator, nodes, check.operand);
+                if (check.other) |other| try packing.visit(allocator, nodes, other);
+            }
+            for (self.effect.outputs.items) |output| try packing.visit(allocator, nodes, output);
+            const packed_nodes = try packing.nodes.toOwnedSlice(allocator);
+            for (self.effect.checks.items) |*check| {
+                check.operand = packing.remap.get(check.operand).?;
+                if (check.other) |other| check.other = packing.remap.get(other).?;
+            }
+            for (self.effect.outputs.items) |*output| output.* = packing.remap.get(output.*).?;
+            self.effect.nodes.deinit(allocator);
+            self.effect.nodes = .fromOwnedSlice(packed_nodes);
+        }
+
+        fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
+            // All writes before the most recent direct write are hidden
+            // under every substitution of this particular operand.
+            var start: usize = 0;
+            var fallback: ?Id = null;
+            var index = self.writes.items.len;
+            while (index != 0) {
+                index -= 1;
+                const write = self.writes.items[index];
+                if (write.port != port) continue;
+                fallback = write.value;
+                start = index + 1;
+                break;
+            }
+            var value = fallback orelse try self.intern(allocator, .{ .input = port });
+            for (self.writes.items[start..]) |write| {
+                if (ports[port].kind != ports[write.port].kind) continue;
+                if (value == write.value) continue;
+                value = try self.intern(allocator, .{ .select = .{
+                    .read = port,
+                    .write = write.port,
+                    .value = write.value,
+                    .fallback = value,
+                } });
+            }
+            return value;
+        }
+    };
+
+    // A shared summary retains its original allocator until the last release.
+    const Owner = struct {
+        allocator: std.mem.Allocator,
+        references: usize = 1,
+    };
+
+    const GraphOwner = struct {
+        owner: Owner,
+        hashes: ?[]const u64 = null,
+    };
+
+    ports: []const Property = &.{},
+    nodes: std.ArrayList(Node) = .empty,
+    checks: std.ArrayList(Check) = .empty,
+    outputs: std.ArrayList(Id) = .empty,
+    owner: ?*Owner = null,
+    graph_owner: ?*GraphOwner = null,
+    identity: bool = false,
+    checks_only: bool = false,
+    boundary_only: bool = false,
+    boolean_interface: bool = true,
+
+    fn seal(self: *EffectSummary, allocator: std.mem.Allocator) !EffectSummary {
+        if (self.graph_owner == null) {
+            self.graph_owner = try allocator.create(GraphOwner);
+            self.graph_owner.?.* = .{ .owner = .{ .allocator = allocator } };
+            self.boundary_only = true;
+            for (self.nodes.items) |node| {
+                if (node == .select or node == .fresh) {
+                    self.boundary_only = false;
+                    break;
+                }
+            }
+        }
+        self.owner = try allocator.create(Owner);
+        self.owner.?.* = .{ .allocator = allocator };
+        for (self.ports) |port| {
+            if (port.kind == .generation) {
+                self.boolean_interface = false;
+                break;
+            }
+        }
+        self.identity = self.checks.items.len == 0 and self.outputs.items.len == self.ports.len;
+        if (self.identity) for (self.outputs.items, 0..) |id, port| {
+            switch (self.nodes.items[@intFromEnum(id)]) {
+                .input => |input| if (input == port) continue,
+                else => {},
+            }
+            self.identity = false;
+            break;
+        };
+        return self.*;
+    }
+
+    pub fn hasExclusiveRoots(self: *const EffectSummary) bool {
+        return self.owner != null and self.owner.?.references == 1;
+    }
+
+    pub fn share(self: *const EffectSummary) EffectSummary {
+        self.owner.?.references += 1;
+        return self.*;
+    }
+
+    pub fn deinit(self: *EffectSummary, allocator: std.mem.Allocator) void {
+        const storage_allocator = if (self.owner) |owner| blk: {
+            owner.references -= 1;
+            if (owner.references != 0) return;
+            const original = owner.allocator;
+            original.destroy(owner);
+            break :blk original;
+        } else allocator;
+        if (self.graph_owner) |graph| {
+            graph.owner.references -= 1;
+            if (graph.owner.references == 0) {
+                const gpa = graph.owner.allocator;
+                if (graph.hashes) |hashes| gpa.free(hashes);
+                gpa.free(self.ports);
+                self.nodes.deinit(gpa);
+                gpa.destroy(graph);
+            }
+        } else {
+            storage_allocator.free(self.ports);
+            self.nodes.deinit(storage_allocator);
+        }
+        self.checks.deinit(storage_allocator);
+        self.outputs.deinit(storage_allocator);
+    }
+
+    pub fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !EffectSummary {
+        return publishBlock(allocator, block, ports, null);
+    }
+
+    pub fn publishBlock(allocator: std.mem.Allocator, block: *const Block, ports: []const Property, guard_operation: ?usize) !EffectSummary {
+        if (guard_operation) |index| {
+            if (index >= block.operations.items.len or block.operations.items[index].diagnostic == null)
+                return error.InvalidGuard;
+        }
+        if (block.separation_footprint != null) return error.UnsupportedProjection;
+        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        defer builder.unreferenced.deinit(allocator);
+        defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
+        defer builder.writes.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
+        defer coordinates.deinit(allocator);
+        for (ports, 0..) |property, index| {
+            const entry = try coordinates.getOrPut(allocator, property);
+            if (entry.found_existing) return error.InvalidInterface;
+            entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
+        }
+        for (block.operations.items, 0..) |operation, operation_index| {
+            const property = block.propertyOf(operation.result);
+            const port = coordinates.get(property) orelse return error.InvalidInterface;
+            switch (operation.action) {
+                .set, .copy, .fresh => {
+                    const value: Id = switch (operation.action) {
+                        .set => |value| if (value) .yes else .no,
+                        .fresh => try builder.fresh(allocator),
+                        .copy => capture: {
+                            const source = coordinates.get(block.propertyOf(operation.input)) orelse
+                                return error.InvalidInterface;
+                            // Read and write name the same storage under every substitution.
+                            if (source == port) continue;
+                            break :capture try builder.read(allocator, source, ports);
+                        },
+                        else => unreachable,
+                    };
+                    for (builder.writes.items, 0..) |write, index| {
+                        if (write.port != port) continue;
+                        _ = builder.writes.orderedRemove(index);
+                        break;
+                    }
+                    try builder.writes.append(allocator, .{ .port = port, .value = value });
+                },
+                .require => |expected| {
+                    if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
+                    const operand = try builder.read(allocator, port, ports);
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = operand,
+                        .expected = expected,
+                        .origin = if (guard_operation == operation_index) null else operation.diagnostic.?,
+                    })) return builder.seal(allocator);
+                },
+                .require_same => {
+                    if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
+                    const other = coordinates.get(block.propertyOf(operation.other.?)) orelse return error.InvalidInterface;
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = true,
+                        .origin = if (guard_operation == operation_index) null else operation.diagnostic.?,
+                        .other = try builder.read(allocator, other, ports),
+                    })) return builder.seal(allocator);
+                },
+            }
+        }
+        for (ports, 0..) |_, port|
+            try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
+        builder.effect.checks_only = builder.writes.items.len == 0;
+        return builder.seal(allocator);
+    }
+
+    const Import = struct {
+        effect: *const EffectSummary,
+        memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+        inputs: ?*Import = null,
+        pending: std.ArrayList(Frame) = .empty,
+        assumptions: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+        visited: usize = 0,
+
+        const Term = struct {
+            source: *Import,
+            id: Id,
+
+            fn resolve(self: Term) Term {
+                const prefix = self.source.inputs orelse return self;
+                return switch (self.source.effect.nodes.items[@intFromEnum(self.id)]) {
+                    .input => |port| .{ .source = prefix, .id = prefix.effect.outputs.items[port] },
+                    else => self,
+                };
+            }
+        };
+
+        const Frame = struct {
+            term: Term,
+            predicate: u64,
+            fallback: ?Id = null,
+        };
+
+        fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
+            if (id == .no or id == .yes) return id;
+            if (self.memo.get(id)) |existing| return existing;
+            const root = (Term{ .source = self, .id = id }).resolve();
+            if (root.source != self) {
+                // A direct boundary binding carries no alias assumptions.
+                // Cache the translation by its producer, even when many
+                // distinct input leaves lead to that same producer.
+                const value = try root.source.term(builder, allocator, root.id);
+                try self.memo.put(allocator, id, value);
+                return value;
+            }
+            self.pending.clearRetainingCapacity();
+            self.assumptions.clearRetainingCapacity();
+            var current = root;
+            var result: Id = undefined;
+            traverse: while (true) {
+                result = descend: while (true) {
+                    if (current.id == .no or current.id == .yes) break :descend current.id;
+                    if (self.assumptions.count() == 0) {
+                        if (current.source.memo.get(current.id)) |existing| break :descend existing;
+                    }
+                    if (@import("builtin").is_test) self.visited += 1;
+                    const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
+                    switch (node) {
+                        .constant => unreachable,
+                        .fresh => {
+                            if (current.source.memo.get(current.id)) |existing| break :descend existing;
+                            const translated = try builder.fresh(allocator);
+                            try current.source.memo.put(allocator, current.id, translated);
+                            break :descend translated;
+                        },
+                        .input => {
+                            const resolved = current.resolve();
+                            if (resolved.source == current.source)
+                                break :descend try builder.intern(allocator, node);
+                            current = resolved;
+                        },
+                        .select => |select| {
+                            const key = aliasKey(select.read, select.write);
+                            const decision = try self.assumptions.getOrPut(allocator, key);
+                            if (!decision.found_existing) {
+                                decision.value_ptr.* = false;
+                                try self.pending.append(allocator, .{ .term = current, .predicate = key });
+                            }
+                            current.id = if (decision.value_ptr.*) select.value else select.fallback;
+                        },
+                    }
+                };
+                while (self.pending.items.len != 0) {
+                    const frame = &self.pending.items[self.pending.items.len - 1];
+                    var select = frame.term.source.effect.nodes.items[@intFromEnum(frame.term.id)].select;
+                    if (frame.fallback == null) {
+                        frame.fallback = result;
+                        self.assumptions.getPtr(frame.predicate).?.* = true;
+                        current = .{ .source = frame.term.source, .id = select.value };
+                        continue :traverse;
+                    }
+                    select.value = result;
+                    select.fallback = frame.fallback.?;
+                    _ = self.assumptions.remove(frame.predicate);
+                    _ = self.pending.pop();
+                    result = if (select.value == select.fallback)
+                        select.value
+                    else
+                        try builder.intern(allocator, .{ .select = select });
+                }
+                break;
+            }
+            try self.memo.put(allocator, id, result);
+            return result;
+        }
+
+        // A terminal check cuts off later checks and normal outputs.
+        fn checks(self: *Import, builder: *Builder, allocator: std.mem.Allocator) !bool {
+            for (self.effect.checks.items) |check| {
+                const operand = try self.term(builder, allocator, check.operand);
+                if (!try builder.recordCheck(allocator, .{
+                    .operand = operand,
+                    .expected = check.expected,
+                    .origin = check.origin,
+                    .other = if (check.other) |other| try self.term(builder, allocator, other) else null,
+                })) return false;
+            }
+            return true;
+        }
+    };
+
+    fn disabledEffect(allocator: std.mem.Allocator, ports: []const Property) !EffectSummary {
+        var effect: EffectSummary = .{ .ports = try allocator.dupe(Property, ports) };
+        errdefer effect.deinit(allocator);
+        try effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        try effect.checks.append(allocator, .{ .operand = .no, .expected = true, .origin = null });
+        return effect.seal(allocator);
+    }
+
+    fn alwaysDisabled(self: *const EffectSummary) bool {
+        return self.outputs.items.len == 0 and self.checks.items.len == 1 and
+            self.checks.items[0].origin == null and self.checks.items[0].other == null and
+            self.checks.items[0].operand == (if (self.checks.items[0].expected) Id.no else Id.yes);
+    }
+
+    fn provesChecks(self: *const EffectSummary, suffix: *const EffectSummary) bool {
+        if (!suffix.checks_only) return false;
+        for (suffix.checks.items) |check| {
+            if (check.other != null) return false;
+            const input = suffix.nodes.items[@intFromEnum(check.operand)].input;
+            if (self.outputs.items[input] != (if (check.expected) Id.yes else Id.no)) return false;
+        }
+        return true;
+    }
+
+    fn bindBoundary(first: *const EffectSummary, second: *const EffectSummary, term: Id) ?Id {
+        return switch (second.nodes.items[@intFromEnum(term)]) {
+            .constant => term,
+            .input => |input| first.outputs.items[input],
+            .select, .fresh => null,
+        };
+    }
+
+    fn thenAtBoundary(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !?EffectSummary {
+        const graph_owner = first.graph_owner orelse return null;
+        if (!second.boundary_only or second.outputs.items.len != second.ports.len) return null;
+        for (first.checks.items) |check| if (check.other != null) return null;
+        for (second.checks.items) |check| if (check.other != null) return null;
+        var builder: Builder = .{};
+        defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
+        var published = false;
+        defer if (!published) builder.effect.deinit(allocator);
+
+        for (first.checks.items) |check| {
+            if (!try builder.recordCheck(allocator, check)) unreachable;
+        }
+        for (second.checks.items) |check| {
+            var bound = check;
+            bound.operand = first.bindBoundary(second, check.operand).?;
+            if (!try builder.recordCheck(allocator, bound)) return null;
+        }
+        var exits: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        defer exits.deinit(allocator);
+        for (second.outputs.items) |output| {
+            try builder.appendOutput(allocator, first.bindBoundary(second, output).?);
+            const root = builder.effect.outputs.items[builder.effect.outputs.items.len - 1];
+            if (root != .no and root != .yes) try exits.put(allocator, root, {});
+        }
+        for (first.outputs.items) |root| {
+            if (root == .no or root == .yes) continue;
+            if (!exits.contains(root) and !builder.passed.contains(root)) return null;
+        }
+
+        // Every old root still has a direct reference. If an old exit
+        // has been cut, the general path discovers the remaining terms.
+        graph_owner.owner.references += 1;
+        builder.effect.graph_owner = graph_owner;
+        builder.effect.nodes = first.nodes;
+        builder.effect.ports = first.ports;
+        builder.effect.boundary_only = first.boundary_only;
+        builder.effect.checks_only = first.checks_only and second.checks_only;
+        const result = try builder.effect.seal(allocator);
+        published = true;
+        return result;
+    }
+
+    fn checkInterface(first: *const EffectSummary, second: *const EffectSummary) !void {
+        if (first.ports.len != second.ports.len) return error.InvalidInterface;
+        if (first.ports.ptr != second.ports.ptr) {
+            for (first.ports, second.ports) |left_port, right_port| {
+                if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
+            }
+        }
+    }
+
+    fn excludesSuccessor(first: *const EffectSummary, second: *const EffectSummary) bool {
+        // A prefix failure must survive even if the successor is disabled.
+        if (first.checks.items.len != 0 or second.checks.items.len == 0) return false;
+        const guard = second.checks.items[0];
+        if (guard.origin != null or guard.other != null) return false;
+        return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
+            .constant => |value| value != guard.expected,
+            .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
+            .fresh, .select => false,
+        };
+    }
+
+    // The positional interface and its alias predicates are shared by
+    // both operands. All suffix reads see the same prefix output vector.
+    pub fn then(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !EffectSummary {
+        try first.checkInterface(second);
+        return first.thenCompatible(allocator, second);
+    }
+
+    fn thenCompatible(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !EffectSummary {
+        if (first.identity and second.owner != null) return second.share();
+        // Sealed publications have either a complete exit vector or no normal exit.
+        const terminal = first.outputs.items.len != first.ports.len;
+        if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
+        if (try first.thenAtBoundary(allocator, second)) |result| return result;
+        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        defer builder.unreferenced.deinit(allocator);
+        defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        var prefix: Import = .{ .effect = first };
+        defer prefix.memo.deinit(allocator);
+        defer prefix.pending.deinit(allocator);
+        defer prefix.assumptions.deinit(allocator);
+        if (!try prefix.checks(&builder, allocator)) return builder.seal(allocator);
+        var suffix: Import = .{ .effect = second, .inputs = &prefix };
+        defer suffix.memo.deinit(allocator);
+        defer suffix.pending.deinit(allocator);
+        defer suffix.assumptions.deinit(allocator);
+        if (!try suffix.checks(&builder, allocator)) return builder.seal(allocator);
+        for (second.outputs.items) |output|
+            try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
+        return builder.seal(allocator);
+    }
+
+    pub const Closure = struct {
+        effects: std.ArrayList(EffectSummary) = .empty,
+
+        pub fn then(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const EffectSummary) !Closure {
+            if (self.effects.items.len == 0) return .{};
+            if (suffixes.len == 0) {
+                // No successor can return, but the prefix can still fail.
+                var disabled = try disabledEffect(allocator, self.effects.items[0].ports);
+                defer disabled.deinit(allocator);
+                return self.then(allocator, &.{&disabled});
+            }
+            var result: Closure = .{};
+            errdefer result.deinit(allocator);
+            for (self.effects.items) |*prefix| {
+                for (suffixes) |suffix| {
+                    try prefix.checkInterface(suffix);
+                    if (prefix.excludesSuccessor(suffix)) continue;
+                    try result.effects.ensureUnusedCapacity(allocator, 1);
+                    var composed = try prefix.thenCompatible(allocator, suffix);
+                    errdefer composed.deinit(allocator);
+                    if (composed.alwaysDisabled()) {
+                        composed.deinit(allocator);
+                        continue;
+                    }
+                    for (result.effects.items) |*existing| {
+                        if (try existing.sameEffect(allocator, &composed)) {
+                            composed.deinit(allocator);
+                            break;
+                        }
+                    } else result.effects.appendAssumeCapacity(composed);
+                }
+            }
+            return result;
+        }
+
+        pub fn deinit(self: *Closure, allocator: std.mem.Allocator) void {
+            for (self.effects.items) |*effect| effect.deinit(allocator);
+            self.effects.deinit(allocator);
+        }
+    };
+
+    fn hashNode(node: Node, hashes: []const u64) u64 {
+        const tag = std.meta.activeTag(node);
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, tag);
+        switch (node) {
+            .constant => |value| std.hash.autoHash(&hash, value),
+            .input => |port| std.hash.autoHash(&hash, port),
+            // The exact comparison checks the identity relation.
+            .fresh => {},
+            .select => |select| {
+                std.hash.autoHash(&hash, aliasKey(select.read, select.write));
+                std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
+                std.hash.autoHash(&hash, hashes[@intFromEnum(select.fallback)]);
+            },
+        }
+        return hash.final();
+    }
+
+    fn termHashes(self: *const EffectSummary) ![]const u64 {
+        const graph = self.graph_owner.?;
+        if (graph.hashes) |hashes| return hashes;
+        const hashes = try graph.owner.allocator.alloc(u64, self.nodes.items.len);
+        for (self.nodes.items, 0..) |node, index|
+            hashes[index] = hashNode(node, hashes[0..index]);
+        graph.hashes = hashes;
+        return hashes;
+    }
+
+    // Numbering and physical sharing do not contribute to this hash.
+    // The closure has one fixed interface, validated by composition.
+    fn rootHash(self: *const EffectSummary) !u64 {
+        const hashes = try self.termHashes();
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, self.checks.items.len);
+        for (self.checks.items) |check| {
+            std.hash.autoHash(&hash, check.expected);
+            std.hash.autoHash(&hash, check.origin);
+            std.hash.autoHash(&hash, hashes[@intFromEnum(check.operand)]);
+            const other_hash: ?u64 = if (check.other) |other| hashes[@intFromEnum(other)] else null;
+            std.hash.autoHash(&hash, other_hash);
+        }
+        std.hash.autoHash(&hash, self.outputs.items.len);
+        for (self.outputs.items) |output|
+            std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
+        return hash.final();
+    }
+
+    // Frame a port only if no arm mentions it and no write can
+    // change it through aliasing. Coordinates retain interface order.
+    fn projectLoopPorts(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const Block) ![]Property {
+        var mentioned: std.AutoHashMapUnmanaged(Property, void) = .empty;
+        defer mentioned.deinit(allocator);
+        const Kind = @FieldType(Property, "kind");
+        var written: std.EnumSet(Kind) = .initEmpty();
+        for (blocks) |block| {
+            for (block.boundary.keys()) |property| try mentioned.put(allocator, property, {});
+            for (block.operations.items) |operation| {
+                switch (operation.action) {
+                    .require, .require_same => {},
+                    else => written.insert(block.propertyOf(operation.result).kind),
+                }
+            }
+        }
+        var result: std.ArrayList(Property) = .empty;
+        defer result.deinit(allocator);
+        for (ports) |port| {
+            if (written.contains(port.kind) or mentioned.contains(port))
+                try result.append(allocator, port);
+        }
+        return try result.toOwnedSlice(allocator);
+    }
+
+    pub fn closeBlocks(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const Block) !Closure {
+        const projected = try projectLoopPorts(allocator, ports, blocks);
+        defer allocator.free(projected);
+        const arms = try allocator.alloc(EffectSummary, blocks.len);
+        defer allocator.free(arms);
+        var initialized: usize = 0;
+        defer for (arms[0..initialized]) |*arm| arm.deinit(allocator);
+        const references = try allocator.alloc(*const EffectSummary, blocks.len);
+        defer allocator.free(references);
+        for (blocks, arms, references) |block, *arm, *reference| {
+            arm.* = try publish(allocator, block, projected);
+            initialized += 1;
+            reference.* = arm;
+        }
+        return closeIterations(allocator, projected, references);
+    }
+
+    fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
+        var closure: Closure = .{};
+        errdefer closure.deinit(allocator);
+        try closure.effects.ensureUnusedCapacity(allocator, 1);
+        closure.effects.appendAssumeCapacity(try publish(allocator, &.{}, ports));
+        const Key = struct { hash: u64, collision: usize = 0 };
+        var index: std.AutoHashMapUnmanaged(Key, usize) = .empty;
+        defer index.deinit(allocator);
+        try index.put(allocator, .{ .hash = try closure.effects.items[0].rootHash() }, 0);
+        var head: usize = 0;
+        while (head < closure.effects.items.len) : (head += 1) {
+            for (arms) |arm| {
+                try closure.effects.ensureUnusedCapacity(allocator, 1);
+                var next = try closure.effects.items[head].then(allocator, arm);
+                errdefer next.deinit(allocator);
+                if (next.alwaysDisabled()) {
+                    next.deinit(allocator);
+                    continue;
+                }
+                var key: Key = .{ .hash = try next.rootHash() };
+                while (index.get(key)) |candidate| : (key.collision += 1) {
+                    if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
+                        next.deinit(allocator);
+                        break;
+                    }
+                } else {
+                    try index.put(allocator, key, closure.effects.items.len);
+                    closure.effects.appendAssumeCapacity(next);
+                }
+            }
+        }
+        return closure;
+    }
+
+    // A union containing the zero-step effect and closed under all
+    // body arms covers every finite iteration, including failures.
+    fn coversIterations(allocator: std.mem.Allocator, arms: []const *const EffectSummary, effects: []const *const EffectSummary) !bool {
+        for (effects) |effect| {
+            if (effect.identity) break;
+        } else return false;
+
+        for (effects) |effect| {
+            for (arms) |arm| {
+                var next = try effect.then(allocator, arm);
+                defer next.deinit(allocator);
+                if (next.alwaysDisabled()) continue;
+                for (effects) |candidate| {
+                    if (try next.sameEffect(allocator, candidate)) break;
+                } else return false;
+            }
+        }
+        return true;
+    }
+
+    fn sameGenerationCheck(self: *const EffectSummary, allocator: std.mem.Allocator, previous: Check, current: Check) !bool {
+        var left_check = [_]Check{previous};
+        var right_check = [_]Check{current};
+        // The earlier diagnostic wins whenever both checks would
+        // fail, so only their predicates participate in equivalence.
+        right_check[0].origin = previous.origin;
+        const left: EffectSummary = .{
+            .nodes = self.nodes,
+            .checks = .fromOwnedSlice(&left_check),
+            .boolean_interface = false,
+        };
+        var right = left;
+        right.checks = .fromOwnedSlice(&right_check);
+        return left.sameEffect(allocator, &right);
+    }
+
+    // Structural equivalence of the published roots proves equality of
+    // transitions and first diagnostics for every admissible entry.
+    fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
+        if (self.ports.len != other.ports.len or
+            self.checks.items.len != other.checks.items.len or
+            self.outputs.items.len != other.outputs.items.len) return false;
+        for (self.ports, other.ports) |left, right|
+            if (!std.meta.eql(left, right)) return false;
+
+        const Pair = struct { left: Id, right: Id };
+        var pending: std.ArrayList(Pair) = .empty;
+        defer pending.deinit(allocator);
+        var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+        defer seen.deinit(allocator);
+        for (self.checks.items, other.checks.items) |left, right| {
+            if (left.expected != right.expected or left.origin != right.origin or
+                (left.other == null) != (right.other == null)) return false;
+            if (left.other) |second_operand| try pending.append(allocator, .{ .left = second_operand, .right = right.other.? });
+            try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
+        }
+        for (self.outputs.items, other.outputs.items) |left, right|
+            try pending.append(allocator, .{ .left = left, .right = right });
+
+        var fresh_names: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer fresh_names.deinit(allocator);
+        var used_names: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer used_names.deinit(allocator);
+        while (pending.pop()) |pair| {
+            // Fresh leaves in equal subgraphs still constrain the
+            // renaming used to compare other roots.
+            if (self.nodes.items.ptr == other.nodes.items.ptr and
+                self.boolean_interface and pair.left == pair.right) continue;
+            const entry = try seen.getOrPut(allocator, pair);
+            if (entry.found_existing) continue;
+            const left = self.nodes.items[@intFromEnum(pair.left)];
+            const right = other.nodes.items[@intFromEnum(pair.right)];
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            switch (left) {
+                .constant => |value| if (value != right.constant) return false,
+                .input => |port| if (port != right.input) return false,
+                .fresh => |name| {
+                    const binding = try fresh_names.getOrPut(allocator, name);
+                    if (binding.found_existing) {
+                        if (binding.value_ptr.* != right.fresh) return false;
+                    } else {
+                        const used = try used_names.getOrPut(allocator, right.fresh);
+                        if (used.found_existing) return false;
+                        binding.value_ptr.* = right.fresh;
+                    }
+                },
+                .select => |select| {
+                    const rhs = right.select;
+                    if (@min(select.read, select.write) != @min(rhs.read, rhs.write) or
+                        @max(select.read, select.write) != @max(rhs.read, rhs.write)) return false;
+                    try pending.append(allocator, .{ .left = select.value, .right = rhs.value });
+                    try pending.append(allocator, .{ .left = select.fallback, .right = rhs.fallback });
+                },
+            }
+        }
+        return true;
+    }
+
+    fn resolveLeaf(self: *const EffectSummary, id: Id, mapping: []const u32) Node {
+        var current = id;
+        while (true) switch (self.nodes.items[@intFromEnum(current)]) {
+            .constant, .input, .fresh => return self.nodes.items[@intFromEnum(current)],
+            .select => |select| {
+                current = if (mapping[select.read] == mapping[select.write])
+                    select.value
+                else
+                    select.fallback;
+            },
+        };
+    }
+
+    pub const Value = union(enum) {
+        boolean: bool,
+        generation: struct { invocation: u64, name: u64 },
+    };
+
+    fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64) Value {
+        return switch (self.resolveLeaf(id, mapping)) {
+            .constant => |value| .{ .boolean = value },
+            .input => |port| if (@TypeOf(input[port]) == bool) .{ .boolean = input[port] } else input[port],
+            .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
+            .select => unreachable,
+        };
+    }
+
+    fn evaluate(self: *const EffectSummary, id: Id, mapping: []const u32, input: []const bool) bool {
+        return self.valueAt(id, mapping, input, 0).boolean;
+    }
+
+    pub fn apply(self: *const EffectSummary, mapping: []const u32, input: []const bool, output: []bool) ?DiagnosticId {
+        return self.applyValues(mapping, input, output, 0);
+    }
+
+    // Aliased inputs of the same kind agree. For a typed invocation,
+    // the caller supplies a namespace unused by all entry generations.
+    fn applyValues(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64) ?DiagnosticId {
+        return switch (self.execute(mapping, input, output, invocation)) {
+            .normal => null,
+            .failure => |origin| origin,
+            .disabled => unreachable,
+        };
+    }
+
+    pub const Outcome = union(enum) { normal, disabled, failure: DiagnosticId };
+
+    pub fn execute(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64) Outcome {
+        std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
+        for (self.checks.items) |check| {
+            const operand = self.valueAt(check.operand, mapping, input, invocation);
+            const passed = if (check.other) |other|
+                std.meta.eql(operand.generation, self.valueAt(other, mapping, input, invocation).generation)
+            else
+                operand.boolean == check.expected;
+            if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
+        }
+        for (self.outputs.items, output) |id, *value| {
+            const result = self.valueAt(id, mapping, input, invocation);
+            value.* = if (@TypeOf(value.*) == bool) result.boolean else result;
+        }
+        return .normal;
+    }
+};
+
+test "sparse compositional graph checks alias conditions without enumerating partitions" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+    };
+    var effect = effect: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        for (0..4096) |_| try block.emit(allocator, ports[0], .{ .set = true });
+        try block.emit(allocator, ports[1], .{ .require = true });
+        try block.emit(allocator, ports[2], .{ .set = false });
+        try block.emit(allocator, ports[1], .{ .require = true });
+        break :effect try EffectSummary.publish(allocator, &block, &ports);
+    };
+    defer effect.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), effect.checks.items.len);
+    try std.testing.expect(effect.nodes.items.len < 12);
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 } }) |mapping| {
+        for (0..8) |bits| {
+            var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            const expected: ?DiagnosticId = expected: {
+                storage[mapping[0]] = true;
+                if (!storage[mapping[1]]) break :expected @enumFromInt(4096);
+                storage[mapping[2]] = false;
+                if (!storage[mapping[1]]) break :expected @enumFromInt(4098);
+                break :expected null;
+            };
+            var output: [3]bool = undefined;
+            try std.testing.expectEqual(expected, effect.apply(&mapping, &input, &output));
+            if (expected == null)
+                try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+        }
+    }
+}
+
+test "sparse compositional graph composes alias DAG roots and releases both operands" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var effect = effect: {
+        var prefix: Block = .{};
+        defer prefix.deinit(allocator);
+        try prefix.emit(allocator, a, .{ .require = false });
+        try prefix.emit(allocator, a, .{ .set = true });
+        var suffix: Block = .{};
+        defer suffix.deinit(allocator);
+        try suffix.emit(allocator, b, .{ .require = true });
+        suffix.operations.items[0].diagnostic = @enumFromInt(7);
+        try suffix.emit(allocator, a, .{ .set = false });
+        var left = try EffectSummary.publish(allocator, &prefix, &ports);
+        defer left.deinit(allocator);
+        var right = try EffectSummary.publish(allocator, &suffix, &ports);
+        defer right.deinit(allocator);
+        break :effect try left.then(allocator, &right);
+    };
+    defer effect.deinit(allocator);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        for (0..4) |bits| {
+            const values = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+            const input = [2]bool{ values[mapping[0]], values[mapping[1]] };
+            var output: [2]bool = undefined;
+            var expected = values;
+            const failure: ?DiagnosticId = failure: {
+                if (expected[mapping[0]]) break :failure @enumFromInt(0);
+                expected[mapping[0]] = true;
+                if (!expected[mapping[1]]) break :failure @enumFromInt(7);
+                expected[mapping[0]] = false;
+                break :failure null;
+            };
+            try std.testing.expectEqual(failure, effect.apply(&mapping, &input, &output));
+            if (failure == null)
+                try std.testing.expectEqual([2]bool{ expected[mapping[0]], expected[mapping[1]] }, output);
+        }
+    }
+}
+
+test "sparse compositional graph translation does not allocate for overwritten terms" {
+    const allocator = std.testing.allocator;
+    var ports: [128]Property = undefined;
+    for (&ports, 0..) |*port, index|
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+
+    var prefix: Block = .{};
+    defer prefix.deinit(allocator);
+    try prefix.emit(allocator, ports[0], .{ .require = true });
+    var small = try EffectSummary.publish(allocator, &prefix, &ports);
+    defer small.deinit(allocator);
+    for (ports, 0..) |port, index|
+        try prefix.emit(allocator, port, .{ .set = index % 2 == 0 });
+    var large = try EffectSummary.publish(allocator, &prefix, &ports);
+    defer large.deinit(allocator);
+    try std.testing.expect(large.nodes.items.len >= 4096);
+
+    var overwrite: Block = .{};
+    defer overwrite.deinit(allocator);
+    for (ports) |port| try overwrite.emit(allocator, port, .{ .set = false });
+    var suffix = try EffectSummary.publish(allocator, &overwrite, &ports);
+    defer suffix.deinit(allocator);
+
+    var small_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var small_result = try small.then(small_alloc.allocator(), &suffix);
+    defer small_result.deinit(small_alloc.allocator());
+    var large_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var large_result = try large.then(large_alloc.allocator(), &suffix);
+    defer large_result.deinit(large_alloc.allocator());
+    try std.testing.expectEqual(small_alloc.allocated_bytes, large_alloc.allocated_bytes);
+    try std.testing.expectEqual(small_alloc.allocations, large_alloc.allocations);
+    try std.testing.expectEqualSlices(EffectSummary.Node, small_result.nodes.items, large_result.nodes.items);
+    try std.testing.expectEqualSlices(EffectSummary.Check, small_result.checks.items, large_result.checks.items);
+    try std.testing.expectEqualSlices(EffectSummary.Id, small_result.outputs.items, large_result.outputs.items);
+}
+
+test "sparse compositional graph removes repeated alias predicates at the seam" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var clear_block: Block = .{};
+    defer clear_block.deinit(allocator);
+    try clear_block.emit(allocator, a, .{ .set = false });
+    var clear = try EffectSummary.publish(allocator, &clear_block, &ports);
+    defer clear.deinit(allocator);
+    var set_block: Block = .{};
+    defer set_block.deinit(allocator);
+    try set_block.emit(allocator, a, .{ .set = true });
+    var set = try EffectSummary.publish(allocator, &set_block, &ports);
+    defer set.deinit(allocator);
+
+    var result = try clear.then(allocator, &set);
+    defer result.deinit(allocator);
+    for (0..4096) |index| {
+        const last = index % 2 != 0;
+        const next = try result.then(allocator, if (last) &set else &clear);
+        result.deinit(allocator);
+        result = next;
+        try std.testing.expectEqual(@as(usize, 4), result.nodes.items.len);
+        for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+            for ([_]bool{ false, true }) |initial| {
+                var output: [2]bool = undefined;
+                try std.testing.expectEqual(null, result.apply(&mapping, &.{ initial, initial }, &output));
+                try std.testing.expectEqual([2]bool{ last, if (mapping[1] == 0) last else initial }, output);
+            }
+        }
+    }
+}
+
+test "sparse compositional graph reduces obligations on paths that passed earlier checks" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, port, .{ .require = true });
+    block.operations.items[0].diagnostic = @enumFromInt(17);
+    var first = try EffectSummary.publish(allocator, &block, &.{port});
+    defer first.deinit(allocator);
+
+    block.operations.items[0].diagnostic = @enumFromInt(23);
+    var later = try EffectSummary.publish(allocator, &block, &.{port});
+    defer later.deinit(allocator);
+    var result = try first.then(allocator, &later);
+    defer result.deinit(allocator);
+    for (0..4096) |_| {
+        const next = try result.then(allocator, &later);
+        result.deinit(allocator);
+        result = next;
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.checks.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), result.apply(&.{0}, &.{false}, &output).?);
+    try std.testing.expectEqual(null, result.apply(&.{0}, &.{true}, &output));
+    try std.testing.expect(output[0]);
+
+    block.operations.items[0].action = .{ .require = false };
+    var opposite = try EffectSummary.publish(allocator, &block, &.{port});
+    defer opposite.deinit(allocator);
+    var terminal = try result.then(allocator, &opposite);
+    defer terminal.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), terminal.outputs.items.len);
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), terminal.apply(&.{0}, &.{false}, &output).?);
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(23)), terminal.apply(&.{0}, &.{true}, &output).?);
+}
+
+test "sparse compositional graph projects checked values only on normal exits" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var clear_block: Block = .{};
+    defer clear_block.deinit(allocator);
+    try clear_block.emit(allocator, a, .{ .set = false });
+    var clear = try EffectSummary.publish(allocator, &clear_block, &ports);
+    defer clear.deinit(allocator);
+
+    var check_block: Block = .{};
+    defer check_block.deinit(allocator);
+    try check_block.emit(allocator, b, .{ .require = true });
+    check_block.operations.items[0].diagnostic = @enumFromInt(17);
+    var check = try EffectSummary.publish(allocator, &check_block, &ports);
+    defer check.deinit(allocator);
+
+    try std.testing.expectEqual(EffectSummary.Id.yes, check.outputs.items[1]);
+    var result = try check.then(allocator, &clear);
+    defer result.deinit(allocator);
+    // A write to a can change b after the check when the ports alias.
+    try std.testing.expect(result.outputs.items[1] != .yes);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(17)), result.apply(&mapping, &.{ false, false }, &output).?);
+        try std.testing.expectEqual(null, result.apply(&mapping, &.{ true, true }, &output));
+        try std.testing.expectEqual([2]bool{ false, mapping[1] != 0 }, output);
+    }
+
+    check_block.operations.items[0].diagnostic = @enumFromInt(23);
+    var later = try EffectSummary.publish(allocator, &check_block, &ports);
+    defer later.deinit(allocator);
+    var composed = try result.then(allocator, &later);
+    defer composed.deinit(allocator);
+    try std.testing.expectEqual(EffectSummary.Id.yes, composed.outputs.items[1]);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(23)), composed.apply(&.{ 0, 0 }, &.{ true, true }, &output).?);
+}
+
+test "sparse compositional graph imports a deep alias chain without recursive traversal" {
+    const allocator = std.testing.allocator;
+    const count = 32_768;
+    const ports = try allocator.alloc(Property, count + 1);
+    var prefix: EffectSummary = .{ .ports = ports };
+    defer prefix.deinit(allocator);
+    try prefix.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true }, .{ .input = 0 } });
+    var chain: EffectSummary.Id = @enumFromInt(2);
+    for (ports, 0..) |*port, index| {
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+        if (index == 0) continue;
+        const next: EffectSummary.Id = @enumFromInt(prefix.nodes.items.len);
+        try prefix.nodes.append(allocator, .{ .select = .{
+            .read = 0,
+            .write = @intCast(index),
+            .value = if (index % 2 == 0) .yes else .no,
+            .fallback = chain,
+        } });
+        chain = next;
+    }
+    try prefix.outputs.resize(allocator, ports.len);
+    @memset(prefix.outputs.items, .no);
+    prefix.outputs.items[0] = chain;
+
+    // The suffix observes the deep term via an entry leaf and returns
+    // the prefix outputs unchanged.
+    var empty: Block = .{};
+    defer empty.deinit(allocator);
+    var identity = try EffectSummary.publish(allocator, &empty, ports);
+    defer identity.deinit(allocator);
+    var result = try prefix.then(allocator, &identity);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(prefix.nodes.items.len, result.nodes.items.len);
+    const mapping = try allocator.alloc(u32, ports.len);
+    defer allocator.free(mapping);
+    for (mapping, 0..) |*entry, index| entry.* = @intCast(index);
+    const input = try allocator.alloc(bool, ports.len);
+    defer allocator.free(input);
+    @memset(input, false);
+    try std.testing.expect(!result.evaluate(result.outputs.items[0], mapping, input));
+    mapping[count] = 0;
+    try std.testing.expect(result.evaluate(result.outputs.items[0], mapping, input));
+}
+
+test "sparse compositional graph shares a reduced identity composition without allocating" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var effect_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var result = blk: {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        var identity = try EffectSummary.publish(allocator, &block, &.{port});
+        defer identity.deinit(allocator);
+
+        try block.emit(allocator, port, .{ .require = true });
+        var effect = try EffectSummary.publish(effect_alloc.allocator(), &block, &.{port});
+        defer effect.deinit(effect_alloc.allocator());
+        var shared = try identity.then(no_alloc.allocator(), &effect);
+        defer shared.deinit(no_alloc.allocator());
+        var retained = try shared.then(no_alloc.allocator(), &identity);
+        errdefer retained.deinit(no_alloc.allocator());
+        try std.testing.expectEqual(effect.nodes.items.ptr, retained.nodes.items.ptr);
+        break :blk retained;
+    };
+    defer result.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(@as(usize, 0), no_alloc.allocations);
+    var output: [1]bool = undefined;
+    try std.testing.expect(result.apply(&.{0}, &.{false}, &output) != null);
+    try std.testing.expectEqual(null, result.apply(&.{0}, &.{true}, &output));
+}
+
+test "sparse compositional graph releases the suffix after a terminal prefix" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var prefix_block: Block = .{};
+    defer prefix_block.deinit(allocator);
+    try prefix_block.emit(allocator, port, .{ .require = true });
+    try prefix_block.emit(allocator, port, .{ .require = false });
+    prefix_block.operations.items[0].diagnostic = @enumFromInt(17);
+    prefix_block.operations.items[1].diagnostic = @enumFromInt(23);
+    var prefix = try EffectSummary.publish(allocator, &prefix_block, &.{port});
+    defer prefix.deinit(allocator);
+
+    var suffix_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var result = blk: {
+        var suffix_block: Block = .{};
+        defer suffix_block.deinit(allocator);
+        try suffix_block.emit(allocator, port, .{ .set = true });
+        var suffix = try EffectSummary.publish(suffix_alloc.allocator(), &suffix_block, &.{port});
+        defer suffix.deinit(suffix_alloc.allocator());
+        break :blk try prefix.then(no_alloc.allocator(), &suffix);
+    };
+    defer result.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(suffix_alloc.allocated_bytes, suffix_alloc.freed_bytes);
+    try std.testing.expectEqual(prefix.checks.items.ptr, result.checks.items.ptr);
+    try std.testing.expectEqual(@as(usize, 0), result.outputs.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), result.apply(&.{0}, &.{false}, &output));
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(23)), result.apply(&.{0}, &.{true}, &output));
+}
+
+test "sparse compositional graph bounds interleaved writes under all alias partitions" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+        .{ .region = 3, .kind = .occupancy },
+    };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, ports[0], .{ .set = false });
+    try block.emit(allocator, ports[1], .{ .set = true });
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+
+    var result = body.share();
+    defer result.deinit(allocator);
+    for (0..4096) |_| {
+        const next = try result.then(allocator, &body);
+        result.deinit(allocator);
+        result = next;
+        try std.testing.expectEqual(body.nodes.items.len, result.nodes.items.len);
+    }
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (partitions) |mapping| {
+        for (0..8) |bits| {
+            var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            storage[mapping[0]] = false;
+            storage[mapping[1]] = true;
+            var output: [3]bool = undefined;
+            try std.testing.expectEqual(null, result.apply(&mapping, &input, &output));
+            try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+        }
+    }
+}
+
+test "sparse compositional graph imports a shared boundary producer once" {
+    const allocator = std.testing.allocator;
+    const count = 256;
+    var left: EffectSummary = .{};
+    defer left.deinit(allocator);
+    try left.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true }, .{ .input = 0 } });
+    var chain: EffectSummary.Id = @enumFromInt(2);
+    for (1..count + 1) |port| {
+        const next: EffectSummary.Id = @enumFromInt(left.nodes.items.len);
+        try left.nodes.append(allocator, .{ .select = .{
+            .read = 0,
+            .write = @intCast(port),
+            .value = if (port % 2 == 0) .yes else .no,
+            .fallback = chain,
+        } });
+        chain = next;
+    }
+    try left.outputs.resize(allocator, count);
+    @memset(left.outputs.items, chain);
+
+    var right: EffectSummary = .{};
+    defer right.deinit(allocator);
+    try right.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    for (0..count) |port| try right.nodes.append(allocator, .{ .input = @intCast(port) });
+
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, left.nodes.items[0..2]);
+    var prefix: EffectSummary.Import = .{ .effect = &left };
+    defer prefix.memo.deinit(allocator);
+    defer prefix.pending.deinit(allocator);
+    defer prefix.assumptions.deinit(allocator);
+    var suffix: EffectSummary.Import = .{ .effect = &right, .inputs = &prefix };
+    defer suffix.memo.deinit(allocator);
+    const expected = try suffix.term(&builder, allocator, @enumFromInt(2));
+    for (3..count + 2) |index|
+        try std.testing.expectEqual(expected, try suffix.term(&builder, allocator, @enumFromInt(index)));
+    try std.testing.expectEqual(@as(usize, count + 1), prefix.visited + suffix.visited);
+}
+
+test "sparse compositional graph agrees with concrete execution under either grouping" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+        .{ .region = 3, .kind = .occupancy },
+    };
+    const Instruction = struct {
+        port: usize,
+        action: Block.Action,
+        source: usize,
+
+        fn decode(index: usize) @This() {
+            const width = 4 + ports.len;
+            const port = index / width;
+            const operation = index % width;
+            return switch (operation) {
+                0, 1 => .{ .port = port, .action = .{ .require = operation == 1 }, .source = port },
+                2, 3 => .{ .port = port, .action = .{ .set = operation == 3 }, .source = port },
+                else => .{ .port = port, .action = .copy, .source = operation - 4 },
+            };
+        }
+
+        fn publish(self: @This(), gpa: std.mem.Allocator, origin: DiagnosticId) !EffectSummary {
+            var block: Block = .{};
+            defer block.deinit(gpa);
+            try block.emitFrom(gpa, ports[self.port], ports[self.source], self.action);
+            if (self.action == .require) block.operations.items[0].diagnostic = origin;
+            return EffectSummary.publish(gpa, &block, &ports);
+        }
+    };
+    const choices = ports.len * (4 + ports.len);
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (0..choices * choices * choices) |program| {
+        const operations = [3]Instruction{
+            .decode(program % choices),
+            .decode(program / choices % choices),
+            .decode(program / (choices * choices)),
+        };
+        var first = try operations[0].publish(allocator, @enumFromInt(0));
+        defer first.deinit(allocator);
+        var second = try operations[1].publish(allocator, @enumFromInt(1));
+        defer second.deinit(allocator);
+        var third = try operations[2].publish(allocator, @enumFromInt(2));
+        defer third.deinit(allocator);
+        var pair_left = try first.then(allocator, &second);
+        defer pair_left.deinit(allocator);
+        var pair_right = try second.then(allocator, &third);
+        defer pair_right.deinit(allocator);
+        var left = try pair_left.then(allocator, &third);
+        defer left.deinit(allocator);
+        var right = try first.then(allocator, &pair_right);
+        defer right.deinit(allocator);
+
+        for (partitions) |mapping| {
+            for (0..8) |bits| {
+                var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+                const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+                const diagnostic: ?DiagnosticId = execute: {
+                    for (operations, 0..) |op, index| {
+                        const place = &storage[mapping[op.port]];
+                        switch (op.action) {
+                            .set => |value| place.* = value,
+                            .copy => place.* = storage[mapping[op.source]],
+                            .require => |expected| if (place.* != expected) break :execute @enumFromInt(index),
+                            else => unreachable,
+                        }
+                    }
+                    break :execute null;
+                };
+                for ([_]*const EffectSummary{ &left, &right }) |summary| {
+                    var output: [3]bool = undefined;
+                    try std.testing.expectEqual(diagnostic, summary.apply(&mapping, &input, &output));
+                    if (diagnostic == null)
+                        try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+                }
+            }
+        }
+    }
+}
+
+test "sparse compositional graph composes copies of evaluated storage snapshots" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const c: Property = .{ .region = 3, .kind = .occupancy };
+    const ports = [_]Property{ a, b, c };
+
+    var initialize: Block = .{};
+    defer initialize.deinit(allocator);
+    try initialize.emit(allocator, c, .{ .set = true });
+    var first = try EffectSummary.publish(allocator, &initialize, &ports);
+    defer first.deinit(allocator);
+
+    var copy: Block = .{};
+    defer copy.deinit(allocator);
+    try copy.emitFrom(allocator, b, a, .copy);
+    try copy.emit(allocator, a, .{ .set = false });
+    var second = try EffectSummary.publish(allocator, &copy, &ports);
+    defer second.deinit(allocator);
+    var result = try first.then(allocator, &second);
+    defer result.deinit(allocator);
+
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 } }) |mapping| {
+        for (0..8) |bits| {
+            var storage = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            storage[mapping[2]] = true;
+            storage[mapping[1]] = storage[mapping[0]];
+            storage[mapping[0]] = false;
+            var output: [3]bool = undefined;
+            try std.testing.expectEqual(null, result.apply(&mapping, &input, &output));
+            try std.testing.expectEqual([3]bool{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] }, output);
+        }
+    }
+}
+
+test "sparse compositional graph frees unobserved copy terms at publication" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    for (0..256) |_| {
+        try block.emitFrom(allocator, a, b, .copy);
+        try block.emitFrom(allocator, b, a, .copy);
+    }
+    try block.emit(allocator, a, .{ .set = false });
+    try block.emit(allocator, b, .{ .set = false });
+    var effect = try EffectSummary.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), effect.nodes.capacity);
+    try std.testing.expectEqualSlices(EffectSummary.Id, &.{ .no, .no }, effect.outputs.items);
+}
+
+test "sparse compositional graph compaction scratch follows live terms" {
+    const allocator = std.testing.allocator;
+    var allocated: [2]usize = undefined;
+    for ([_]usize{ 1, 16_384 }, &allocated) |dead, *bytes| {
+        var builder: EffectSummary.Builder = .{};
+        var tracked = std.testing.FailingAllocator.init(allocator, .{});
+        const gpa = tracked.allocator();
+        defer builder.effect.deinit(gpa);
+        try builder.effect.nodes.appendSlice(gpa, &.{ .{ .constant = false }, .{ .constant = true } });
+        for (0..dead) |index| try builder.effect.nodes.append(gpa, .{ .input = @intCast(index) });
+        const observed: EffectSummary.Id = @enumFromInt(builder.effect.nodes.items.len);
+        try builder.effect.nodes.append(gpa, .{ .input = @intCast(dead) });
+        try builder.effect.checks.append(gpa, .{ .operand = observed, .expected = true, .origin = @enumFromInt(17) });
+        const before = tracked.allocated_bytes;
+        try builder.compact(gpa);
+        bytes.* = tracked.allocated_bytes - before;
+        try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
+        try std.testing.expectEqual(@as(EffectSummary.Id, @enumFromInt(2)), builder.effect.checks.items[0].operand);
+        try std.testing.expectEqual(@as(u32, @intCast(dead)), builder.effect.nodes.items[2].input);
+    }
+    try std.testing.expectEqual(allocated[0], allocated[1]);
+}
+
+test "sparse compositional graph self copies preserve an existing effect under aliasing" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .set = true });
+    var baseline_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    var baseline = try EffectSummary.publish(baseline_alloc.allocator(), &block, &ports);
+    defer baseline.deinit(baseline_alloc.allocator());
+
+    for (0..4096) |_| try block.emitFrom(allocator, b, b, .copy);
+    var tracked = std.testing.FailingAllocator.init(allocator, .{});
+    var effect = try EffectSummary.publish(tracked.allocator(), &block, &ports);
+    defer effect.deinit(tracked.allocator());
+    try std.testing.expectEqual(baseline_alloc.allocated_bytes, tracked.allocated_bytes);
+    try std.testing.expectEqualSlices(EffectSummary.Node, baseline.nodes.items, effect.nodes.items);
+    try std.testing.expectEqualSlices(EffectSummary.Id, baseline.outputs.items, effect.outputs.items);
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(null, effect.apply(&mapping, &.{ false, false }, &output));
+        try std.testing.expectEqual([2]bool{ true, mapping[1] == 0 }, output);
+    }
+}
+
+test "sparse compositional graph shares a prefix that proves a nonidentity suffix" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, a, .{ .set = true });
+    var prefix = try EffectSummary.publish(allocator, &write, &ports);
+    defer prefix.deinit(allocator);
+
+    var checks: Block = .{};
+    defer checks.deinit(allocator);
+    try checks.emit(allocator, a, .{ .require = true });
+    var suffix = try EffectSummary.publish(allocator, &checks, &ports);
+    defer suffix.deinit(allocator);
+    try std.testing.expect(!suffix.identity);
+
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var result = try prefix.then(no_alloc.allocator(), &suffix);
+    defer result.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+
+    // Requiring the potentially aliased b retains its obligation.
+    try checks.emit(allocator, b, .{ .require = true });
+    checks.operations.items[1].diagnostic = @enumFromInt(17);
+    var conditional = try EffectSummary.publish(allocator, &checks, &ports);
+    defer conditional.deinit(allocator);
+    var general = try prefix.then(allocator, &conditional);
+    defer general.deinit(allocator);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), general.apply(&.{ 0, 1 }, &.{ false, false }, &output));
+    try std.testing.expectEqual(null, general.apply(&.{ 0, 0 }, &.{ false, false }, &output));
+}
+
+test "sparse compositional graph shares live terms with a residual suffix diagnostic" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var result = blk: {
+        var write: Block = .{};
+        defer write.deinit(allocator);
+        try write.emit(allocator, a, .{ .set = true });
+        var prefix = try EffectSummary.publish(allocator, &write, &ports);
+        defer prefix.deinit(allocator);
+
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, b, .{ .require = true });
+        check.operations.items[0].diagnostic = @enumFromInt(17);
+        var suffix = try EffectSummary.publish(allocator, &check, &ports);
+        defer suffix.deinit(allocator);
+        var composed = try prefix.then(allocator, &suffix);
+        errdefer composed.deinit(allocator);
+        try std.testing.expectEqual(prefix.nodes.items.ptr, composed.nodes.items.ptr);
+        try std.testing.expect(prefix.outputs.items.ptr != composed.outputs.items.ptr);
+        try std.testing.expectEqual(@as(usize, 1), composed.checks.items.len);
+        break :blk composed;
+    };
+    defer result.deinit(allocator);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), result.apply(&.{ 0, 1 }, &.{ false, false }, &output));
+    try std.testing.expectEqual(null, result.apply(&.{ 0, 0 }, &.{ false, false }, &output));
+    try std.testing.expectEqual([2]bool{ true, true }, output);
+}
+
+test "sparse compositional graph shares large term pools without retaining operand boundaries" {
+    const allocator = std.testing.allocator;
+    var ports: [128]Property = undefined;
+    for (&ports, 0..) |*port, index|
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+
+    var check: Block = .{};
+    defer check.deinit(allocator);
+    try check.emit(allocator, ports[127], .{ .require = true });
+    var suffix = try EffectSummary.publish(allocator, &check, &ports);
+    defer suffix.deinit(allocator);
+
+    var composition_bytes: [2]usize = undefined;
+    for ([_]usize{ 1, 127 }, &composition_bytes) |writes, *bytes| {
+        var prefix_alloc = std.testing.FailingAllocator.init(allocator, .{});
+        var composition_alloc = std.testing.FailingAllocator.init(allocator, .{});
+        const prefix_gpa = prefix_alloc.allocator();
+        const composition_gpa = composition_alloc.allocator();
+        {
+            var composed, const retained_bytes = blk: {
+                var block: Block = .{};
+                defer block.deinit(allocator);
+                for (ports[0..writes], 0..) |port, index|
+                    try block.emit(allocator, port, .{ .set = index % 2 == 0 });
+                var prefix = try EffectSummary.publish(prefix_gpa, &block, &ports);
+                defer prefix.deinit(prefix_gpa);
+                if (writes > 1) try std.testing.expect(prefix.nodes.items.len > 4096);
+                var result = try prefix.then(composition_gpa, &suffix);
+                errdefer result.deinit(composition_gpa);
+                try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+                try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
+                const term_bytes = prefix.nodes.capacity * @sizeOf(EffectSummary.Node);
+                const interface_bytes = prefix.ports.len * @sizeOf(Property);
+                break :blk .{ result, term_bytes + interface_bytes + @sizeOf(EffectSummary.GraphOwner) };
+            };
+            defer composed.deinit(composition_gpa);
+            try std.testing.expectEqual(retained_bytes, prefix_alloc.allocated_bytes - prefix_alloc.freed_bytes);
+            bytes.* = composition_alloc.allocated_bytes;
+
+            var mapping: [128]u32 = undefined;
+            for (&mapping, 0..) |*port, index| port.* = @intCast(index);
+            var output: [128]bool = undefined;
+            const input = [_]bool{false} ** 128;
+            try std.testing.expect(composed.apply(&mapping, &input, &output) != null);
+            mapping[127] = 0;
+            try std.testing.expectEqual(null, composed.apply(&mapping, &input, &output));
+        }
+        try std.testing.expectEqual(prefix_alloc.allocated_bytes, prefix_alloc.freed_bytes);
+        try std.testing.expectEqual(composition_alloc.allocated_bytes, composition_alloc.freed_bytes);
+    }
+    try std.testing.expectEqual(composition_bytes[0], composition_bytes[1]);
+}
+
+test "sparse compositional graph shares terms across a write on an independent property" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const authority: Property = .{ .region = 1, .kind = .authority };
+    const ports = [_]Property{ a, b, authority };
+
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, a, .{ .set = true });
+    try write.emit(allocator, authority, .{ .set = true });
+    var prefix = try EffectSummary.publish(allocator, &write, &ports);
+    defer prefix.deinit(allocator);
+
+    var revoke: Block = .{};
+    defer revoke.deinit(allocator);
+    try revoke.emit(allocator, authority, .{ .set = false });
+    var suffix = try EffectSummary.publish(allocator, &revoke, &ports);
+    defer suffix.deinit(allocator);
+    var result = try prefix.then(allocator, &suffix);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+    try std.testing.expectEqual(EffectSummary.Id.no, result.outputs.items[2]);
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }) |mapping| {
+        var output: [3]bool = undefined;
+        try std.testing.expectEqual(null, result.apply(&mapping, &.{ false, false, false }, &output));
+        try std.testing.expectEqual([3]bool{ true, mapping[1] == 0, false }, output);
+    }
+
+    // Without an earlier write to authority, its entry term dies.
+    write.operations.items.len -= 1;
+    var with_dead_root = try EffectSummary.publish(allocator, &write, &ports);
+    defer with_dead_root.deinit(allocator);
+    var packed_result = try with_dead_root.then(allocator, &suffix);
+    defer packed_result.deinit(allocator);
+    try std.testing.expectEqual(with_dead_root.nodes.items.len - 1, packed_result.nodes.items.len);
+}
+
+test "sparse compositional graph certifies stable powers by their published roots" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, b, .{ .set = true });
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    var squared = try body.then(allocator, &body);
+    defer squared.deinit(allocator);
+    var cubed = try squared.then(allocator, &body);
+    defer cubed.deinit(allocator);
+    try std.testing.expect(try body.sameEffect(allocator, &squared));
+    try std.testing.expect(try squared.sameEffect(allocator, &cubed));
+
+    block.operations.items[0].diagnostic = @enumFromInt(17);
+    var different = try EffectSummary.publish(allocator, &block, &ports);
+    defer different.deinit(allocator);
+    var different_squared = try different.then(allocator, &different);
+    defer different_squared.deinit(allocator);
+    try std.testing.expect(!try squared.sameEffect(allocator, &different_squared));
+}
+
+test "sparse compositional graph retains failures reached only after another iteration" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, b, .{ .set = false });
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    try std.testing.expect(!try body.sameEffect(allocator, &twice));
+    var three_times = try twice.then(allocator, &body);
+    defer three_times.deinit(allocator);
+    try std.testing.expect(try twice.sameEffect(allocator, &three_times));
+
+    var empty: Block = .{};
+    var identity = try EffectSummary.publish(allocator, &empty, &ports);
+    defer identity.deinit(allocator);
+    try std.testing.expect(!try EffectSummary.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&body}, &.{ &identity, &body, &twice }));
+
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(null, body.apply(&mapping, &.{ true, true }, &output));
+        const expected: ?DiagnosticId = if (mapping[1] == 0) @enumFromInt(0) else null;
+        try std.testing.expectEqual(expected, twice.apply(&mapping, &.{ true, true }, &output));
+        if (expected == null) try std.testing.expectEqual([2]bool{ true, false }, output);
+        try std.testing.expectEqual(expected, three_times.apply(&mapping, &.{ true, true }, &output));
+        if (expected == null) try std.testing.expectEqual([2]bool{ true, false }, output);
+    }
+}
+
+test "sparse compositional graph distinguishes periodic powers from stabilization" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .authority };
+    const temporary: Property = .{ .region = 3, .kind = .observation };
+    const ports = [_]Property{ a, b, temporary };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, temporary, a, .copy);
+    try block.emitFrom(allocator, a, b, .copy);
+    try block.emitFrom(allocator, b, temporary, .copy);
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    var three_times = try twice.then(allocator, &body);
+    defer three_times.deinit(allocator);
+    try std.testing.expect(!try body.sameEffect(allocator, &twice));
+    try std.testing.expect(try body.sameEffect(allocator, &three_times));
+    var empty: Block = .{};
+    var identity = try EffectSummary.publish(allocator, &empty, &ports);
+    defer identity.deinit(allocator);
+    try std.testing.expect(!try EffectSummary.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&body}, &.{ &identity, &body, &twice }));
+
+    var inferred = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
+    defer inferred.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), inferred.effects.items.len);
+    var output: [3]bool = undefined;
+    try std.testing.expectEqual(null, twice.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
+    try std.testing.expectEqual([3]bool{ true, false, false }, output);
+    try std.testing.expectEqual(null, three_times.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
+    try std.testing.expectEqual([3]bool{ false, true, true }, output);
+}
+
+test "sparse compositional graph closure covers interactions between loop arms" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    var identity = try EffectSummary.publish(allocator, &block, &.{port});
+    defer identity.deinit(allocator);
+    try block.emit(allocator, port, .{ .set = false });
+    var clear = try EffectSummary.publish(allocator, &block, &.{port});
+    defer clear.deinit(allocator);
+
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, port, .{ .require = true });
+    reader.operations.items[0].diagnostic = @enumFromInt(17);
+    var read = try EffectSummary.publish(allocator, &reader, &.{port});
+    defer read.deinit(allocator);
+
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&clear}, &.{ &identity, &clear }));
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&read}, &.{ &identity, &read }));
+    const arms = [_]*const EffectSummary{ &clear, &read };
+    try std.testing.expect(!try EffectSummary.coversIterations(allocator, &arms, &.{ &identity, &clear, &read }));
+
+    var read_clear = try read.then(allocator, &clear);
+    defer read_clear.deinit(allocator);
+    var clear_read = try clear.then(allocator, &read);
+    defer clear_read.deinit(allocator);
+    var read_clear_read = try read_clear.then(allocator, &read);
+    defer read_clear_read.deinit(allocator);
+    try std.testing.expect(try clear_read.sameEffect(allocator, &read_clear_read));
+    try std.testing.expectEqual(@as(usize, 2), read_clear_read.nodes.items.len);
+    const closure = [_]*const EffectSummary{ &identity, &clear, &read, &read_clear, &clear_read };
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &arms, &closure));
+
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(null, read_clear.apply(&.{0}, &.{true}, &output));
+    try std.testing.expectEqual([1]bool{false}, output);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), clear_read.apply(&.{0}, &.{true}, &output));
+}
+
+// Exhaustive reference key for small Boolean interfaces. Enumerate
+// concrete region assignments and consistent values for each kind.
+fn aliasEffectOracleKey(comptime width: usize, effect: *const EffectSummary) [std.math.pow(usize, width, width) * (@as(usize, 1) << width)]u64 {
+    comptime std.debug.assert(width > 0 and width < 32);
+    std.debug.assert(effect.ports.len == width);
+    var key: [std.math.pow(usize, width, width) * (@as(usize, 1) << width)]u64 = undefined;
+    for (0..std.math.pow(usize, width, width)) |assignment| {
+        var mapping: [width]u32 = undefined;
+        var digits = assignment;
+        for (&mapping) |*region| {
+            region.* = @intCast(digits % width);
+            digits /= width;
+        }
+        for (0..(@as(usize, 1) << width)) |bits| {
+            var input: [width]bool = undefined;
+            for (&input, 0..) |*value, port| {
+                var representative = port;
+                for (0..port) |previous| {
+                    if (mapping[previous] == mapping[port] and effect.ports[previous].kind == effect.ports[port].kind) {
+                        representative = previous;
+                        break;
+                    }
+                }
+                value.* = bits & (@as(usize, 1) << @intCast(representative)) != 0;
+            }
+            var output: [width]bool = undefined;
+            const outcome: u64 = if (effect.apply(&mapping, &input, &output)) |diagnostic|
+                (@as(u64, 1) << 32) | @intFromEnum(diagnostic)
+            else pack: {
+                var packed_output: u64 = 0;
+                for (output, 0..) |value, port|
+                    packed_output |= @as(u64, @intFromBool(value)) << @intCast(port);
+                break :pack packed_output;
+            };
+            key[assignment * (@as(usize, 1) << width) + bits] = outcome;
+        }
+    }
+    return key;
+}
+
+test "sparse compositional graph infers a finite semantic closure for small interfaces" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    var effects: std.ArrayList(EffectSummary) = .empty;
+    defer {
+        for (effects.items) |*effect| effect.deinit(allocator);
+        effects.deinit(allocator);
+    }
+    try effects.ensureUnusedCapacity(allocator, 1);
+    effects.appendAssumeCapacity(try EffectSummary.publish(allocator, &block, &.{port}));
+
+    try block.emit(allocator, port, .{ .set = false });
+    var clear = try EffectSummary.publish(allocator, &block, &.{port});
+    defer clear.deinit(allocator);
+
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, port, .{ .require = true });
+    reader.operations.items[0].diagnostic = @enumFromInt(17);
+    var read = try EffectSummary.publish(allocator, &reader, &.{port});
+    defer read.deinit(allocator);
+
+    var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer seen.deinit(allocator);
+    try seen.put(allocator, aliasEffectOracleKey(1, &effects.items[0]), {});
+    var head: usize = 0;
+    while (head < effects.items.len) : (head += 1) {
+        for ([_]*const EffectSummary{ &clear, &read }) |arm| {
+            try effects.ensureUnusedCapacity(allocator, 1);
+            var next = try effects.items[head].then(allocator, arm);
+            errdefer next.deinit(allocator);
+            const entry = try seen.getOrPut(allocator, aliasEffectOracleKey(1, &next));
+            if (entry.found_existing) {
+                next.deinit(allocator);
+            } else {
+                effects.appendAssumeCapacity(next);
+            }
+        }
+    }
+    // A check followed by a clear and another check always fails
+    // with the same diagnostic as clearing and then checking.
+    var symbolic = try EffectSummary.closeIterations(allocator, &.{port}, &.{ &clear, &read });
+    defer symbolic.deinit(allocator);
+    try std.testing.expectEqual(seen.count(), symbolic.effects.items.len);
+    for (symbolic.effects.items) |*effect|
+        try std.testing.expect(seen.contains(aliasEffectOracleKey(1, effect)));
+
+    try std.testing.expectEqual(@as(usize, 5), effects.items.len);
+    try std.testing.expect(seen.contains(.{ 0, 0 }));
+    const failure: u64 = (@as(u64, 1) << 32) | 17;
+    try std.testing.expect(seen.contains(.{ failure, failure }));
+}
+
+test "sparse compositional graph reuses term hashes across shared publications" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var tracked = std.testing.FailingAllocator.init(allocator, .{});
+    const gpa = tracked.allocator();
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .set = true });
+    {
+        var prefix = try EffectSummary.publish(gpa, &block, &ports);
+        defer prefix.deinit(gpa);
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, b, .{ .require = true });
+        var suffix = try EffectSummary.publish(allocator, &check, &ports);
+        defer suffix.deinit(allocator);
+        var result = try prefix.then(allocator, &suffix);
+        defer result.deinit(allocator);
+
+        _ = try prefix.rootHash();
+        const allocated = tracked.allocated_bytes;
+        _ = try result.rootHash();
+        try std.testing.expectEqual(allocated, tracked.allocated_bytes);
+        try std.testing.expectEqual((try prefix.termHashes()).ptr, (try result.termHashes()).ptr);
+    }
+    try std.testing.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
+}
+
+test "sparse compositional graph closure measures the cost of framed ports" {
+    const allocator = std.testing.allocator;
+    var ports: [1025]Property = undefined;
+    ports[0] = .{ .region = 0, .kind = .authority };
+    for (ports[1..], 1..) |*port, index|
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+
+    var clear_block: Block = .{};
+    defer clear_block.deinit(allocator);
+    try clear_block.emit(allocator, ports[0], .{ .set = false });
+    var read_block: Block = .{};
+    defer read_block.deinit(allocator);
+    try read_block.emit(allocator, ports[0], .{ .require = true });
+
+    const blocks = [_]*const Block{ &clear_block, &read_block };
+    const projected = try EffectSummary.projectLoopPorts(allocator, &ports, &blocks);
+    defer allocator.free(projected);
+    try std.testing.expectEqualSlices(Property, ports[0..1], projected);
+
+    // An unmentioned authority port may alias the write and cannot be framed.
+    ports[1].kind = .authority;
+    const may_alias = try EffectSummary.projectLoopPorts(allocator, &ports, &blocks);
+    defer allocator.free(may_alias);
+    try std.testing.expectEqualSlices(Property, ports[0..2], may_alias);
+    ports[1].kind = .occupancy;
+
+    var traffic: [2]usize = undefined;
+    var retained: [2]usize = undefined;
+    for ([_]usize{ 1, ports.len }, &traffic, &retained) |width, *allocated, *live| {
+        var clear = try EffectSummary.publish(allocator, &clear_block, ports[0..width]);
+        defer clear.deinit(allocator);
+        var read = try EffectSummary.publish(allocator, &read_block, ports[0..width]);
+        defer read.deinit(allocator);
+        var tracking = std.testing.FailingAllocator.init(allocator, .{});
+        const gpa = tracking.allocator();
+        {
+            var closure = try EffectSummary.closeIterations(gpa, ports[0..width], &.{ &clear, &read });
+            defer closure.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 5), closure.effects.items.len);
+            allocated.* = tracking.allocated_bytes;
+            live.* = tracking.allocated_bytes - tracking.freed_bytes;
+        }
+        try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    }
+    var projected_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    const projected_gpa = projected_alloc.allocator();
+    var clear = try EffectSummary.publish(allocator, &clear_block, projected);
+    defer clear.deinit(allocator);
+    var read = try EffectSummary.publish(allocator, &read_block, projected);
+    defer read.deinit(allocator);
+    var closure = try EffectSummary.closeIterations(projected_gpa, projected, &.{ &clear, &read });
+    defer closure.deinit(projected_gpa);
+    try std.testing.expectEqual(@as(usize, 5), closure.effects.items.len);
+    try std.testing.expectEqual(traffic[0], projected_alloc.allocated_bytes);
+    try std.testing.expectEqual(retained[0], projected_alloc.allocated_bytes - projected_alloc.freed_bytes);
+
+    for (traffic, retained) |allocated, live|
+        try std.testing.expect(live <= allocated);
+}
+
+test "sparse compositional graph projected block closure agrees with the full interface" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const framed: Property = .{ .region = 3, .kind = .authority };
+    const ports = [_]Property{ a, framed, b };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, b, .{ .set = false });
+    var arm = try EffectSummary.publish(allocator, &block, &ports);
+    defer arm.deinit(allocator);
+    var full = try EffectSummary.closeIterations(allocator, &ports, &.{&arm});
+    defer full.deinit(allocator);
+    var projected = try EffectSummary.closeBlocks(allocator, &ports, &.{&block});
+    defer projected.deinit(allocator);
+
+    try std.testing.expectEqual(full.effects.items.len, projected.effects.items.len);
+    for (full.effects.items, projected.effects.items) |*dense, *sparse| {
+        try std.testing.expectEqualSlices(Property, &.{ a, b }, sparse.ports);
+        for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+            for (0..8) |bits| {
+                const values = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+                const framed_value = bits & 4 != 0;
+                const input = [2]bool{ values[mapping[0]], values[mapping[1]] };
+                var dense_output: [3]bool = undefined;
+                var sparse_output: [2]bool = undefined;
+                const expected = dense.apply(
+                    &.{ mapping[0], 0, mapping[1] },
+                    &.{ input[0], framed_value, input[1] },
+                    &dense_output,
+                );
+                try std.testing.expectEqual(expected, sparse.apply(&mapping, &input, &sparse_output));
+                if (expected == null)
+                    try std.testing.expectEqual(dense_output, [3]bool{ sparse_output[0], framed_value, sparse_output[1] });
+            }
+        }
+    }
+}
+
+test "sparse compositional graph scopes fresh leaves by composition operand" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ generation, snapshot };
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var save: Block = .{};
+    defer save.deinit(allocator);
+    try save.emitFrom(allocator, snapshot, generation, .copy);
+    var fresh = try EffectSummary.publish(allocator, &renew, &ports);
+    defer fresh.deinit(allocator);
+    var capture = try EffectSummary.publish(allocator, &save, &ports);
+    defer capture.deinit(allocator);
+    var captured = try fresh.then(allocator, &capture);
+    defer captured.deinit(allocator);
+    var replaced = try captured.then(allocator, &fresh);
+    defer replaced.deinit(allocator);
+
+    const distinct = [2]u32{ 0, 1 };
+    const aliased = [2]u32{ 0, 0 };
+    try std.testing.expectEqualDeep(
+        captured.resolveLeaf(captured.outputs.items[0], &distinct),
+        captured.resolveLeaf(captured.outputs.items[1], &distinct),
+    );
+    try std.testing.expect(replaced.resolveLeaf(replaced.outputs.items[0], &distinct).fresh !=
+        replaced.resolveLeaf(replaced.outputs.items[1], &distinct).fresh);
+    try std.testing.expectEqualDeep(
+        replaced.resolveLeaf(replaced.outputs.items[0], &aliased),
+        replaced.resolveLeaf(replaced.outputs.items[1], &aliased),
+    );
+}
+
+test "sparse compositional graph reduces definite generation comparisons" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ generation, snapshot };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var check = try EffectSummary.publish(allocator, &block, &ports);
+    defer check.deinit(allocator);
+    try std.testing.expect(check.checks.items[0].other != null);
+    try block.emit(allocator, generation, .fresh);
+    try block.emitFrom(allocator, snapshot, generation, .copy);
+    var capture = try EffectSummary.publish(allocator, &block, &ports);
+    defer capture.deinit(allocator);
+    var valid = try capture.then(allocator, &check);
+    defer valid.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), valid.checks.items.len);
+    try std.testing.expect(valid.checks.items[0].other != null);
+
+    // Independent fresh writes cannot be simplified before aliasing
+    // is resolved: the second write may also replace the first.
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var fresh = try EffectSummary.publish(allocator, &renew, &ports);
+    defer fresh.deinit(allocator);
+    var renewed = try valid.then(allocator, &fresh);
+    defer renewed.deinit(allocator);
+    var residual = try renewed.then(allocator, &check);
+    defer residual.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), residual.checks.items.len);
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const first_name = try builder.fresh(allocator);
+    const second_name = try builder.fresh(allocator);
+    try std.testing.expect(!try builder.recordCheck(allocator, .{
+        .operand = first_name,
+        .other = second_name,
+        .expected = true,
+        .origin = @enumFromInt(17),
+    }));
+    _ = try builder.seal(allocator);
+    try std.testing.expectEqual(@as(usize, 2), builder.effect.nodes.items.len);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), builder.effect.apply(&.{}, &.{}, &.{}));
+
+    const last = residual.checks.items[1];
+    try std.testing.expect(last.other == null);
+    try std.testing.expect(residual.evaluate(last.operand, &.{ 0, 0 }, &.{ false, false }));
+    try std.testing.expect(!residual.evaluate(last.operand, &.{ 0, 1 }, &.{ false, false }));
+}
+
+test "sparse compositional graph evaluates mixed diagnostics in temporal order" {
+    const allocator = std.testing.allocator;
+    const occupancy: Property = .{ .region = 1, .kind = .occupancy };
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ occupancy, generation, snapshot };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, occupancy, .{ .require = true });
+    try block.emit(allocator, generation, .fresh);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var effect = try EffectSummary.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+
+    const previous: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    var input = [3]EffectSummary.Value{ .{ .boolean = false }, previous, previous };
+    var output: [3]EffectSummary.Value = undefined;
+    const distinct = [3]u32{ 0, 0, 1 };
+    const aliased = [3]u32{ 0, 0, 0 };
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), effect.applyValues(&distinct, &input, &output, 1));
+    input[0] = .{ .boolean = true };
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(2)), effect.applyValues(&distinct, &input, &output, 1));
+    try std.testing.expectEqual(null, effect.applyValues(&aliased, &input, &output, 1));
+    try std.testing.expect(output[0].boolean);
+    try std.testing.expectEqualDeep(output[1], output[2]);
+    try std.testing.expectEqual(@as(u64, 1), output[1].generation.invocation);
+}
+
+test "sparse compositional graph compares fresh names by a single bijection" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    var first = try EffectSummary.publish(allocator, &block, &.{generation});
+    defer first.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    var second = try EffectSummary.publish(allocator, &block, &.{generation});
+    defer second.deinit(allocator);
+    try std.testing.expect(first.nodes.items[2].fresh != second.nodes.items[2].fresh);
+    try std.testing.expectEqual(try first.rootHash(), try second.rootHash());
+    try std.testing.expect(try first.sameEffect(allocator, &second));
+
+    // The first root is shared physically, but still fixes the
+    // mapping of its fresh name for the second root.
+    const nodes = [_]EffectSummary.Node{
+        .{ .constant = false }, .{ .constant = true }, .{ .fresh = 0 }, .{ .fresh = 1 },
+    };
+    var shared_roots = [_]EffectSummary.Id{ @enumFromInt(2), @enumFromInt(2) };
+    var distinct_roots = [_]EffectSummary.Id{ @enumFromInt(2), @enumFromInt(3) };
+    var pool = nodes;
+    const ports = [_]Property{ generation, .{ .region = 2, .kind = .generation } };
+    const shared: EffectSummary = .{
+        .ports = &ports,
+        .nodes = .fromOwnedSlice(&pool),
+        .outputs = .fromOwnedSlice(&shared_roots),
+        .boolean_interface = false,
+    };
+    var distinct = shared;
+    distinct.outputs = .fromOwnedSlice(&distinct_roots);
+    try std.testing.expect(!try shared.sameEffect(allocator, &distinct));
+    try std.testing.expect(!try distinct.sameEffect(allocator, &shared));
+}
+
+test "sparse compositional graph closes mixed effects with bounded fresh names" {
+    const allocator = std.testing.allocator;
+    const occupancy: Property = .{ .region = 1, .kind = .occupancy };
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ occupancy, generation, snapshot };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, occupancy, .{ .require = true });
+    try block.emit(allocator, generation, .fresh);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var closure = try EffectSummary.closeBlocks(allocator, &ports, &.{&block});
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+    const repeated = &closure.effects.items[1];
+
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    const entry_generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 0, 1 } }) |mapping| {
+        for ([_]bool{ false, true }) |occupied| {
+            const input = [3]EffectSummary.Value{ .{ .boolean = occupied }, entry_generation, entry_generation };
+            var output: [3]EffectSummary.Value = undefined;
+            var expected: ?DiagnosticId = null;
+            var current = input;
+            for (1..5) |invocation| {
+                var next: [3]EffectSummary.Value = undefined;
+                expected = body.applyValues(&mapping, &current, &next, invocation);
+                if (expected != null) break;
+                current = next;
+            }
+            try std.testing.expectEqual(expected, repeated.applyValues(&mapping, &input, &output, 4));
+            if (expected == null) try std.testing.expectEqualDeep(current, output);
+        }
+    }
+
+    var unchecked: Block = .{};
+    defer unchecked.deinit(allocator);
+    try unchecked.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var entry_closure = try EffectSummary.closeBlocks(allocator, &ports, &.{&unchecked});
+    defer entry_closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), entry_closure.effects.items.len);
+    const entry_check = &entry_closure.effects.items[1];
+    try std.testing.expectEqual(@as(usize, 1), entry_check.checks.items.len);
+    const different: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), entry_check.applyValues(
+        &.{ 0, 1 },
+        &[_]EffectSummary.Value{ entry_generation, different },
+        &output,
+        1,
+    ));
+    try std.testing.expectEqual(null, entry_check.applyValues(
+        &.{ 0, 1 },
+        &[_]EffectSummary.Value{ entry_generation, entry_generation },
+        &output,
+        1,
+    ));
+}
+
+test "sparse compositional graph reduces nested generation comparisons with consistent aliasing" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const other: Property = .{ .region = 3, .kind = .generation };
+    const ports = [_]Property{ generation, snapshot, other };
+    for ([_]usize{ 0, 2 }) |compared| {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, other, .fresh);
+        try block.emit(allocator, generation, .fresh);
+        try block.emitOperands(allocator, ports[compared], ports[compared], snapshot, .require_same);
+        var effect = try EffectSummary.publish(allocator, &block, &ports);
+        defer effect.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), effect.checks.items.len);
+        try std.testing.expect(effect.checks.items[0].other == null);
+        const original: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+        const input = [_]EffectSummary.Value{original} ** 3;
+        const partitions = [_][3]u32{
+            .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+        };
+        for (partitions) |mapping| {
+            var storage = input;
+            storage[mapping[2]] = .{ .generation = .{ .invocation = 1, .name = 0 } };
+            storage[mapping[0]] = .{ .generation = .{ .invocation = 1, .name = 1 } };
+            const expected: ?DiagnosticId = if (std.meta.eql(storage[mapping[compared]], storage[mapping[1]]))
+                null
+            else
+                @enumFromInt(2);
+            var output: [3]EffectSummary.Value = undefined;
+            try std.testing.expectEqual(expected, effect.applyValues(&mapping, &input, &output, 1));
+        }
+    }
+}
+
+test "sparse compositional graph closes residual checks modulo local fresh names" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .generation };
+    const b: Property = .{ .region = 2, .kind = .generation };
+    const renewed: Property = .{ .region = 3, .kind = .generation };
+    const ports = [_]Property{ a, b, renewed };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, renewed, .fresh);
+    try block.emitOperands(allocator, a, a, b, .require_same);
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    try std.testing.expect(body.checks.items[0].other != null);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), twice.checks.items.len);
+    var closure = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closure.effects.items.len);
+    try std.testing.expect(try twice.sameEffect(allocator, &closure.effects.items[2]));
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (partitions) |mapping| {
+        for (0..8) |bits| {
+            var storage: [3]EffectSummary.Value = undefined;
+            for (&storage, 0..) |*cell, index|
+                cell.* = .{ .generation = .{ .invocation = 0, .name = (bits >> @intCast(index)) & 1 } };
+            const input = [3]EffectSummary.Value{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            var expected: ?DiagnosticId = null;
+            for (1..5) |iteration| {
+                storage[mapping[2]] = .{ .generation = .{ .invocation = iteration, .name = 0 } };
+                if (!std.meta.eql(storage[mapping[0]], storage[mapping[1]])) {
+                    expected = @enumFromInt(1);
+                    break;
+                }
+            }
+            var output: [3]EffectSummary.Value = undefined;
+            try std.testing.expectEqual(expected, twice.applyValues(&mapping, &input, &output, 4));
+            if (expected == null) {
+                for (0..3) |left| for (0..left) |right| {
+                    try std.testing.expectEqual(
+                        std.meta.eql(storage[mapping[left]], storage[mapping[right]]),
+                        std.meta.eql(output[left], output[right]),
+                    );
+                };
+            }
+        }
+    }
+}
+
+test "sparse compositional graph indexes distinct generation obligations" {
+    const allocator = std.testing.allocator;
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    defer builder.checked_generations.deinit(allocator);
+    defer builder.check_hashes.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const first = try builder.intern(allocator, .{ .input = 0 });
+    for (1..1025) |port| {
+        const second = try builder.intern(allocator, .{ .input = @intCast(port) });
+        try std.testing.expect(try builder.recordCheck(allocator, .{
+            .operand = first,
+            .other = second,
+            .expected = true,
+            .origin = @enumFromInt(port),
+        }));
+    }
+    try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), builder.generation_comparisons);
+
+    const other = builder.effect.checks.items[0].other.?;
+    try std.testing.expect(try builder.recordCheck(allocator, .{
+        .operand = other,
+        .other = first,
+        .expected = true,
+        .origin = @enumFromInt(0),
+    }));
+    try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), builder.generation_comparisons);
+}
+
+test "sparse compositional graph composes guarded control with ordered diagnostics" {
+    const allocator = std.testing.allocator;
+    const decision: Property = .{ .region = 1, .kind = .occupancy };
+    const resource: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ decision, resource };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, decision, .{ .require = true });
+    try block.emit(allocator, resource, .{ .require = true });
+    try block.emit(allocator, resource, .{ .set = false });
+    var arm = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+    defer arm.deinit(allocator);
+
+    var output: [2]bool = undefined;
+    const mapping = [2]u32{ 0, 1 };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, arm.execute(&mapping, &[_]bool{ false, false }, &output, 0));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, arm.execute(&mapping, &[_]bool{ true, false }, &output, 0));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, arm.execute(&mapping, &[_]bool{ true, true }, &output, 0));
+
+    var twice = try arm.then(allocator, &arm);
+    defer twice.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, twice.execute(&.{ 0, 0 }, &[_]bool{ true, true }, &output, 0));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, twice.execute(&mapping, &[_]bool{ true, true }, &output, 0));
+}
+
+test "sparse compositional graph composes a guarded loop closure with its exit" {
+    const allocator = std.testing.allocator;
+    const condition: Property = .{ .region = 1, .kind = .authority };
+    const resource: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ condition, resource };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, condition, .{ .require = true });
+    try block.emit(allocator, resource, .{ .require = true });
+    try block.emit(allocator, condition, .{ .set = false });
+    var body = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+    defer body.deinit(allocator);
+
+    var exit_block: Block = .{};
+    defer exit_block.deinit(allocator);
+    try exit_block.emit(allocator, condition, .{ .require = false });
+    var exit = try EffectSummary.publishBlock(allocator, &exit_block, &ports, 0);
+    defer exit.deinit(allocator);
+
+    var closure = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
+    defer closure.deinit(allocator);
+    var loop = try closure.then(allocator, &.{&exit});
+    defer loop.deinit(allocator);
+
+    for (0..4) |bits| {
+        const input = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+        const should_fail = input[0] and !input[1];
+        var normal = false;
+        var failure = false;
+        for (loop.effects.items) |*effect| {
+            var output: [2]bool = undefined;
+            switch (effect.execute(&.{ 0, 1 }, &input, &output, 0)) {
+                .disabled => {},
+                .normal => {
+                    normal = true;
+                    try std.testing.expectEqual([2]bool{ false, input[1] }, output);
+                },
+                .failure => |origin| {
+                    failure = true;
+                    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(1)), origin);
+                },
+            }
+        }
+        try std.testing.expectEqual(should_fail, failure);
+        try std.testing.expectEqual(!should_fail, normal);
+    }
+}
+
+test "sparse compositional graph composes correlated control alternatives" {
+    const allocator = std.testing.allocator;
+    const condition: Property = .{ .region = 1, .kind = .authority };
+    const stored: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ condition, stored };
+
+    var branches: [2]EffectSummary = undefined;
+    var initialized: usize = 0;
+    defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
+    var successors: [2]EffectSummary = undefined;
+    var initialized_successors: usize = 0;
+    defer for (successors[0..initialized_successors]) |*successor| successor.deinit(allocator);
+    for ([_]bool{ false, true }, &branches, &successors) |value, *branch, *successor| {
+        var write: Block = .{};
+        defer write.deinit(allocator);
+        try write.emit(allocator, condition, .{ .require = value });
+        try write.emit(allocator, stored, .{ .set = value });
+        branch.* = try EffectSummary.publishBlock(allocator, &write, &ports, 0);
+        initialized += 1;
+
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, stored, .{ .require = value });
+        try check.emit(allocator, condition, .{ .require = value });
+        successor.* = try EffectSummary.publishBlock(allocator, &check, &ports, 0);
+        initialized_successors += 1;
+    }
+    const choice: EffectSummary.Closure = .{ .effects = .fromOwnedSlice(&branches) };
+    var result = try choice.then(allocator, &.{ &successors[0], &successors[1] });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), result.effects.items.len);
+    for (0..4) |bits| {
+        const input = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+        var outcomes: usize = 0;
+        for (result.effects.items) |*effect| {
+            var output: [2]bool = undefined;
+            switch (effect.execute(&.{ 0, 1 }, &input, &output, 0)) {
+                .disabled => {},
+                .normal => {
+                    outcomes += 1;
+                    try std.testing.expectEqual([2]bool{ input[0], input[0] }, output);
+                },
+                .failure => return error.UnexpectedDiagnostic,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), outcomes);
+    }
+}
+
+test "sparse compositional graph skips contradicted successor guards without losing failures" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, port, .{ .set = false });
+    var clear = try EffectSummary.publish(allocator, &write, &.{port});
+    defer clear.deinit(allocator);
+    var test_guard: Block = .{};
+    defer test_guard.deinit(allocator);
+    try test_guard.emit(allocator, port, .{ .require = true });
+    var guard = try EffectSummary.publishBlock(allocator, &test_guard, &.{port}, 0);
+    defer guard.deinit(allocator);
+
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var alternatives = [_]EffectSummary{clear};
+    const choice: EffectSummary.Closure = .{ .effects = .fromOwnedSlice(&alternatives) };
+    var excluded = try choice.then(no_alloc.allocator(), &.{&guard});
+    defer excluded.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(@as(usize, 0), excluded.effects.items.len);
+
+    var checked: Block = .{};
+    defer checked.deinit(allocator);
+    try checked.emit(allocator, port, .{ .require = true });
+    try checked.emit(allocator, port, .{ .set = false });
+    var check_then_clear = try EffectSummary.publish(allocator, &checked, &.{port});
+    defer check_then_clear.deinit(allocator);
+    alternatives[0] = check_then_clear;
+    var reachable = try choice.then(allocator, &.{&guard});
+    defer reachable.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), reachable.effects.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, reachable.effects.items[0].execute(
+        &.{0},
+        &[_]bool{false},
+        &output,
+        0,
+    ));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, reachable.effects.items[0].execute(
+        &.{0},
+        &[_]bool{true},
+        &output,
+        0,
+    ));
+    var no_successor = try choice.then(allocator, &.{});
+    defer no_successor.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), no_successor.effects.items.len);
+    try std.testing.expect(try reachable.effects.items[0].sameEffect(allocator, &no_successor.effects.items[0]));
+}
+
+test "sparse compositional graph closes guarded iterations without retaining disabled paths" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, port, .{ .require = true });
+    try block.emit(allocator, port, .{ .set = false });
+    var arm = try EffectSummary.publishBlock(allocator, &block, &.{port}, 0);
+    defer arm.deinit(allocator);
+    var twice = try arm.then(allocator, &arm);
+    defer twice.deinit(allocator);
+    try std.testing.expect(twice.alwaysDisabled());
+
+    var closure = try EffectSummary.closeIterations(allocator, &.{port}, &.{&arm});
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&arm}, &.{
+        &closure.effects.items[0], &closure.effects.items[1],
+    }));
+}
