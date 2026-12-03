@@ -479,6 +479,7 @@ pub const RelocationSummary = struct {
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
     };
 
+    function: ?Graph.GlobalFunctionId = null,
     formals: []const Graph.GlobalBindingId = &.{},
     can_memoize: bool = true,
     operations: std.ArrayList(Operation) = .empty,
@@ -515,11 +516,16 @@ pub const RelocationSummary = struct {
         };
     }
 
-    fn deinitOwned(self: *RelocationSummary, allocator: std.mem.Allocator) void {
+    fn releaseOperations(self: *RelocationSummary, allocator: std.mem.Allocator) void {
         for (self.operations.items) |operation| {
             if (operation == .call) allocator.free(operation.call.mapping);
         }
         self.operations.deinit(allocator);
+        self.operations = .empty;
+    }
+
+    fn deinitOwned(self: *RelocationSummary, allocator: std.mem.Allocator) void {
+        self.releaseOperations(allocator);
         allocator.free(self.formals);
     }
 };
@@ -539,6 +545,10 @@ pub const RelocationSummaries = struct {
             self.allocator.destroy(summary);
         }
         self.entries.deinit(self.allocator);
+    }
+
+    pub fn releaseBody(self: *RelocationSummaries, function: Graph.GlobalFunctionId) void {
+        self.entries.get(function).?.?.releaseOperations(self.allocator);
     }
 
     pub fn infer(self: *RelocationSummaries, function: Graph.GlobalFunctionId) !*const RelocationSummary {
@@ -576,6 +586,7 @@ fn inferRelocationBody(
             try formals.append(allocator, binding);
     }
     var result: RelocationSummary = .{
+        .function = function,
         .formals = try formals.toOwnedSlice(allocator),
     };
     errdefer result.deinitOwned(allocator);

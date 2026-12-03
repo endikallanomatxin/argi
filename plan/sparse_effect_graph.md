@@ -1982,3 +1982,9 @@ concrete transfer, guarded relocation, and symbolic instruction publisher
 consume that relation, and both evaluators use the same relation semantics.
 An identity test remains available independently for substitutions that
 only compare coordinates.
+
+The publication session releases each function's lowered operation buffer
+and call mappings as soon as its reduced effect is cached. Later calls use
+the retained formal bindings to connect the cached effect. The independent
+stitched oracle owns its separate lowering and can still evaluate the
+operations for differential tests.

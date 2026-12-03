@@ -1221,6 +1221,8 @@ test "safety effect graph infers retirement from the real relocation implementat
                 defer callee.deinit(allocator);
                 var caller = try publisher.infer(@enumFromInt(index));
                 defer caller.deinit(allocator);
+                try std.testing.expectEqual(@as(usize, 0), (try publisher.lowering.infer(callee_id)).operations.capacity);
+                try std.testing.expectEqual(@as(usize, 0), (try publisher.lowering.infer(@enumFromInt(index))).operations.capacity);
                 const site_count = publisher.sites.items.len;
                 var repeated = try publisher.infer(@enumFromInt(index));
                 defer repeated.deinit(allocator);

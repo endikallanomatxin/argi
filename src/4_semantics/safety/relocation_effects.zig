@@ -38,7 +38,7 @@ pub const ReducedRelocations = struct {
 
         pub fn infer(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !EffectSummary {
             const summary = try self.lowering.infer(function);
-            return (try publishCached(self.lowering.allocator, summary, &self.sites, &self.cache)).share();
+            return (try publishCached(self.lowering.allocator, summary, &self.sites, &self.cache, &self.lowering)).share();
         }
 
         pub fn diagnosticSite(self: *const Publisher, origin: DiagnosticId) DiagnosticSite {
@@ -55,7 +55,7 @@ pub const ReducedRelocations = struct {
         var effect = compiled: {
             var cache: Cache = .empty;
             defer deinitCache(allocator, &cache);
-            break :compiled try compile(allocator, summary, &sites, &cache);
+            break :compiled try compile(allocator, summary, &sites, &cache, null);
         };
         errdefer effect.deinit(allocator);
         std.debug.assert(effect.hasExclusiveRoots());
@@ -155,15 +155,16 @@ pub const ReducedRelocations = struct {
         cache.deinit(allocator);
     }
 
-    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache) anyerror!EffectSummary {
+    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
         if (cache.get(summary)) |effect| return effect;
-        var compiled = try compile(allocator, summary, sites, cache);
+        var compiled = try compile(allocator, summary, sites, cache, lowering);
         errdefer compiled.deinit(allocator);
         try cache.put(allocator, summary, compiled);
+        if (lowering) |owner| owner.releaseBody(summary.function.?);
         return compiled;
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache) anyerror!EffectSummary {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
         const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
         defer allocator.free(ports);
         for (0..summary.formals.len) |region| {
@@ -194,7 +195,7 @@ pub const ReducedRelocations = struct {
                 },
                 .call => |call| {
                     index += 1;
-                    const callee = try publishCached(allocator, call.summary, sites, cache);
+                    const callee = try publishCached(allocator, call.summary, sites, cache, lowering);
                     const bound = try bindCall(allocator, &callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, sites);
                     if (result) |*prefix| prefix.deinit(allocator);
                     result = bound;
