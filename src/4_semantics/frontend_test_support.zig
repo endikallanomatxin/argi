@@ -1356,6 +1356,27 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 const summary = try summaries.infer(@enumFromInt(index));
                 var compiled = try common.CompiledRelocations.init(allocator, summary);
                 defer compiled.deinit();
+                var reduced = try common.ReducedRelocations.init(allocator, summary);
+                defer reduced.deinit(allocator);
+                for (0..4096) |bits| {
+                    var dense_occupancy: [4]bool = undefined;
+                    var dense_observed: [4]bool = undefined;
+                    var writable_bits: [4]bool = undefined;
+                    for (0..4) |slot| {
+                        dense_occupancy[slot] = bits & (@as(usize, 1) << @intCast(slot)) != 0;
+                        dense_observed[slot] = bits & (@as(usize, 1) << @intCast(slot + 4)) != 0;
+                        writable_bits[slot] = bits & (@as(usize, 1) << @intCast(slot + 8)) != 0;
+                    }
+                    var reduced_occupancy = dense_occupancy;
+                    var reduced_observed = dense_observed;
+                    try std.testing.expectEqual(
+                        try compiled.evaluate(allocator, &dense_occupancy, &writable_bits, &dense_observed),
+                        try reduced.evaluate(allocator, &reduced_occupancy, &writable_bits, &reduced_observed),
+                    );
+                    try std.testing.expectEqual(dense_occupancy, reduced_occupancy);
+                    try std.testing.expectEqual(dense_observed, reduced_observed);
+                }
+
                 try std.testing.expectEqual(@as(usize, 2), compiled.moves.count());
                 try std.testing.expectEqual(@as(usize, 4), compiled.functions.count());
                 var instances = compiled.moves.valueIterator();

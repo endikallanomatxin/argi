@@ -1668,3 +1668,15 @@ a reachable diagnostic follows ordinary composition even when the
 successor cannot run. A failing allocator validates the allocation-free
 case, and a second case verifies that an earlier diagnostic survives.
 The alternative iterator still examines the pair interfaces.
+
+Reduced publication now has a frontend-backed comparison for the
+relocation fragment. The adapter consumes inferred relocation
+summaries, translates each move using the existing elementary
+operations, and composes callees in caller coordinates. The
+`173_virtual_relocates` fixture compares its four-formal wrapper
+against the stitched interpreter for all 4,096 Boolean inputs over
+occupancy, authority and observations. Both paths agree on normal
+reachability and published state. This adapter uses exact external
+coordinates in evaluation and still walks inferred calls when
+building a summary. It is an experimental consumer of existing
+inference, not a production replacement.

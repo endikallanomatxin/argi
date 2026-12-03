@@ -4809,6 +4809,81 @@ const AliasEffect = struct {
     }
 };
 
+// Exercise reduced publication on the relocation summaries inferred
+// from the semantic graph, using the same elementary move operations.
+pub const ReducedRelocations = struct {
+    effect: AliasEffect,
+
+    pub fn init(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary) !ReducedRelocations {
+        const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
+        defer allocator.free(ports);
+        const mapping = try allocator.alloc(relocation.Region, summary.formals.len);
+        defer allocator.free(mapping);
+        for (mapping, 0..) |*entry, region| {
+            const id = std.math.cast(u32, region) orelse return error.InvalidInterface;
+            entry.* = @enumFromInt(id);
+            ports[region * 3 ..][0..3].* = .{
+                .{ .region = id, .kind = .occupancy },
+                .{ .region = id, .kind = .authority },
+                .{ .region = id, .kind = .observation },
+            };
+        }
+        return .{ .effect = try compile(allocator, summary, ports, mapping) };
+    }
+
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region) anyerror!AliasEffect {
+        var result = try AliasEffect.publish(allocator, &.{}, ports);
+        errdefer result.deinit(allocator);
+        for (summary.operations.items) |operation| {
+            var next = switch (operation) {
+                .move => |local| move: {
+                    var block: Block = .{};
+                    defer block.deinit(allocator);
+                    try CompiledRelocations.emitMove(&block, allocator, .{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] });
+                    break :move try AliasEffect.publish(allocator, &block, ports);
+                },
+                .call => |call| call: {
+                    const nested = try allocator.alloc(relocation.Region, call.mapping.len);
+                    defer allocator.free(nested);
+                    for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
+                    break :call try compile(allocator, call.summary, ports, nested);
+                },
+            };
+            defer next.deinit(allocator);
+            const composed = try result.then(allocator, &next);
+            result.deinit(allocator);
+            result = composed;
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {
+        self.effect.deinit(allocator);
+    }
+
+    pub fn evaluate(self: *const ReducedRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
+        const width = self.effect.ports.len;
+        if (occupancy.len != width / 3 or occupancy.len != writable.len or occupancy.len != observations.len)
+            return error.InvalidInterface;
+        const mapping = try allocator.alloc(u32, width);
+        defer allocator.free(mapping);
+        const input = try allocator.alloc(bool, width);
+        defer allocator.free(input);
+        const output = try allocator.alloc(bool, width);
+        defer allocator.free(output);
+        for (occupancy, writable, observations, 0..) |occupied, write, observed, index| {
+            @memset(mapping[index * 3 ..][0..3], @as(u32, @intCast(index)));
+            input[index * 3 ..][0..3].* = .{ occupied, write, observed };
+        }
+        if (self.effect.apply(mapping, input, output) != null) return false;
+        for (occupancy, observations, 0..) |*occupied, *observed, index| {
+            occupied.* = output[index * 3];
+            observed.* = output[index * 3 + 2];
+        }
+        return true;
+    }
+};
+
 test "sparse compositional graph checks alias conditions without enumerating partitions" {
     const allocator = std.testing.allocator;
     const ports = [_]Property{
