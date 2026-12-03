@@ -1750,3 +1750,10 @@ coordinate in the key. With distinct sites in all twelve doubling
 wrappers, the focused Debug test requested 307 allocations after
 this change, down from 494 with the previous key. The frontend
 fixture still distinguishes diagnostics at the two leaf calls.
+
+The doubling regression also measures retained memory after all
+construction caches are released. On the Debug host the direct
+leaf retained 628 bytes. One, six and twelve wrapper levels each
+retained 668 bytes, despite representing 2, 64 and 4,096 leaf
+calls. The test asserts the plateau across wrapper depths rather
+than pinning byte counts to one allocator or target.

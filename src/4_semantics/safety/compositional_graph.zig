@@ -6645,17 +6645,24 @@ test "sparse compositional graph reuses reduced effects in a repeated relocation
             },
         });
     }
-    var tracker = std.testing.FailingAllocator.init(allocator, .{});
-    const gpa = tracker.allocator();
-    {
-        var reduced = try ReducedRelocations.init(gpa, &summaries[summaries.len - 1]);
-        defer reduced.deinit(gpa);
-        try std.testing.expect(tracker.allocations < 400);
-        var occupancy = [2]bool{ true, false };
-        var observations = [2]bool{ true, true };
-        try std.testing.expect(try reduced.evaluate(allocator, &occupancy, &.{ true, true }, &observations));
-        try std.testing.expectEqual([2]bool{ true, false }, occupancy);
-        try std.testing.expectEqual([2]bool{ false, false }, observations);
+    var retained: [4]usize = undefined;
+    for ([_]usize{ 0, 1, 6, 12 }, &retained) |depth, *bytes| {
+        var tracker = std.testing.FailingAllocator.init(allocator, .{});
+        const gpa = tracker.allocator();
+        {
+            var reduced = try ReducedRelocations.init(gpa, &summaries[depth]);
+            defer reduced.deinit(gpa);
+            try std.testing.expect(tracker.allocations < 400);
+            bytes.* = tracker.allocated_bytes - tracker.freed_bytes;
+            var occupancy = [2]bool{ true, false };
+            var observations = [2]bool{ true, true };
+            try std.testing.expect(try reduced.evaluate(allocator, &occupancy, &.{ true, true }, &observations));
+            try std.testing.expectEqual([2]bool{ true, false }, occupancy);
+            try std.testing.expectEqual([2]bool{ false, false }, observations);
+        }
+        try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
     }
-    try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
+    try std.testing.expect(retained[0] <= retained[1]);
+    try std.testing.expectEqual(retained[1], retained[2]);
+    try std.testing.expectEqual(retained[1], retained[3]);
 }
