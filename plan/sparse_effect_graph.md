@@ -1420,3 +1420,10 @@ through temporary storage has period two: its first and third
 powers match, while its adjacent powers differ. A closure must
 retain both outcomes rather than publish the first repeated power
 as the only exit.
+
+Successful obligations now establish alias facts when their two
+arms have opposite known values. The proof can use constants and
+earlier successful obligations. Later checks and normal exit roots
+can use the inferred alias fact, while the originating diagnostic
+retains its operand. This certifies equality of the second and
+third powers in the delayed-failure regression.

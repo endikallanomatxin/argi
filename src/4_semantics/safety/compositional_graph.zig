@@ -3748,6 +3748,11 @@ const AliasEffect = struct {
         input: u32,
         select: struct { read: u32, write: u32, value: Id, fallback: Id },
     };
+    fn aliasKey(read: u32, write: u32) u64 {
+        const high: u64 = @max(read, write);
+        return (high << 32) | @min(read, write);
+    }
+
     const Check = struct { operand: Id, expected: bool, origin: DiagnosticId };
     const Write = struct { port: u32, value: Id };
     const Builder = struct {
@@ -3756,6 +3761,7 @@ const AliasEffect = struct {
         writes: std.ArrayList(Write) = .empty,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
+        known_alias: std.AutoHashMapUnmanaged(u64, bool) = .empty,
         unreferenced: std.AutoHashMapUnmanaged(Id, void) = .empty,
 
         fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
@@ -3763,10 +3769,31 @@ const AliasEffect = struct {
             _ = self.unreferenced.remove(check.operand);
         }
 
+        fn followKnownAlias(self: *const Builder, term: Id) Id {
+            var current = term;
+            while (@intFromEnum(current) < self.effect.nodes.items.len) {
+                const node = self.effect.nodes.items[@intFromEnum(current)];
+                if (node != .select) break;
+                const select = node.select;
+                const aliases = self.known_alias.get(aliasKey(select.read, select.write)) orelse break;
+                current = if (aliases) select.value else select.fallback;
+            }
+            return current;
+        }
+
+        fn knownValue(self: *const Builder, term: Id) ?bool {
+            return switch (self.followKnownAlias(term)) {
+                .no => false,
+                .yes => true,
+                else => |resolved| self.passed.get(resolved),
+            };
+        }
+
         fn proves(self: *const Builder, operand: Id, expected: bool) bool {
             const constant: Id = if (expected) .yes else .no;
             var current = operand;
             while (true) {
+                current = self.followKnownAlias(current);
                 if (current == constant) return true;
                 if (self.passed.get(current)) |value| return value == expected;
                 if (@intFromEnum(current) >= self.effect.nodes.items.len) return false;
@@ -3779,7 +3806,9 @@ const AliasEffect = struct {
         }
 
         // Earlier checks constrain only paths that reach this check.
-        fn recordCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
+        fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
+            var check = original;
+            check.operand = self.followKnownAlias(check.operand);
             if (self.proves(check.operand, check.expected)) return true;
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
                 try self.appendCheck(allocator, check);
@@ -3792,11 +3821,27 @@ const AliasEffect = struct {
                 return false;
             }
             entry.value_ptr.* = check.expected;
+            if (@intFromEnum(check.operand) < self.effect.nodes.items.len) {
+                const node = self.effect.nodes.items[@intFromEnum(check.operand)];
+                if (node == .select) {
+                    const select = node.select;
+                    if (self.knownValue(select.value)) |selected| {
+                        if (self.knownValue(select.fallback)) |fallback| {
+                            if (selected != fallback) try self.known_alias.put(
+                                allocator,
+                                aliasKey(select.read, select.write),
+                                check.expected == selected,
+                            );
+                        }
+                    }
+                }
+            }
             try self.appendCheck(allocator, check);
             return true;
         }
 
-        fn appendOutput(self: *Builder, allocator: std.mem.Allocator, term: Id) !void {
+        fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
+            const term = self.followKnownAlias(original);
             const output: Id = if (self.passed.get(term)) |value|
                 if (value) .yes else .no
             else
@@ -3977,6 +4022,7 @@ const AliasEffect = struct {
         defer builder.interned.deinit(allocator);
         defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
@@ -4087,9 +4133,7 @@ const AliasEffect = struct {
                             current = resolved;
                         },
                         .select => |select| {
-                            const low: u64 = @min(select.read, select.write);
-                            const high: u64 = @max(select.read, select.write);
-                            const key = (high << 32) | low;
+                            const key = aliasKey(select.read, select.write);
                             const decision = try self.assumptions.getOrPut(allocator, key);
                             if (!decision.found_existing) {
                                 decision.value_ptr.* = false;
@@ -4159,6 +4203,7 @@ const AliasEffect = struct {
         if (!second.boundary_only or second.outputs.items.len != second.ports.len) return null;
         var builder: Builder = .{};
         defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
         var published = false;
         defer if (!published) builder.effect.deinit(allocator);
 
@@ -4214,6 +4259,7 @@ const AliasEffect = struct {
         defer builder.interned.deinit(allocator);
         defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
@@ -5100,6 +5146,7 @@ test "sparse compositional graph retains failures reached only after another ite
     try std.testing.expect(!try body.sameEffect(allocator, &twice));
     var three_times = try twice.then(allocator, &body);
     defer three_times.deinit(allocator);
+    try std.testing.expect(try twice.sameEffect(allocator, &three_times));
 
     for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
         var output: [2]bool = undefined;
