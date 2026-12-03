@@ -18,43 +18,12 @@ pub const ReducedRelocations = struct {
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
-    const CacheKey = struct {
-        summary: *const relocation.RelocationSummary,
-        mapping: []const relocation.Region,
-        call: ?Site,
-    };
-    const CacheContext = struct {
-        pub fn hash(_: CacheContext, key: CacheKey) u64 {
-            var state = std.hash.Wyhash.init(@intFromPtr(key.summary));
-            std.hash.autoHash(&state, key.call);
-            state.update(std.mem.sliceAsBytes(key.mapping));
-            return state.final();
-        }
-
-        pub fn eql(_: CacheContext, left: CacheKey, right: CacheKey) bool {
-            return left.summary == right.summary and left.call == right.call and
-                std.mem.eql(relocation.Region, left.mapping, right.mapping);
-        }
-    };
-    const Cache = std.HashMapUnmanaged(CacheKey, EffectSummary, CacheContext, std.hash_map.default_max_load_percentage);
+    const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, EffectSummary);
 
     effect: EffectSummary,
     diagnostic_sites: []DiagnosticSite,
 
     pub fn init(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary) !ReducedRelocations {
-        const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
-        defer allocator.free(ports);
-        const mapping = try allocator.alloc(relocation.Region, summary.formals.len);
-        defer allocator.free(mapping);
-        for (mapping, 0..) |*entry, region| {
-            const id = std.math.cast(u32, region) orelse return error.InvalidInterface;
-            entry.* = @enumFromInt(id);
-            ports[region * 3 ..][0..3].* = .{
-                .{ .region = id, .kind = .occupancy },
-                .{ .region = id, .kind = .authority },
-                .{ .region = id, .kind = .observation },
-            };
-        }
         var sites: std.ArrayList(DiagnosticSite) = .empty;
         defer sites.deinit(allocator);
         var effect = compiled: {
@@ -62,12 +31,11 @@ pub const ReducedRelocations = struct {
             defer {
                 var entries = cache.iterator();
                 while (entries.next()) |entry| {
-                    allocator.free(entry.key_ptr.mapping);
                     entry.value_ptr.deinit(allocator);
                 }
                 cache.deinit(allocator);
             }
-            break :compiled try compile(allocator, summary, ports, mapping, &sites, null, &cache);
+            break :compiled try compile(allocator, summary, &sites, &cache);
         };
         errdefer effect.deinit(allocator);
         std.debug.assert(effect.hasExclusiveRoots());
@@ -79,23 +47,9 @@ pub const ReducedRelocations = struct {
         return .{ .effect = effect, .diagnostic_sites = live_sites };
     }
 
-    fn inheritedCallSite(summary: *const relocation.RelocationSummary, site: ?Site) ?Site {
-        if (site == null) return null;
-        for (summary.operations.items) |operation| {
-            switch (operation) {
-                .move => return site,
-                .call => |call| if (call.site == null) return site,
-            }
-        }
-        // Every child installs its own nearest call site.
-        return null;
-    }
-
     const MoveStream = struct {
         summary: *const relocation.RelocationSummary,
-        mapping: []const relocation.Region,
         sites: *std.ArrayList(DiagnosticSite),
-        call_site: ?Site,
         index: usize,
         move_site: ?Site = null,
         instructions: ?relocation.RelocationInstructions = null,
@@ -109,10 +63,7 @@ pub const ReducedRelocations = struct {
                 const move = operation.move;
                 self.index += 1;
                 self.move_site = move.site;
-                self.instructions = relocation.relocationInstructions(.{
-                    self.mapping[@intFromEnum(move.regions[0])],
-                    self.mapping[@intFromEnum(move.regions[1])],
-                }, true);
+                self.instructions = relocation.relocationInstructions(move.regions, true);
                 self.offset = 0;
             }
             var instruction = self.instructions.?.storage[self.offset];
@@ -124,12 +75,56 @@ pub const ReducedRelocations = struct {
         }
         fn recordSite(self: *MoveStream, allocator: std.mem.Allocator, step: u32) !DiagnosticId {
             const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
-            try self.sites.append(allocator, .{ .move = self.move_site, .call = self.call_site, .step = step });
+            try self.sites.append(allocator, .{ .move = self.move_site, .call = null, .step = step });
             return @enumFromInt(origin);
         }
     };
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site, cache: *Cache) anyerror!EffectSummary {
+    fn bindCall(allocator: std.mem.Allocator, effect: *const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
+        const width = try std.math.mul(usize, mapping.len, 3);
+        if (width == ports.len) identity: {
+            for (mapping, 0..) |region, index|
+                if (@intFromEnum(region) != index) break :identity;
+            if (call_site != null) {
+                for (effect.checks.items) |check|
+                    if (sites.items[@intFromEnum(check.origin.?)].call == null) break :identity;
+            }
+            return effect.share();
+        }
+
+        var inline_binding: [24]u32 = undefined;
+        const binding = if (width <= inline_binding.len) inline_binding[0..width] else try allocator.alloc(u32, width);
+        defer if (width > inline_binding.len) allocator.free(binding);
+        for (mapping, 0..) |region, index| {
+            const start = try std.math.mul(u32, @intFromEnum(region), 3);
+            binding[index * 3 ..][0..3].* = .{ start, try std.math.add(u32, start, 1), try std.math.add(u32, start, 2) };
+        }
+        var bound = try effect.rebind(allocator, ports, binding);
+        errdefer bound.deinit(allocator);
+        if (call_site != null) {
+            for (bound.checks.items) |*check| {
+                var site = sites.items[@intFromEnum(check.origin.?)];
+                if (site.call != null) continue;
+                site.call = call_site;
+                const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
+                try sites.append(allocator, site);
+                check.origin = @enumFromInt(origin);
+            }
+        }
+        return bound;
+    }
+
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache) anyerror!EffectSummary {
+        const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
+        defer allocator.free(ports);
+        for (0..summary.formals.len) |region| {
+            const id = std.math.cast(u32, region) orelse return error.InvalidInterface;
+            ports[region * 3 ..][0..3].* = .{
+                .{ .region = id, .kind = .occupancy },
+                .{ .region = id, .kind = .authority },
+                .{ .region = id, .kind = .observation },
+            };
+        }
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         var index: usize = 0;
@@ -141,9 +136,7 @@ pub const ReducedRelocations = struct {
                 .move => move: {
                     var stream: MoveStream = .{
                         .summary = summary,
-                        .mapping = mapping,
                         .sites = sites,
-                        .call_site = call_site,
                         .index = index,
                     };
                     const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
@@ -152,25 +145,14 @@ pub const ReducedRelocations = struct {
                 },
                 .call => |call| call: {
                     index += 1;
-                    var small: [8]relocation.Region = undefined;
-                    const nested = if (call.mapping.len <= small.len)
-                        small[0..call.mapping.len]
-                    else
-                        try allocator.alloc(relocation.Region, call.mapping.len);
-                    defer if (call.mapping.len > small.len) allocator.free(nested);
-                    for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
-                    var key: CacheKey = .{
-                        .summary = call.summary,
-                        .mapping = nested,
-                        .call = inheritedCallSite(call.summary, call.site orelse call_site),
-                    };
-                    if (cache.getPtr(key)) |cached| break :call cached.share();
-                    var compiled = try compile(allocator, call.summary, ports, nested, sites, key.call, cache);
-                    errdefer compiled.deinit(allocator);
-                    key.mapping = try allocator.dupe(relocation.Region, nested);
-                    errdefer allocator.free(key.mapping);
-                    try cache.put(allocator, key, compiled);
-                    break :call compiled.share();
+                    if (cache.getPtr(call.summary)) |cached|
+                        break :call try bindCall(allocator, cached, call.mapping, ports, call.site, sites);
+                    var compiled = try compile(allocator, call.summary, sites, cache);
+                    {
+                        errdefer compiled.deinit(allocator);
+                        try cache.put(allocator, call.summary, compiled);
+                    }
+                    break :call try bindCall(allocator, &compiled, call.mapping, ports, call.site, sites);
                 },
             };
             if (result) |*prefix| {

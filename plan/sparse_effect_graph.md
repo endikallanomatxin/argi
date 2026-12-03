@@ -1872,3 +1872,11 @@ all three-slot alias partitions and Boolean entries, including
 coalescing two formals onto one caller coordinate. This
 implementation traverses the published term array during rebinding
 and builds extra exits by scanning bound outputs.
+
+Inferred relocations now compile each function in its own interface.
+The construction cache is indexed by the inferred callee alone.
+A call binds the reduced publication to caller coordinates, keeping
+an existing nearest call site and filling it only for diagnostics
+that lack one. An identity binding can share the publication when
+it needs no metadata changes. The frontend differential cases cover
+wider caller interfaces, aliasing and distinct diagnostic origins.
