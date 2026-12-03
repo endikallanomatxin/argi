@@ -1589,3 +1589,12 @@ diagnostic roots there are finitely many such pairs. The entry
 equality regression retains one obligation, accepts equal input
 names and reports the original diagnostic for distinct names.
 Fresh-dependent residual checks still stop the experiment.
+
+Generation comparison now walks aligned decision DAGs in
+dependency order and memoizes operand pairs. It follows both
+arms of the same predicate, or compares a decision with one
+leaf. This projects fresh names out of a nested diagnostic when
+the leaf comparisons establish its Boolean result. The test
+compares against two concrete writes for all five alias partitions.
+Unaligned predicates and unresolved leaf equality still fall
+back to a binary obligation.

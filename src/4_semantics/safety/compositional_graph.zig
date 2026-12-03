@@ -3830,33 +3830,52 @@ const AliasEffect = struct {
 
         fn reduceGenerationCheck(self: *Builder, allocator: std.mem.Allocator, left: Id, right: Id) !?Id {
             if (self.compareGenerationLeaves(left, right)) |result| return result;
-            const left_node = self.effect.nodes.items[@intFromEnum(left)];
-            const right_node = self.effect.nodes.items[@intFromEnum(right)];
-            const decision = if (left_node == .select)
-                left_node.select
-            else if (right_node == .select)
-                right_node.select
-            else
-                return null;
-            if (left_node == .select and right_node == .select and
-                aliasKey(left_node.select.read, left_node.select.write) !=
-                    aliasKey(right_node.select.read, right_node.select.write)) return null;
+            const Pair = struct { left: Id, right: Id };
+            const root: Pair = .{ .left = left, .right = right };
+            var pending: std.ArrayList(Pair) = .empty;
+            defer pending.deinit(allocator);
+            var results: std.AutoHashMapUnmanaged(Pair, Id) = .empty;
+            defer results.deinit(allocator);
+            try pending.append(allocator, root);
+            while (pending.items.len != 0) {
+                const pair = pending.items[pending.items.len - 1];
+                if (self.compareGenerationLeaves(pair.left, pair.right)) |result| {
+                    try results.put(allocator, pair, result);
+                    _ = pending.pop();
+                    continue;
+                }
+                const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
+                const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
+                const decision = if (lhs == .select) lhs.select else if (rhs == .select) rhs.select else return null;
+                if (lhs == .select and rhs == .select and
+                    aliasKey(lhs.select.read, lhs.select.write) != aliasKey(rhs.select.read, rhs.select.write)) return null;
 
-            const yes = self.compareGenerationLeaves(
-                if (left_node == .select) left_node.select.value else left,
-                if (right_node == .select) right_node.select.value else right,
-            ) orelse return null;
-            const no = self.compareGenerationLeaves(
-                if (left_node == .select) left_node.select.fallback else left,
-                if (right_node == .select) right_node.select.fallback else right,
-            ) orelse return null;
-            if (yes == no) return yes;
-            return try self.intern(allocator, .{ .select = .{
-                .read = decision.read,
-                .write = decision.write,
-                .value = yes,
-                .fallback = no,
-            } });
+                const selected: Pair = .{
+                    .left = if (lhs == .select) lhs.select.value else pair.left,
+                    .right = if (rhs == .select) rhs.select.value else pair.right,
+                };
+                const fallback: Pair = .{
+                    .left = if (lhs == .select) lhs.select.fallback else pair.left,
+                    .right = if (rhs == .select) rhs.select.fallback else pair.right,
+                };
+                const yes = results.get(selected) orelse {
+                    try pending.append(allocator, selected);
+                    continue;
+                };
+                const no = results.get(fallback) orelse {
+                    try pending.append(allocator, fallback);
+                    continue;
+                };
+                const result = if (yes == no) yes else try self.intern(allocator, .{ .select = .{
+                    .read = decision.read,
+                    .write = decision.write,
+                    .value = yes,
+                    .fallback = no,
+                } });
+                try results.put(allocator, pair, result);
+                _ = pending.pop();
+            }
+            return results.get(root).?;
         }
 
         // Earlier checks constrain only paths that reach this check.
@@ -6026,4 +6045,37 @@ test "sparse compositional graph closes mixed effects with bounded fresh names" 
         &output,
         1,
     ));
+}
+
+test "sparse compositional graph reduces nested generation comparisons with consistent aliasing" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const other: Property = .{ .region = 3, .kind = .generation };
+    const ports = [_]Property{ generation, snapshot, other };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, other, .fresh);
+    try block.emit(allocator, generation, .fresh);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var effect = try AliasEffect.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), effect.checks.items.len);
+    try std.testing.expect(effect.checks.items[0].other == null);
+    const original: AliasEffect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    const input = [_]AliasEffect.Value{original} ** 3;
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (partitions) |mapping| {
+        var storage = input;
+        storage[mapping[2]] = .{ .generation = .{ .invocation = 1, .name = 0 } };
+        storage[mapping[0]] = .{ .generation = .{ .invocation = 1, .name = 1 } };
+        const expected: ?DiagnosticId = if (std.meta.eql(storage[mapping[0]], storage[mapping[1]]))
+            null
+        else
+            @enumFromInt(2);
+        var output: [3]AliasEffect.Value = undefined;
+        try std.testing.expectEqual(expected, effect.applyValues(&mapping, &input, &output, 1));
+    }
 }
