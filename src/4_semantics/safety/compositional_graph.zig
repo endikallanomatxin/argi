@@ -3763,9 +3763,24 @@ const AliasEffect = struct {
             _ = self.unreferenced.remove(check.operand);
         }
 
+        fn proves(self: *const Builder, operand: Id, expected: bool) bool {
+            const constant: Id = if (expected) .yes else .no;
+            var current = operand;
+            while (true) {
+                if (current == constant) return true;
+                if (self.passed.get(current)) |value| return value == expected;
+                if (@intFromEnum(current) >= self.effect.nodes.items.len) return false;
+                const node = self.effect.nodes.items[@intFromEnum(current)];
+                if (node != .select) return false;
+                const select = node.select;
+                if (select.value != constant and self.passed.get(select.value) != expected) return false;
+                current = select.fallback;
+            }
+        }
+
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
-            if (check.operand == (if (check.expected) Id.yes else Id.no)) return true;
+            if (self.proves(check.operand, check.expected)) return true;
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
                 try self.appendCheck(allocator, check);
                 return false;
@@ -5058,6 +5073,7 @@ test "sparse compositional graph certifies stable powers by their published root
     defer squared.deinit(allocator);
     var cubed = try squared.then(allocator, &body);
     defer cubed.deinit(allocator);
+    try std.testing.expect(try body.sameEffect(allocator, &squared));
     try std.testing.expect(try squared.sameEffect(allocator, &cubed));
 
     block.operations.items[0].diagnostic = @enumFromInt(17);

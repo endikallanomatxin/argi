@@ -1402,3 +1402,11 @@ potentially aliased write stabilizes between the second and third
 powers. Keeping the same values but changing the diagnostic fails
 the certificate. Structural comparison can miss semantic equality
 and does not provide a general loop closure or a convergence guarantee.
+
+Ordered checks can now use a prior successful check through an
+alias decision chain. A selected arm must already establish the
+expected value before the proof proceeds through the fallback.
+For the stable-power regression this proves the second iteration's
+conditional obligation from the first check and the intervening
+write. The first and second powers therefore have the same
+published effect, including the first diagnostic.
