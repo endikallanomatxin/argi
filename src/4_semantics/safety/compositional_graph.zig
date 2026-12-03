@@ -4215,6 +4215,49 @@ const AliasEffect = struct {
         return builder.seal(allocator);
     }
 
+    // Structural equivalence of the published roots proves equality of
+    // transitions and first diagnostics for every admissible entry.
+    fn sameEffect(self: *const AliasEffect, allocator: std.mem.Allocator, other: *const AliasEffect) !bool {
+        if (self.ports.len != other.ports.len or
+            self.checks.items.len != other.checks.items.len or
+            self.outputs.items.len != other.outputs.items.len) return false;
+        for (self.ports, other.ports) |left, right|
+            if (!std.meta.eql(left, right)) return false;
+
+        const Pair = struct { left: Id, right: Id };
+        var pending: std.ArrayList(Pair) = .empty;
+        defer pending.deinit(allocator);
+        var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+        defer seen.deinit(allocator);
+        for (self.checks.items, other.checks.items) |left, right| {
+            if (left.expected != right.expected or left.origin != right.origin) return false;
+            try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
+        }
+        for (self.outputs.items, other.outputs.items) |left, right|
+            try pending.append(allocator, .{ .left = left, .right = right });
+
+        while (pending.pop()) |pair| {
+            if (self.nodes.items.ptr == other.nodes.items.ptr and pair.left == pair.right) continue;
+            const entry = try seen.getOrPut(allocator, pair);
+            if (entry.found_existing) continue;
+            const left = self.nodes.items[@intFromEnum(pair.left)];
+            const right = other.nodes.items[@intFromEnum(pair.right)];
+            if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            switch (left) {
+                .constant => |value| if (value != right.constant) return false,
+                .input => |port| if (port != right.input) return false,
+                .select => |select| {
+                    const rhs = right.select;
+                    if (@min(select.read, select.write) != @min(rhs.read, rhs.write) or
+                        @max(select.read, select.write) != @max(rhs.read, rhs.write)) return false;
+                    try pending.append(allocator, .{ .left = select.value, .right = rhs.value });
+                    try pending.append(allocator, .{ .left = select.fallback, .right = rhs.fallback });
+                },
+            }
+        }
+        return true;
+    }
+
     fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
@@ -4998,4 +5041,29 @@ test "sparse compositional graph shares terms across a write on an independent p
     var packed_result = try with_dead_root.then(allocator, &suffix);
     defer packed_result.deinit(allocator);
     try std.testing.expectEqual(with_dead_root.nodes.items.len - 1, packed_result.nodes.items.len);
+}
+
+test "sparse compositional graph certifies stable powers by their published roots" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, b, .{ .set = true });
+    var body = try AliasEffect.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    var squared = try body.then(allocator, &body);
+    defer squared.deinit(allocator);
+    var cubed = try squared.then(allocator, &body);
+    defer cubed.deinit(allocator);
+    try std.testing.expect(try squared.sameEffect(allocator, &cubed));
+
+    block.operations.items[0].diagnostic = @enumFromInt(17);
+    var different = try AliasEffect.publish(allocator, &block, &ports);
+    defer different.deinit(allocator);
+    var different_squared = try different.then(allocator, &different);
+    defer different_squared.deinit(allocator);
+    try std.testing.expect(!try squared.sameEffect(allocator, &different_squared));
 }

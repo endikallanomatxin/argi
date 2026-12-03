@@ -1393,3 +1393,12 @@ summaries with the same coordinate slice can skip the elementwise
 interface comparison. The allocation accounting test tracks both
 shared arrays and verifies reclamation when the final result is
 released.
+
+Published roots now provide a sufficient fixed-point certificate
+for deterministic powers. The comparison follows pairs of terms
+independently of numbering and checks the ordered diagnostics and
+every normal output. In the regression, a check followed by a
+potentially aliased write stabilizes between the second and third
+powers. Keeping the same values but changing the diagnostic fails
+the certificate. Structural comparison can miss semantic equality
+and does not provide a general loop closure or a convergence guarantee.
