@@ -4126,11 +4126,38 @@ pub const SafetyChecker = struct {
         if (values.len != 2) return .{};
         const source_place = values[0].referenced_place orelse return .{};
         const destination = values[1].referenced_place orelse return .{};
+        const source_state = state.initializednessAtPlace(source_place);
+        const destination_state = state.initializednessAtPlace(destination);
+        switch (try self.checkRelocation(source, source_place, destination, source_state, destination_state)) {
+            .ready => {},
+            .rejected => return .{},
+            .unavailable_source => {
+                try self.requireInitialized(@enumFromInt(0), source, source_state);
+                return .{};
+            },
+        }
+        // Materialize the transferred payload before retiring its source.
+        if (destination_state == .deinitialized)
+            try self.refreshStorageGenerationChecked(source, state, destination);
+        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
+        try state.setPlace(destination, .initialized, value);
+        try state.markMoved(source_place, .{}, source);
+        return .{};
+    }
+
+    const RelocationCheck = enum { ready, rejected, unavailable_source };
+
+    fn checkRelocation(
+        self: *SafetyChecker,
+        source: primitives.SourceRef,
+        from: facts.Place,
+        to: facts.Place,
+        source_state: value_state.Initializedness,
+        destination_state: value_state.Initializedness,
+    ) !RelocationCheck {
         const semantics = @import("relocation_semantics.zig");
         // Body checking can temporarily replace the fact allocator.
         if (self.relocation_effect == null) self.relocation_effect = try semantics.publish(self.state_allocator);
-        const source_state = state.initializednessAtPlace(source_place);
-        const destination_state = state.initializednessAtPlace(destination);
         const Value = @import("effect_summary.zig").EffectSummary.Value;
         // The primitive's access gate runs before this transfer. Unknown
         // occupancy fails the corresponding source or destination requirement.
@@ -4143,7 +4170,7 @@ pub const SafetyChecker = struct {
             .{ .generation = .{ .invocation = 0, .name = 1 } },
         };
         const BoundStorage = @import("access_bounds.zig").BoundStorage;
-        const storage: BoundStorage = .{ .graph = self.graph, .places = &.{ source_place, destination } };
+        const storage: BoundStorage = .{ .graph = self.graph, .places = &.{ from, to } };
         var output: [semantics.ports.len]Value = undefined;
         switch (self.relocation_effect.?.executeWithOverlap(&.{ 0, 0, 0, 1, 1, 1 }, &input, &output, 1, .{
             .context = &storage,
@@ -4152,29 +4179,18 @@ pub const SafetyChecker = struct {
             .failure => |diagnostic| {
                 switch (@intFromEnum(diagnostic)) {
                     semantics.separation_step => try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{}),
-                    semantics.source_occupancy_step => try self.requireInitialized(@enumFromInt(0), source, source_state),
+                    semantics.source_occupancy_step => return .unavailable_source,
                     semantics.destination_occupancy_step => _ = try self.requireAvailableRelocationDestination(source, destination_state),
                     else => unreachable,
                 }
-                return .{};
+                return .rejected;
             },
-            .normal => {},
+            .normal => {
+                std.debug.assert(output[3].boolean and !output[0].boolean);
+                return .ready;
+            },
             .disabled => unreachable,
         }
-        // Materialize the transferred payload before retiring its source.
-        std.debug.assert(output[3].boolean and !output[0].boolean);
-        if (destination_state == .deinitialized)
-            try self.refreshStorageGenerationChecked(source, state, destination);
-        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
-        try state.setPlace(destination, .initialized, value);
-        try state.markMoved(source_place, .{}, source);
-        return .{};
-    }
-
-    fn requireRelocationSeparation(self: *SafetyChecker, source: primitives.SourceRef, from: facts.Place, to: facts.Place, relation: @import("place.zig").StorageRelation) !bool {
-        if (!relation.holds(from.eql(to), self.graph, from, to, @import("access_bounds.zig").storageMayOverlap)) return true;
-        try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{});
-        return false;
     }
 
     fn requireAvailableRelocationDestination(
@@ -5081,12 +5097,14 @@ pub const SafetyChecker = struct {
         if (source_place != null and destination_place != null) {
             const from = source_place.?;
             const to = destination_place.?;
-            if (!try self.requireRelocationSeparation(source, from, to, @import("relocation_semantics.zig").separation)) return;
-            if (state.initializednessAtPlace(from) == .initialized and self.valueAtPlace(state, from) != null) {
-                const available_state = state.initializednessAtPlace(to);
-                if (!try self.requireAvailableRelocationDestination(source, available_state)) return;
+            const current_value = self.valueAtPlace(state, from);
+            const source_state = if (current_value != null) state.initializednessAtPlace(from) else .maybe_initialized;
+            const available_state = state.initializednessAtPlace(to);
+            const checked = try self.checkRelocation(source, from, to, source_state, available_state);
+            if (checked == .rejected) return;
+            if (checked == .ready) {
                 const generation = try state.storageGeneration(from);
-                const current = self.valueAtPlace(state, from).?;
+                const current = current_value.?;
                 var owned = std.array_list.Managed(facts.ValidityRootId).init(self.allocator);
                 defer owned.deinit();
                 try collectOwnedRoots(current, &owned);

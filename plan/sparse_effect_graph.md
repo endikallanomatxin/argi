@@ -2008,3 +2008,10 @@ typed storage relation. The existing access gate supplies authority before
 this step. On success, the checker materializes the payload and updates
 the production lifetime tracker. The abstract generation values used in
 the occupancy interface do not replace tracker identities.
+
+Guarded relocation now executes the same reduced entry checks as a direct
+relocation. The result guard can use those checks when a source payload is
+available. If the source cannot be materialized, analysis retains the
+existing conservative post-state path. Separation is checked before
+selecting that path, and destination checks are reached only for an
+available source.

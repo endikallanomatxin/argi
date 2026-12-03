@@ -79,8 +79,8 @@ pub fn instructions(operands: [2]u32) Instructions {
     return result;
 }
 
-pub const source_occupancy_step = 3;
-pub const destination_occupancy_step = 4;
+pub const source_occupancy_step: u32 = 3;
+pub const destination_occupancy_step: u32 = 4;
 pub const ports = [_]effect_block.Property{
     .{ .region = 0, .kind = .occupancy },
     .{ .region = 0, .kind = .authority },
