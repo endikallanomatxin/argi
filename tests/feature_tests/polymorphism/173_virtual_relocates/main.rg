@@ -19,6 +19,7 @@ drops :: Int32 = 0
 
 relocate_helper := (.destination: $&Resource, .source: $&Resource) -> () {
     relocate(source, destination)
+    return
 }
 
 _impl_transfer_Manager := (.self: &Manager, .source: $&Resource, .destination: $&Resource) -> () {

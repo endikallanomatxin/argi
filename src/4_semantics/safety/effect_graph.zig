@@ -534,7 +534,7 @@ fn inferRelocationBody(
     errdefer result.deinitOwned(allocator);
     var aliases: InputAliases = .empty;
     defer aliases.deinit(allocator);
-    try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases);
+    _ = try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases);
     try compactRelocationBoundary(allocator, &result);
     result.can_memoize = result.can_memoize and result.formals.len == 2;
     return result;
@@ -593,20 +593,20 @@ fn lowerRelocationBlock(
     block_id: Graph.GlobalBlockId,
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
-) anyerror!void {
+) anyerror!bool {
     const incoming_aliases = aliases.count();
     defer aliases.shrinkRetainingCapacity(incoming_aliases);
     const graph = summaries.graph;
     const block = graph.blocks.items[@intFromEnum(block_id)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     for (statements) |statement| {
-        try lowerRelocation(summaries, effect, statement, formals, aliases);
-        if (!effect.has_normal_exit) return;
+        if (try lowerRelocation(summaries, effect, statement, formals, aliases)) return true;
     }
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
-            try lowerRelocation(summaries, effect, result_node, formals, aliases);
+            return lowerRelocation(summaries, effect, result_node, formals, aliases);
     }
+    return false;
 }
 
 fn lowerRelocation(
@@ -615,7 +615,7 @@ fn lowerRelocation(
     statement: Graph.GlobalNodeId,
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
-) anyerror!void {
+) anyerror!bool {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const node = graph.node(statement).content;
@@ -624,7 +624,16 @@ fn lowerRelocation(
         .abort_statement => {
             effect.has_normal_exit = false;
             effect.can_memoize = false;
-            return effect.operations.append(allocator, .stop);
+            try effect.operations.append(allocator, .stop);
+            return true;
+        },
+        .return_statement => |ret| {
+            if (ret.expression != null) return error.UnsupportedBody;
+            const cleanup = graph.node_refs.items[ret.cleanup.start..][0..ret.cleanup.len];
+            for (cleanup) |node_id| {
+                if (try lowerRelocation(summaries, effect, node_id, formals, aliases)) return true;
+            }
+            return true;
         },
         .binding_declaration => |binding| {
             const local = graph.binding(binding);
@@ -635,7 +644,7 @@ fn lowerRelocation(
             const input = aliases.get(initializer.binding_use) orelse initializer.binding_use;
             if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, input) == null) return error.UnsupportedBody;
             try aliases.putNoClobber(allocator, binding, input);
-            return;
+            return false;
         },
         else => {},
     }
@@ -663,7 +672,7 @@ fn lowerRelocation(
                 });
             }
             effect.can_memoize = false;
-            return;
+            return false;
         }
         const move = contract.relocations[0];
         if (move.source >= values.len or move.destination >= values.len or
@@ -671,20 +680,25 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         const source = graph.node(values[move.source].value).content.binding_use;
         const target = graph.node(values[move.destination].value).content.binding_use;
-        return recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
+        try recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
+        return false;
     }
     if (node != .function_call) return error.UnsupportedBody;
     const call = node.function_call;
     if (call.callee_value != null) return error.UnsupportedBody;
     switch (graph.function(call.callee).safety_primitive) {
-        .relocate => return recordRelocation(allocator, effect, formals, statement, try relocation_semantics.resolveOperands(graph, call), aliases),
+        .relocate => {
+            try recordRelocation(allocator, effect, formals, statement, try relocation_semantics.resolveOperands(graph, call), aliases);
+            return false;
+        },
         .none => {
             const callee = try summaries.infer(call.callee);
             const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals, aliases);
             errdefer allocator.free(mapping);
             effect.has_normal_exit = callee.has_normal_exit;
             effect.can_memoize = effect.can_memoize and callee.can_memoize;
-            return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
+            try effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
+            return !callee.has_normal_exit;
         },
         else => return error.UnsupportedBody,
     }
