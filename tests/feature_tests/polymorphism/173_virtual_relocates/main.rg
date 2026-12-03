@@ -32,9 +32,11 @@ transfer_owned := (.mover: &Virtual#(Mover), .source: $&Resource, .destination: 
 
 relocate_pair := (.first: $&Resource, .second: $&Resource, .left: $&Resource, .right: $&Resource) -> () {
     first_ref := first
-    relocate_helper(left, first_ref)
+    forwarded_ref := first_ref
+    relocate_helper(left, forwarded_ref)
     {
-        relocate_helper(right, second)
+        second_ref := second
+        relocate_helper(right, second_ref)
     }
 }
 

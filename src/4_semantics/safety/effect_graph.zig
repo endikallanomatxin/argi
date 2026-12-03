@@ -581,7 +581,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     summary.formals = formals;
 }
 
-const InputAliases = std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
+const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
 
 fn lowerRelocationBlock(
     summaries: *RelocationSummaries,
@@ -590,6 +590,8 @@ fn lowerRelocationBlock(
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
 ) anyerror!void {
+    const incoming_aliases = aliases.count();
+    defer aliases.shrinkRetainingCapacity(incoming_aliases);
     const graph = summaries.graph;
     const block = graph.blocks.items[@intFromEnum(block_id)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
@@ -621,7 +623,8 @@ fn lowerRelocation(
             if (initializer != .binding_use) return error.UnsupportedBody;
             const input = aliases.get(initializer.binding_use) orelse initializer.binding_use;
             if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, input) == null) return error.UnsupportedBody;
-            return aliases.put(allocator, binding, input);
+            try aliases.putNoClobber(allocator, binding, input);
+            return;
         },
         else => {},
     }
