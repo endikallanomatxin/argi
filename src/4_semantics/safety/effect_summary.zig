@@ -2497,7 +2497,9 @@ test "sparse compositional graph retains only root fingerprints after hashing" {
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
-    const ports = [_]Property{ a, b };
+    var ports: [130]Property = undefined;
+    ports[0..2].* = .{ a, b };
+    for (ports[2..], 3..) |*port, region| port.* = .{ .region = @intCast(region), .kind = .occupancy };
     var tracked = std.testing.FailingAllocator.init(allocator, .{});
     const gpa = tracked.allocator();
     var block: Block = .{};
@@ -2515,10 +2517,15 @@ test "sparse compositional graph retains only root fingerprints after hashing" {
         defer result.deinit(allocator);
 
         const retained = tracked.allocated_bytes - tracked.freed_bytes;
+        try std.testing.expect(prefix.nodes.items.len > 64);
+        const before_hash = tracked.allocated_bytes;
         const fingerprint = try prefix.rootHash();
+        try std.testing.expectEqual(prefix.nodes.items.len * @sizeOf(u64), tracked.allocated_bytes - before_hash);
         _ = try result.rootHash();
         try std.testing.expectEqual(retained, tracked.allocated_bytes - tracked.freed_bytes);
+        const after_hash = tracked.allocated_bytes;
         try std.testing.expectEqual(fingerprint, try prefix.rootHash());
+        try std.testing.expectEqual(after_hash, tracked.allocated_bytes);
     }
     try std.testing.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
 }
