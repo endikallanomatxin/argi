@@ -1380,6 +1380,14 @@ test "sparse compositional graph shares compiled relocation operations across ca
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
             const common = @import("safety/compositional_graph.zig");
+            for (graph.functions.items) |function| {
+                if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_pair")) continue;
+                const body = graph.blocks.items[@intFromEnum(function.body orelse continue)];
+                for (graph.node_refs.items[body.nodes.start..][0..body.nodes.len]) |node| {
+                    if (graph.node(node).content == .code_block) break;
+                } else return error.MissingNestedRelocationBlock;
+                break;
+            } else return error.MissingRelocationPair;
             for (graph.functions.items, 0..) |function, index| {
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
                     continue;

@@ -1806,3 +1806,11 @@ without constructing temporary definitions, use lists or control
 links. The stitched oracle builds its block from that same
 instruction sequence. Type validation and ordered diagnostic
 interpretation live at the reduced publication boundary.
+
+Relocation inference now visits ordinary lexical blocks and value
+sequences through the same ordered traversal as function bodies.
+A block result that is also its last statement executes once.
+The frontend fixture places the second relocation in a nested
+lexical block and verifies that the frontend retains that node.
+The reduced and stitched paths still agree on occupancy, authority
+and invalidation, including the first failing call site.

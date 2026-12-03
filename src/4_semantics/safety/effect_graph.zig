@@ -546,18 +546,11 @@ fn inferRelocationBody(
         if (ty == .pointer and ty.pointer.mutability == .read_write)
             try formals.append(allocator, binding);
     }
-    const block = graph.blocks.items[@intFromEnum(body)];
-    const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     var result: RelocationSummary = .{
         .formals = try formals.toOwnedSlice(allocator),
     };
     errdefer result.deinitOwned(allocator);
-    for (statements) |statement|
-        try lowerRelocation(summaries, &result, statement, result.formals);
-    if (block.ret_val) |result_node| {
-        if (statements.len == 0 or statements[statements.len - 1] != result_node)
-            try lowerRelocation(summaries, &result, result_node, result.formals);
-    }
+    try lowerRelocationBlock(summaries, &result, body, result.formals);
     try compactRelocationBoundary(allocator, &result);
     result.can_memoize = result.can_memoize and result.formals.len == 2;
     return result;
@@ -604,6 +597,23 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     summary.formals = formals;
 }
 
+fn lowerRelocationBlock(
+    summaries: *RelocationSummaries,
+    effect: *RelocationSummary,
+    block_id: Graph.GlobalBlockId,
+    formals: []const Graph.GlobalBindingId,
+) anyerror!void {
+    const graph = summaries.graph;
+    const block = graph.blocks.items[@intFromEnum(block_id)];
+    const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
+    for (statements) |statement|
+        try lowerRelocation(summaries, effect, statement, formals);
+    if (block.ret_val) |result_node| {
+        if (statements.len == 0 or statements[statements.len - 1] != result_node)
+            try lowerRelocation(summaries, effect, result_node, formals);
+    }
+}
+
 fn lowerRelocation(
     summaries: *RelocationSummaries,
     effect: *RelocationSummary,
@@ -613,6 +623,10 @@ fn lowerRelocation(
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const node = graph.node(statement).content;
+    switch (node) {
+        .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals),
+        else => {},
+    }
     if (node == .virtual_call) {
         const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
         const registry = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
