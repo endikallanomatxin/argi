@@ -1580,3 +1580,12 @@ survives reduction, the experiment returns an unsupported result
 before publishing a closure. A mixed occupancy, renewal and
 snapshot loop converges to two members and agrees with four
 concrete iterations in both alias configurations.
+
+Residual generation comparisons may survive closure if their
+operands depend only on entry names. Identical pairs, including
+the reverse operand order, are checked once on a successful
+continuation. With finite decision depth and no fresh leaves in
+diagnostic roots there are finitely many such pairs. The entry
+equality regression retains one obligation, accepts equal input
+names and reports the original diagnostic for distinct names.
+Fresh-dependent residual checks still stop the experiment.

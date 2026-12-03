@@ -3774,6 +3774,7 @@ const AliasEffect = struct {
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+        checked_generations: std.AutoHashMapUnmanaged(u64, void) = .empty,
         unreferenced: std.AutoHashMapUnmanaged(Id, void) = .empty,
 
         fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
@@ -3868,6 +3869,9 @@ const AliasEffect = struct {
                     check.operand = condition;
                     check.other = null;
                 } else {
+                    const pair = aliasKey(@intFromEnum(check.operand), @intFromEnum(other));
+                    const entry = try self.checked_generations.getOrPut(allocator, pair);
+                    if (entry.found_existing) return true;
                     check.other = other;
                     try self.appendCheck(allocator, check);
                     return true;
@@ -4127,6 +4131,7 @@ const AliasEffect = struct {
         defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
@@ -4328,6 +4333,7 @@ const AliasEffect = struct {
         var builder: Builder = .{};
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
         var published = false;
         defer if (!published) builder.effect.deinit(allocator);
 
@@ -4384,6 +4390,7 @@ const AliasEffect = struct {
         defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
@@ -4495,6 +4502,28 @@ const AliasEffect = struct {
         return closeIterations(allocator, projected, references);
     }
 
+    fn hasHistoricalChecks(self: *const AliasEffect, allocator: std.mem.Allocator) !bool {
+        for (self.checks.items) |check| {
+            if (check.other != null) break;
+        } else return false;
+
+        const fresh = try allocator.alloc(bool, self.nodes.items.len);
+        defer allocator.free(fresh);
+        for (self.nodes.items, fresh) |node, *contains| {
+            contains.* = switch (node) {
+                .fresh => true,
+                .select => |select| fresh[@intFromEnum(select.value)] or fresh[@intFromEnum(select.fallback)],
+                .constant, .input => false,
+            };
+        }
+        for (self.checks.items) |check| {
+            if (check.other) |other| {
+                if (fresh[@intFromEnum(check.operand)] or fresh[@intFromEnum(other)]) return true;
+            }
+        }
+        return false;
+    }
+
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
@@ -4510,11 +4539,9 @@ const AliasEffect = struct {
                 try closure.effects.ensureUnusedCapacity(allocator, 1);
                 var next = try closure.effects.items[head].then(allocator, arm);
                 errdefer next.deinit(allocator);
-                // Boolean obligations cannot retain generation names.
-                // Live fresh terms are then bounded solely by the exits.
-                for (next.checks.items) |check| {
-                    if (check.other != null) return error.UnsupportedResidualGenerationCheck;
-                }
+                // Entry-only obligations form a finite set of pairs.
+                // A fresh name must survive only through normal exits.
+                if (try next.hasHistoricalChecks(allocator)) return error.UnsupportedResidualGenerationCheck;
                 var key: Key = .{ .hash = try next.rootHash() };
                 while (index.get(key)) |candidate| : (key.collision += 1) {
                     if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
@@ -5980,5 +6007,23 @@ test "sparse compositional graph closes mixed effects with bounded fresh names" 
     var unchecked: Block = .{};
     defer unchecked.deinit(allocator);
     try unchecked.emitOperands(allocator, generation, generation, snapshot, .require_same);
-    try std.testing.expectError(error.UnsupportedResidualGenerationCheck, AliasEffect.closeBlocks(allocator, &ports, &.{&unchecked}));
+    var entry_closure = try AliasEffect.closeBlocks(allocator, &ports, &.{&unchecked});
+    defer entry_closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), entry_closure.effects.items.len);
+    const entry_check = &entry_closure.effects.items[1];
+    try std.testing.expectEqual(@as(usize, 1), entry_check.checks.items.len);
+    const different: AliasEffect.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    var output: [2]AliasEffect.Value = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), entry_check.applyValues(
+        &.{ 0, 1 },
+        &[_]AliasEffect.Value{ entry_generation, different },
+        &output,
+        1,
+    ));
+    try std.testing.expectEqual(null, entry_check.applyValues(
+        &.{ 0, 1 },
+        &[_]AliasEffect.Value{ entry_generation, entry_generation },
+        &output,
+        1,
+    ));
 }
