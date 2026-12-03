@@ -641,21 +641,14 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         // Only project the declared relocation. Receiver, access bounds
         // and any effects beyond this projection require separate proof.
-        const arguments = graph.node(call.input).content;
-        if (arguments != .struct_value_literal or arguments.struct_value_literal.assumed_fields.len != 0)
-            return error.UnsupportedBody;
-        const fields = arguments.struct_value_literal.fields;
-        const values = graph.value_fields.items[fields.start..][0..fields.len];
-        for (values) |field| {
-            if (graph.node(field.value).content != .binding_use) return error.UnsupportedBody;
-        }
+        const values = try forwardedArguments(graph, call.input);
         if (invalidation) {
             for (contract.invalidates) |input| {
                 if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
                 const target = graph.node(values[input].value).content.binding_use;
-                const region = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, aliases.get(target) orelse target) orelse return error.UnsupportedBody;
+                const region = try resolveInputRegion(formals, aliases, target);
                 try effect.operations.append(allocator, .{
-                    .invalidate = .{ .region = @enumFromInt(region), .site = statement },
+                    .invalidate = .{ .region = region, .site = statement },
                 });
             }
             effect.can_memoize = false;
@@ -667,7 +660,7 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         const source = graph.node(values[move.source].value).content.binding_use;
         const target = graph.node(values[move.destination].value).content.binding_use;
-        return recordRelocation(allocator, effect, formals, statement, .{ aliases.get(source) orelse source, aliases.get(target) orelse target });
+        return recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
     }
     if (node == .function_call) {
         const call = node.function_call;
@@ -681,9 +674,7 @@ fn lowerRelocation(
         }
     }
 
-    var operands = try move_lowering.moveOperands(graph, statement);
-    for (&operands) |*operand| operand.* = aliases.get(operand.*) orelse operand.*;
-    return recordRelocation(allocator, effect, formals, statement, operands);
+    return recordRelocation(allocator, effect, formals, statement, try move_lowering.moveOperands(graph, statement), aliases);
 }
 
 fn recordRelocation(
@@ -692,10 +683,16 @@ fn recordRelocation(
     formals: []const Graph.GlobalBindingId,
     site: Graph.GlobalNodeId,
     operands: [2]Graph.GlobalBindingId,
+    aliases: *const InputAliases,
 ) !void {
-    const source = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, operands[0]) orelse return error.UnsupportedBody;
-    const target = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, operands[1]) orelse return error.UnsupportedBody;
-    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ @enumFromInt(source), @enumFromInt(target) }, .site = site } });
+    const source = try resolveInputRegion(formals, aliases, operands[0]);
+    const target = try resolveInputRegion(formals, aliases, operands[1]);
+    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site } });
+}
+
+fn resolveInputRegion(formals: []const Graph.GlobalBindingId, aliases: *const InputAliases, binding: Graph.GlobalBindingId) !Region {
+    const index = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, aliases.get(binding) orelse binding) orelse return error.UnsupportedBody;
+    return @enumFromInt(index);
 }
 
 fn appendRelocation(
@@ -716,14 +713,7 @@ fn appendRelocation(
     }
 }
 
-fn resolveCallRegions(
-    allocator: std.mem.Allocator,
-    graph: *const Graph.GlobalSemanticGraph,
-    input: Graph.GlobalNodeId,
-    callee: []const Graph.GlobalBindingId,
-    caller: []const Graph.GlobalBindingId,
-    aliases: *const InputAliases,
-) ![]const Region {
+fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
     const node = graph.node(input).content;
     if (node != .struct_value_literal or node.struct_value_literal.assumed_fields.len != 0)
         return error.UnsupportedBody;
@@ -732,6 +722,18 @@ fn resolveCallRegions(
     for (arguments) |argument| {
         if (graph.node(argument.value).content != .binding_use) return error.UnsupportedBody;
     }
+    return arguments;
+}
+
+fn resolveCallRegions(
+    allocator: std.mem.Allocator,
+    graph: *const Graph.GlobalSemanticGraph,
+    input: Graph.GlobalNodeId,
+    callee: []const Graph.GlobalBindingId,
+    caller: []const Graph.GlobalBindingId,
+    aliases: *const InputAliases,
+) ![]const Region {
+    const arguments = try forwardedArguments(graph, input);
     const mapping = try allocator.alloc(Region, callee.len);
     errdefer allocator.free(mapping);
     for (callee, mapping) |binding, *region| {
@@ -739,8 +741,7 @@ fn resolveCallRegions(
         for (arguments) |argument| {
             if (!std.mem.eql(u8, name, graph.text(argument.name))) continue;
             const value = graph.node(argument.value).content.binding_use;
-            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, caller, aliases.get(value) orelse value) orelse return error.UnsupportedBody;
-            region.* = @enumFromInt(index);
+            region.* = try resolveInputRegion(caller, aliases, value);
             break;
         } else return error.UnsupportedBody;
     }

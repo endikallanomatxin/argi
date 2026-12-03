@@ -13,7 +13,8 @@ _impl_edit_Cell := (.self: &Cell, .target: $&Int32, .other: $&Int32) -> () {
 }
 
 apply_edit := (.editor: &Virtual#(Editor), .target: $&Int32, .other: $&Int32) -> () {
-    edit(editor, target, other)
+    target_ref := target
+    edit(editor, target_ref, other)
 }
 
 main := () -> (.status_code: Int32 = 0) {
