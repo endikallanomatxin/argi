@@ -1354,10 +1354,30 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
-                var compiled = try common.CompiledRelocations.init(allocator, summary);
-                defer compiled.deinit();
-                var reduced = try common.ReducedRelocations.init(allocator, summary);
-                defer reduced.deinit(allocator);
+                var stitched_memory = std.testing.FailingAllocator.init(allocator, .{});
+                const stitched_allocator = stitched_memory.allocator();
+                const stitched_start = std.Io.Clock.awake.now(std.testing.io);
+                var compiled = try common.CompiledRelocations.init(stitched_allocator, summary);
+                const stitched_time = stitched_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+                defer {
+                    compiled.deinit();
+                    std.debug.assert(stitched_memory.allocated_bytes == stitched_memory.freed_bytes);
+                }
+
+                var reduced_memory = std.testing.FailingAllocator.init(allocator, .{});
+                const reduced_allocator = reduced_memory.allocator();
+                const reduced_start = std.Io.Clock.awake.now(std.testing.io);
+                var reduced = try common.ReducedRelocations.init(reduced_allocator, summary);
+                const reduced_time = reduced_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+                defer {
+                    reduced.deinit(reduced_allocator);
+                    std.debug.assert(reduced_memory.allocated_bytes == reduced_memory.freed_bytes);
+                }
+                if (@import("builtin").mode == .ReleaseSafe) std.debug.print("relocation publication: stitched {d} ns, {d} allocations, {d} requested and {d} retained bytes; reduced {d} ns, {d} allocations, {d} requested and {d} retained bytes\n", .{
+                    stitched_time,                                                 stitched_memory.allocations,                                 stitched_memory.allocated_bytes,
+                    stitched_memory.allocated_bytes - stitched_memory.freed_bytes, reduced_time,                                                reduced_memory.allocations,
+                    reduced_memory.allocated_bytes,                                reduced_memory.allocated_bytes - reduced_memory.freed_bytes,
+                });
                 for (0..4096) |bits| {
                     var dense_occupancy: [4]bool = undefined;
                     var dense_observed: [4]bool = undefined;

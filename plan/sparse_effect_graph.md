@@ -1696,3 +1696,18 @@ distinct failures. The frontend test selects a failed authority
 check in each move, then makes both fail and confirms that the
 first diagnostic wins. These IDs distinguish occurrences within
 one publication and do not yet map back to source locations.
+
+Allocator accounting around publication of the inferred
+`forward_pair` fixture excludes summary inference and evaluation.
+In one Debug run the stitched publication requested 12,840 bytes
+in seven allocations and retained 12,824 bytes. The reduced
+publication requested 23,152 bytes in 114 allocations and retained
+1,432 bytes. The retained size is about nine times smaller, while
+construction creates substantially more allocation traffic.
+The test also checks that both owners release all storage.
+
+ReleaseSafe reproduced the allocation figures. One measured
+publication took about 41 microseconds for the stitched path and
+231 microseconds for the reduced path, with allocator tracking
+enabled. This is a single fixture and timing sample, not a
+throughput benchmark.
