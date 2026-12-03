@@ -1830,3 +1830,10 @@ authority checks. The Virtual frontend fixture distinguishes a
 separation failure under caller aliasing from the earlier authority
 failure. The stitched reference path retains its occupancy-based
 test of the same rejection.
+
+Alias facts on a successful continuation now retain equivalence
+classes. Separations are keyed by representatives and reindexed
+after a merge. A regression checks separation before merging two
+ports and then proves the implied separation of the new class.
+A later contradictory check still publishes its own diagnostic.
+Merges currently rebuild the sparse separation index.

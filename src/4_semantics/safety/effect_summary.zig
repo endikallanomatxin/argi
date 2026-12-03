@@ -21,6 +21,52 @@ pub const EffectSummary = struct {
         return (high << 32) | @min(read, write);
     }
 
+    const AliasFacts = struct {
+        parents: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+        separated: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        fn deinit(self: *AliasFacts, allocator: std.mem.Allocator) void {
+            self.parents.deinit(allocator);
+            self.separated.deinit(allocator);
+        }
+
+        fn representative(self: *const AliasFacts, port: u32) u32 {
+            var current = port;
+            while (self.parents.get(current)) |parent| current = parent;
+            return current;
+        }
+
+        fn get(self: *const AliasFacts, left: u32, right: u32) ?bool {
+            const a = self.representative(left);
+            const b = self.representative(right);
+            if (a == b) return true;
+            if (self.separated.contains(aliasKey(a, b))) return false;
+            return null;
+        }
+
+        fn establish(self: *AliasFacts, allocator: std.mem.Allocator, left: u32, right: u32, aliases: bool) !void {
+            const a = self.representative(left);
+            const b = self.representative(right);
+            if (!aliases) return self.separated.put(allocator, aliasKey(a, b), {});
+            if (a == b) return;
+            try self.parents.put(allocator, @max(a, b), @min(a, b));
+            if (self.separated.count() == 0) return;
+
+            var merged: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            errdefer merged.deinit(allocator);
+            try merged.ensureTotalCapacity(allocator, self.separated.count());
+            var pairs = self.separated.keyIterator();
+            while (pairs.next()) |pair| {
+                const low = self.representative(@truncate(pair.*));
+                const high = self.representative(@intCast(pair.* >> 32));
+                std.debug.assert(low != high);
+                merged.putAssumeCapacity(aliasKey(low, high), {});
+            }
+            self.separated.deinit(allocator);
+            self.separated = merged;
+        }
+    };
+
     const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null };
     const Write = struct { port: u32, value: Id };
     const Builder = struct {
@@ -30,7 +76,7 @@ pub const EffectSummary = struct {
         next_fresh: u32 = 0,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
-        known_alias: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+        known_alias: AliasFacts = .{},
         checked_generations: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
         check_hashes: std.ArrayList(u64) = .empty,
         generation_comparisons: usize = 0,
@@ -72,7 +118,7 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                const aliases = self.known_alias.get(aliasKey(select.read, select.write)) orelse break;
+                const aliases = self.known_alias.get(select.read, select.write) orelse break;
                 current = if (aliases) select.value else select.fallback;
             }
             return current;
@@ -199,9 +245,10 @@ pub const EffectSummary = struct {
                     const select = node.select;
                     if (self.knownValue(select.value)) |selected| {
                         if (self.knownValue(select.fallback)) |fallback| {
-                            if (selected != fallback) try self.known_alias.put(
+                            if (selected != fallback) try self.known_alias.establish(
                                 allocator,
-                                aliasKey(select.read, select.write),
+                                select.read,
+                                select.write,
                                 check.expected == selected,
                             );
                         }
@@ -2790,4 +2837,25 @@ test "sparse compositional graph closes guarded iterations without retaining dis
     try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&arm}, &.{
         &closure.effects.items[0], &closure.effects.items[1],
     }));
+}
+
+test "sparse compositional graph propagates separation through proven aliases" {
+    const allocator = std.testing.allocator;
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    defer builder.passed.deinit(allocator);
+    defer builder.known_alias.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const disjoint = try builder.intern(allocator, .{ .select = .{ .read = 1, .write = 2, .value = .no, .fallback = .yes } });
+    const same = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .yes, .fallback = .no } });
+    const implied = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 2, .value = .no, .fallback = .yes } });
+    try std.testing.expect(try builder.recordCheck(allocator, .{ .operand = disjoint, .expected = true, .origin = @enumFromInt(0) }));
+    try std.testing.expect(try builder.recordCheck(allocator, .{ .operand = same, .expected = true, .origin = @enumFromInt(1) }));
+    try std.testing.expect(try builder.recordCheck(allocator, .{ .operand = implied, .expected = true, .origin = @enumFromInt(2) }));
+    try std.testing.expectEqual(@as(usize, 2), builder.effect.checks.items.len);
+    try std.testing.expect(!try builder.recordCheck(allocator, .{ .operand = implied, .expected = false, .origin = @enumFromInt(3) }));
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(3)), builder.effect.checks.items[2].origin);
+    try std.testing.expectEqual(EffectSummary.Id.yes, builder.effect.checks.items[2].operand);
 }
