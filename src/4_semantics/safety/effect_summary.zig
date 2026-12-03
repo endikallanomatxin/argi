@@ -1347,10 +1347,15 @@ pub const EffectSummary = struct {
         generation: struct { invocation: u64, name: u64 },
     };
 
+    fn readEntry(input: anytype, port: u32, property: Property) Value {
+        if (@typeInfo(@TypeOf(input)) == .@"struct") return input.load(property);
+        return if (@TypeOf(input[port]) == bool) .{ .boolean = input[port] } else input[port];
+    }
+
     fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
         return switch (self.resolveLeaf(id, mapping, overlap)) {
             .constant => |value| .{ .boolean = value },
-            .input => |port| if (@TypeOf(input[port]) == bool) .{ .boolean = input[port] } else input[port],
+            .input => |port| readEntry(input, port, self.ports[port]),
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .select => unreachable,
         };
@@ -1421,8 +1426,10 @@ pub const EffectSummary = struct {
         return self.executeWithOverlap(mapping, input, output, invocation, null);
     }
 
-    pub fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
-        std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
+    /// Evaluate only the obligations. A storage-backed reader supplies values
+    /// on demand through load(Property); an indexed vector also works.
+    pub fn checkEntry(self: *const EffectSummary, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
+        std.debug.assert(mapping.len == self.ports.len);
         for (self.checks.items) |check| {
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
             const passed = if (check.other) |other|
@@ -1431,6 +1438,13 @@ pub const EffectSummary = struct {
                 operand.boolean == check.expected;
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
         }
+        return .normal;
+    }
+
+    fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
+        std.debug.assert(input.len == self.ports.len and output.len == self.ports.len);
+        const checked = self.checkEntry(mapping, input, invocation, overlap);
+        if (checked != .normal) return checked;
         for (self.outputs.items, output) |id, *value| {
             const result = self.valueAt(id, mapping, input, invocation, overlap);
             value.* = if (@TypeOf(value.*) == bool) result.boolean else result;
@@ -3429,5 +3443,35 @@ test "sparse compositional graph separates storage overlap from coordinate equal
         const expected: EffectSummary.Outcome = if (case.expected == .normal) .normal else .{ .failure = @enumFromInt(1) };
         try std.testing.expectEqualDeep(expected, reversed);
         try std.testing.expectEqualDeep(if (reversed == .normal) values else before, output);
+    }
+}
+
+test "sparse compositional graph reads only entry properties used by obligations" {
+    const allocator = std.testing.allocator;
+    const occupancy: Property = .{ .region = 0, .kind = .occupancy };
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, occupancy, .{ .require = true });
+    try block.emit(allocator, generation, .fresh);
+    var summary = try EffectSummary.publish(allocator, &block, &.{ occupancy, generation });
+    defer summary.deinit(allocator);
+
+    const Entry = struct {
+        initialized: bool,
+        count: *usize,
+
+        pub fn load(self: @This(), property: Property) EffectSummary.Value {
+            std.debug.assert(std.meta.eql(property, occupancy));
+            self.count.* += 1;
+            return .{ .boolean = self.initialized };
+        }
+    };
+    for ([_]bool{ true, false }) |initialized| {
+        var count: usize = 0;
+        const outcome = summary.checkEntry(&.{ 0, 0 }, Entry{ .initialized = initialized, .count = &count }, 1, null);
+        const expected: EffectSummary.Outcome = if (initialized) .normal else .{ .failure = @enumFromInt(0) };
+        try std.testing.expectEqualDeep(expected, outcome);
+        try std.testing.expectEqual(@as(usize, 1), count);
     }
 }

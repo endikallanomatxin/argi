@@ -4158,21 +4158,27 @@ pub const SafetyChecker = struct {
         const semantics = @import("relocation_semantics.zig");
         // Body checking can temporarily replace the fact allocator.
         if (self.relocation_effect == null) self.relocation_effect = try semantics.publish(self.state_allocator);
-        const Value = @import("effect_summary.zig").EffectSummary.Value;
-        // The primitive's access gate runs before this transfer. Unknown
-        // occupancy fails the corresponding source or destination requirement.
-        const input = [_]Value{
-            .{ .boolean = source_state == .initialized },
-            .{ .boolean = true },
-            .{ .generation = .{ .invocation = 0, .name = 0 } },
-            .{ .boolean = destination_state == .initialized or destination_state == .maybe_initialized },
-            .{ .boolean = true },
-            .{ .generation = .{ .invocation = 0, .name = 1 } },
+        const Entry = struct {
+            source_state: value_state.Initializedness,
+            destination_state: value_state.Initializedness,
+
+            pub fn load(entry: @This(), property: @import("effect_block.zig").Property) @import("effect_summary.zig").EffectSummary.Value {
+                return .{ .boolean = switch (property.kind) {
+                    // Call access checking precedes the relocation transfer.
+                    .authority => true,
+                    // Unknown occupancy fails the relevant requirement.
+                    .occupancy => if (property.region == 0)
+                        entry.source_state == .initialized
+                    else
+                        entry.destination_state == .initialized or entry.destination_state == .maybe_initialized,
+                    else => unreachable,
+                } };
+            }
         };
         const BoundStorage = @import("access_bounds.zig").BoundStorage;
         const storage: BoundStorage = .{ .graph = self.graph, .places = &.{ from, to } };
-        var output: [semantics.ports.len]Value = undefined;
-        switch (self.relocation_effect.?.executeWithOverlap(&.{ 0, 0, 0, 1, 1, 1 }, &input, &output, 1, .{
+        const input: Entry = .{ .source_state = source_state, .destination_state = destination_state };
+        switch (self.relocation_effect.?.checkEntry(&.{ 0, 0, 0, 1, 1, 1 }, input, 1, .{
             .context = &storage,
             .mayOverlap = BoundStorage.mayOverlap,
         })) {
@@ -4185,10 +4191,7 @@ pub const SafetyChecker = struct {
                 }
                 return .rejected;
             },
-            .normal => {
-                std.debug.assert(output[3].boolean and !output[0].boolean);
-                return .ready;
-            },
+            .normal => return .ready,
             .disabled => unreachable,
         }
     }

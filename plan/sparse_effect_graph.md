@@ -2015,3 +2015,9 @@ available. If the source cannot be materialized, analysis retains the
 existing conservative post-state path. Separation is checked before
 selecting that path, and destination checks are reached only for an
 available source.
+
+EffectSummary can evaluate entry obligations through a demand-driven property
+reader. Full execution uses the same check phase before writing exits.
+Production relocation supplies occupancy and authority on demand, so its
+entry validation no longer constructs an exit vector or fabricates generation
+values for properties it does not read.
