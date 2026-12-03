@@ -113,7 +113,7 @@ pub const EffectSummary = struct {
     const Builder = struct {
         effect: EffectSummary = .{},
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
-        writes: std.ArrayList(Write) = .empty,
+        writes: std.EnumArray(Property.Kind, std.ArrayList(Write)) = .initFill(.empty),
         next_fresh: u32 = 0,
         diagnostic_binding: ?DiagnosticBinding = null,
 
@@ -425,20 +425,20 @@ pub const EffectSummary = struct {
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
             // All writes before the most recent direct write are hidden
             // under every substitution of this particular operand.
+            const writes = self.writes.get(ports[port].kind).items;
             var start: usize = 0;
             var fallback: ?Id = null;
-            var index = self.writes.items.len;
+            var index = writes.len;
             while (index != 0) {
                 index -= 1;
-                const write = self.writes.items[index];
+                const write = writes[index];
                 if (write.port != port) continue;
                 fallback = write.value;
                 start = index + 1;
                 break;
             }
             var value = fallback orelse try self.intern(allocator, .{ .input = port });
-            for (self.writes.items[start..]) |write| {
-                if (ports[port].kind != ports[write.port].kind) continue;
+            for (writes[start..]) |write| {
                 if (self.known_alias.get(ports[port].region, ports[write.port].region)) |identical| {
                     if (identical) value = write.value;
                     continue;
@@ -615,7 +615,7 @@ pub const EffectSummary = struct {
         defer builder.generation_equality.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
-        defer builder.writes.deinit(allocator);
+        defer for (&builder.writes.values) |*writes| writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
         defer coordinates.deinit(allocator);
@@ -674,12 +674,13 @@ pub const EffectSummary = struct {
                         },
                         else => unreachable,
                     };
-                    for (builder.writes.items, 0..) |write, index| {
+                    const writes = builder.writes.getPtr(property.kind);
+                    for (writes.items, 0..) |write, index| {
                         if (write.port != port) continue;
-                        _ = builder.writes.orderedRemove(index);
+                        _ = writes.orderedRemove(index);
                         break;
                     }
-                    try builder.writes.append(allocator, .{ .port = port, .value = value });
+                    try writes.append(allocator, .{ .port = port, .value = value });
                 },
                 .require => |expected| {
                     if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
@@ -704,7 +705,9 @@ pub const EffectSummary = struct {
         }
         for (ports, 0..) |_, port|
             try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
-        builder.effect.checks_only = builder.writes.items.len == 0;
+        builder.effect.checks_only = for (builder.writes.values) |writes| {
+            if (writes.items.len != 0) break false;
+        } else true;
         return builder.seal(allocator);
     }
 
@@ -3586,9 +3589,9 @@ test "sparse compositional graph reduces separated writes before building read t
     defer builder.interned.deinit(allocator);
     defer builder.unreferenced.deinit(allocator);
     defer builder.known_alias.deinit(allocator);
-    defer builder.writes.deinit(allocator);
+    defer for (&builder.writes.values) |*writes| writes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    try builder.writes.append(allocator, .{ .port = 0, .value = .yes });
+    try builder.writes.getPtr(.occupancy).append(allocator, .{ .port = 0, .value = .yes });
 
     try builder.known_alias.establish(allocator, a.region, b.region, false);
     const separated = try builder.read(allocator, 1, builder.effect.ports);
