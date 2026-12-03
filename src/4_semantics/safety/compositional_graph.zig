@@ -4363,6 +4363,12 @@ const AliasEffect = struct {
         }
     };
 
+    fn alwaysDisabled(self: *const AliasEffect) bool {
+        return self.outputs.items.len == 0 and self.checks.items.len == 1 and
+            self.checks.items[0].origin == null and self.checks.items[0].other == null and
+            self.checks.items[0].operand == (if (self.checks.items[0].expected) Id.no else Id.yes);
+    }
+
     fn provesChecks(self: *const AliasEffect, suffix: *const AliasEffect) bool {
         if (!suffix.checks_only) return false;
         for (suffix.checks.items) |check| {
@@ -4467,6 +4473,27 @@ const AliasEffect = struct {
 
     const Closure = struct {
         effects: std.ArrayList(AliasEffect) = .empty,
+
+        fn then(self: *const Closure, allocator: std.mem.Allocator, suffix: *const AliasEffect) !Closure {
+            var result: Closure = .{};
+            errdefer result.deinit(allocator);
+            for (self.effects.items) |*prefix| {
+                try result.effects.ensureUnusedCapacity(allocator, 1);
+                var composed = try prefix.then(allocator, suffix);
+                errdefer composed.deinit(allocator);
+                if (composed.alwaysDisabled()) {
+                    composed.deinit(allocator);
+                    continue;
+                }
+                for (result.effects.items) |*existing| {
+                    if (try existing.sameEffect(allocator, &composed)) {
+                        composed.deinit(allocator);
+                        break;
+                    }
+                } else result.effects.appendAssumeCapacity(composed);
+            }
+            return result;
+        }
 
         fn deinit(self: *Closure, allocator: std.mem.Allocator) void {
             for (self.effects.items) |*effect| effect.deinit(allocator);
@@ -6233,4 +6260,53 @@ test "sparse compositional graph composes guarded control with ordered diagnosti
     defer twice.deinit(allocator);
     try std.testing.expectEqualDeep(AliasEffect.Outcome.disabled, twice.execute(&.{ 0, 0 }, &[_]bool{ true, true }, &output, 0));
     try std.testing.expectEqualDeep(AliasEffect.Outcome{ .failure = @enumFromInt(1) }, twice.execute(&mapping, &[_]bool{ true, true }, &output, 0));
+}
+
+test "sparse compositional graph composes a guarded loop closure with its exit" {
+    const allocator = std.testing.allocator;
+    const condition: Property = .{ .region = 1, .kind = .authority };
+    const resource: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ condition, resource };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, condition, .{ .require = true });
+    try block.emit(allocator, resource, .{ .require = true });
+    try block.emit(allocator, condition, .{ .set = false });
+    var body = try AliasEffect.publishBlock(allocator, &block, &ports, 0);
+    defer body.deinit(allocator);
+
+    var exit_block: Block = .{};
+    defer exit_block.deinit(allocator);
+    try exit_block.emit(allocator, condition, .{ .require = false });
+    var exit = try AliasEffect.publishBlock(allocator, &exit_block, &ports, 0);
+    defer exit.deinit(allocator);
+
+    var closure = try AliasEffect.closeIterations(allocator, &ports, &.{&body});
+    defer closure.deinit(allocator);
+    var loop = try closure.then(allocator, &exit);
+    defer loop.deinit(allocator);
+
+    for (0..4) |bits| {
+        const input = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+        const should_fail = input[0] and !input[1];
+        var normal = false;
+        var failure = false;
+        for (loop.effects.items) |*effect| {
+            var output: [2]bool = undefined;
+            switch (effect.execute(&.{ 0, 1 }, &input, &output, 0)) {
+                .disabled => {},
+                .normal => {
+                    normal = true;
+                    try std.testing.expectEqual([2]bool{ false, input[1] }, output);
+                },
+                .failure => |origin| {
+                    failure = true;
+                    try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(1)), origin);
+                },
+            }
+        }
+        try std.testing.expectEqual(should_fail, failure);
+        try std.testing.expectEqual(!should_fail, normal);
+    }
 }

@@ -1641,3 +1641,12 @@ The regression folds a second iteration into the same summary:
 if the two ports alias, the first write disables the next arm;
 otherwise the later safety check fails. The interface still
 represents one guarded arm at a time.
+
+Composition now distributes a suffix over the alternatives in an
+inferred closure. It drops unconditional disabled results and
+deduplicates structurally equal alternatives. Applying a guarded
+exit to the closure of a guarded loop preserves safety failures
+from iterations that never reach the exit. The test compares
+normal values and diagnostic reachability for all four inputs to
+a loop with a Boolean condition and an independent resource.
+Conditional disabling remains in the individual effects.
