@@ -1937,3 +1937,10 @@ using the concrete storage oracle, and still measures reduced
 publication in ReleaseSafe. Relocation instructions now publish
 generational effects directly. The old stitched graph experiments
 remain isolated from frontend publication.
+
+The separate straight-line SymbolicTransfer publisher and orbit
+solver have been retired. EffectSummary owns symbolic publication
+and closure. The surviving exact-coordinate block compaction test
+still checks the first failure with the independent interpreter.
+The repeated renewal regression now exercises EffectSummary and
+confirms that 1,000 compositions retain only one fresh term.

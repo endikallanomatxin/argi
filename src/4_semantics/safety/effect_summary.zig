@@ -3225,3 +3225,22 @@ test "sparse compositional graph binds provenance only for surviving callee chec
     try std.testing.expectEqual(@as(usize, 0), result.checks.items.len);
     try std.testing.expectEqualSlices(EffectSummary.Id, &.{.yes}, result.outputs.items);
 }
+
+test "sparse compositional graph projects discarded generations after repeated composition" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    var renewal = try EffectSummary.publish(allocator, &block, &.{generation});
+    defer renewal.deinit(allocator);
+    var current = renewal.share();
+    defer current.deinit(allocator);
+    for (0..1000) |_| {
+        const next = try current.then(allocator, &renewal);
+        current.deinit(allocator);
+        current = next;
+        try std.testing.expectEqual(@as(usize, 3), current.nodes.items.len);
+    }
+    try std.testing.expect(try renewal.sameEffect(allocator, &current));
+}
