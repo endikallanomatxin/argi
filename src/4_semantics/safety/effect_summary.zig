@@ -667,7 +667,7 @@ pub const EffectSummary = struct {
             fn resolve(self: Term) Term {
                 const prefix = self.source.inputs orelse return self;
                 return switch (self.source.effect.nodes.items[@intFromEnum(self.id)]) {
-                    .input => |port| .{ .source = prefix, .id = prefix.effect.outputs.items[port] },
+                    .input => |port| .{ .source = prefix, .id = prefix.effect.outputs.items[self.source.coordinate(port)] },
                     else => self,
                 };
             }
@@ -857,6 +857,14 @@ pub const EffectSummary = struct {
     // Bind a publication in a caller interface without replaying its
     // body. Unbound caller slots may still observe a write via aliasing.
     pub fn rebind(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32) !EffectSummary {
+        return self.composeBound(allocator, ports, binding, null);
+    }
+
+    pub fn thenBound(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary, binding: []const u32) !EffectSummary {
+        return second.composeBound(allocator, first.ports, binding, first);
+    }
+
+    fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary) !EffectSummary {
         if (binding.len != self.ports.len) return error.InvalidInterface;
         var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer coordinates.deinit(allocator);
@@ -883,7 +891,15 @@ pub const EffectSummary = struct {
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        var imported: Import = .{ .effect = self, .binding = binding };
+        var prior: Import = undefined;
+        if (prefix) |effect| prior = .{ .effect = effect };
+        defer if (prefix != null) prior.deinit(allocator);
+        if (prefix != null and !try prior.checks(&builder, allocator)) return builder.seal(allocator);
+        var imported: Import = .{
+            .effect = self,
+            .binding = binding,
+            .inputs = if (prefix != null) &prior else null,
+        };
         defer imported.deinit(allocator);
         if (!try imported.checks(&builder, allocator)) return builder.seal(allocator);
 
@@ -894,12 +910,15 @@ pub const EffectSummary = struct {
         for (ports, 0..) |property, index| {
             const output = exits[index] orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
-                var value = try builder.intern(allocator, .{ .input = port });
-                for (binding) |bound_port| {
+                var value = if (prefix) |effect|
+                    try prior.term(&builder, allocator, effect.outputs.items[index])
+                else
+                    try builder.intern(allocator, .{ .input = port });
+                for (binding, self.outputs.items, 0..) |bound_port, original_exit, formal| {
                     if (ports[bound_port].kind != property.kind) continue;
+                    const node = self.nodes.items[@intFromEnum(original_exit)];
+                    if (node == .input and node.input == formal) continue;
                     const candidate = exits[bound_port].?;
-                    const node = builder.effect.nodes.items[@intFromEnum(candidate)];
-                    if (node == .input and node.input == bound_port) continue;
                     if (value == candidate or builder.known_alias.get(property.region, ports[bound_port].region) == false) continue;
                     value = try builder.intern(allocator, .{ .select = .{
                         .read = port,
@@ -3088,6 +3107,16 @@ test "sparse compositional graph rebinds a callee and preserves extra caller ali
     defer bound.deinit(allocator);
     var baseline = try EffectSummary.publish(allocator, &body, &caller);
     defer baseline.deinit(allocator);
+    var setup: Block = .{};
+    defer setup.deinit(allocator);
+    try setup.emit(allocator, extra, .{ .set = true });
+    var prefix = try EffectSummary.publish(allocator, &setup, &caller);
+    defer prefix.deinit(allocator);
+    var two_stage = try prefix.then(allocator, &bound);
+    defer two_stage.deinit(allocator);
+    var fused = try prefix.thenBound(allocator, &callee, &.{ 2, 1 });
+    defer fused.deinit(allocator);
+
     var collapsed = try callee.rebind(allocator, &caller, &.{ 1, 1 });
     defer collapsed.deinit(allocator);
     const partitions = [_][3]u32{
@@ -3101,6 +3130,10 @@ test "sparse compositional graph rebinds a callee and preserves extra caller ali
             var actual: [3]bool = undefined;
             try std.testing.expectEqual(null, baseline.apply(&mapping, &input, &expected));
             try std.testing.expectEqual(null, bound.apply(&mapping, &input, &actual));
+            try std.testing.expectEqual(expected, actual);
+
+            try std.testing.expectEqual(null, two_stage.apply(&mapping, &input, &expected));
+            try std.testing.expectEqual(null, fused.apply(&mapping, &input, &actual));
             try std.testing.expectEqual(expected, actual);
 
             cells[mapping[1]] = false;

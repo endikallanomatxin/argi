@@ -1896,3 +1896,12 @@ source, preserving the existing concrete transfer order and
 generation refresh. Primitive access checking remains the
 preceding production phase. The reduced summary interprets the
 same ordered steps on symbolic properties.
+
+Bound composition can now substitute a callee's entries directly
+from the caller prefix without publishing a rebound intermediate.
+It checks the prefix first and frames additional caller exits
+from the prefix state, accounting for writes through aliasing.
+The differential regression compares this path with separate
+rebinding and composition over all three-port Boolean entries
+and alias partitions. The relocation adapter still binds its
+diagnostic sites before composing.
