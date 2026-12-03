@@ -5483,3 +5483,39 @@ test "sparse compositional graph reuses term hashes across shared publications" 
     }
     try std.testing.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
 }
+
+test "sparse compositional graph closure measures the cost of framed ports" {
+    const allocator = std.testing.allocator;
+    var ports: [1025]Property = undefined;
+    ports[0] = .{ .region = 0, .kind = .authority };
+    for (ports[1..], 1..) |*port, index|
+        port.* = .{ .region = @intCast(index), .kind = .occupancy };
+
+    var clear_block: Block = .{};
+    defer clear_block.deinit(allocator);
+    try clear_block.emit(allocator, ports[0], .{ .set = false });
+    var read_block: Block = .{};
+    defer read_block.deinit(allocator);
+    try read_block.emit(allocator, ports[0], .{ .require = true });
+
+    var traffic: [2]usize = undefined;
+    var retained: [2]usize = undefined;
+    for ([_]usize{ 1, ports.len }, &traffic, &retained) |width, *allocated, *live| {
+        var clear = try AliasEffect.publish(allocator, &clear_block, ports[0..width]);
+        defer clear.deinit(allocator);
+        var read = try AliasEffect.publish(allocator, &read_block, ports[0..width]);
+        defer read.deinit(allocator);
+        var tracking = std.testing.FailingAllocator.init(allocator, .{});
+        const gpa = tracking.allocator();
+        {
+            var closure = try AliasEffect.closeIterations(gpa, ports[0..width], &.{ &clear, &read });
+            defer closure.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 5), closure.effects.items.len);
+            allocated.* = tracking.allocated_bytes;
+            live.* = tracking.allocated_bytes - tracking.freed_bytes;
+        }
+        try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    }
+    for (traffic, retained) |allocated, live|
+        try std.testing.expect(live <= allocated);
+}

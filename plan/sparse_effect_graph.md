@@ -1489,3 +1489,13 @@ arrays. Allocation tracking verifies that the second publication
 uses the same hash array and that the last graph release frees it.
 This trades eight retained bytes per hashed term for reuse. The
 prototype's ownership and lazy cache are thread-confined.
+
+One authority property with a clear arm and a check arm has five
+closure members both alone and with 1,024 framed occupancy ports.
+In a focused Debug run, allocator traffic rose from 6,956 to
+417,056 bytes and retained storage from 2,096 to 61,852 bytes.
+These are requested allocation bytes, excluding construction of the
+arms and including closure indexing and scratch. The experiment
+isolates the cost of the dense interface even where extra ports add
+no loop behavior. A sparse identity frame would address this cost
+more directly than further term hashing changes.
