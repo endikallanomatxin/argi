@@ -4144,14 +4144,20 @@ pub const SafetyChecker = struct {
                         .vacant => if (!try self.requireAvailableRelocationDestination(source, initializedness)) return .{},
                     }
                 },
+                .update => |update| switch (update.value) {
+                    .occupied => {
+                        if (state.initializednessAtPlace(place) == .deinitialized)
+                            try self.refreshStorageGenerationChecked(source, state, place);
+                        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
+                        try state.setPlace(place, .initialized, value);
+                    },
+                    .vacant => {
+                        std.debug.assert(update.retires_entry);
+                        try state.markMoved(place, .{}, source);
+                    },
+                },
             }
         }
-        const destination_state = state.initializednessAtPlace(destination);
-        if (destination_state == .deinitialized)
-            try self.refreshStorageGenerationChecked(source, state, destination);
-        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
-        try state.setPlace(destination, .initialized, value);
-        try state.markMoved(source_place, .{}, source);
         return .{};
     }
 
