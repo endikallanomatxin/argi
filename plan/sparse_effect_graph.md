@@ -1598,3 +1598,13 @@ the leaf comparisons establish its Boolean result. The test
 compares against two concrete writes for all five alias partitions.
 Unaligned predicates and unresolved leaf equality still fall
 back to a binary obligation.
+
+The generation comparison walk now chooses one leading predicate
+when the operand decisions differ and advances only the affected
+operand. Matching predicates advance both. Each step consumes at
+least one decision from the source paths, so the resulting path
+length is bounded by the sum of their depths. The concrete
+three-port oracle checks both aligned and unaligned cases for all
+five alias partitions. The walk can still visit a product of the
+source nodes, and unresolved entry equality keeps the binary
+obligation.

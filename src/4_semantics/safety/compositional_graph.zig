@@ -3846,17 +3846,21 @@ const AliasEffect = struct {
                 }
                 const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
                 const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
-                const decision = if (lhs == .select) lhs.select else if (rhs == .select) rhs.select else return null;
-                if (lhs == .select and rhs == .select and
-                    aliasKey(lhs.select.read, lhs.select.write) != aliasKey(rhs.select.read, rhs.select.write)) return null;
+                const left_key: ?u64 = if (lhs == .select) aliasKey(lhs.select.read, lhs.select.write) else null;
+                const right_key: ?u64 = if (rhs == .select) aliasKey(rhs.select.read, rhs.select.write) else null;
+                const key = if (left_key) |key|
+                    @min(key, right_key orelse key)
+                else
+                    right_key orelse return null;
+                const decision = if (left_key == key) lhs.select else rhs.select;
 
                 const selected: Pair = .{
-                    .left = if (lhs == .select) lhs.select.value else pair.left,
-                    .right = if (rhs == .select) rhs.select.value else pair.right,
+                    .left = if (left_key == key) lhs.select.value else pair.left,
+                    .right = if (right_key == key) rhs.select.value else pair.right,
                 };
                 const fallback: Pair = .{
-                    .left = if (lhs == .select) lhs.select.fallback else pair.left,
-                    .right = if (rhs == .select) rhs.select.fallback else pair.right,
+                    .left = if (left_key == key) lhs.select.fallback else pair.left,
+                    .right = if (right_key == key) rhs.select.fallback else pair.right,
                 };
                 const yes = results.get(selected) orelse {
                     try pending.append(allocator, selected);
@@ -6053,29 +6057,31 @@ test "sparse compositional graph reduces nested generation comparisons with cons
     const snapshot: Property = .{ .region = 2, .kind = .generation };
     const other: Property = .{ .region = 3, .kind = .generation };
     const ports = [_]Property{ generation, snapshot, other };
-    var block: Block = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, other, .fresh);
-    try block.emit(allocator, generation, .fresh);
-    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
-    var effect = try AliasEffect.publish(allocator, &block, &ports);
-    defer effect.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), effect.checks.items.len);
-    try std.testing.expect(effect.checks.items[0].other == null);
-    const original: AliasEffect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
-    const input = [_]AliasEffect.Value{original} ** 3;
-    const partitions = [_][3]u32{
-        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
-    };
-    for (partitions) |mapping| {
-        var storage = input;
-        storage[mapping[2]] = .{ .generation = .{ .invocation = 1, .name = 0 } };
-        storage[mapping[0]] = .{ .generation = .{ .invocation = 1, .name = 1 } };
-        const expected: ?DiagnosticId = if (std.meta.eql(storage[mapping[0]], storage[mapping[1]]))
-            null
-        else
-            @enumFromInt(2);
-        var output: [3]AliasEffect.Value = undefined;
-        try std.testing.expectEqual(expected, effect.applyValues(&mapping, &input, &output, 1));
+    for ([_]usize{ 0, 2 }) |compared| {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, other, .fresh);
+        try block.emit(allocator, generation, .fresh);
+        try block.emitOperands(allocator, ports[compared], ports[compared], snapshot, .require_same);
+        var effect = try AliasEffect.publish(allocator, &block, &ports);
+        defer effect.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), effect.checks.items.len);
+        try std.testing.expect(effect.checks.items[0].other == null);
+        const original: AliasEffect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+        const input = [_]AliasEffect.Value{original} ** 3;
+        const partitions = [_][3]u32{
+            .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+        };
+        for (partitions) |mapping| {
+            var storage = input;
+            storage[mapping[2]] = .{ .generation = .{ .invocation = 1, .name = 0 } };
+            storage[mapping[0]] = .{ .generation = .{ .invocation = 1, .name = 1 } };
+            const expected: ?DiagnosticId = if (std.meta.eql(storage[mapping[compared]], storage[mapping[1]]))
+                null
+            else
+                @enumFromInt(2);
+            var output: [3]AliasEffect.Value = undefined;
+            try std.testing.expectEqual(expected, effect.applyValues(&mapping, &input, &output, 1));
+        }
     }
 }
