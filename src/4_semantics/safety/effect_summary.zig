@@ -468,7 +468,6 @@ pub const EffectSummary = struct {
 
     const GraphOwner = struct {
         owner: Owner,
-        hashes: ?[]const u64 = null,
     };
 
     ports: []const Property = &.{},
@@ -559,7 +558,6 @@ pub const EffectSummary = struct {
             graph.owner.references -= 1;
             if (graph.owner.references == 0) {
                 const gpa = graph.owner.allocator;
-                if (graph.hashes) |hashes| gpa.free(hashes);
                 gpa.free(self.ports);
                 self.nodes.deinit(gpa);
                 gpa.destroy(graph);
@@ -1165,22 +1163,18 @@ pub const EffectSummary = struct {
         return hash.final();
     }
 
-    fn termHashes(self: *const EffectSummary) ![]const u64 {
-        const graph = self.graph_owner.?;
-        if (graph.hashes) |hashes| return hashes;
-        const hashes = try graph.owner.allocator.alloc(u64, self.nodes.items.len);
-        for (self.nodes.items, 0..) |node, index|
-            hashes[index] = hashNode(node, hashes[0..index], self.ports);
-        graph.hashes = hashes;
-        return hashes;
-    }
-
     // Numbering and physical sharing do not contribute to this hash.
     // The closure has one fixed interface, validated by composition.
     fn rootHash(self: *const EffectSummary) !u64 {
         const owner = self.owner.?;
         if (owner.hash) |cached| return cached;
-        const hashes = try self.termHashes();
+        var inline_hashes: [64]u64 = undefined;
+        const count = self.nodes.items.len;
+        const allocator = owner.lifetime.allocator;
+        const hashes = if (count <= inline_hashes.len) inline_hashes[0..count] else try allocator.alloc(u64, count);
+        defer if (count > inline_hashes.len) allocator.free(hashes);
+        for (self.nodes.items, 0..) |node, index|
+            hashes[index] = hashNode(node, hashes[0..index], self.ports);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, self.checks.items.len);
         for (self.checks.items) |check| {
@@ -2499,7 +2493,7 @@ test "sparse compositional graph infers a finite semantic closure for small inte
     try std.testing.expect(seen.contains(.{ failure, failure }));
 }
 
-test "sparse compositional graph reuses term hashes across shared publications" {
+test "sparse compositional graph retains only root fingerprints after hashing" {
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
@@ -2520,11 +2514,11 @@ test "sparse compositional graph reuses term hashes across shared publications" 
         var result = try prefix.then(allocator, &suffix);
         defer result.deinit(allocator);
 
-        _ = try prefix.rootHash();
-        const allocated = tracked.allocated_bytes;
+        const retained = tracked.allocated_bytes - tracked.freed_bytes;
+        const fingerprint = try prefix.rootHash();
         _ = try result.rootHash();
-        try std.testing.expectEqual(allocated, tracked.allocated_bytes);
-        try std.testing.expectEqual((try prefix.termHashes()).ptr, (try result.termHashes()).ptr);
+        try std.testing.expectEqual(retained, tracked.allocated_bytes - tracked.freed_bytes);
+        try std.testing.expectEqual(fingerprint, try prefix.rootHash());
     }
     try std.testing.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
 }
