@@ -48,6 +48,7 @@ pub const Instruction = struct {
             source: ?Property = null,
             other: ?Property = null,
         },
+        stop,
         require_separation: struct {
             operands: [2]Property,
             relation: @import("place.zig").StorageRelation,

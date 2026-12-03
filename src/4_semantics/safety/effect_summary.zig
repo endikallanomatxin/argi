@@ -644,6 +644,14 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
+                .stop => {
+                    _ = try builder.recordCheck(allocator, .{
+                        .operand = .no,
+                        .expected = true,
+                        .origin = instruction.diagnostic,
+                    });
+                    return builder.sealTerminal(allocator);
+                },
                 .require_separation => |separation| {
                     const left = coordinates.get(separation.operands[0]) orelse return error.InvalidInterface;
                     const right = coordinates.get(separation.operands[1]) orelse return error.InvalidInterface;
@@ -3793,4 +3801,31 @@ test "sparse compositional graph shares positional rebindings and framed identit
     var composed = try prefix.thenBound(allocator, &identity, &.{1});
     defer composed.deinit(allocator);
     try std.testing.expectEqual(prefix.owner, composed.owner);
+}
+
+test "sparse compositional graph a stop preserves earlier obligations" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 0, .kind = .occupancy };
+    const Stream = struct {
+        remaining: []const effect_block.Instruction,
+
+        pub fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+            if (self.remaining.len == 0) return null;
+            defer self.remaining = self.remaining[1..];
+            return self.remaining[0];
+        }
+    };
+    var stream: Stream = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = port, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(0) },
+        .{ .operation = .stop },
+        .{ .operation = .{ .property = .{ .target = port, .action = .{ .require = false } } }, .diagnostic = @enumFromInt(1) },
+    } };
+    var effect = try EffectSummary.publishInstructions(allocator, &.{port}, &stream);
+    defer effect.deinit(allocator);
+    try std.testing.expect(!effect.has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 1), stream.remaining.len);
+    var output = [_]bool{true};
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, effect.execute(&.{0}, &[_]bool{true}, &output, 0));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
+    try std.testing.expect(output[0]);
 }
