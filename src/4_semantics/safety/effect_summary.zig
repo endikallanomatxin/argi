@@ -452,10 +452,12 @@ pub const EffectSummary = struct {
                 self.index += 1;
                 const operation = self.block.operations.items[index];
                 return .{
-                    .action = operation.action,
-                    .target = self.block.propertyOf(operation.result),
-                    .source = self.block.propertyOf(operation.input),
-                    .other = if (operation.other) |other| self.block.propertyOf(other) else null,
+                    .operation = .{ .property = .{
+                        .action = operation.action,
+                        .target = self.block.propertyOf(operation.result),
+                        .source = self.block.propertyOf(operation.input),
+                        .other = if (operation.other) |other| self.block.propertyOf(other) else null,
+                    } },
                     .diagnostic = if (self.guard == index) null else operation.diagnostic,
                 };
             }
@@ -482,7 +484,29 @@ pub const EffectSummary = struct {
             if (entry.found_existing) return error.InvalidInterface;
             entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
         }
-        while (try instructions.next(allocator)) |operation| {
+        while (try instructions.next(allocator)) |instruction| {
+            const operation = switch (instruction.operation) {
+                .property => |operation| operation,
+                .distinct => |pair| {
+                    const left = coordinates.get(pair[0]) orelse return error.InvalidInterface;
+                    const right = coordinates.get(pair[1]) orelse return error.InvalidInterface;
+                    const condition = if (left == right)
+                        Id.no
+                    else
+                        try builder.intern(allocator, .{ .select = .{
+                            .read = left,
+                            .write = right,
+                            .value = .no,
+                            .fallback = .yes,
+                        } });
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = condition,
+                        .expected = true,
+                        .origin = instruction.diagnostic,
+                    })) return builder.seal(allocator);
+                    continue;
+                },
+            };
             const property = operation.target;
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             const is_generation = property.kind == .generation;
@@ -520,7 +544,7 @@ pub const EffectSummary = struct {
                     if (!try builder.recordCheck(allocator, .{
                         .operand = operand,
                         .expected = expected,
-                        .origin = operation.diagnostic,
+                        .origin = instruction.diagnostic,
                     })) return builder.seal(allocator);
                 },
                 .require_same => {
@@ -529,7 +553,7 @@ pub const EffectSummary = struct {
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
                         .expected = true,
-                        .origin = operation.diagnostic,
+                        .origin = instruction.diagnostic,
                         .other = try builder.read(allocator, other, ports),
                     })) return builder.seal(allocator);
                 },

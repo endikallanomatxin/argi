@@ -412,30 +412,33 @@ pub const RelocationInstructions = struct {
     len: usize = 0,
 };
 
-pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
+pub fn relocationInstructions(operands: [2]Region, include_separation: bool) RelocationInstructions {
     var result: RelocationInstructions = .{};
     var instructions = std.ArrayList(effect_block.Instruction).initBuffer(&result.storage);
     for (relocation_semantics.steps) |step| {
         const region = @intFromEnum(operands[step.port]);
         switch (step.action) {
+            .require_distinct => if (include_separation) instructions.appendAssumeCapacity(.{
+                .operation = .{ .distinct = .{
+                    .{ .region = @intFromEnum(operands[0]), .kind = .occupancy },
+                    .{ .region = @intFromEnum(operands[1]), .kind = .occupancy },
+                } },
+                .diagnostic = @enumFromInt(relocation_semantics.separation_step),
+            }),
             .require_write => instructions.appendAssumeCapacity(.{
-                .target = .{ .region = region, .kind = .authority },
-                .action = .{ .require = true },
+                .operation = .{ .property = .{ .target = .{ .region = region, .kind = .authority }, .action = .{ .require = true } } },
                 .diagnostic = @enumFromInt(instructions.items.len),
             }),
             .require_occupancy => |expected| instructions.appendAssumeCapacity(.{
-                .target = .{ .region = region, .kind = .occupancy },
-                .action = .{ .require = expected == .occupied },
+                .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .require = expected == .occupied } } },
                 .diagnostic = @enumFromInt(instructions.items.len),
             }),
             .update => |update| {
                 instructions.appendAssumeCapacity(.{
-                    .target = .{ .region = region, .kind = .occupancy },
-                    .action = .{ .set = update.value == .occupied },
+                    .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .set = update.value == .occupied } } },
                 });
                 if (update.retires_entry) instructions.appendAssumeCapacity(.{
-                    .target = .{ .region = region, .kind = .observation },
-                    .action = .{ .set = false },
+                    .operation = .{ .property = .{ .target = .{ .region = region, .kind = .observation }, .action = .{ .set = false } } },
                 });
             },
         }
@@ -445,9 +448,9 @@ pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
 }
 
 pub fn emitRelocationEffects(block: *effect_block.Block, allocator: std.mem.Allocator, operands: [2]Region) !void {
-    const instructions = relocationInstructions(operands);
+    const instructions = relocationInstructions(operands, false);
     for (instructions.storage[0..instructions.len]) |instruction|
-        try block.emit(allocator, instruction.target, instruction.action);
+        try block.emit(allocator, instruction.operation.property.target, instruction.operation.property.action);
 }
 
 pub const RelocationSummary = struct {
@@ -688,6 +691,7 @@ fn appendRelocation(
     for (relocation_semantics.steps) |step| {
         const region = regions[step.port];
         switch (step.action) {
+            .require_distinct => {}, // The occupancy checks already rule out aliasing.
             .require_write => try effect.requireState(allocator, region, null),
             .require_occupancy => |expected| try effect.requireState(allocator, region, expected),
             .update => |update| try effect.tail.update(allocator, region, update.value, update.retires_entry),
@@ -1842,6 +1846,7 @@ pub const RelocationEvaluation = struct {
         for (relocation_semantics.steps) |step| {
             const port = step.port;
             const permitted = switch (step.action) {
+                .require_distinct => true, // Compare the original occupancy-based oracle.
                 .require_write => blk: {
                     trace.reads_writable |= mask(port);
                     break :blk entry.writable[port];

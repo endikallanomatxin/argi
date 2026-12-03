@@ -1314,6 +1314,11 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 const violation = (try reduced.evaluateDiagnostic(allocator, &occupied, &.{ false, true }, &observed)).?;
                 const site = reduced.diagnostic_sites[violation];
                 try std.testing.expect(graph.node(site.move.?).content == .virtual_call);
+                const aliased = [_]effects.Region{ @enumFromInt(0), @enumFromInt(0) };
+                const separation = (try reduced.evaluateMappedDiagnostic(allocator, &aliased, &occupied, &.{ true, true }, &observed)).?;
+                try std.testing.expectEqual(@import("safety/relocation_effects.zig").ReducedRelocations.DiagnosticSite.separation_step, reduced.diagnostic_sites[separation].step);
+                const authority = (try reduced.evaluateMappedDiagnostic(allocator, &aliased, &occupied, &.{ false, true }, &observed)).?;
+                try std.testing.expectEqual(violation, authority);
                 return;
             }
             return error.MissingVirtualWrapper;

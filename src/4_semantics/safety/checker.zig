@@ -4132,7 +4132,7 @@ pub const SafetyChecker = struct {
         for (@import("relocation_semantics.zig").steps) |step| {
             switch (step.action) {
                 // Primitive access checking runs before the transfer.
-                .require_write, .update => {},
+                .require_write, .require_distinct, .update => {},
                 .require_occupancy => |expected| {
                     const initializedness = state.initializednessAtPlace(places[step.port]);
                     switch (expected) {

@@ -10,7 +10,13 @@ const EffectSummary = @import("effect_summary.zig").EffectSummary;
 // from the semantic graph, using the same elementary move operations.
 pub const ReducedRelocations = struct {
     const Site = @import("../global/graph.zig").GlobalNodeId;
-    pub const DiagnosticSite = struct { move: ?Site, call: ?Site, step: u32 };
+    pub const DiagnosticSite = struct {
+        move: ?Site,
+        call: ?Site,
+        step: u32,
+
+        pub const separation_step = @import("relocation_semantics.zig").separation_step;
+    };
 
     const CacheKey = struct {
         summary: *const relocation.RelocationSummary,
@@ -106,21 +112,20 @@ pub const ReducedRelocations = struct {
                 self.instructions = relocation.relocationInstructions(.{
                     self.mapping[@intFromEnum(move.regions[0])],
                     self.mapping[@intFromEnum(move.regions[1])],
-                });
+                }, true);
                 self.offset = 0;
             }
             var instruction = self.instructions.?.storage[self.offset];
             self.offset += 1;
             if (instruction.diagnostic) |diagnostic| {
-                const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
-                try self.sites.append(allocator, .{
-                    .move = self.move_site,
-                    .call = self.call_site,
-                    .step = @intFromEnum(diagnostic),
-                });
-                instruction.diagnostic = @enumFromInt(origin);
+                instruction.diagnostic = try self.recordSite(allocator, @intFromEnum(diagnostic));
             }
             return instruction;
+        }
+        fn recordSite(self: *MoveStream, allocator: std.mem.Allocator, step: u32) !DiagnosticId {
+            const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
+            try self.sites.append(allocator, .{ .move = self.move_site, .call = self.call_site, .step = step });
+            return @enumFromInt(origin);
         }
     };
 
@@ -191,6 +196,11 @@ pub const ReducedRelocations = struct {
 
     pub fn evaluateMapped(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: []const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
         return try self.evaluateWithMapping(allocator, regions, occupancy, writable, observations) == null;
+    }
+
+    pub fn evaluateMappedDiagnostic(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: []const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !?u32 {
+        const diagnostic = try self.evaluateWithMapping(allocator, regions, occupancy, writable, observations);
+        return if (diagnostic) |origin| @intFromEnum(origin) else null;
     }
 
     pub fn evaluateDiagnostic(self: *const ReducedRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !?u32 {

@@ -1821,3 +1821,12 @@ sequence, so individual moves require no temporary summary or
 second substitution. Calls still compose across summary boundaries.
 The stream pulls another instruction only while the normal path
 remains reachable, preserving diagnostic order and provenance.
+
+Resolved instructions can now require distinct regions directly.
+Publication records a Boolean alias predicate in the same graph as
+the other checks. On a successful path it establishes separation
+for later reductions. Relocation uses that requirement after the
+authority checks. The Virtual frontend fixture distinguishes a
+separation failure under caller aliasing from the earlier authority
+failure. The stitched reference path retains its occupancy-based
+test of the same rejection.

@@ -25,10 +25,15 @@ pub const Certificate = enum {
 };
 
 pub const Instruction = struct {
-    action: Block.Action,
-    target: Property,
-    source: ?Property = null,
-    other: ?Property = null,
+    operation: union(enum) {
+        property: struct {
+            action: Block.Action,
+            target: Property,
+            source: ?Property = null,
+            other: ?Property = null,
+        },
+        distinct: [2]Property,
+    },
     diagnostic: ?DiagnosticId = null,
 };
 
