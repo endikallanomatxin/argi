@@ -1688,3 +1688,11 @@ binding, and commits outputs only on a normal exit. The frontend
 fixture tests three noninjective bindings over 512 inputs each
 against stitched relocation effects. It compares normal outputs
 and checks that a failed evaluation publishes no state.
+
+The relocation adapter assigns distinct diagnostic IDs to the
+checks of each instantiated move. Elementary blocks otherwise
+reuse local instruction numbers, which would let publication merge
+distinct failures. The frontend test selects a failed authority
+check in each move, then makes both fail and confirms that the
+first diagnostic wins. These IDs distinguish occurrences within
+one publication and do not yet map back to source locations.

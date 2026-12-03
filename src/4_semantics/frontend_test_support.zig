@@ -1431,6 +1431,15 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 try std.testing.expect(!try compiled.evaluate(allocator, &occupancy, &.{ true, true, true, false }, &observed));
                 try std.testing.expectEqual([4]bool{ true, true, false, false }, occupancy);
                 try std.testing.expectEqual([4]bool{ true, true, true, true }, observed);
+                const first = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ false, true, true, true }, &observed);
+                const second = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ true, false, true, true }, &observed);
+                try std.testing.expect(first != null and second != null and first != second);
+                try std.testing.expectEqual(first, try reduced.evaluateDiagnostic(
+                    allocator,
+                    &occupancy,
+                    &.{ false, false, true, true },
+                    &observed,
+                ));
                 return;
             }
             return error.MissingRelocationPair;

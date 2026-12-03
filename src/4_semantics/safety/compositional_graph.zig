@@ -4828,10 +4828,11 @@ pub const ReducedRelocations = struct {
                 .{ .region = id, .kind = .observation },
             };
         }
-        return .{ .effect = try compile(allocator, summary, ports, mapping) };
+        var next_diagnostic: u32 = 0;
+        return .{ .effect = try compile(allocator, summary, ports, mapping, &next_diagnostic) };
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region) anyerror!AliasEffect {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, next_diagnostic: *u32) anyerror!AliasEffect {
         var result = try AliasEffect.publish(allocator, &.{}, ports);
         errdefer result.deinit(allocator);
         for (summary.operations.items) |operation| {
@@ -4840,13 +4841,19 @@ pub const ReducedRelocations = struct {
                     var block: Block = .{};
                     defer block.deinit(allocator);
                     try CompiledRelocations.emitMove(&block, allocator, .{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] });
+                    for (block.operations.items) |*step| {
+                        if (step.diagnostic == null) continue;
+                        const origin = next_diagnostic.*;
+                        next_diagnostic.* = std.math.add(u32, origin, 1) catch return error.GraphTooLarge;
+                        step.diagnostic = @enumFromInt(origin);
+                    }
                     break :move try AliasEffect.publish(allocator, &block, ports);
                 },
                 .call => |call| call: {
                     const nested = try allocator.alloc(relocation.Region, call.mapping.len);
                     defer allocator.free(nested);
                     for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
-                    break :call try compile(allocator, call.summary, ports, nested);
+                    break :call try compile(allocator, call.summary, ports, nested, next_diagnostic);
                 },
             };
             defer next.deinit(allocator);
@@ -4862,14 +4869,19 @@ pub const ReducedRelocations = struct {
     }
 
     pub fn evaluate(self: *const ReducedRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
-        return self.evaluateWithMapping(allocator, null, occupancy, writable, observations);
+        return try self.evaluateDiagnostic(allocator, occupancy, writable, observations) == null;
     }
 
     pub fn evaluateMapped(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: []const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
-        return self.evaluateWithMapping(allocator, regions, occupancy, writable, observations);
+        return try self.evaluateWithMapping(allocator, regions, occupancy, writable, observations) == null;
     }
 
-    fn evaluateWithMapping(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: ?[]const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
+    pub fn evaluateDiagnostic(self: *const ReducedRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !?u32 {
+        const diagnostic = try self.evaluateWithMapping(allocator, null, occupancy, writable, observations);
+        return if (diagnostic) |origin| @intFromEnum(origin) else null;
+    }
+
+    fn evaluateWithMapping(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: ?[]const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !?DiagnosticId {
         const width = self.effect.ports.len;
         const formals = width / 3;
         if ((if (regions) |bindings| bindings.len else occupancy.len) != formals or
@@ -4886,13 +4898,13 @@ pub const ReducedRelocations = struct {
             @memset(mapping[formal * 3 ..][0..3], region);
             input[formal * 3 ..][0..3].* = .{ occupancy[region], writable[region], observations[region] };
         }
-        if (self.effect.apply(mapping, input, output) != null) return false;
+        if (self.effect.apply(mapping, input, output)) |diagnostic| return diagnostic;
         for (0..formals) |formal| {
             const region = mapping[formal * 3];
             occupancy[region] = output[formal * 3];
             observations[region] = output[formal * 3 + 2];
         }
-        return true;
+        return null;
     }
 };
 
