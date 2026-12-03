@@ -530,7 +530,9 @@ fn inferRelocationBody(
         .formals = try formals.toOwnedSlice(allocator),
     };
     errdefer result.deinitOwned(allocator);
-    try lowerRelocationBlock(summaries, &result, body, result.formals);
+    var aliases: InputAliases = .empty;
+    defer aliases.deinit(allocator);
+    try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases);
     try compactRelocationBoundary(allocator, &result);
     result.can_memoize = result.can_memoize and result.formals.len == 2;
     return result;
@@ -579,20 +581,23 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     summary.formals = formals;
 }
 
+const InputAliases = std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
+
 fn lowerRelocationBlock(
     summaries: *RelocationSummaries,
     effect: *RelocationSummary,
     block_id: Graph.GlobalBlockId,
     formals: []const Graph.GlobalBindingId,
+    aliases: *InputAliases,
 ) anyerror!void {
     const graph = summaries.graph;
     const block = graph.blocks.items[@intFromEnum(block_id)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     for (statements) |statement|
-        try lowerRelocation(summaries, effect, statement, formals);
+        try lowerRelocation(summaries, effect, statement, formals, aliases);
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
-            try lowerRelocation(summaries, effect, result_node, formals);
+            try lowerRelocation(summaries, effect, result_node, formals, aliases);
     }
 }
 
@@ -601,12 +606,23 @@ fn lowerRelocation(
     effect: *RelocationSummary,
     statement: Graph.GlobalNodeId,
     formals: []const Graph.GlobalBindingId,
+    aliases: *InputAliases,
 ) anyerror!void {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const node = graph.node(statement).content;
     switch (node) {
-        .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals),
+        .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
+        .binding_declaration => |binding| {
+            const local = graph.binding(binding);
+            if (local.mutability != .constant or local.deferred_initialization or graph.semanticType(local.ty) != .pointer)
+                return error.UnsupportedBody;
+            const initializer = graph.node(local.initialization orelse return error.UnsupportedBody).content;
+            if (initializer != .binding_use) return error.UnsupportedBody;
+            const input = aliases.get(initializer.binding_use) orelse initializer.binding_use;
+            if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, input) == null) return error.UnsupportedBody;
+            return aliases.put(allocator, binding, input);
+        },
         else => {},
     }
     if (node == .virtual_call) {
@@ -634,7 +650,7 @@ fn lowerRelocation(
             for (contract.invalidates) |input| {
                 if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
                 const target = graph.node(values[input].value).content.binding_use;
-                const region = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, target) orelse return error.UnsupportedBody;
+                const region = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, aliases.get(target) orelse target) orelse return error.UnsupportedBody;
                 try effect.operations.append(allocator, .{
                     .invalidate = .{ .region = @enumFromInt(region), .site = statement },
                 });
@@ -648,21 +664,23 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         const source = graph.node(values[move.source].value).content.binding_use;
         const target = graph.node(values[move.destination].value).content.binding_use;
-        return recordRelocation(allocator, effect, formals, statement, .{ source, target });
+        return recordRelocation(allocator, effect, formals, statement, .{ aliases.get(source) orelse source, aliases.get(target) orelse target });
     }
     if (node == .function_call) {
         const call = node.function_call;
         if (call.callee_value != null) return error.UnsupportedBody;
         if (graph.function(call.callee).safety_primitive == .none) {
             const callee = try summaries.infer(call.callee);
-            const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals);
+            const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals, aliases);
             errdefer allocator.free(mapping);
             effect.can_memoize = effect.can_memoize and callee.can_memoize;
             return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
         }
     }
 
-    return recordRelocation(allocator, effect, formals, statement, try move_lowering.moveOperands(graph, statement));
+    var operands = try move_lowering.moveOperands(graph, statement);
+    for (&operands) |*operand| operand.* = aliases.get(operand.*) orelse operand.*;
+    return recordRelocation(allocator, effect, formals, statement, operands);
 }
 
 fn recordRelocation(
@@ -701,6 +719,7 @@ fn resolveCallRegions(
     input: Graph.GlobalNodeId,
     callee: []const Graph.GlobalBindingId,
     caller: []const Graph.GlobalBindingId,
+    aliases: *const InputAliases,
 ) ![]const Region {
     const node = graph.node(input).content;
     if (node != .struct_value_literal or node.struct_value_literal.assumed_fields.len != 0)
@@ -717,7 +736,7 @@ fn resolveCallRegions(
         for (arguments) |argument| {
             if (!std.mem.eql(u8, name, graph.text(argument.name))) continue;
             const value = graph.node(argument.value).content.binding_use;
-            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, caller, value) orelse return error.UnsupportedBody;
+            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, caller, aliases.get(value) orelse value) orelse return error.UnsupportedBody;
             region.* = @enumFromInt(index);
             break;
         } else return error.UnsupportedBody;
