@@ -14,12 +14,15 @@ pub const RelocationStep = struct {
     },
 };
 
+pub const initialize_destination: RelocationStep = .{ .port = 1, .action = .{ .update = .{ .value = .occupied } } };
+pub const retire_source: RelocationStep = .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } };
+
 pub const steps = [_]RelocationStep{
     .{ .port = 0, .action = .require_write },
     .{ .port = 1, .action = .require_write },
     .{ .port = 0, .action = .require_distinct },
     .{ .port = 0, .action = .{ .require_occupancy = .occupied } },
     .{ .port = 1, .action = .{ .require_occupancy = .vacant } },
-    .{ .port = 1, .action = .{ .update = .{ .value = .occupied } } },
-    .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } },
+    initialize_destination,
+    retire_source,
 };

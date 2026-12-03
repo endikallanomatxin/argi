@@ -3955,21 +3955,31 @@ pub const Infer = struct {
             if (arguments.len != 2) return;
             const source_targets = try self.inferInputPaths(function_id, arguments[0].value);
             const destination_targets = try self.inferInputPaths(function_id, arguments[1].value);
+            const relocation = @import("relocation_semantics.zig");
+            const updates = [_]relocation.RelocationStep{ relocation.retire_source, relocation.initialize_destination };
             for (source_targets) |source| {
-                try self.recordInputPostState(states, &.{source}, .{ .moved = true }, .{}, false, false, false, false, .preserved);
-                const transferred = try self.inputPlaceValueEffect(source);
-                for (destination_targets) |destination|
-                    try self.recordInputPostState(
-                        states,
-                        &.{destination},
-                        .{ .initialized = true },
-                        transferred,
-                        false,
-                        true,
-                        true,
-                        false,
-                        .definite,
-                    );
+                // Post-state inference updates the source record before
+                // projecting the destination into caller-relative paths.
+                inline for (updates) |step| {
+                    switch (step.action.update.value) {
+                        .vacant => try self.recordInputPostState(states, &.{source}, .{ .moved = true }, .{}, false, false, false, false, .preserved),
+                        .occupied => {
+                            const transferred = try self.inputPlaceValueEffect(source);
+                            for (destination_targets) |destination|
+                                try self.recordInputPostState(
+                                    states,
+                                    &.{destination},
+                                    .{ .initialized = true },
+                                    transferred,
+                                    false,
+                                    true,
+                                    true,
+                                    false,
+                                    .definite,
+                                );
+                        },
+                    }
+                }
             }
             return;
         }
