@@ -434,6 +434,10 @@ pub const EffectSummary = struct {
             var value = fallback orelse try self.intern(allocator, .{ .input = port });
             for (self.writes.items[start..]) |write| {
                 if (ports[port].kind != ports[write.port].kind) continue;
+                if (self.known_alias.get(ports[port].region, ports[write.port].region)) |identical| {
+                    if (identical) value = write.value;
+                    continue;
+                }
                 if (value == write.value) continue;
                 value = try self.intern(allocator, .{ .select = .{
                     .read = port,
@@ -3550,4 +3554,23 @@ test "sparse compositional graph distinguishes empty normal and disabled interfa
     var output = [_]bool{true};
     try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, lifted.execute(&.{0}, &[_]bool{false}, &output, 0));
     try std.testing.expect(output[0]);
+}
+
+test "sparse compositional graph reduces separated writes before building read terms" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 0, .kind = .occupancy };
+    const b: Property = .{ .region = 1, .kind = .occupancy };
+    var builder: EffectSummary.Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, &.{ a, b }) } };
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    defer builder.known_alias.deinit(allocator);
+    defer builder.writes.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    try builder.writes.append(allocator, .{ .port = 0, .value = .yes });
+
+    try builder.known_alias.establish(allocator, a.region, b.region, false);
+    const separated = try builder.read(allocator, 1, builder.effect.ports);
+    try std.testing.expectEqualDeep(EffectSummary.Node{ .input = 1 }, builder.effect.nodes.items[@intFromEnum(separated)]);
+    try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
 }
