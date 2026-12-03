@@ -1570,3 +1570,13 @@ operand depends on the decision. The renew-and-check regression
 now publishes the alias predicate instead of historical names for
 the failing check. Deeper, differently ordered decisions still
 retain their original operands.
+
+The worklist now admits mixed interfaces when generation checks
+reduce to Boolean conditions in every reached member. Fresh names
+then occur only in exit terms. The finite alias path depth and exit
+count bound their number modulo the shared renaming, while Boolean
+checks have the previous finite bound. If a binary generation check
+survives reduction, the experiment returns an unsupported result
+before publishing a closure. A mixed occupancy, renewal and
+snapshot loop converges to two members and agrees with four
+concrete iterations in both alias configurations.

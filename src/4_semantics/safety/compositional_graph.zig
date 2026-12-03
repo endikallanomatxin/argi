@@ -4496,7 +4496,6 @@ const AliasEffect = struct {
     }
 
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
-        for (ports) |port| if (port.kind == .generation) return error.UnsupportedProjection;
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
         try closure.effects.ensureUnusedCapacity(allocator, 1);
@@ -4511,6 +4510,11 @@ const AliasEffect = struct {
                 try closure.effects.ensureUnusedCapacity(allocator, 1);
                 var next = try closure.effects.items[head].then(allocator, arm);
                 errdefer next.deinit(allocator);
+                // Boolean obligations cannot retain generation names.
+                // Live fresh terms are then bounded solely by the exits.
+                for (next.checks.items) |check| {
+                    if (check.other != null) return error.UnsupportedResidualGenerationCheck;
+                }
                 var key: Key = .{ .hash = try next.rootHash() };
                 while (index.get(key)) |candidate| : (key.collision += 1) {
                     if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
@@ -5935,4 +5939,46 @@ test "sparse compositional graph compares fresh names by a single bijection" {
     distinct.outputs = .fromOwnedSlice(&distinct_roots);
     try std.testing.expect(!try shared.sameEffect(allocator, &distinct));
     try std.testing.expect(!try distinct.sameEffect(allocator, &shared));
+}
+
+test "sparse compositional graph closes mixed effects with bounded fresh names" {
+    const allocator = std.testing.allocator;
+    const occupancy: Property = .{ .region = 1, .kind = .occupancy };
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ occupancy, generation, snapshot };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, occupancy, .{ .require = true });
+    try block.emit(allocator, generation, .fresh);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var closure = try AliasEffect.closeBlocks(allocator, &ports, &.{&block});
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+    const repeated = &closure.effects.items[1];
+
+    var body = try AliasEffect.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    const entry_generation: AliasEffect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 0, 1 } }) |mapping| {
+        for ([_]bool{ false, true }) |occupied| {
+            const input = [3]AliasEffect.Value{ .{ .boolean = occupied }, entry_generation, entry_generation };
+            var output: [3]AliasEffect.Value = undefined;
+            var expected: ?DiagnosticId = null;
+            var current = input;
+            for (1..5) |invocation| {
+                var next: [3]AliasEffect.Value = undefined;
+                expected = body.applyValues(&mapping, &current, &next, invocation);
+                if (expected != null) break;
+                current = next;
+            }
+            try std.testing.expectEqual(expected, repeated.applyValues(&mapping, &input, &output, 4));
+            if (expected == null) try std.testing.expectEqualDeep(current, output);
+        }
+    }
+
+    var unchecked: Block = .{};
+    defer unchecked.deinit(allocator);
+    try unchecked.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try std.testing.expectError(error.UnsupportedResidualGenerationCheck, AliasEffect.closeBlocks(allocator, &ports, &.{&unchecked}));
 }
