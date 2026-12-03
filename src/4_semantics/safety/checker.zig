@@ -208,6 +208,7 @@ pub const SafetyChecker = struct {
     stats: Stats = .{},
     active_replacement: ?struct { plan: checked_replacement.Plan, pointer: ?facts.ValueFacts = null } = null,
     annotations: @import("annotations.zig").Annotations = .{},
+    relocation_effect: ?@import("effect_summary.zig").EffectSummary = null,
     summary_cache: ?*const @import("summary_cache.zig").Store = null,
     summary_publication: ?*@import("summary_cache.zig").Batch = null,
     body_cache: ?*const @import("body_cache.zig").Store = null,
@@ -230,6 +231,7 @@ pub const SafetyChecker = struct {
     pub fn deinit(self: *SafetyChecker) void {
         self.call_stack.deinit();
         self.annotations.deinit(self.allocator);
+        if (self.relocation_effect) |*effect| effect.deinit(self.state_allocator);
     }
 
     pub fn enableStats(self: *SafetyChecker, io: std.Io) void {
@@ -4124,37 +4126,48 @@ pub const SafetyChecker = struct {
         if (values.len != 2) return .{};
         const source_place = values[0].referenced_place orelse return .{};
         const destination = values[1].referenced_place orelse return .{};
-        const places = [_]@TypeOf(source_place){ source_place, destination };
-        for (@import("relocation_semantics.zig").steps) |step| {
-            const place = places[step.port];
-            switch (step.action) {
-                // Primitive access checking runs before the transfer.
-                .require_write => {},
-                .require_separation => |relation| if (!try self.requireRelocationSeparation(source, source_place, destination, relation)) return .{},
-                .require_occupancy => |expected| {
-                    const initializedness = state.initializednessAtPlace(place);
-                    switch (expected) {
-                        .occupied => if (initializedness != .initialized) {
-                            try self.requireInitialized(@enumFromInt(0), source, initializedness);
-                            return .{};
-                        },
-                        .vacant => if (!try self.requireAvailableRelocationDestination(source, initializedness)) return .{},
-                    }
-                },
-                .update => |update| switch (update.value) {
-                    .occupied => {
-                        if (state.initializednessAtPlace(place) == .deinitialized)
-                            try self.refreshStorageGenerationChecked(source, state, place);
-                        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
-                        try state.setPlace(place, .initialized, value);
-                    },
-                    .vacant => {
-                        std.debug.assert(update.retires_entry);
-                        try state.markMoved(place, .{}, source);
-                    },
-                },
-            }
+        const semantics = @import("relocation_semantics.zig");
+        // Body checking can temporarily replace the fact allocator.
+        if (self.relocation_effect == null) self.relocation_effect = try semantics.publish(self.state_allocator);
+        const source_state = state.initializednessAtPlace(source_place);
+        const destination_state = state.initializednessAtPlace(destination);
+        const Value = @import("effect_summary.zig").EffectSummary.Value;
+        // The primitive's access gate runs before this transfer. Unknown
+        // occupancy fails the corresponding source or destination requirement.
+        const input = [_]Value{
+            .{ .boolean = source_state == .initialized },
+            .{ .boolean = true },
+            .{ .generation = .{ .invocation = 0, .name = 0 } },
+            .{ .boolean = destination_state == .initialized or destination_state == .maybe_initialized },
+            .{ .boolean = true },
+            .{ .generation = .{ .invocation = 0, .name = 1 } },
+        };
+        const BoundStorage = @import("access_bounds.zig").BoundStorage;
+        const storage: BoundStorage = .{ .graph = self.graph, .places = &.{ source_place, destination } };
+        var output: [semantics.ports.len]Value = undefined;
+        switch (self.relocation_effect.?.executeWithOverlap(&.{ 0, 0, 0, 1, 1, 1 }, &input, &output, 1, .{
+            .context = &storage,
+            .mayOverlap = BoundStorage.mayOverlap,
+        })) {
+            .failure => |diagnostic| {
+                switch (@intFromEnum(diagnostic)) {
+                    semantics.separation_step => try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{}),
+                    semantics.source_occupancy_step => try self.requireInitialized(@enumFromInt(0), source, source_state),
+                    semantics.destination_occupancy_step => _ = try self.requireAvailableRelocationDestination(source, destination_state),
+                    else => unreachable,
+                }
+                return .{};
+            },
+            .normal => {},
+            .disabled => unreachable,
         }
+        // Materialize the transferred payload before retiring its source.
+        std.debug.assert(output[3].boolean and !output[0].boolean);
+        if (destination_state == .deinitialized)
+            try self.refreshStorageGenerationChecked(source, state, destination);
+        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
+        try state.setPlace(destination, .initialized, value);
+        try state.markMoved(source_place, .{}, source);
         return .{};
     }
 
@@ -13369,15 +13382,22 @@ test "relocate primitive preserves owned root identity" {
     try state.setPlace(source_storage, .initialized, .{ .owned_roots = &.{root} });
     try state.setPlace(destination, .moved, .{});
 
-    _ = try checker.relocatePrimitive(
-        .{ .file_index = 0, .offset = 0 },
-        &.{ .{ .referenced_place = source_storage }, .{ .referenced_place = destination } },
-        &state,
-    );
-    try std.testing.expect(state.tracker.isAlive(root));
-    try std.testing.expectEqual(value_state.Initializedness.moved, state.getPlace(source_storage).?.initializedness());
-    const destination_value = state.getPlace(destination).?.value;
-    try std.testing.expectEqualSlices(facts.ValidityRootId, &.{root}, destination_value.owned_roots);
+    {
+        var body_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer body_arena.deinit();
+        checker.allocator = body_arena.allocator();
+        defer checker.allocator = allocator;
+        _ = try checker.relocatePrimitive(
+            .{ .file_index = 0, .offset = 0 },
+            &.{ .{ .referenced_place = source_storage }, .{ .referenced_place = destination } },
+            &state,
+        );
+        try std.testing.expect(state.tracker.isAlive(root));
+        try std.testing.expectEqual(value_state.Initializedness.moved, state.getPlace(source_storage).?.initializedness());
+        const destination_value = state.getPlace(destination).?.value;
+        try std.testing.expectEqualSlices(facts.ValidityRootId, &.{root}, destination_value.owned_roots);
+    }
+    try std.testing.expectEqual(@as(usize, 5), checker.relocation_effect.?.checks.items.len);
 }
 
 test "choice variant projection retains nested reference dependencies" {

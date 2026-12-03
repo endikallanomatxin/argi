@@ -406,53 +406,10 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
-const effect_block = @import("effect_block.zig");
-pub const RelocationInstructions = struct {
-    storage: [2 * relocation_semantics.steps.len]effect_block.Instruction = undefined,
-    len: usize = 0,
-};
-
-fn retireObservation(region: u32) effect_block.Instruction {
-    return .{ .operation = .{ .property = .{
-        .target = .{ .region = region, .kind = .generation },
-        .action = .fresh,
-    } } };
-}
+pub const RelocationInstructions = relocation_semantics.Instructions;
 
 pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
-    var result: RelocationInstructions = .{};
-    var instructions = std.ArrayList(effect_block.Instruction).initBuffer(&result.storage);
-    for (relocation_semantics.steps) |step| {
-        const region = @intFromEnum(operands[step.port]);
-        switch (step.action) {
-            .require_separation => |relation| instructions.appendAssumeCapacity(.{
-                .operation = .{ .require_separation = .{
-                    .relation = relation,
-                    .operands = .{
-                        .{ .region = @intFromEnum(operands[0]), .kind = .occupancy },
-                        .{ .region = @intFromEnum(operands[1]), .kind = .occupancy },
-                    },
-                } },
-                .diagnostic = @enumFromInt(relocation_semantics.separation_step),
-            }),
-            .require_write => instructions.appendAssumeCapacity(.{
-                .operation = .{ .property = .{ .target = .{ .region = region, .kind = .authority }, .action = .{ .require = true } } },
-                .diagnostic = @enumFromInt(instructions.items.len),
-            }),
-            .require_occupancy => |expected| instructions.appendAssumeCapacity(.{
-                .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .require = expected == .occupied } } },
-                .diagnostic = @enumFromInt(instructions.items.len),
-            }),
-            .update => |update| {
-                instructions.appendAssumeCapacity(.{
-                    .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .set = update.value == .occupied } } },
-                });
-                if (update.retires_entry) instructions.appendAssumeCapacity(retireObservation(region));
-            },
-        }
-    }
-    result.len = instructions.items.len;
-    return result;
+    return relocation_semantics.instructions(.{ @intFromEnum(operands[0]), @intFromEnum(operands[1]) });
 }
 
 pub fn invalidationInstructions(region: Region) RelocationInstructions {
@@ -467,7 +424,7 @@ pub fn invalidationInstructions(region: Region) RelocationInstructions {
             .target = .{ .region = id, .kind = .occupancy },
             .action = .{ .require = true },
         } }, .diagnostic = @enumFromInt(1) },
-        retireObservation(id),
+        relocation_semantics.retireObservation(id),
     };
     return result;
 }

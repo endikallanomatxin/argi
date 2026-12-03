@@ -2001,3 +2001,10 @@ Proven identity conversely implies overlap. Distinct identities alone
 leave overlap unresolved. Reversing the two checks in the regression
 preserves the first reachable diagnostic under both equality and overlap
 without equality.
+
+Production relocation now compiles the shared elementary recipe once per
+checker and executes its reduced effect against the entry occupancy and
+typed storage relation. The existing access gate supplies authority before
+this step. On success, the checker materializes the payload and updates
+the production lifetime tracker. The abstract generation values used in
+the occupancy interface do not replace tracker identities.

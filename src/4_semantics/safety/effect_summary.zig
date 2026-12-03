@@ -1421,7 +1421,7 @@ pub const EffectSummary = struct {
         return self.executeWithOverlap(mapping, input, output, invocation, null);
     }
 
-    fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
+    pub fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
         std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
