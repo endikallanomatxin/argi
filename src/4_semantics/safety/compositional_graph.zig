@@ -4862,23 +4862,35 @@ pub const ReducedRelocations = struct {
     }
 
     pub fn evaluate(self: *const ReducedRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
+        return self.evaluateWithMapping(allocator, null, occupancy, writable, observations);
+    }
+
+    pub fn evaluateMapped(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: []const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
+        return self.evaluateWithMapping(allocator, regions, occupancy, writable, observations);
+    }
+
+    fn evaluateWithMapping(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: ?[]const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !bool {
         const width = self.effect.ports.len;
-        if (occupancy.len != width / 3 or occupancy.len != writable.len or occupancy.len != observations.len)
-            return error.InvalidInterface;
+        const formals = width / 3;
+        if ((if (regions) |bindings| bindings.len else occupancy.len) != formals or
+            occupancy.len != writable.len or occupancy.len != observations.len) return error.InvalidInterface;
         const mapping = try allocator.alloc(u32, width);
         defer allocator.free(mapping);
         const input = try allocator.alloc(bool, width);
         defer allocator.free(input);
         const output = try allocator.alloc(bool, width);
         defer allocator.free(output);
-        for (occupancy, writable, observations, 0..) |occupied, write, observed, index| {
-            @memset(mapping[index * 3 ..][0..3], @as(u32, @intCast(index)));
-            input[index * 3 ..][0..3].* = .{ occupied, write, observed };
+        for (0..formals) |formal| {
+            const region = if (regions) |bindings| @intFromEnum(bindings[formal]) else @as(u32, @intCast(formal));
+            if (region >= occupancy.len) return error.InvalidInterface;
+            @memset(mapping[formal * 3 ..][0..3], region);
+            input[formal * 3 ..][0..3].* = .{ occupancy[region], writable[region], observations[region] };
         }
         if (self.effect.apply(mapping, input, output) != null) return false;
-        for (occupancy, observations, 0..) |*occupied, *observed, index| {
-            occupied.* = output[index * 3];
-            observed.* = output[index * 3 + 2];
+        for (0..formals) |formal| {
+            const region = mapping[formal * 3];
+            occupancy[region] = output[formal * 3];
+            observations[region] = output[formal * 3 + 2];
         }
         return true;
     }

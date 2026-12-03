@@ -1377,6 +1377,43 @@ test "sparse compositional graph shares compiled relocation operations across ca
                     try std.testing.expectEqual(dense_observed, reduced_observed);
                 }
 
+                const aliases = [_][4]effects.Region{
+                    .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(1), @enumFromInt(2) },
+                    .{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) },
+                    .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(2) },
+                };
+                for (aliases) |mapping| {
+                    var baseline: effects.CheckedWrites = .{};
+                    defer baseline.deinit(allocator);
+                    try summary.stitch(allocator, &baseline, &mapping);
+                    for (0..512) |bits| {
+                        var occupied: [3]bool = undefined;
+                        var observed: [3]bool = undefined;
+                        var writable: [3]bool = undefined;
+                        var storage: [3]effects.State = undefined;
+                        var retired: [3]bool = undefined;
+                        for (0..3) |slot| {
+                            occupied[slot] = bits & (@as(usize, 1) << @intCast(slot)) != 0;
+                            observed[slot] = bits & (@as(usize, 1) << @intCast(slot + 3)) != 0;
+                            writable[slot] = bits & (@as(usize, 1) << @intCast(slot + 6)) != 0;
+                            storage[slot] = if (occupied[slot]) .occupied else .vacant;
+                            retired[slot] = !observed[slot];
+                        }
+                        const expected = baseline.applyWithAccess(&storage, &retired, &writable) == null;
+                        const before_occupied = occupied;
+                        const before_observed = observed;
+                        try std.testing.expectEqual(expected, try reduced.evaluateMapped(allocator, &mapping, &occupied, &writable, &observed));
+                        if (expected) {
+                            for (0..3) |slot| {
+                                try std.testing.expectEqual(storage[slot] == .occupied, occupied[slot]);
+                                try std.testing.expectEqual(!retired[slot], observed[slot]);
+                            }
+                        } else {
+                            try std.testing.expectEqual(before_occupied, occupied);
+                            try std.testing.expectEqual(before_observed, observed);
+                        }
+                    }
+                }
                 try std.testing.expectEqual(@as(usize, 2), compiled.moves.count());
                 try std.testing.expectEqual(@as(usize, 4), compiled.functions.count());
                 var instances = compiled.moves.valueIterator();

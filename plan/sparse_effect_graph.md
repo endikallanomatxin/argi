@@ -1680,3 +1680,11 @@ reachability and published state. This adapter uses exact external
 coordinates in evaluation and still walks inferred calls when
 building a summary. It is an experimental consumer of existing
 inference, not a production replacement.
+
+The frontend-backed reduced relocation summary can now be checked
+under caller-supplied region bindings without recompilation.
+Evaluation snapshots the formal inputs, resolves aliases using the
+binding, and commits outputs only on a normal exit. The frontend
+fixture tests three noninjective bindings over 512 inputs each
+against stitched relocation effects. It compares normal outputs
+and checks that a failed evaluation publishes no state.
