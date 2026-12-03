@@ -63,11 +63,11 @@ pub const ReducedRelocations = struct {
                     .call => return null,
                     .move => |move| {
                         self.operation_site = move.site;
-                        self.instructions = relocation.relocationInstructions(move.regions, true);
+                        self.instructions = relocation.relocationInstructions(move.regions, .generational);
                     },
                     .invalidate => |invalidate| {
                         self.operation_site = invalidate.site;
-                        self.instructions = relocation.invalidationInstructions(invalidate.region);
+                        self.instructions = relocation.invalidationInstructions(invalidate.region, .generational);
                     },
                 }
                 self.index += 1;
@@ -137,7 +137,7 @@ pub const ReducedRelocations = struct {
             ports[region * 3 ..][0..3].* = .{
                 .{ .region = id, .kind = .occupancy },
                 .{ .region = id, .kind = .authority },
-                .{ .region = id, .kind = .observation },
+                .{ .region = id, .kind = .generation },
             };
         }
         var result: ?EffectSummary = null;
@@ -214,21 +214,31 @@ pub const ReducedRelocations = struct {
             occupancy.len != writable.len or occupancy.len != observations.len) return error.InvalidInterface;
         const mapping = try allocator.alloc(u32, width);
         defer allocator.free(mapping);
-        const input = try allocator.alloc(bool, width);
+        const input = try allocator.alloc(EffectSummary.Value, width);
         defer allocator.free(input);
-        const output = try allocator.alloc(bool, width);
+        const output = try allocator.alloc(EffectSummary.Value, width);
         defer allocator.free(output);
         for (0..formals) |formal| {
             const region = if (regions) |bindings| @intFromEnum(bindings[formal]) else @as(u32, @intCast(formal));
             if (region >= occupancy.len) return error.InvalidInterface;
             @memset(mapping[formal * 3 ..][0..3], region);
-            input[formal * 3 ..][0..3].* = .{ occupancy[region], writable[region], observations[region] };
+            input[formal * 3 ..][0..3].* = .{
+                .{ .boolean = occupancy[region] },
+                .{ .boolean = writable[region] },
+                .{ .generation = .{ .invocation = 0, .name = region } },
+            };
         }
-        if (self.effect.apply(mapping, input, output)) |diagnostic| return diagnostic;
+        switch (self.effect.execute(mapping, input, output, 1)) {
+            .failure => |diagnostic| return diagnostic,
+            .disabled => unreachable,
+            .normal => {},
+        }
         for (0..formals) |formal| {
             const region = mapping[formal * 3];
-            occupancy[region] = output[formal * 3];
-            observations[region] = output[formal * 3 + 2];
+            occupancy[region] = output[formal * 3].boolean;
+            const generation = formal * 3 + 2;
+            observations[region] = observations[region] and
+                std.meta.eql(input[generation].generation, output[generation].generation);
         }
         return null;
     }

@@ -1703,7 +1703,7 @@ pub const CompiledRelocations = struct {
                 .invalidate => |effect| blk: {
                     const block = try allocator.create(Block);
                     block.* = .{};
-                    const instructions = relocation.invalidationInstructions(mapping[@intFromEnum(effect.region)]);
+                    const instructions = relocation.invalidationInstructions(mapping[@intFromEnum(effect.region)], .reference);
                     for (instructions.storage[0..instructions.len]) |instruction| {
                         const property = instruction.operation.property;
                         try block.emit(allocator, property.target, property.action);

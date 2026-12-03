@@ -1554,6 +1554,18 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                         try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
                     }
                 }
+                const core = @import("safety/effect_summary.zig").EffectSummary;
+                const entry = [_]core.Value{
+                    .{ .boolean = true },
+                    .{ .boolean = true },
+                    .{ .generation = .{ .invocation = 0, .name = 7 } },
+                };
+                var first: [3]core.Value = undefined;
+                var second: [3]core.Value = undefined;
+                try std.testing.expectEqualDeep(core.Outcome.normal, publication.effect.execute(&.{ 0, 0, 0 }, &entry, &first, 1));
+                try std.testing.expectEqualDeep(core.Outcome.normal, publication.effect.execute(&.{ 0, 0, 0 }, &first, &second, 2));
+                try std.testing.expect(!std.meta.eql(entry[2].generation, first[2].generation));
+                try std.testing.expect(!std.meta.eql(first[2].generation, second[2].generation));
                 return;
             }
             return error.MissingVirtualWrapper;

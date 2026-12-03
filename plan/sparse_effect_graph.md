@@ -1921,3 +1921,12 @@ all eight occupancy, authority and observation entries, checking
 the Virtual operation site for each failure. This is a projection
 of direct input invalidation. Domain effects, conditional outcomes
 and mixed contracts remain outside this frontend fragment.
+
+Reduced relocation and Virtual invalidation publications now
+renew a generation rather than storing a Boolean observation flag.
+The differential adapter projects validity by comparing the exit
+generation with its entry snapshot. The Virtual frontend test
+also applies the same publication twice with distinct invocation
+namespaces and verifies that each application renews the generation.
+The stitched interpreter still evaluates Boolean observation validity
+as an independent reference model.
