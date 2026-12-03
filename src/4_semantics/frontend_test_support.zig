@@ -1281,6 +1281,40 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true }));
                 try std.testing.expectEqual([2]effects.State{ .vacant, .occupied }, storage);
                 try std.testing.expectEqual([2]bool{ true, false }, retired);
+                const common = @import("safety/compositional_graph.zig");
+                var reduced = try common.ReducedRelocations.init(allocator, summary);
+                defer reduced.deinit(allocator);
+                for ([_][2]effects.Region{
+                    .{ @enumFromInt(0), @enumFromInt(1) },
+                    .{ @enumFromInt(0), @enumFromInt(0) },
+                }) |mapping| {
+                    var baseline: effects.CheckedWrites = .{};
+                    defer baseline.deinit(allocator);
+                    try summary.stitch(allocator, &baseline, &mapping);
+                    for (0..64) |entry| {
+                        var occupied = [2]bool{ entry & 1 != 0, entry & 2 != 0 };
+                        var observed = [2]bool{ entry & 4 != 0, entry & 8 != 0 };
+                        const writable = [2]bool{ entry & 16 != 0, entry & 32 != 0 };
+                        var expected_storage = [2]effects.State{
+                            if (occupied[0]) .occupied else .vacant,
+                            if (occupied[1]) .occupied else .vacant,
+                        };
+                        var expected_retired = [2]bool{ !observed[0], !observed[1] };
+                        const expected = baseline.applyWithAccess(&expected_storage, &expected_retired, &writable) == null;
+                        const before_occupied = occupied;
+                        const before_observed = observed;
+                        try std.testing.expectEqual(expected, try reduced.evaluateMapped(allocator, &mapping, &occupied, &writable, &observed));
+                        for (0..2) |region| {
+                            try std.testing.expectEqual(if (expected) expected_storage[region] == .occupied else before_occupied[region], occupied[region]);
+                            try std.testing.expectEqual(if (expected) !expected_retired[region] else before_observed[region], observed[region]);
+                        }
+                    }
+                }
+                var occupied = [2]bool{ true, false };
+                var observed = [2]bool{ true, true };
+                const violation = (try reduced.evaluateDiagnostic(allocator, &occupied, &.{ false, true }, &observed)).?;
+                const site = reduced.diagnostic_sites[violation];
+                try std.testing.expect(graph.node(site.move.?).content == .virtual_call);
                 return;
             }
             return error.MissingVirtualWrapper;

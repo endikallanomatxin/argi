@@ -1757,3 +1757,12 @@ leaf retained 628 bytes. One, six and twelve wrapper levels each
 retained 668 bytes, despite representing 2, 64 and 4,096 leaf
 calls. The test asserts the plateau across wrapper depths rather
 than pinning byte counts to one allocator or target.
+
+The frontend differential test now also builds a reduced publication
+for a relocation inferred from a Virtual call contract. The same
+summary agrees with the stitched contract projection for all 64
+storage, authority and observation inputs under both a distinct and
+an aliased binding. Failure leaves the caller state intact and keeps
+the Virtual call node as its diagnostic site. This covers the
+declared relocation projection. Other receiver and captured effects
+are outside this experiment.
