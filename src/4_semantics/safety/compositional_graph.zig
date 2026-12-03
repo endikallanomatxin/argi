@@ -3818,19 +3818,54 @@ const AliasEffect = struct {
             }
         }
 
+        fn compareGenerationLeaves(self: *const Builder, left: Id, right: Id) ?Id {
+            if (left == right) return .yes;
+            const left_node = self.effect.nodes.items[@intFromEnum(left)];
+            const right_node = self.effect.nodes.items[@intFromEnum(right)];
+            if (left_node == .select or right_node == .select) return null;
+            if (left_node == .fresh or right_node == .fresh) return .no;
+            return null;
+        }
+
+        fn reduceGenerationCheck(self: *Builder, allocator: std.mem.Allocator, left: Id, right: Id) !?Id {
+            if (self.compareGenerationLeaves(left, right)) |result| return result;
+            const left_node = self.effect.nodes.items[@intFromEnum(left)];
+            const right_node = self.effect.nodes.items[@intFromEnum(right)];
+            const decision = if (left_node == .select)
+                left_node.select
+            else if (right_node == .select)
+                right_node.select
+            else
+                return null;
+            if (left_node == .select and right_node == .select and
+                aliasKey(left_node.select.read, left_node.select.write) !=
+                    aliasKey(right_node.select.read, right_node.select.write)) return null;
+
+            const yes = self.compareGenerationLeaves(
+                if (left_node == .select) left_node.select.value else left,
+                if (right_node == .select) right_node.select.value else right,
+            ) orelse return null;
+            const no = self.compareGenerationLeaves(
+                if (left_node == .select) left_node.select.fallback else left,
+                if (right_node == .select) right_node.select.fallback else right,
+            ) orelse return null;
+            if (yes == no) return yes;
+            return try self.intern(allocator, .{ .select = .{
+                .read = decision.read,
+                .write = decision.write,
+                .value = yes,
+                .fallback = no,
+            } });
+        }
+
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             var check = original;
             check.operand = self.followKnownAlias(check.operand);
             if (check.other) |raw_other| {
                 const other = self.followKnownAlias(raw_other);
-                if (check.operand == other) return true;
-                const left_node = self.effect.nodes.items[@intFromEnum(check.operand)];
-                const right_node = self.effect.nodes.items[@intFromEnum(other)];
-                if ((left_node == .fresh or right_node == .fresh) and
-                    left_node != .select and right_node != .select)
-                {
-                    check.operand = .no;
+                if (try self.reduceGenerationCheck(allocator, check.operand, other)) |condition| {
+                    check.operand = condition;
                     check.other = null;
                 } else {
                     check.other = other;
@@ -5833,9 +5868,9 @@ test "sparse compositional graph reduces definite generation comparisons" {
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), builder.effect.apply(&.{}, &.{}, &.{}));
 
     const last = residual.checks.items[1];
-    try std.testing.expect(last.other != null);
-    try std.testing.expectEqualDeep(residual.resolveLeaf(last.operand, &.{ 0, 0 }), residual.resolveLeaf(last.other.?, &.{ 0, 0 }));
-    try std.testing.expect(residual.resolveLeaf(last.operand, &.{ 0, 1 }).fresh != residual.resolveLeaf(last.other.?, &.{ 0, 1 }).fresh);
+    try std.testing.expect(last.other == null);
+    try std.testing.expect(residual.evaluate(last.operand, &.{ 0, 0 }, &.{ false, false }));
+    try std.testing.expect(!residual.evaluate(last.operand, &.{ 0, 1 }, &.{ false, false }));
 }
 
 test "sparse compositional graph evaluates mixed diagnostics in temporal order" {

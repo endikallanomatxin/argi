@@ -1561,3 +1561,12 @@ even when some roots point to the same physical pool. This removes
 name allocation order from equivalence. A separate bound on the
 number of live names in residual obligations is still needed for
 general generation closure.
+
+Generation checks with a common top-level alias decision can
+reduce to Boolean conditions. If each arm compares identical
+terms or provably distinct leaves, the check retains only the
+Boolean decision and diagnostic. This also applies when just one
+operand depends on the decision. The renew-and-check regression
+now publishes the alias predicate instead of historical names for
+the failing check. Deeper, differently ordered decisions still
+retain their original operands.
