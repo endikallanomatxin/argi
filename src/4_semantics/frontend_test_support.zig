@@ -1612,6 +1612,7 @@ test "sparse compositional graph publishes abort after a real relocation call" {
         \\transfer_then_stop := (.source: $&Int32, .destination: $&Int32) -> () {
         \\    relocate(source, destination)
         \\    stop()
+        \\    unsupported_local := 4
         \\}
         \\main := () -> () {
         \\    source :: Int32 = 1

@@ -422,6 +422,7 @@ pub const RelocationSummary = struct {
     function: ?Graph.GlobalFunctionId = null,
     formals: []const Graph.GlobalBindingId = &.{},
     can_memoize: bool = true,
+    has_normal_exit: bool = true,
     operations: std.ArrayList(Operation) = .empty,
 
     pub fn stitch(
@@ -600,9 +601,7 @@ fn lowerRelocationBlock(
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
     for (statements) |statement| {
         try lowerRelocation(summaries, effect, statement, formals, aliases);
-        if (effect.operations.getLastOrNull()) |last| {
-            if (last == .stop) return;
-        }
+        if (!effect.has_normal_exit) return;
     }
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
@@ -623,6 +622,7 @@ fn lowerRelocation(
     switch (node) {
         .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
         .abort_statement => {
+            effect.has_normal_exit = false;
             effect.can_memoize = false;
             return effect.operations.append(allocator, .stop);
         },
@@ -682,6 +682,7 @@ fn lowerRelocation(
             const callee = try summaries.infer(call.callee);
             const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals, aliases);
             errdefer allocator.free(mapping);
+            effect.has_normal_exit = callee.has_normal_exit;
             effect.can_memoize = effect.can_memoize and callee.can_memoize;
             return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
         },
