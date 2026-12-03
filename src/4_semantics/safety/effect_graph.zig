@@ -621,6 +621,11 @@ fn lowerRelocation(
     const node = graph.node(statement).content;
     switch (node) {
         .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
+        .if_statement => |branch| {
+            const take_then = @import("finite_dataflow.zig").constantCondition(graph, branch.condition) orelse return error.UnsupportedBody;
+            const selected = (if (take_then) branch.then_block else branch.else_block) orelse return false;
+            return lowerRelocationBlock(summaries, effect, selected, formals, aliases);
+        },
         .abort_statement => {
             effect.has_normal_exit = false;
             effect.can_memoize = false;
