@@ -1313,7 +1313,7 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 var observed = [2]bool{ true, true };
                 const violation = (try reduced.evaluateDiagnostic(allocator, &occupied, &.{ false, true }, &observed)).?;
                 const site = reduced.diagnostic_sites[violation];
-                try std.testing.expect(graph.node(site.move.?).content == .virtual_call);
+                try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
                 const aliased = [_]effects.Region{ @enumFromInt(0), @enumFromInt(0) };
                 const separation = (try reduced.evaluateMappedDiagnostic(allocator, &aliased, &occupied, &.{ true, true }, &observed)).?;
                 try std.testing.expectEqual(@import("safety/relocation_effects.zig").ReducedRelocations.DiagnosticSite.separation_step, reduced.diagnostic_sites[separation].step);
@@ -1503,7 +1503,7 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 const first_site = reduced.diagnostic_sites[first.?];
                 const second_site = reduced.diagnostic_sites[second.?];
                 try std.testing.expectEqual(first_site.step, second_site.step);
-                try std.testing.expect(first_site.move != null and second_site.move != null);
+                try std.testing.expect(first_site.operation != null and second_site.operation != null);
                 try std.testing.expect(first_site.call != null and second_site.call != null);
                 try std.testing.expect(first_site.call != second_site.call);
                 try std.testing.expect(graph.node(first_site.call.?).content == .function_call);
@@ -1517,6 +1517,46 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 return;
             }
             return error.MissingRelocationPair;
+        }
+    }.check);
+}
+
+test "sparse compositional graph publishes temporal invalidation from a Virtual contract" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/82_virtual_safety_contract_invalidate_input", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            const effects = @import("safety/effect_graph.zig");
+            const reduced_effects = @import("safety/relocation_effects.zig");
+            for (graph.functions.items, 0..) |function, index| {
+                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "apply_edit"))
+                    continue;
+
+                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                defer summaries.deinit();
+                const summary = try summaries.infer(@enumFromInt(index));
+                var publication = try reduced_effects.ReducedRelocations.init(allocator, summary);
+                defer publication.deinit(allocator);
+                for (0..8) |bits| {
+                    const initial_occupancy = bits & 1 != 0;
+                    const writable = bits & 2 != 0;
+                    const observed = bits & 4 != 0;
+                    var occupancy = [1]bool{initial_occupancy};
+                    var observation = [1]bool{observed};
+                    const diagnostic = try publication.evaluateDiagnostic(allocator, &occupancy, &.{writable}, &observation);
+                    try std.testing.expectEqual(initial_occupancy and writable, diagnostic == null);
+                    try std.testing.expectEqual(initial_occupancy, occupancy[0]);
+                    try std.testing.expectEqual(if (diagnostic == null) false else observed, observation[0]);
+                    if (diagnostic) |id| {
+                        const site = publication.diagnostic_sites[id];
+                        try std.testing.expectEqual(@as(u32, if (writable) 1 else 0), site.step);
+                        try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
+                    }
+                }
+                return;
+            }
+            return error.MissingVirtualWrapper;
         }
     }.check);
 }

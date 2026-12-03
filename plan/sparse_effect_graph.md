@@ -1912,3 +1912,12 @@ callee obligation. Proved checks do not request new provenance
 entries, and prefix diagnostics bypass the callee binding. The
 frontend tests compare state and diagnostic sites against the
 previous relocation path.
+
+The same frontend-to-publication path now covers an unconditional
+Virtual invalidation. It lowers into authority and occupancy checks
+followed by clearing observation validity. No occupancy transfer is
+generated. The test uses the real `apply_edit` wrapper and exhausts
+all eight occupancy, authority and observation entries, checking
+the Virtual operation site for each failure. This is a projection
+of direct input invalidation. Domain effects, conditional outcomes
+and mixed contracts remain outside this frontend fragment.

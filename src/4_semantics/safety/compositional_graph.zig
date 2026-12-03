@@ -1698,8 +1698,21 @@ pub const CompiledRelocations = struct {
         const allocator = self.arena.allocator();
         var graph: ?Ref = null;
         for (summary.operations.items) |operation| {
-            const next = switch (operation) {
+            const next: Ref = switch (operation) {
                 .move => |local| try self.move(.{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] }),
+                .invalidate => |effect| blk: {
+                    const block = try allocator.create(Block);
+                    block.* = .{};
+                    const instructions = relocation.invalidationInstructions(mapping[@intFromEnum(effect.region)]);
+                    for (instructions.storage[0..instructions.len]) |instruction| {
+                        const property = instruction.operation.property;
+                        try block.emit(allocator, property.target, property.action);
+                    }
+                    const published = try allocator.create(Composition);
+                    published.* = .{};
+                    _ = try published.append(allocator, block);
+                    break :blk .{ .leaf = published };
+                },
                 .call => |call| blk: {
                     var small: [8]relocation.Region = undefined;
                     const nested = if (call.mapping.len <= small.len)

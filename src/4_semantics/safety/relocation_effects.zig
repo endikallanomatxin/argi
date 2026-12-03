@@ -11,7 +11,7 @@ const EffectSummary = @import("effect_summary.zig").EffectSummary;
 pub const ReducedRelocations = struct {
     const Site = @import("../global/graph.zig").GlobalNodeId;
     pub const DiagnosticSite = struct {
-        move: ?Site,
+        operation: ?Site,
         call: ?Site,
         step: u32,
 
@@ -51,7 +51,7 @@ pub const ReducedRelocations = struct {
         summary: *const relocation.RelocationSummary,
         sites: *std.ArrayList(DiagnosticSite),
         index: usize,
-        move_site: ?Site = null,
+        operation_site: ?Site = null,
         instructions: ?relocation.RelocationInstructions = null,
         offset: usize = 0,
 
@@ -59,11 +59,18 @@ pub const ReducedRelocations = struct {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
                 if (self.index == self.summary.operations.items.len) return null;
                 const operation = self.summary.operations.items[self.index];
-                if (operation != .move) return null;
-                const move = operation.move;
+                switch (operation) {
+                    .call => return null,
+                    .move => |move| {
+                        self.operation_site = move.site;
+                        self.instructions = relocation.relocationInstructions(move.regions, true);
+                    },
+                    .invalidate => |invalidate| {
+                        self.operation_site = invalidate.site;
+                        self.instructions = relocation.invalidationInstructions(invalidate.region);
+                    },
+                }
                 self.index += 1;
-                self.move_site = move.site;
-                self.instructions = relocation.relocationInstructions(move.regions, true);
                 self.offset = 0;
             }
             var instruction = self.instructions.?.storage[self.offset];
@@ -75,7 +82,7 @@ pub const ReducedRelocations = struct {
         }
         fn recordSite(self: *MoveStream, allocator: std.mem.Allocator, step: u32) !DiagnosticId {
             const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
-            try self.sites.append(allocator, .{ .move = self.move_site, .call = null, .step = step });
+            try self.sites.append(allocator, .{ .operation = self.operation_site, .call = null, .step = step });
             return @enumFromInt(origin);
         }
     };
@@ -141,7 +148,7 @@ pub const ReducedRelocations = struct {
                 if (effect.outputs.items.len != ports.len) break;
             }
             var next = switch (summary.operations.items[index]) {
-                .move => move: {
+                .move, .invalidate => move: {
                     var stream: MoveStream = .{
                         .summary = summary,
                         .sites = sites,

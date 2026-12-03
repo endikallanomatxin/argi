@@ -453,9 +453,30 @@ pub fn emitRelocationEffects(block: *effect_block.Block, allocator: std.mem.Allo
         try block.emit(allocator, instruction.operation.property.target, instruction.operation.property.action);
 }
 
+pub fn invalidationInstructions(region: Region) RelocationInstructions {
+    const id = @intFromEnum(region);
+    var result: RelocationInstructions = .{ .len = 3 };
+    result.storage[0..3].* = .{
+        .{ .operation = .{ .property = .{
+            .target = .{ .region = id, .kind = .authority },
+            .action = .{ .require = true },
+        } }, .diagnostic = @enumFromInt(0) },
+        .{ .operation = .{ .property = .{
+            .target = .{ .region = id, .kind = .occupancy },
+            .action = .{ .require = true },
+        } }, .diagnostic = @enumFromInt(1) },
+        .{ .operation = .{ .property = .{
+            .target = .{ .region = id, .kind = .observation },
+            .action = .{ .set = false },
+        } } },
+    };
+    return result;
+}
+
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
+        invalidate: struct { region: Region, site: Graph.GlobalNodeId },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
     };
 
@@ -476,6 +497,12 @@ pub const RelocationSummary = struct {
                 mapping[@intFromEnum(regions.regions[0])],
                 mapping[@intFromEnum(regions.regions[1])],
             ),
+            .invalidate => |effect| {
+                const region = mapping[@intFromEnum(effect.region)];
+                try target.requireState(allocator, region, null);
+                try target.requireState(allocator, region, .occupied);
+                try target.tail.update(allocator, region, .occupied, true);
+            },
             .call => |call| {
                 var inline_mapping: [2]Region = undefined;
                 const composed = if (call.mapping.len <= inline_mapping.len)
@@ -567,6 +594,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     for (summary.operations.items) |operation| {
         const ports = switch (operation) {
             .move => |*move| &move.regions,
+            .invalidate => |*effect| (&effect.region)[0..1],
             .call => |call| call.mapping,
         };
         for (ports) |port| remap[@intFromEnum(port)] = used;
@@ -589,6 +617,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
         .move => |*move| {
             for (&move.regions) |*port| port.* = remap[@intFromEnum(port.*)].?;
         },
+        .invalidate => |*effect| effect.region = remap[@intFromEnum(effect.region)].?,
         .call => |*call| {
             const mapping = try allocator.alloc(Region, call.mapping.len);
             for (mapping, call.mapping) |*port, old| port.* = remap[@intFromEnum(old)].?;
@@ -634,7 +663,12 @@ fn lowerRelocation(
         const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
         const registry = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
         const contract = registry.safety_contract orelse return error.UnsupportedBody;
-        if (contract.output_count != 0 or contract.relocations.len != 1 or contract.outcomes.len != 0)
+        if (contract.output_count != 0 or contract.outcomes.len != 0 or contract.general_conditions or
+            contract.invalidated_domains.len != 0 or contract.consumed_inputs.len != 0 or
+            contract.retained_inputs.len != 0 or contract.emptied_inputs.len != 0 or
+            contract.completed_executions.len != 0) return error.UnsupportedBody;
+        const invalidation = contract.invalidates.len == 1 and contract.relocations.len == 0;
+        if (!invalidation and (contract.relocations.len != 1 or contract.invalidates.len != 0))
             return error.UnsupportedBody;
         // Only project the declared relocation. Receiver, access bounds
         // and any effects beyond this projection require separate proof.
@@ -645,6 +679,16 @@ fn lowerRelocation(
         const values = graph.value_fields.items[fields.start..][0..fields.len];
         for (values) |field| {
             if (graph.node(field.value).content != .binding_use) return error.UnsupportedBody;
+        }
+        if (invalidation) {
+            const input = contract.invalidates[0];
+            if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
+            const target = graph.node(values[input].value).content.binding_use;
+            const region = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, target) orelse return error.UnsupportedBody;
+            effect.can_memoize = false;
+            return effect.operations.append(allocator, .{
+                .invalidate = .{ .region = @enumFromInt(region), .site = statement },
+            });
         }
         const move = contract.relocations[0];
         if (move.source >= values.len or move.destination >= values.len or
@@ -1726,6 +1770,13 @@ pub const RelocationEvaluation = struct {
                     const trace = transfer(project(ports, occupancy, writable));
                     break :blk applyResult(trace.result, ports, occupancy, retired);
                 },
+                .invalidate => |effect| blk: {
+                    const region = mapping[@intFromEnum(effect.region)];
+                    const slot = @intFromEnum(region);
+                    if (!writable[slot] or occupancy[slot] != .occupied) break :blk region;
+                    retired[slot] = true;
+                    break :blk null;
+                },
                 .call => |call| blk: {
                     var small: [2]Region = undefined;
                     const composed = if (call.mapping.len <= small.len)
@@ -1806,6 +1857,7 @@ pub const RelocationEvaluation = struct {
         for (summary.operations.items) |operation| {
             const ports = switch (operation) {
                 .move => |move| move.regions,
+                .invalidate => unreachable,
                 .call => |call| call.mapping[0..2].*,
             };
             const a: u1 = @intCast(@intFromEnum(ports[0]));
@@ -1817,6 +1869,7 @@ pub const RelocationEvaluation = struct {
             };
             const next = switch (operation) {
                 .move => transfer(local),
+                .invalidate => unreachable,
                 .call => |call| try self.query(call.summary, local),
             };
 
