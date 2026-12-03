@@ -1608,3 +1608,20 @@ three-port oracle checks both aligned and unaligned cases for all
 five alias partitions. The walk can still visit a product of the
 source nodes, and unresolved entry equality keeps the binary
 obligation.
+
+Residual generation obligations can survive the worklist. Each
+successful comparison deduplicates later predicates modulo a local
+bijective renaming of fresh names. A fresh name is distinct from
+every entry name, so equality inside a comparison depends only on
+its local fresh equivalence classes. Diagnostic origins cannot
+justify deduplication by themselves. There are finitely many local
+patterns because alias decision depth bounds the leaves of each
+operand. This bounds the number of retained checks and hence the
+total live fresh names across diagnostic and exit roots. Published
+effect equality still uses a shared bijection across all roots.
+
+A renew-and-compare loop with a residual obligation converges to
+three members. Its repeated effect agrees with four concrete
+iterations on the first diagnostic and output identity relations
+across five alias partitions and eight entries. Local predicate
+deduplication currently scans prior binary obligations.

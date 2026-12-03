@@ -3896,6 +3896,10 @@ const AliasEffect = struct {
                     const entry = try self.checked_generations.getOrPut(allocator, pair);
                     if (entry.found_existing) return true;
                     check.other = other;
+                    for (self.effect.checks.items) |previous| {
+                        if (previous.other == null) continue;
+                        if (try self.effect.sameGenerationCheck(allocator, previous, check)) return true;
+                    }
                     try self.appendCheck(allocator, check);
                     return true;
                 }
@@ -4525,28 +4529,6 @@ const AliasEffect = struct {
         return closeIterations(allocator, projected, references);
     }
 
-    fn hasHistoricalChecks(self: *const AliasEffect, allocator: std.mem.Allocator) !bool {
-        for (self.checks.items) |check| {
-            if (check.other != null) break;
-        } else return false;
-
-        const fresh = try allocator.alloc(bool, self.nodes.items.len);
-        defer allocator.free(fresh);
-        for (self.nodes.items, fresh) |node, *contains| {
-            contains.* = switch (node) {
-                .fresh => true,
-                .select => |select| fresh[@intFromEnum(select.value)] or fresh[@intFromEnum(select.fallback)],
-                .constant, .input => false,
-            };
-        }
-        for (self.checks.items) |check| {
-            if (check.other) |other| {
-                if (fresh[@intFromEnum(check.operand)] or fresh[@intFromEnum(other)]) return true;
-            }
-        }
-        return false;
-    }
-
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
@@ -4562,9 +4544,6 @@ const AliasEffect = struct {
                 try closure.effects.ensureUnusedCapacity(allocator, 1);
                 var next = try closure.effects.items[head].then(allocator, arm);
                 errdefer next.deinit(allocator);
-                // Entry-only obligations form a finite set of pairs.
-                // A fresh name must survive only through normal exits.
-                if (try next.hasHistoricalChecks(allocator)) return error.UnsupportedResidualGenerationCheck;
                 var key: Key = .{ .hash = try next.rootHash() };
                 while (index.get(key)) |candidate| : (key.collision += 1) {
                     if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
@@ -4597,6 +4576,22 @@ const AliasEffect = struct {
             }
         }
         return true;
+    }
+
+    fn sameGenerationCheck(self: *const AliasEffect, allocator: std.mem.Allocator, previous: Check, current: Check) !bool {
+        var left_check = [_]Check{previous};
+        var right_check = [_]Check{current};
+        // The earlier diagnostic wins whenever both checks would
+        // fail, so only their predicates participate in equivalence.
+        right_check[0].origin = previous.origin;
+        const left: AliasEffect = .{
+            .nodes = self.nodes,
+            .checks = .fromOwnedSlice(&left_check),
+            .boolean_interface = false,
+        };
+        var right = left;
+        right.checks = .fromOwnedSlice(&right_check);
+        return left.sameEffect(allocator, &right);
     }
 
     // Structural equivalence of the published roots proves equality of
@@ -6082,6 +6077,57 @@ test "sparse compositional graph reduces nested generation comparisons with cons
                 @enumFromInt(2);
             var output: [3]AliasEffect.Value = undefined;
             try std.testing.expectEqual(expected, effect.applyValues(&mapping, &input, &output, 1));
+        }
+    }
+}
+
+test "sparse compositional graph closes residual checks modulo local fresh names" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .generation };
+    const b: Property = .{ .region = 2, .kind = .generation };
+    const renewed: Property = .{ .region = 3, .kind = .generation };
+    const ports = [_]Property{ a, b, renewed };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, renewed, .fresh);
+    try block.emitOperands(allocator, a, a, b, .require_same);
+    var body = try AliasEffect.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    try std.testing.expect(body.checks.items[0].other != null);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), twice.checks.items.len);
+    var closure = try AliasEffect.closeIterations(allocator, &ports, &.{&body});
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closure.effects.items.len);
+    try std.testing.expect(try twice.sameEffect(allocator, &closure.effects.items[2]));
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (partitions) |mapping| {
+        for (0..8) |bits| {
+            var storage: [3]AliasEffect.Value = undefined;
+            for (&storage, 0..) |*cell, index|
+                cell.* = .{ .generation = .{ .invocation = 0, .name = (bits >> @intCast(index)) & 1 } };
+            const input = [3]AliasEffect.Value{ storage[mapping[0]], storage[mapping[1]], storage[mapping[2]] };
+            var expected: ?DiagnosticId = null;
+            for (1..5) |iteration| {
+                storage[mapping[2]] = .{ .generation = .{ .invocation = iteration, .name = 0 } };
+                if (!std.meta.eql(storage[mapping[0]], storage[mapping[1]])) {
+                    expected = @enumFromInt(1);
+                    break;
+                }
+            }
+            var output: [3]AliasEffect.Value = undefined;
+            try std.testing.expectEqual(expected, twice.applyValues(&mapping, &input, &output, 4));
+            if (expected == null) {
+                for (0..3) |left| for (0..left) |right| {
+                    try std.testing.expectEqual(
+                        std.meta.eql(storage[mapping[left]], storage[mapping[right]]),
+                        std.meta.eql(output[left], output[right]),
+                    );
+                };
+            }
         }
     }
 }
