@@ -3764,7 +3764,7 @@ const AliasEffect = struct {
         return (high << 32) | @min(read, write);
     }
 
-    const Check = struct { operand: Id, expected: bool, origin: DiagnosticId };
+    const Check = struct { operand: Id, expected: bool, origin: DiagnosticId, other: ?Id = null };
     const Write = struct { port: u32, value: Id };
     const Builder = struct {
         effect: AliasEffect = .{},
@@ -3779,6 +3779,7 @@ const AliasEffect = struct {
         fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
             try self.effect.checks.append(allocator, check);
             _ = self.unreferenced.remove(check.operand);
+            if (check.other) |other| _ = self.unreferenced.remove(other);
         }
 
         fn followKnownAlias(self: *const Builder, term: Id) Id {
@@ -3821,6 +3822,22 @@ const AliasEffect = struct {
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             var check = original;
             check.operand = self.followKnownAlias(check.operand);
+            if (check.other) |raw_other| {
+                const other = self.followKnownAlias(raw_other);
+                if (check.operand == other) return true;
+                const left_node = self.effect.nodes.items[@intFromEnum(check.operand)];
+                const right_node = self.effect.nodes.items[@intFromEnum(other)];
+                if ((left_node == .fresh or right_node == .fresh) and
+                    left_node != .select and right_node != .select)
+                {
+                    check.operand = .no;
+                    check.other = null;
+                } else {
+                    check.other = other;
+                    try self.appendCheck(allocator, check);
+                    return true;
+                }
+            }
             if (self.proves(check.operand, check.expected)) return true;
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
                 try self.appendCheck(allocator, check);
@@ -3939,10 +3956,16 @@ const AliasEffect = struct {
             defer packing.nodes.deinit(allocator);
             try packing.visit(allocator, nodes, .no);
             try packing.visit(allocator, nodes, .yes);
-            for (self.effect.checks.items) |check| try packing.visit(allocator, nodes, check.operand);
+            for (self.effect.checks.items) |check| {
+                try packing.visit(allocator, nodes, check.operand);
+                if (check.other) |other| try packing.visit(allocator, nodes, other);
+            }
             for (self.effect.outputs.items) |output| try packing.visit(allocator, nodes, output);
             const packed_nodes = try packing.nodes.toOwnedSlice(allocator);
-            for (self.effect.checks.items) |*check| check.operand = packing.remap.get(check.operand).?;
+            for (self.effect.checks.items) |*check| {
+                check.operand = packing.remap.get(check.operand).?;
+                if (check.other) |other| check.other = packing.remap.get(other).?;
+            }
             for (self.effect.outputs.items) |*output| output.* = packing.remap.get(output.*).?;
             self.effect.nodes.deinit(allocator);
             self.effect.nodes = .fromOwnedSlice(packed_nodes);
@@ -4104,7 +4127,16 @@ const AliasEffect = struct {
                         .origin = operation.diagnostic.?,
                     })) return builder.seal(allocator);
                 },
-                else => return error.UnsupportedProjection,
+                .require_same => {
+                    if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
+                    const other = coordinates.get(block.propertyOf(operation.other.?)) orelse return error.InvalidInterface;
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = true,
+                        .origin = operation.diagnostic.?,
+                        .other = try builder.read(allocator, other, ports),
+                    })) return builder.seal(allocator);
+                },
             }
         }
         for (ports, 0..) |_, port|
@@ -4221,6 +4253,7 @@ const AliasEffect = struct {
                     .operand = operand,
                     .expected = check.expected,
                     .origin = check.origin,
+                    .other = if (check.other) |other| try self.term(builder, allocator, other) else null,
                 })) return false;
             }
             return true;
@@ -4230,6 +4263,7 @@ const AliasEffect = struct {
     fn provesChecks(self: *const AliasEffect, suffix: *const AliasEffect) bool {
         if (!suffix.checks_only) return false;
         for (suffix.checks.items) |check| {
+            if (check.other != null) return false;
             const input = suffix.nodes.items[@intFromEnum(check.operand)].input;
             if (self.outputs.items[input] != (if (check.expected) Id.yes else Id.no)) return false;
         }
@@ -4247,6 +4281,8 @@ const AliasEffect = struct {
     fn thenAtBoundary(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !?AliasEffect {
         const graph_owner = first.graph_owner orelse return null;
         if (!second.boundary_only or second.outputs.items.len != second.ports.len) return null;
+        for (first.checks.items) |check| if (check.other != null) return null;
+        for (second.checks.items) |check| if (check.other != null) return null;
         var builder: Builder = .{};
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
@@ -4365,6 +4401,8 @@ const AliasEffect = struct {
             std.hash.autoHash(&hash, check.expected);
             std.hash.autoHash(&hash, check.origin);
             std.hash.autoHash(&hash, hashes[@intFromEnum(check.operand)]);
+            const other_hash: ?u64 = if (check.other) |other| hashes[@intFromEnum(other)] else null;
+            std.hash.autoHash(&hash, other_hash);
         }
         std.hash.autoHash(&hash, self.outputs.items.len);
         for (self.outputs.items) |output|
@@ -4479,7 +4517,9 @@ const AliasEffect = struct {
         var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
         defer seen.deinit(allocator);
         for (self.checks.items, other.checks.items) |left, right| {
-            if (left.expected != right.expected or left.origin != right.origin) return false;
+            if (left.expected != right.expected or left.origin != right.origin or
+                (left.other == null) != (right.other == null)) return false;
+            if (left.other) |second_operand| try pending.append(allocator, .{ .left = second_operand, .right = right.other.? });
             try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
         }
         for (self.outputs.items, other.outputs.items) |left, right|
@@ -4533,6 +4573,7 @@ const AliasEffect = struct {
     fn apply(self: *const AliasEffect, mapping: []const u32, input: []const bool, output: []bool) ?DiagnosticId {
         std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
+            std.debug.assert(check.other == null);
             if (self.evaluate(check.operand, mapping, input) != check.expected) return check.origin;
         }
         for (self.outputs.items, output) |id, *value| value.* = self.evaluate(id, mapping, input);
@@ -5694,4 +5735,59 @@ test "sparse compositional graph scopes fresh leaves by composition operand" {
         replaced.resolveLeaf(replaced.outputs.items[0], &aliased),
         replaced.resolveLeaf(replaced.outputs.items[1], &aliased),
     );
+}
+
+test "sparse compositional graph reduces definite generation comparisons" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ generation, snapshot };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var check = try AliasEffect.publish(allocator, &block, &ports);
+    defer check.deinit(allocator);
+    try std.testing.expect(check.checks.items[0].other != null);
+    try block.emit(allocator, generation, .fresh);
+    try block.emitFrom(allocator, snapshot, generation, .copy);
+    var capture = try AliasEffect.publish(allocator, &block, &ports);
+    defer capture.deinit(allocator);
+    var valid = try capture.then(allocator, &check);
+    defer valid.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), valid.checks.items.len);
+    try std.testing.expect(valid.checks.items[0].other != null);
+
+    // Independent fresh writes cannot be simplified before aliasing
+    // is resolved: the second write may also replace the first.
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var fresh = try AliasEffect.publish(allocator, &renew, &ports);
+    defer fresh.deinit(allocator);
+    var renewed = try valid.then(allocator, &fresh);
+    defer renewed.deinit(allocator);
+    var residual = try renewed.then(allocator, &check);
+    defer residual.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), residual.checks.items.len);
+    var builder: AliasEffect.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const first_name = try builder.fresh(allocator);
+    const second_name = try builder.fresh(allocator);
+    try std.testing.expect(!try builder.recordCheck(allocator, .{
+        .operand = first_name,
+        .other = second_name,
+        .expected = true,
+        .origin = @enumFromInt(17),
+    }));
+    _ = try builder.seal(allocator);
+    try std.testing.expectEqual(@as(usize, 2), builder.effect.nodes.items.len);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), builder.effect.apply(&.{}, &.{}, &.{}));
+
+    const last = residual.checks.items[1];
+    try std.testing.expect(last.other != null);
+    try std.testing.expectEqualDeep(residual.resolveLeaf(last.operand, &.{ 0, 0 }), residual.resolveLeaf(last.other.?, &.{ 0, 0 }));
+    try std.testing.expect(residual.resolveLeaf(last.operand, &.{ 0, 1 }).fresh != residual.resolveLeaf(last.other.?, &.{ 0, 1 }).fresh);
 }

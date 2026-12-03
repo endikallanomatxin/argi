@@ -1534,3 +1534,12 @@ renew-copy-renew test keeps the older name when the properties are
 disjoint and observes the second write through both ports when
 they alias. Generation comparison and alpha-equivalent closure
 remain unsupported in this graph.
+
+Generation equality now uses ordered diagnostic roots in the alias
+graph. Identical translated terms discharge the check. Distinct leaf
+names, including a fresh name versus an entry name, produce a
+constant failure and allow both operands to be reclaimed. A check
+whose result depends on aliasing retains both terms. The regression
+resolves those terms under aliased and disjoint mappings, and checks
+reclamation for a definite failure. The Boolean evaluation and loop
+APIs still require a Boolean interface for normal exits.
