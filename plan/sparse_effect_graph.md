@@ -1444,3 +1444,12 @@ closure has mixed effects, including a successful check followed
 by a write and a diagnostic reached when the write precedes the
 check. The certificate rejects the union of the isolated closures
 and accepts the six effects obtained by composing the arms.
+
+The Boolean oracle can now discover the joint closure with a
+worklist. It keys each composed effect by its first diagnostic
+or normal outputs on every consistent entry for a small interface.
+There are finitely many keys, so an exhausted worklist guarantees
+coverage without a step limit. The two-arm case discovers five
+semantic effects where the structural certificate required six
+representatives. The reference key grows exponentially with the
+interface and is intended for comparison with sparse solvers.

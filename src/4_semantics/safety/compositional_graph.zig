@@ -5253,3 +5253,92 @@ test "sparse compositional graph closure covers interactions between loop arms" 
     try std.testing.expectEqual([1]bool{false}, output);
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), clear_read.apply(&.{0}, &.{true}, &output));
 }
+
+// Exhaustive reference key for small Boolean interfaces. Enumerate
+// concrete region assignments and consistent values for each kind.
+fn aliasEffectOracleKey(comptime width: usize, effect: *const AliasEffect) [std.math.pow(usize, width, width) * (@as(usize, 1) << width)]u64 {
+    comptime std.debug.assert(width > 0 and width < 32);
+    std.debug.assert(effect.ports.len == width);
+    var key: [std.math.pow(usize, width, width) * (@as(usize, 1) << width)]u64 = undefined;
+    for (0..std.math.pow(usize, width, width)) |assignment| {
+        var mapping: [width]u32 = undefined;
+        var digits = assignment;
+        for (&mapping) |*region| {
+            region.* = @intCast(digits % width);
+            digits /= width;
+        }
+        for (0..(@as(usize, 1) << width)) |bits| {
+            var input: [width]bool = undefined;
+            for (&input, 0..) |*value, port| {
+                var representative = port;
+                for (0..port) |previous| {
+                    if (mapping[previous] == mapping[port] and effect.ports[previous].kind == effect.ports[port].kind) {
+                        representative = previous;
+                        break;
+                    }
+                }
+                value.* = bits & (@as(usize, 1) << @intCast(representative)) != 0;
+            }
+            var output: [width]bool = undefined;
+            const outcome: u64 = if (effect.apply(&mapping, &input, &output)) |diagnostic|
+                (@as(u64, 1) << 32) | @intFromEnum(diagnostic)
+            else pack: {
+                var packed_output: u64 = 0;
+                for (output, 0..) |value, port|
+                    packed_output |= @as(u64, @intFromBool(value)) << @intCast(port);
+                break :pack packed_output;
+            };
+            key[assignment * (@as(usize, 1) << width) + bits] = outcome;
+        }
+    }
+    return key;
+}
+
+test "sparse compositional graph infers a finite semantic closure for small interfaces" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    var effects: std.ArrayList(AliasEffect) = .empty;
+    defer {
+        for (effects.items) |*effect| effect.deinit(allocator);
+        effects.deinit(allocator);
+    }
+    try effects.ensureUnusedCapacity(allocator, 1);
+    effects.appendAssumeCapacity(try AliasEffect.publish(allocator, &block, &.{port}));
+
+    try block.emit(allocator, port, .{ .set = false });
+    var clear = try AliasEffect.publish(allocator, &block, &.{port});
+    defer clear.deinit(allocator);
+
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, port, .{ .require = true });
+    reader.operations.items[0].diagnostic = @enumFromInt(17);
+    var read = try AliasEffect.publish(allocator, &reader, &.{port});
+    defer read.deinit(allocator);
+
+    var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer seen.deinit(allocator);
+    try seen.put(allocator, aliasEffectOracleKey(1, &effects.items[0]), {});
+    var head: usize = 0;
+    while (head < effects.items.len) : (head += 1) {
+        for ([_]*const AliasEffect{ &clear, &read }) |arm| {
+            try effects.ensureUnusedCapacity(allocator, 1);
+            var next = try effects.items[head].then(allocator, arm);
+            errdefer next.deinit(allocator);
+            const entry = try seen.getOrPut(allocator, aliasEffectOracleKey(1, &next));
+            if (entry.found_existing) {
+                next.deinit(allocator);
+            } else {
+                effects.appendAssumeCapacity(next);
+            }
+        }
+    }
+    // A check followed by a clear and another check always fails
+    // with the same diagnostic as clearing and then checking.
+    try std.testing.expectEqual(@as(usize, 5), effects.items.len);
+    try std.testing.expect(seen.contains(.{ 0, 0 }));
+    const failure: u64 = (@as(u64, 1) << 32) | 17;
+    try std.testing.expect(seen.contains(.{ failure, failure }));
+}
