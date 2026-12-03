@@ -923,7 +923,18 @@ pub const EffectSummary = struct {
         const exits = try allocator.alloc(?Id, ports.len);
         defer allocator.free(exits);
         @memset(exits, null);
-        for (binding, self.outputs.items) |port, output| exits[port] = try imported.term(&builder, allocator, output);
+        const Kind = @FieldType(Property, "kind");
+        var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
+        defer for (&changed.values) |*list| list.deinit(allocator);
+        for (binding, self.outputs.items) |port, output|
+            exits[port] = try imported.term(&builder, allocator, output);
+        if (std.mem.indexOfScalar(?Id, exits, null) != null) {
+            for (binding, self.outputs.items, 0..) |port, output, formal| {
+                const node = self.nodes.items[@intFromEnum(output)];
+                if (node == .input and node.input == formal) continue;
+                try changed.getPtr(ports[port].kind).append(allocator, port);
+            }
+        }
         for (ports, 0..) |property, index| {
             const output = exits[index] orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
@@ -931,10 +942,7 @@ pub const EffectSummary = struct {
                     try prior.term(&builder, allocator, effect.outputs.items[index])
                 else
                     try builder.intern(allocator, .{ .input = port });
-                for (binding, self.outputs.items, 0..) |bound_port, original_exit, formal| {
-                    if (ports[bound_port].kind != property.kind) continue;
-                    const node = self.nodes.items[@intFromEnum(original_exit)];
-                    if (node == .input and node.input == formal) continue;
+                for (changed.get(property.kind).items) |bound_port| {
                     const candidate = exits[bound_port].?;
                     if (value == candidate or builder.known_alias.get(property.region, ports[bound_port].region) == false) continue;
                     value = try builder.intern(allocator, .{ .select = .{
