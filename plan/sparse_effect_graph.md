@@ -1861,3 +1861,14 @@ comparison also recognize the same predicate when different
 property ports name its regions. The regression publishes the
 same separation through occupancy and authority ports, reversing
 operand order, and obtains equal fingerprints and summaries.
+
+Published effects can be rebound into a wider caller interface.
+The binding preserves property kinds and maps the properties of
+each formal region consistently. Extra caller slots observe the
+callee's final value if they alias a bound slot of the same kind.
+Otherwise their entry value survives. The differential regression
+compares rebound and directly lowered copy-and-clear effects over
+all three-slot alias partitions and Boolean entries, including
+coalescing two formals onto one caller coordinate. This
+implementation traverses the published term array during rebinding
+and builds extra exits by scanning bound outputs.

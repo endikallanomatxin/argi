@@ -835,6 +835,92 @@ pub const EffectSummary = struct {
         return result;
     }
 
+    // Bind a publication in a caller interface without replaying its
+    // body. Unbound caller slots may still observe a write via aliasing.
+    pub fn rebind(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32) !EffectSummary {
+        if (binding.len != self.ports.len) return error.InvalidInterface;
+        var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
+        defer coordinates.deinit(allocator);
+        for (ports) |port| {
+            const entry = try coordinates.getOrPut(allocator, port);
+            if (entry.found_existing) return error.InvalidInterface;
+        }
+        var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer regions.deinit(allocator);
+        for (self.ports, binding) |formal, index| {
+            if (index >= ports.len or formal.kind != ports[index].kind) return error.InvalidInterface;
+            const entry = try regions.getOrPut(allocator, formal.region);
+            if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
+            entry.value_ptr.* = ports[index].region;
+        }
+
+        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        defer builder.unreferenced.deinit(allocator);
+        defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
+        defer builder.generation_equality.deinit(allocator);
+        defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        const translated = try allocator.alloc(Id, self.nodes.items.len);
+        defer allocator.free(translated);
+        for (self.nodes.items, translated) |node, *term| {
+            term.* = switch (node) {
+                .constant => |value| if (value) .yes else .no,
+                .input => |port| try builder.intern(allocator, .{ .input = binding[port] }),
+                .fresh => try builder.fresh(allocator),
+                .select => |select| decision: {
+                    const read = binding[select.read];
+                    const write = binding[select.write];
+                    const value = translated[@intFromEnum(select.value)];
+                    const fallback = translated[@intFromEnum(select.fallback)];
+                    if (ports[read].region == ports[write].region or value == fallback) break :decision value;
+                    break :decision try builder.intern(allocator, .{ .select = .{
+                        .read = read,
+                        .write = write,
+                        .value = value,
+                        .fallback = fallback,
+                    } });
+                },
+            };
+        }
+        for (self.checks.items) |check| {
+            var bound = check;
+            bound.operand = translated[@intFromEnum(check.operand)];
+            if (check.other) |other| bound.other = translated[@intFromEnum(other)];
+            if (!try builder.recordCheck(allocator, bound)) return builder.seal(allocator);
+        }
+
+        const exits = try allocator.alloc(?Id, ports.len);
+        defer allocator.free(exits);
+        @memset(exits, null);
+        for (binding, self.outputs.items) |port, output| exits[port] = translated[@intFromEnum(output)];
+        for (ports, 0..) |property, index| {
+            const output = exits[index] orelse build: {
+                const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
+                var value = try builder.intern(allocator, .{ .input = port });
+                for (binding, self.outputs.items) |bound_port, output| {
+                    if (ports[bound_port].kind != property.kind) continue;
+                    const candidate = translated[@intFromEnum(output)];
+                    const node = builder.effect.nodes.items[@intFromEnum(candidate)];
+                    if (node == .input and node.input == bound_port) continue;
+                    if (value == candidate or builder.known_alias.get(property.region, ports[bound_port].region) == false) continue;
+                    value = try builder.intern(allocator, .{ .select = .{
+                        .read = port,
+                        .write = bound_port,
+                        .value = candidate,
+                        .fallback = value,
+                    } });
+                }
+                break :build value;
+            };
+            try builder.appendOutput(allocator, output);
+        }
+        return builder.seal(allocator);
+    }
+
     fn checkInterface(first: *const EffectSummary, second: *const EffectSummary) !void {
         if (first.ports.len != second.ports.len) return error.InvalidInterface;
         if (first.ports.ptr != second.ports.ptr) {
@@ -2993,4 +3079,43 @@ test "sparse compositional graph compares alias predicates by region instead of 
     defer right.deinit(allocator);
     try std.testing.expectEqual(try left.rootHash(), try right.rootHash());
     try std.testing.expect(try left.sameEffect(allocator, &right));
+}
+
+test "sparse compositional graph rebinds a callee and preserves extra caller aliases" {
+    const allocator = std.testing.allocator;
+    const source: Property = .{ .region = 1, .kind = .occupancy };
+    const destination: Property = .{ .region = 2, .kind = .occupancy };
+    const extra: Property = .{ .region = 3, .kind = .occupancy };
+    var body: Block = .{};
+    defer body.deinit(allocator);
+    try body.emitFrom(allocator, destination, source, .copy);
+    try body.emit(allocator, source, .{ .set = false });
+    var callee = try EffectSummary.publish(allocator, &body, &.{ source, destination });
+    defer callee.deinit(allocator);
+
+    const caller = [_]Property{ extra, destination, source };
+    var bound = try callee.rebind(allocator, &caller, &.{ 2, 1 });
+    defer bound.deinit(allocator);
+    var baseline = try EffectSummary.publish(allocator, &body, &caller);
+    defer baseline.deinit(allocator);
+    var collapsed = try callee.rebind(allocator, &caller, &.{ 1, 1 });
+    defer collapsed.deinit(allocator);
+    const partitions = [_][3]u32{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
+    for (partitions) |mapping| {
+        for (0..8) |bits| {
+            var cells = [3]bool{ bits & 1 != 0, bits & 2 != 0, bits & 4 != 0 };
+            const input = [3]bool{ cells[mapping[0]], cells[mapping[1]], cells[mapping[2]] };
+            var expected: [3]bool = undefined;
+            var actual: [3]bool = undefined;
+            try std.testing.expectEqual(null, baseline.apply(&mapping, &input, &expected));
+            try std.testing.expectEqual(null, bound.apply(&mapping, &input, &actual));
+            try std.testing.expectEqual(expected, actual);
+
+            cells[mapping[1]] = false;
+            try std.testing.expectEqual(null, collapsed.apply(&mapping, &input, &actual));
+            try std.testing.expectEqual([3]bool{ cells[mapping[0]], cells[mapping[1]], cells[mapping[2]] }, actual);
+        }
+    }
 }
