@@ -1427,3 +1427,13 @@ earlier successful obligations. Later checks and normal exit roots
 can use the inferred alias fact, while the originating diagnostic
 retains its operand. This certifies equality of the second and
 third powers in the delayed-failure regression.
+
+A closure certificate now checks a candidate union of published
+effects against the same composer. The union must contain identity,
+and appending any body arm to any member must produce an effect
+equal to a member. By induction this covers every finite iteration
+count. Equality includes ordered diagnostics and normal outputs.
+Both the periodic and delayed-failure regressions reject the union
+of zero and one step and accept the union that adds two steps.
+This verifies candidates without a step limit. It does not construct
+them or guarantee that structural equality can recognize all closures.

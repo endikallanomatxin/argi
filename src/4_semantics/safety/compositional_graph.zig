@@ -4276,6 +4276,25 @@ const AliasEffect = struct {
         return builder.seal(allocator);
     }
 
+    // A union containing the zero-step effect and closed under all
+    // body arms covers every finite iteration, including failures.
+    fn coversIterations(allocator: std.mem.Allocator, arms: []const *const AliasEffect, effects: []const *const AliasEffect) !bool {
+        for (effects) |effect| {
+            if (effect.identity) break;
+        } else return false;
+
+        for (effects) |effect| {
+            for (arms) |arm| {
+                var next = try effect.then(allocator, arm);
+                defer next.deinit(allocator);
+                for (effects) |candidate| {
+                    if (try next.sameEffect(allocator, candidate)) break;
+                } else return false;
+            }
+        }
+        return true;
+    }
+
     // Structural equivalence of the published roots proves equality of
     // transitions and first diagnostics for every admissible entry.
     fn sameEffect(self: *const AliasEffect, allocator: std.mem.Allocator, other: *const AliasEffect) !bool {
@@ -5148,6 +5167,12 @@ test "sparse compositional graph retains failures reached only after another ite
     defer three_times.deinit(allocator);
     try std.testing.expect(try twice.sameEffect(allocator, &three_times));
 
+    var empty: Block = .{};
+    var identity = try AliasEffect.publish(allocator, &empty, &ports);
+    defer identity.deinit(allocator);
+    try std.testing.expect(!try AliasEffect.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
+    try std.testing.expect(try AliasEffect.coversIterations(allocator, &.{&body}, &.{ &identity, &body, &twice }));
+
     for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
         var output: [2]bool = undefined;
         try std.testing.expectEqual(null, body.apply(&mapping, &.{ true, true }, &output));
@@ -5178,6 +5203,12 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
     defer three_times.deinit(allocator);
     try std.testing.expect(!try body.sameEffect(allocator, &twice));
     try std.testing.expect(try body.sameEffect(allocator, &three_times));
+    var empty: Block = .{};
+    var identity = try AliasEffect.publish(allocator, &empty, &ports);
+    defer identity.deinit(allocator);
+    try std.testing.expect(!try AliasEffect.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
+    try std.testing.expect(try AliasEffect.coversIterations(allocator, &.{&body}, &.{ &identity, &body, &twice }));
+
     var output: [3]bool = undefined;
     try std.testing.expectEqual(null, twice.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
     try std.testing.expectEqual([3]bool{ true, false, false }, output);
