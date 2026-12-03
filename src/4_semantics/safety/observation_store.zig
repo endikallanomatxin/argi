@@ -505,7 +505,7 @@ pub fn moveFunctionInterface(graph: *const Graph.GlobalSemanticGraph, id: Graph.
     return .{ .body = body, .formals = formals };
 }
 
-pub fn moveOperands(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalNodeId) ![2]Graph.GlobalBindingId {
+fn moveOperands(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalNodeId) ![2]Graph.GlobalBindingId {
     const statement = graph.node(id).content;
     return switch (statement) {
         .assignment => |assignment| blk: {
@@ -515,21 +515,7 @@ pub fn moveOperands(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalNod
             if (source != .binding_use) return error.UnsupportedBody;
             break :blk .{ source.binding_use, assignment.binding };
         },
-        .function_call => |call| blk: {
-            if (call.callee_value != null or graph.function(call.callee).safety_primitive != .relocate)
-                return error.UnsupportedBody;
-            const input = graph.node(call.input).content;
-            if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or input.struct_value_literal.assumed_fields.len != 0)
-                return error.UnsupportedBody;
-            const start_index = input.struct_value_literal.fields.start;
-            var bindings: [2]Graph.GlobalBindingId = undefined;
-            for (graph.value_fields.items[start_index..][0..2], &bindings) |field, *binding| {
-                const argument = graph.node(field.value).content;
-                if (argument != .binding_use) return error.UnsupportedBody;
-                binding.* = argument.binding_use;
-            }
-            break :blk bindings;
-        },
+        .function_call => |call| try @import("relocation_semantics.zig").resolveOperands(graph, call),
         else => return error.UnsupportedBody,
     };
 }

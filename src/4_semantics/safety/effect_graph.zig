@@ -404,7 +404,6 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 // reachability of the following writes. Keep it as an ordered boundary
 // between independently reducible write sets.
 const Graph = @import("../global/graph.zig");
-const move_lowering = @import("observation_store.zig");
 
 pub const RelocationInstructions = relocation_semantics.Instructions;
 
@@ -666,7 +665,7 @@ fn lowerRelocation(
     const call = node.function_call;
     if (call.callee_value != null) return error.UnsupportedBody;
     switch (graph.function(call.callee).safety_primitive) {
-        .relocate => return recordRelocation(allocator, effect, formals, statement, try move_lowering.moveOperands(graph, statement), aliases),
+        .relocate => return recordRelocation(allocator, effect, formals, statement, try relocation_semantics.resolveOperands(graph, call), aliases),
         .none => {
             const callee = try summaries.infer(call.callee);
             const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals, aliases);
