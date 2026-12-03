@@ -607,12 +607,27 @@ pub const Infer = struct {
         return .{ .unknown_access = !contract.bounded_access, .input_accesses = try access_bounds.toOwnedSlice(self.allocator), .outputs = outputs, .required_live_inputs = required_paths, .storage_observations = required_paths, .input_post_states = try states.toOwnedSlice(), .invalidated_domains = contract.invalidated_domains, .opaque_storage_empties = contract.emptied_inputs, .completed_executions = contract.completed_executions, .opaque_storage_effects = try retained.toOwnedSlice(self.allocator) };
     }
 
+    fn relocationPostState(step: @import("relocation_semantics.zig").RelocationStep, target: facts.InputPath, transferred: facts.ValueEffect) facts.PlacePostState {
+        return switch (step.action.update.value) {
+            .vacant => .{ .target = target, .initializedness = .moved },
+            .occupied => .{
+                .target = target,
+                .initializedness = .initialized,
+                .value = transferred,
+                .requires_available_destination = true,
+                .refreshes_storage_generation = true,
+            },
+        };
+    }
+
     fn appendContractPostStates(self: *Infer, states: *std.array_list.Managed(facts.PlacePostState), contract: contracts.Contract) !void {
         for (contract.invalidates) |path| try states.append(.{ .target = path, .initializedness = .initialized, .refreshes_storage_generation = true });
         for (contract.consumed_inputs) |path| try states.append(.{ .target = path, .initializedness = .deinitialized, .ends_previous_roots = true });
+        const semantics = @import("relocation_semantics.zig");
         for (contract.relocations) |relocation| {
-            try states.append(.{ .target = relocation.source, .initializedness = .moved });
-            try states.append(.{ .target = relocation.destination, .initializedness = .initialized, .value = .{ .input_place_values = try self.allocator.dupe(facts.InputPath, &.{relocation.source}) }, .requires_available_destination = true, .refreshes_storage_generation = true });
+            const transferred = try self.inputPlaceValueEffect(relocation.source);
+            try states.append(relocationPostState(semantics.retire_source, relocation.source, .{}));
+            try states.append(relocationPostState(semantics.initialize_destination, relocation.destination, transferred));
         }
     }
 
@@ -3956,29 +3971,23 @@ pub const Infer = struct {
             const source_targets = try self.inferInputPaths(function_id, arguments[0].value);
             const destination_targets = try self.inferInputPaths(function_id, arguments[1].value);
             const relocation = @import("relocation_semantics.zig");
-            const updates = [_]relocation.RelocationStep{ relocation.retire_source, relocation.initialize_destination };
             for (source_targets) |source| {
-                // Post-state inference updates the source record before
-                // projecting the destination into caller-relative paths.
-                inline for (updates) |step| {
-                    switch (step.action.update.value) {
-                        .vacant => try self.recordInputPostState(states, &.{source}, .{ .moved = true }, .{}, false, false, false, false, .preserved),
-                        .occupied => {
-                            const transferred = try self.inputPlaceValueEffect(source);
-                            for (destination_targets) |destination|
-                                try self.recordInputPostState(
-                                    states,
-                                    &.{destination},
-                                    .{ .initialized = true },
-                                    transferred,
-                                    false,
-                                    true,
-                                    true,
-                                    false,
-                                    .definite,
-                                );
-                        },
-                    }
+                const retired = relocationPostState(relocation.retire_source, source, .{});
+                try self.recordInputPostState(states, &.{retired.target}, value_state.Initialization.fromLegacy(retired.initializedness), retired.value, false, false, false, false, .preserved);
+                const transferred = try self.inputPlaceValueEffect(source);
+                for (destination_targets) |destination| {
+                    const initialized = relocationPostState(relocation.initialize_destination, destination, transferred);
+                    try self.recordInputPostState(
+                        states,
+                        &.{initialized.target},
+                        value_state.Initialization.fromLegacy(initialized.initializedness),
+                        initialized.value,
+                        initialized.ends_previous_roots,
+                        initialized.refreshes_storage_generation,
+                        initialized.requires_available_destination,
+                        initialized.may_repopulate_opaque_storage,
+                        .definite,
+                    );
                 }
             }
             return;
