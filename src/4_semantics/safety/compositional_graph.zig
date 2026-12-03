@@ -4561,22 +4561,44 @@ const AliasEffect = struct {
         };
     }
 
-    fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
+    const Value = union(enum) {
+        boolean: bool,
+        generation: struct { invocation: u64, name: u64 },
+    };
+
+    fn valueAt(self: *const AliasEffect, id: Id, mapping: []const u32, input: anytype, invocation: u64) Value {
         return switch (self.resolveLeaf(id, mapping)) {
-            .constant => |value| value,
-            .input => |port| input[port],
-            .fresh, .select => unreachable,
+            .constant => |value| .{ .boolean = value },
+            .input => |port| if (@TypeOf(input[port]) == bool) .{ .boolean = input[port] } else input[port],
+            .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
+            .select => unreachable,
         };
     }
 
-    // Inputs to aliased ports of the same kind must agree.
+    fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
+        return self.valueAt(id, mapping, input, 0).boolean;
+    }
+
     fn apply(self: *const AliasEffect, mapping: []const u32, input: []const bool, output: []bool) ?DiagnosticId {
+        return self.applyValues(mapping, input, output, 0);
+    }
+
+    // Aliased inputs of the same kind agree. For a typed invocation,
+    // the caller supplies a namespace unused by all entry generations.
+    fn applyValues(self: *const AliasEffect, mapping: []const u32, input: anytype, output: anytype, invocation: u64) ?DiagnosticId {
         std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
-            std.debug.assert(check.other == null);
-            if (self.evaluate(check.operand, mapping, input) != check.expected) return check.origin;
+            const operand = self.valueAt(check.operand, mapping, input, invocation);
+            const passed = if (check.other) |other|
+                std.meta.eql(operand.generation, self.valueAt(other, mapping, input, invocation).generation)
+            else
+                operand.boolean == check.expected;
+            if (!passed) return check.origin;
         }
-        for (self.outputs.items, output) |id, *value| value.* = self.evaluate(id, mapping, input);
+        for (self.outputs.items, output) |id, *value| {
+            const result = self.valueAt(id, mapping, input, invocation);
+            value.* = if (@TypeOf(value.*) == bool) result.boolean else result;
+        }
         return null;
     }
 };
@@ -5790,4 +5812,32 @@ test "sparse compositional graph reduces definite generation comparisons" {
     try std.testing.expect(last.other != null);
     try std.testing.expectEqualDeep(residual.resolveLeaf(last.operand, &.{ 0, 0 }), residual.resolveLeaf(last.other.?, &.{ 0, 0 }));
     try std.testing.expect(residual.resolveLeaf(last.operand, &.{ 0, 1 }).fresh != residual.resolveLeaf(last.other.?, &.{ 0, 1 }).fresh);
+}
+
+test "sparse compositional graph evaluates mixed diagnostics in temporal order" {
+    const allocator = std.testing.allocator;
+    const occupancy: Property = .{ .region = 1, .kind = .occupancy };
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ occupancy, generation, snapshot };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, occupancy, .{ .require = true });
+    try block.emit(allocator, generation, .fresh);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var effect = try AliasEffect.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+
+    const previous: AliasEffect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    var input = [3]AliasEffect.Value{ .{ .boolean = false }, previous, previous };
+    var output: [3]AliasEffect.Value = undefined;
+    const distinct = [3]u32{ 0, 0, 1 };
+    const aliased = [3]u32{ 0, 0, 0 };
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), effect.applyValues(&distinct, &input, &output, 1));
+    input[0] = .{ .boolean = true };
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(2)), effect.applyValues(&distinct, &input, &output, 1));
+    try std.testing.expectEqual(null, effect.applyValues(&aliased, &input, &output, 1));
+    try std.testing.expect(output[0].boolean);
+    try std.testing.expectEqualDeep(output[1], output[2]);
+    try std.testing.expectEqual(@as(u64, 1), output[1].generation.invocation);
 }

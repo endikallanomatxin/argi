@@ -1543,3 +1543,12 @@ whose result depends on aliasing retains both terms. The regression
 resolves those terms under aliased and disjoint mappings, and checks
 reclamation for a definite failure. The Boolean evaluation and loop
 APIs still require a Boolean interface for normal exits.
+
+The same evaluator now handles Boolean and generation values.
+Generation leaves are scoped by an invocation supplied by the
+caller, which must differ from the namespaces present in the
+entry values. A mixed regression checks that occupancy failure
+takes precedence over a later generation check, that a stale
+snapshot fails with distinct storage, and that both outputs agree
+when the ports alias. This evaluator permits concrete comparison
+of mixed effects before extending the loop closure.
