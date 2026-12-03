@@ -341,10 +341,15 @@ pub const EffectSummary = struct {
             return result.value_ptr.*;
         }
 
+        fn sealTerminal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            self.effect.has_normal_exit = false;
+            return self.seal(allocator);
+        }
+
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
             var needs_packing = self.unreferenced.count() != 0;
             const checks = self.effect.checks.items;
-            if (self.effect.outputs.items.len == 0 and checks.len != 0) {
+            if (!self.effect.has_normal_exit and checks.len != 0) {
                 const origin = checks[0].origin;
                 for (checks[1..]) |check| {
                     if (check.origin != origin) break;
@@ -458,6 +463,7 @@ pub const EffectSummary = struct {
     outputs: std.ArrayList(Id) = .empty,
     owner: ?*Owner = null,
     graph_owner: ?*GraphOwner = null,
+    has_normal_exit: bool = true,
     identity: bool = false,
     checks_only: bool = false,
     boundary_only: bool = false,
@@ -483,7 +489,7 @@ pub const EffectSummary = struct {
                 break;
             }
         }
-        self.identity = self.checks.items.len == 0 and self.outputs.items.len == self.ports.len;
+        self.identity = self.checks.items.len == 0 and self.has_normal_exit and self.outputs.items.len == self.ports.len;
         if (self.identity) for (self.outputs.items, 0..) |id, port| {
             switch (self.nodes.items[@intFromEnum(id)]) {
                 .input => |input| if (input == port) continue,
@@ -620,7 +626,7 @@ pub const EffectSummary = struct {
                         .operand = condition,
                         .expected = true,
                         .origin = instruction.diagnostic,
-                    })) return builder.seal(allocator);
+                    })) return builder.sealTerminal(allocator);
                     continue;
                 },
             };
@@ -664,7 +670,7 @@ pub const EffectSummary = struct {
                         .operand = operand,
                         .expected = expected,
                         .origin = instruction.diagnostic,
-                    })) return builder.seal(allocator);
+                    })) return builder.sealTerminal(allocator);
                 },
                 .require_same => {
                     if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
@@ -674,7 +680,7 @@ pub const EffectSummary = struct {
                         .expected = true,
                         .origin = instruction.diagnostic,
                         .other = try builder.read(allocator, other, ports),
-                    })) return builder.seal(allocator);
+                    })) return builder.sealTerminal(allocator);
                 },
             }
         }
@@ -820,7 +826,7 @@ pub const EffectSummary = struct {
     };
 
     fn disabledEffect(allocator: std.mem.Allocator, ports: []const Property) !EffectSummary {
-        var effect: EffectSummary = .{ .ports = try allocator.dupe(Property, ports) };
+        var effect: EffectSummary = .{ .ports = try allocator.dupe(Property, ports), .has_normal_exit = false };
         errdefer effect.deinit(allocator);
         try effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         try effect.checks.append(allocator, .{ .operand = .no, .expected = true, .origin = null });
@@ -828,7 +834,7 @@ pub const EffectSummary = struct {
     }
 
     fn alwaysDisabled(self: *const EffectSummary) bool {
-        return self.outputs.items.len == 0 and self.checks.items.len == 1 and
+        return !self.has_normal_exit and self.checks.items.len == 1 and
             self.checks.items[0].origin == null and self.checks.items[0].other == null and
             self.checks.items[0].operand == (if (self.checks.items[0].expected) Id.no else Id.yes);
     }
@@ -853,7 +859,7 @@ pub const EffectSummary = struct {
 
     fn thenAtBoundary(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !?EffectSummary {
         const graph_owner = first.graph_owner orelse return null;
-        if (!second.boundary_only or second.outputs.items.len != second.ports.len) return null;
+        if (!second.boundary_only or !second.has_normal_exit) return null;
         for (first.checks.items) |check| if (check.other != null) return null;
         for (second.checks.items) |check| if (check.other != null) return null;
         var builder: Builder = .{};
@@ -940,7 +946,7 @@ pub const EffectSummary = struct {
         // A terminal prefix already owns every reachable obligation. Validate
         // the substitution above, then retain it without importing its DAG.
         if (prefix) |prior| {
-            if (prior.owner != null and prior.outputs.items.len != ports.len)
+            if (prior.owner != null and !prior.has_normal_exit)
                 return prior.share();
         }
 
@@ -957,7 +963,7 @@ pub const EffectSummary = struct {
         var prior: Import = undefined;
         if (prefix) |effect| prior = .{ .effect = effect };
         defer if (prefix != null) prior.deinit(allocator);
-        if (prefix != null and !try prior.checks(&builder, allocator)) return builder.seal(allocator);
+        if (prefix != null and !try prior.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         var imported: Import = .{
             .effect = self,
             .binding = binding,
@@ -965,7 +971,7 @@ pub const EffectSummary = struct {
         };
         defer imported.deinit(allocator);
         builder.diagnostic_binding = diagnostics;
-        if (!try imported.checks(&builder, allocator)) return builder.seal(allocator);
+        if (!try imported.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         builder.diagnostic_binding = null;
 
         const exits = try allocator.alloc(?Id, ports.len);
@@ -1038,7 +1044,7 @@ pub const EffectSummary = struct {
     fn thenCompatible(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
         if (first.identity and second.owner != null and diagnostics == null) return second.share();
         // Sealed publications have either a complete exit vector or no normal exit.
-        const terminal = first.outputs.items.len != first.ports.len;
+        const terminal = !first.has_normal_exit;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
         if (diagnostics == null) {
             if (try first.thenAtBoundary(allocator, second)) |result| return result;
@@ -1055,11 +1061,11 @@ pub const EffectSummary = struct {
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.deinit(allocator);
-        if (!try prefix.checks(&builder, allocator)) return builder.seal(allocator);
+        if (!try prefix.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.deinit(allocator);
         builder.diagnostic_binding = diagnostics;
-        if (!try suffix.checks(&builder, allocator)) return builder.seal(allocator);
+        if (!try suffix.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
         return builder.seal(allocator);
@@ -1147,6 +1153,7 @@ pub const EffectSummary = struct {
             const other_hash: ?u64 = if (check.other) |other| hashes[@intFromEnum(other)] else null;
             std.hash.autoHash(&hash, other_hash);
         }
+        std.hash.autoHash(&hash, self.has_normal_exit);
         std.hash.autoHash(&hash, self.outputs.items.len);
         for (self.outputs.items) |output|
             std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
@@ -1271,6 +1278,7 @@ pub const EffectSummary = struct {
     fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
+            self.has_normal_exit != other.has_normal_exit or
             self.outputs.items.len != other.outputs.items.len) return false;
         for (self.ports, other.ports) |left, right|
             if (!std.meta.eql(left, right)) return false;
@@ -3523,4 +3531,23 @@ test "sparse compositional graph shares terminal effects across non-positional c
         try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(diagnostic)), result.apply(&.{ 0, 1 }, &.{ initialized, false }, &output));
         try std.testing.expectEqual([2]bool{ true, false }, output);
     }
+}
+
+test "sparse compositional graph distinguishes empty normal and disabled interfaces" {
+    const allocator = std.testing.allocator;
+    var identity = try EffectSummary.publish(allocator, &.{}, &.{});
+    defer identity.deinit(allocator);
+    var disabled = try EffectSummary.disabledEffect(allocator, &.{});
+    defer disabled.deinit(allocator);
+    try std.testing.expect(identity.has_normal_exit);
+    try std.testing.expect(!disabled.has_normal_exit);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, identity.execute(&.{}, @as([]const bool, &.{}), @as([]bool, &.{}), 0));
+
+    const port: Property = .{ .region = 0, .kind = .occupancy };
+    var lifted = try disabled.rebind(allocator, &.{port}, &.{});
+    defer lifted.deinit(allocator);
+    try std.testing.expect(!lifted.has_normal_exit);
+    var output = [_]bool{true};
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, lifted.execute(&.{0}, &[_]bool{false}, &output, 0));
+    try std.testing.expect(output[0]);
 }

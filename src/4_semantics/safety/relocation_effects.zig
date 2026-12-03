@@ -164,7 +164,7 @@ pub const ReducedRelocations = struct {
         var index: usize = 0;
         while (index < summary.operations.items.len) {
             if (result) |effect| {
-                if (effect.outputs.items.len != ports.len) break;
+                if (!effect.has_normal_exit) break;
             }
             var next = switch (summary.operations.items[index]) {
                 .move, .invalidate => move: {
