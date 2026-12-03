@@ -1988,3 +1988,9 @@ and call mappings as soon as its reduced effect is cached. Later calls use
 the retained formal bindings to connect the cached effect. The independent
 stitched oracle owns its separate lowering and can still evaluate the
 operations for differential tests.
+
+Diagnostic identities are local to each reduced publication. Composition
+imports the provenance of surviving checks into the caller's coordinates,
+preserving previously bound call sites. Temporary diagnostic metadata is
+freed after publication. A repeated-invalidation test checks that 256
+operations publish only the two reachable diagnostic sites.

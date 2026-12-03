@@ -18,12 +18,11 @@ pub const ReducedRelocations = struct {
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
-    const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, EffectSummary);
+    const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
     /// One publication session per immutable Semantic Graph.
     pub const Publisher = struct {
         lowering: relocation.RelocationSummaries,
-        sites: std.ArrayList(DiagnosticSite) = .empty,
         cache: Cache = .empty,
 
         pub fn init(allocator: std.mem.Allocator, graph: *const @import("../global/graph.zig").GlobalSemanticGraph) Publisher {
@@ -32,17 +31,13 @@ pub const ReducedRelocations = struct {
 
         pub fn deinit(self: *Publisher) void {
             deinitCache(self.lowering.allocator, &self.cache);
-            self.sites.deinit(self.lowering.allocator);
             self.lowering.deinit();
         }
 
-        pub fn infer(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !EffectSummary {
+        /// The returned publication is borrowed for the lifetime of the session.
+        pub fn infer(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !*const ReducedRelocations {
             const summary = try self.lowering.infer(function);
-            return (try publishCached(self.lowering.allocator, summary, &self.sites, &self.cache, &self.lowering)).share();
-        }
-
-        pub fn diagnosticSite(self: *const Publisher, origin: DiagnosticId) DiagnosticSite {
-            return self.sites.items[@intFromEnum(origin)];
+            return publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
         }
     };
 
@@ -50,21 +45,9 @@ pub const ReducedRelocations = struct {
     diagnostic_sites: []DiagnosticSite,
 
     pub fn init(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary) !ReducedRelocations {
-        var sites: std.ArrayList(DiagnosticSite) = .empty;
-        defer sites.deinit(allocator);
-        var effect = compiled: {
-            var cache: Cache = .empty;
-            defer deinitCache(allocator, &cache);
-            break :compiled try compile(allocator, summary, &sites, &cache, null);
-        };
-        errdefer effect.deinit(allocator);
-        std.debug.assert(effect.hasExclusiveRoots());
-        const live_sites = try allocator.alloc(DiagnosticSite, effect.checks.items.len);
-        for (effect.checks.items, live_sites, 0..) |*check, *site, index| {
-            site.* = sites.items[@intFromEnum(check.origin.?)];
-            check.origin = @enumFromInt(index);
-        }
-        return .{ .effect = effect, .diagnostic_sites = live_sites };
+        var cache: Cache = .empty;
+        defer deinitCache(allocator, &cache);
+        return compile(allocator, summary, &cache, null);
     }
 
     const MoveStream = struct {
@@ -109,29 +92,29 @@ pub const ReducedRelocations = struct {
 
     const CallDiagnostics = struct {
         sites: *std.ArrayList(DiagnosticSite),
-        call: Site,
+        callee_sites: []const DiagnosticSite,
+        call: ?Site,
 
         fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, origin: DiagnosticId) anyerror!DiagnosticId {
             const self: *CallDiagnostics = @ptrCast(@alignCast(raw));
-            var site = self.sites.items[@intFromEnum(origin)];
-            if (site.call != null) return origin;
-            site.call = self.call;
+            var site = self.callee_sites[@intFromEnum(origin)];
+            if (site.call == null) site.call = self.call;
             const bound = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
             try self.sites.append(allocator, site);
             return @enumFromInt(bound);
         }
     };
 
-    fn bindCall(allocator: std.mem.Allocator, effect: *const EffectSummary, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
+    fn bindCall(allocator: std.mem.Allocator, callee: *const ReducedRelocations, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
+        const effect = &callee.effect;
         const width = try std.math.mul(usize, mapping.len, 3);
+        var context: CallDiagnostics = .{ .sites = sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
+        const diagnostics: EffectSummary.DiagnosticBinding = .{ .context = &context, .resolve = CallDiagnostics.resolve };
         if (width == ports.len) identity: {
             for (mapping, 0..) |region, index|
                 if (@intFromEnum(region) != index) break :identity;
-            if (call_site != null) {
-                for (effect.checks.items) |check|
-                    if (sites.items[@intFromEnum(check.origin.?)].call == null) break :identity;
-            }
-            return if (prefix) |prior| prior.then(allocator, effect) else effect.share();
+            if (prefix == null) return effect.bindDiagnostics(allocator, diagnostics);
+            if (callee.diagnostic_sites.len == 0) return prefix.?.then(allocator, effect);
         }
 
         var inline_binding: [24]u32 = undefined;
@@ -141,30 +124,32 @@ pub const ReducedRelocations = struct {
             const start = try std.math.mul(u32, @intFromEnum(region), 3);
             binding[index * 3 ..][0..3].* = .{ start, try std.math.add(u32, start, 1), try std.math.add(u32, start, 2) };
         }
-        var context: CallDiagnostics = undefined;
-        const diagnostics: ?EffectSummary.DiagnosticBinding = if (call_site) |site| bind: {
-            context = .{ .sites = sites, .call = site };
-            break :bind .{ .context = &context, .resolve = CallDiagnostics.resolve };
-        } else null;
         return effect.composeBound(allocator, ports, binding, prefix, diagnostics);
     }
 
     fn deinitCache(allocator: std.mem.Allocator, cache: *Cache) void {
         var entries = cache.valueIterator();
-        while (entries.next()) |entry| entry.deinit(allocator);
+        while (entries.next()) |entry| {
+            entry.*.deinit(allocator);
+            allocator.destroy(entry.*);
+        }
         cache.deinit(allocator);
     }
 
-    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
-        if (cache.get(summary)) |effect| return effect;
-        var compiled = try compile(allocator, summary, sites, cache, lowering);
-        errdefer compiled.deinit(allocator);
-        try cache.put(allocator, summary, compiled);
+    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!*const ReducedRelocations {
+        if (cache.get(summary)) |publication| return publication;
+        const publication = try allocator.create(ReducedRelocations);
+        errdefer allocator.destroy(publication);
+        publication.* = try compile(allocator, summary, cache, lowering);
+        errdefer publication.deinit(allocator);
+        try cache.put(allocator, summary, publication);
         if (lowering) |owner| owner.releaseBody(summary.function.?);
-        return compiled;
+        return publication;
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!ReducedRelocations {
+        var sites: std.ArrayList(DiagnosticSite) = .empty;
+        defer sites.deinit(allocator);
         const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
         defer allocator.free(ports);
         for (0..summary.formals.len) |region| {
@@ -186,7 +171,7 @@ pub const ReducedRelocations = struct {
                 .move, .invalidate => move: {
                     var stream: MoveStream = .{
                         .summary = summary,
-                        .sites = sites,
+                        .sites = &sites,
                         .index = index,
                     };
                     const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
@@ -195,8 +180,8 @@ pub const ReducedRelocations = struct {
                 },
                 .call => |call| {
                     index += 1;
-                    const callee = try publishCached(allocator, call.summary, sites, cache, lowering);
-                    const bound = try bindCall(allocator, &callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, sites);
+                    const callee = try publishCached(allocator, call.summary, cache, lowering);
+                    const bound = try bindCall(allocator, callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, &sites);
                     if (result) |*prefix| prefix.deinit(allocator);
                     result = bound;
                     continue;
@@ -211,7 +196,15 @@ pub const ReducedRelocations = struct {
                 result = next;
             }
         }
-        return result orelse try EffectSummary.publish(allocator, &.{}, ports);
+        if (result == null) result = try EffectSummary.publish(allocator, &.{}, ports);
+        const effect = &result.?;
+        const live_sites = try allocator.alloc(DiagnosticSite, effect.checks.items.len);
+        if (live_sites.len != 0) std.debug.assert(effect.hasExclusiveRoots());
+        for (effect.checks.items, live_sites, 0..) |*check, *site, diagnostic_index| {
+            site.* = sites.items[@intFromEnum(check.origin.?)];
+            check.origin = @enumFromInt(diagnostic_index);
+        }
+        return .{ .effect = effect.*, .diagnostic_sites = live_sites };
     }
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {
@@ -311,4 +304,19 @@ test "sparse compositional graph reuses reduced effects in a repeated relocation
     try std.testing.expect(retained[0] <= retained[1]);
     try std.testing.expectEqual(retained[1], retained[2]);
     try std.testing.expectEqual(retained[1], retained[3]);
+}
+
+test "sparse compositional graph publishes only reachable relocation diagnostics" {
+    const allocator = std.testing.allocator;
+    var summary: relocation.RelocationSummary = .{ .formals = &.{@enumFromInt(0)} };
+    defer summary.operations.deinit(allocator);
+    for (0..256) |site| {
+        try summary.operations.append(allocator, .{
+            .invalidate = .{ .region = @enumFromInt(0), .site = @enumFromInt(site) },
+        });
+    }
+    var publication = try ReducedRelocations.init(allocator, &summary);
+    defer publication.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), publication.diagnostic_sites.len);
+    for (publication.diagnostic_sites) |site| try std.testing.expectEqual(@as(?ReducedRelocations.Site, @enumFromInt(0)), site.operation);
 }

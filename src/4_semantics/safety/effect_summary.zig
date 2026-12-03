@@ -498,6 +498,23 @@ pub const EffectSummary = struct {
         return self.*;
     }
 
+    pub fn bindDiagnostics(self: *const EffectSummary, allocator: std.mem.Allocator, binding: DiagnosticBinding) !EffectSummary {
+        if (self.checks.items.len == 0) return self.share();
+        const graph = self.graph_owner.?;
+        var result = self.*;
+        result.owner = null;
+        result.checks = .empty;
+        result.outputs = .empty;
+        graph.owner.references += 1;
+        errdefer result.deinit(allocator);
+        try result.checks.appendSlice(allocator, self.checks.items);
+        try result.outputs.appendSlice(allocator, self.outputs.items);
+        for (result.checks.items) |*check| {
+            if (check.origin) |origin| check.origin = try binding.resolve(binding.context, allocator, origin);
+        }
+        return result.seal(allocator);
+    }
+
     pub fn deinit(self: *EffectSummary, allocator: std.mem.Allocator) void {
         const storage_allocator = if (self.owner) |owner| blk: {
             owner.references -= 1;
@@ -889,6 +906,13 @@ pub const EffectSummary = struct {
                 if (!std.meta.eql(left, right)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len) return error.InvalidInterface;
+        if (prefix) |prior| {
+            if (self.ports.len == ports.len) positional: {
+                for (binding, self.ports, ports, 0..) |index, formal, actual, position|
+                    if (index != position or !std.meta.eql(formal, actual)) break :positional;
+                return prior.thenCompatible(allocator, self, diagnostics);
+            }
+        }
         var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer coordinates.deinit(allocator);
         for (ports) |port| {
@@ -992,15 +1016,17 @@ pub const EffectSummary = struct {
     // both operands. All suffix reads see the same prefix output vector.
     pub fn then(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !EffectSummary {
         try first.checkInterface(second);
-        return first.thenCompatible(allocator, second);
+        return first.thenCompatible(allocator, second, null);
     }
 
-    fn thenCompatible(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !EffectSummary {
-        if (first.identity and second.owner != null) return second.share();
+    fn thenCompatible(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
+        if (first.identity and second.owner != null and diagnostics == null) return second.share();
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = first.outputs.items.len != first.ports.len;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        if (try first.thenAtBoundary(allocator, second)) |result| return result;
+        if (diagnostics == null) {
+            if (try first.thenAtBoundary(allocator, second)) |result| return result;
+        }
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -1016,6 +1042,7 @@ pub const EffectSummary = struct {
         if (!try prefix.checks(&builder, allocator)) return builder.seal(allocator);
         var suffix: Import = .{ .effect = second, .inputs = &prefix };
         defer suffix.deinit(allocator);
+        builder.diagnostic_binding = diagnostics;
         if (!try suffix.checks(&builder, allocator)) return builder.seal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
@@ -1040,7 +1067,7 @@ pub const EffectSummary = struct {
                     try prefix.checkInterface(suffix);
                     if (prefix.excludesSuccessor(suffix)) continue;
                     try result.effects.ensureUnusedCapacity(allocator, 1);
-                    var composed = try prefix.thenCompatible(allocator, suffix);
+                    var composed = try prefix.thenCompatible(allocator, suffix, null);
                     errdefer composed.deinit(allocator);
                     if (composed.alwaysDisabled()) {
                         composed.deinit(allocator);
