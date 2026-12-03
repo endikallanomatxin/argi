@@ -663,7 +663,7 @@ fn lowerRelocation(
             contract.invalidated_domains.len != 0 or contract.consumed_inputs.len != 0 or
             contract.retained_inputs.len != 0 or contract.emptied_inputs.len != 0 or
             contract.completed_executions.len != 0) return error.UnsupportedBody;
-        const invalidation = contract.invalidates.len == 1 and contract.relocations.len == 0;
+        const invalidation = contract.invalidates.len != 0 and contract.relocations.len == 0;
         if (!invalidation and (contract.relocations.len != 1 or contract.invalidates.len != 0))
             return error.UnsupportedBody;
         // Only project the declared relocation. Receiver, access bounds
@@ -677,14 +677,16 @@ fn lowerRelocation(
             if (graph.node(field.value).content != .binding_use) return error.UnsupportedBody;
         }
         if (invalidation) {
-            const input = contract.invalidates[0];
-            if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
-            const target = graph.node(values[input].value).content.binding_use;
-            const region = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, target) orelse return error.UnsupportedBody;
+            for (contract.invalidates) |input| {
+                if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
+                const target = graph.node(values[input].value).content.binding_use;
+                const region = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, target) orelse return error.UnsupportedBody;
+                try effect.operations.append(allocator, .{
+                    .invalidate = .{ .region = @enumFromInt(region), .site = statement },
+                });
+            }
             effect.can_memoize = false;
-            return effect.operations.append(allocator, .{
-                .invalidate = .{ .region = @enumFromInt(region), .site = statement },
-            });
+            return;
         }
         const move = contract.relocations[0];
         if (move.source >= values.len or move.destination >= values.len or

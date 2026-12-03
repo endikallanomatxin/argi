@@ -1506,19 +1506,21 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                 const summary = try summaries.infer(@enumFromInt(index));
                 var publication = try reduced_effects.ReducedRelocations.init(allocator, summary);
                 defer publication.deinit(allocator);
-                for (0..8) |bits| {
-                    const initial_occupancy = bits & 1 != 0;
-                    const writable = bits & 2 != 0;
-                    const observed = bits & 4 != 0;
-                    var occupancy = [1]bool{initial_occupancy};
-                    var observation = [1]bool{observed};
-                    const diagnostic = try publication.evaluateDiagnostic(allocator, &occupancy, &.{writable}, &observation);
-                    try std.testing.expectEqual(initial_occupancy and writable, diagnostic == null);
-                    try std.testing.expectEqual(initial_occupancy, occupancy[0]);
-                    try std.testing.expectEqual(if (diagnostic == null) false else observed, observation[0]);
+                for (0..64) |bits| {
+                    const initial = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+                    const writable = [2]bool{ bits & 4 != 0, bits & 8 != 0 };
+                    const observed = [2]bool{ bits & 16 != 0, bits & 32 != 0 };
+                    const expected = initial[0] and initial[1] and writable[0] and writable[1];
+                    var occupancy = initial;
+                    var observation = observed;
+                    const diagnostic = try publication.evaluateDiagnostic(allocator, &occupancy, &writable, &observation);
+                    try std.testing.expectEqual(expected, diagnostic == null);
+                    try std.testing.expectEqual(initial, occupancy);
+                    try std.testing.expectEqual(if (expected) [2]bool{ false, false } else observed, observation);
                     if (diagnostic) |id| {
+                        const first_failure: usize = if (initial[0] and writable[0]) 1 else 0;
                         const site = publication.diagnostic_sites[id];
-                        try std.testing.expectEqual(@as(u32, if (writable) 1 else 0), site.step);
+                        try std.testing.expectEqual(@as(u32, if (writable[first_failure]) 1 else 0), site.step);
                         try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
                     }
                 }
@@ -1527,13 +1529,20 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                     .{ .boolean = true },
                     .{ .boolean = true },
                     .{ .generation = .{ .invocation = 0, .name = 7 } },
+                    .{ .boolean = true },
+                    .{ .boolean = true },
+                    .{ .generation = .{ .invocation = 0, .name = 8 } },
                 };
-                var first: [3]core.Value = undefined;
-                var second: [3]core.Value = undefined;
-                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &.{ 0, 0, 0 }, &entry, &first, 1));
-                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &.{ 0, 0, 0 }, &first, &second, 2));
-                try std.testing.expect(!std.meta.eql(entry[2].generation, first[2].generation));
-                try std.testing.expect(!std.meta.eql(first[2].generation, second[2].generation));
+                var first: [6]core.Value = undefined;
+                var second: [6]core.Value = undefined;
+                const mapping = [_]u32{ 0, 0, 0, 1, 1, 1 };
+                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &mapping, &entry, &first, 1));
+                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &mapping, &first, &second, 2));
+                for ([_]usize{ 2, 5 }) |port| {
+                    try std.testing.expect(!std.meta.eql(entry[port].generation, first[port].generation));
+                    try std.testing.expect(!std.meta.eql(first[port].generation, second[port].generation));
+                }
+                try std.testing.expect(!std.meta.eql(second[2].generation, second[5].generation));
                 return;
             }
             return error.MissingVirtualWrapper;

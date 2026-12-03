@@ -1944,3 +1944,9 @@ and closure. The surviving exact-coordinate block compaction test
 still checks the first failure with the independent interpreter.
 The repeated renewal regression now exercises EffectSummary and
 confirms that 1,000 compositions retain only one fresh term.
+
+Unconditional Virtual input invalidation now lowers every declared
+target through the same renewal operation. The two-target frontend
+fixture checks all 64 occupancy, authority and observation inputs.
+An invalid call publishes no updates. Successful calls preserve
+occupancy and produce distinct renewals for distinct storage.
