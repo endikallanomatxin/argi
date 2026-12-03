@@ -3676,3 +3676,36 @@ test "sparse compositional graph skips a large branch after a prefix separation 
         try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
     }
 }
+
+test "sparse compositional graph keeps diagnostic fingerprints local to published roots" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 0, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, port, .{ .require = true });
+    var original = try EffectSummary.publish(allocator, &block, &.{port});
+    defer original.deinit(allocator);
+    const original_hash = try original.rootHash();
+
+    const Remap = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, origin: DiagnosticId) anyerror!DiagnosticId {
+            return @enumFromInt(@intFromEnum(origin) + 1);
+        }
+    };
+    var context: u8 = 0;
+    var rebound = try original.bindDiagnostics(allocator, .{ .context = &context, .resolve = Remap.resolve });
+    defer rebound.deinit(allocator);
+    try std.testing.expectEqual(original.nodes.items.ptr, rebound.nodes.items.ptr);
+    try std.testing.expect(original_hash != try rebound.rootHash());
+    try std.testing.expect(!try original.sameEffect(allocator, &rebound));
+
+    rebound.setDiagnosticOrigin(0, @enumFromInt(0));
+    try std.testing.expectEqual(original_hash, try rebound.rootHash());
+    var closure: EffectSummary.Closure = .{};
+    defer closure.deinit(allocator);
+    var index: EffectSummary.EffectIndex = .empty;
+    defer index.deinit(allocator);
+    try closure.appendDistinct(allocator, &index, original.share());
+    try closure.appendDistinct(allocator, &index, rebound.share());
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+}
