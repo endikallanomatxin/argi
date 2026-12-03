@@ -4290,6 +4290,37 @@ const AliasEffect = struct {
         return builder.seal(allocator);
     }
 
+    const Closure = struct {
+        effects: std.ArrayList(AliasEffect) = .empty,
+
+        fn deinit(self: *Closure, allocator: std.mem.Allocator) void {
+            for (self.effects.items) |*effect| effect.deinit(allocator);
+            self.effects.deinit(allocator);
+        }
+    };
+
+    fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
+        var closure: Closure = .{};
+        errdefer closure.deinit(allocator);
+        try closure.effects.ensureUnusedCapacity(allocator, 1);
+        closure.effects.appendAssumeCapacity(try publish(allocator, &.{}, ports));
+        var head: usize = 0;
+        while (head < closure.effects.items.len) : (head += 1) {
+            for (arms) |arm| {
+                try closure.effects.ensureUnusedCapacity(allocator, 1);
+                var next = try closure.effects.items[head].then(allocator, arm);
+                errdefer next.deinit(allocator);
+                for (closure.effects.items) |*candidate| {
+                    if (try next.sameEffect(allocator, candidate)) {
+                        next.deinit(allocator);
+                        break;
+                    }
+                } else closure.effects.appendAssumeCapacity(next);
+            }
+        }
+        return closure;
+    }
+
     // A union containing the zero-step effect and closed under all
     // body arms covers every finite iteration, including failures.
     fn coversIterations(allocator: std.mem.Allocator, arms: []const *const AliasEffect, effects: []const *const AliasEffect) !bool {
@@ -5223,6 +5254,9 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
     try std.testing.expect(!try AliasEffect.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
     try std.testing.expect(try AliasEffect.coversIterations(allocator, &.{&body}, &.{ &identity, &body, &twice }));
 
+    var inferred = try AliasEffect.closeIterations(allocator, &ports, &.{&body});
+    defer inferred.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), inferred.effects.items.len);
     var output: [3]bool = undefined;
     try std.testing.expectEqual(null, twice.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
     try std.testing.expectEqual([3]bool{ true, false, false }, output);
@@ -5353,6 +5387,12 @@ test "sparse compositional graph infers a finite semantic closure for small inte
     }
     // A check followed by a clear and another check always fails
     // with the same diagnostic as clearing and then checking.
+    var symbolic = try AliasEffect.closeIterations(allocator, &.{port}, &.{ &clear, &read });
+    defer symbolic.deinit(allocator);
+    try std.testing.expectEqual(seen.count(), symbolic.effects.items.len);
+    for (symbolic.effects.items) |*effect|
+        try std.testing.expect(seen.contains(aliasEffectOracleKey(1, effect)));
+
     try std.testing.expectEqual(@as(usize, 5), effects.items.len);
     try std.testing.expect(seen.contains(.{ 0, 0 }));
     const failure: u64 = (@as(u64, 1) << 32) | 17;

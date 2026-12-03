@@ -1460,3 +1460,17 @@ then reclaimed. This brings the structural two-arm closure down
 to the same five representatives as the semantic oracle. The
 existing two-diagnostic terminal tests still distinguish the first
 failure by input.
+
+The Boolean graph also constructs closures directly with a worklist
+of reduced effects. It extends each new effect with every arm and
+keeps only structurally new publications. For a fixed interface,
+import removes a repeated alias predicate on the same path, bounding
+decision depth by the finite number of pairs. Leaves are constants
+or entry ports. Ordered checks retain at most one requirement per
+interned term before a possible terminal check. With a fixed set of
+arm diagnostics this yields finitely many structural effects. The
+worklist discovers the same five effects as the exhaustive oracle
+in the two-arm case and three representatives for the periodic case.
+The bound may still be enormous, and the worklist scans known
+representatives linearly for each candidate. Generations and control
+outside this Boolean fragment need separate validation.
