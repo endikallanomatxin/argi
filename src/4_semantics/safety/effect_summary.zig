@@ -438,17 +438,28 @@ pub const EffectSummary = struct {
         }
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
-            // Earlier writes are hidden by the latest direct write.
-            const direct = self.writes.get(port);
-            var candidate = if (direct) |write_entry| write_entry.next else self.write_order.get(ports[port].kind).first;
+            const property = ports[port];
+            const order = self.write_order.get(property.kind);
+            var direct = self.writes.get(port);
+            // An established alias can hide the entire earlier write prefix.
+            if (self.known_alias.classes.parents.count() != 0) {
+                var cursor = order.last;
+                while (cursor) |write_port| {
+                    if (write_port == port) break;
+                    const entry = self.writes.get(write_port).?;
+                    if (self.known_alias.get(property.region, ports[write_port].region) == true) {
+                        direct = entry;
+                        break;
+                    }
+                    cursor = entry.previous;
+                }
+            }
+            var candidate = if (direct) |write_entry| write_entry.next else order.first;
             var value = if (direct) |write_entry| write_entry.value else try self.intern(allocator, .{ .input = port });
             while (candidate) |write_port| {
                 const write_entry = self.writes.get(write_port).?;
                 candidate = write_entry.next;
-                if (self.known_alias.get(ports[port].region, ports[write_port].region)) |identical| {
-                    if (identical) value = write_entry.value;
-                    continue;
-                }
+                if (self.known_alias.get(property.region, ports[write_port].region) == false) continue;
                 if (value == write_entry.value) continue;
                 value = try self.intern(allocator, .{ .select = .{
                     .read = port,
@@ -3741,4 +3752,23 @@ test "sparse compositional graph bounds write storage by distinct ports" {
     const output = try builder.read(tracked, 0, &ports);
     try std.testing.expectEqualDeep(EffectSummary.Node{ .constant = false }, builder.effect.resolveLeaf(output, &.{ 0, 0, 1 }, null));
     try std.testing.expectEqualDeep(EffectSummary.Node{ .constant = true }, builder.effect.resolveLeaf(output, &.{ 0, 1, 0 }, null));
+}
+
+test "sparse compositional graph a proven alias hides earlier writes before term construction" {
+    const allocator = std.testing.allocator;
+    var ports: [130]Property = undefined;
+    for (&ports, 0..) |*property, region| property.* = .{ .region = @intCast(region), .kind = .occupancy };
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.writes.deinit(allocator);
+    defer builder.known_alias.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    for (1..ports.len - 1) |port| try builder.write(allocator, @intCast(port), .occupancy, if (port % 2 == 0) .no else .yes);
+    const last = ports.len - 1;
+    try builder.write(allocator, last, .occupancy, .yes);
+    try builder.known_alias.establish(allocator, 0, last, true);
+    try std.testing.expectEqual(EffectSummary.Id.yes, try builder.read(allocator, 0, &ports));
+    try std.testing.expectEqual(@as(usize, 2), builder.effect.nodes.items.len);
 }
