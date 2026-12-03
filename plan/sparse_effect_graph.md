@@ -1888,3 +1888,11 @@ cuts off translation before normal exits are visited. Binding a
 one-node or a 4,096-node unreachable exit requests the same bytes
 and publishes the same diagnostic. Normal bindings still enumerate
 the caller exit vector.
+
+The production relocation primitive now consumes the shared
+separation and update steps as well as occupancy requirements.
+The update order publishes the destination before retiring the
+source, preserving the existing concrete transfer order and
+generation refresh. Primitive access checking remains the
+preceding production phase. The reduced summary interprets the
+same ordered steps on symbolic properties.

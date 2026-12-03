@@ -20,6 +20,6 @@ pub const steps = [_]RelocationStep{
     .{ .port = 0, .action = .require_distinct },
     .{ .port = 0, .action = .{ .require_occupancy = .occupied } },
     .{ .port = 1, .action = .{ .require_occupancy = .vacant } },
-    .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } },
     .{ .port = 1, .action = .{ .update = .{ .value = .occupied } } },
+    .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } },
 };

@@ -4124,17 +4124,18 @@ pub const SafetyChecker = struct {
         if (values.len != 2) return .{};
         const source_place = values[0].referenced_place orelse return .{};
         const destination = values[1].referenced_place orelse return .{};
-        if (source_place.eql(destination)) {
-            try self.report(source, "relocate requires distinct source and destination places", .{});
-            return .{};
-        }
         const places = [_]@TypeOf(source_place){ source_place, destination };
         for (@import("relocation_semantics.zig").steps) |step| {
+            const place = places[step.port];
             switch (step.action) {
                 // Primitive access checking runs before the transfer.
-                .require_write, .require_distinct, .update => {},
+                .require_write => {},
+                .require_distinct => if (source_place.eql(destination)) {
+                    try self.report(source, "relocate requires distinct source and destination places", .{});
+                    return .{};
+                },
                 .require_occupancy => |expected| {
-                    const initializedness = state.initializednessAtPlace(places[step.port]);
+                    const initializedness = state.initializednessAtPlace(place);
                     switch (expected) {
                         .occupied => if (initializedness != .initialized) {
                             try self.requireInitialized(@enumFromInt(0), source, initializedness);
