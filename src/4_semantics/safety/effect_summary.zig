@@ -461,6 +461,11 @@ pub const EffectSummary = struct {
         references: usize = 1,
     };
 
+    const RootOwner = struct {
+        lifetime: Owner,
+        hash: ?u64 = null,
+    };
+
     const GraphOwner = struct {
         owner: Owner,
         hashes: ?[]const u64 = null,
@@ -470,7 +475,7 @@ pub const EffectSummary = struct {
     nodes: std.ArrayList(Node) = .empty,
     checks: std.ArrayList(Check) = .empty,
     outputs: std.ArrayList(Id) = .empty,
-    owner: ?*Owner = null,
+    owner: ?*RootOwner = null,
     graph_owner: ?*GraphOwner = null,
     has_normal_exit: bool = true,
     identity: bool = false,
@@ -490,8 +495,8 @@ pub const EffectSummary = struct {
                 }
             }
         }
-        self.owner = try allocator.create(Owner);
-        self.owner.?.* = .{ .allocator = allocator };
+        self.owner = try allocator.create(RootOwner);
+        self.owner.?.* = .{ .lifetime = .{ .allocator = allocator } };
         for (self.ports) |port| {
             if (!port.kind.isBoolean()) {
                 self.boolean_interface = false;
@@ -511,12 +516,18 @@ pub const EffectSummary = struct {
     }
 
     pub fn hasExclusiveRoots(self: *const EffectSummary) bool {
-        return self.owner != null and self.owner.?.references == 1;
+        return self.owner != null and self.owner.?.lifetime.references == 1;
     }
 
     pub fn share(self: *const EffectSummary) EffectSummary {
-        self.owner.?.references += 1;
+        self.owner.?.lifetime.references += 1;
         return self.*;
+    }
+
+    pub fn setDiagnosticOrigin(self: *EffectSummary, index: usize, origin: DiagnosticId) void {
+        std.debug.assert(self.hasExclusiveRoots());
+        self.checks.items[index].origin = origin;
+        self.owner.?.hash = null;
     }
 
     pub fn bindDiagnostics(self: *const EffectSummary, allocator: std.mem.Allocator, binding: DiagnosticBinding) !EffectSummary {
@@ -538,9 +549,9 @@ pub const EffectSummary = struct {
 
     pub fn deinit(self: *EffectSummary, allocator: std.mem.Allocator) void {
         const storage_allocator = if (self.owner) |owner| blk: {
-            owner.references -= 1;
-            if (owner.references != 0) return;
-            const original = owner.allocator;
+            owner.lifetime.references -= 1;
+            if (owner.lifetime.references != 0) return;
+            const original = owner.lifetime.allocator;
             original.destroy(owner);
             break :blk original;
         } else allocator;
@@ -1167,6 +1178,8 @@ pub const EffectSummary = struct {
     // Numbering and physical sharing do not contribute to this hash.
     // The closure has one fixed interface, validated by composition.
     fn rootHash(self: *const EffectSummary) !u64 {
+        const owner = self.owner.?;
+        if (owner.hash) |cached| return cached;
         const hashes = try self.termHashes();
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, self.checks.items.len);
@@ -1181,7 +1194,9 @@ pub const EffectSummary = struct {
         std.hash.autoHash(&hash, self.outputs.items.len);
         for (self.outputs.items) |output|
             std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
-        return hash.final();
+        const result = hash.final();
+        owner.hash = result;
+        return result;
     }
 
     // Frame a port only if no arm mentions it and no write can
@@ -1284,6 +1299,7 @@ pub const EffectSummary = struct {
     // Structural equivalence of the published roots proves equality of
     // transitions and first diagnostics for every admissible entry.
     fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
+        if (self.owner != null and self.owner == other.owner) return true;
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
             self.has_normal_exit != other.has_normal_exit or

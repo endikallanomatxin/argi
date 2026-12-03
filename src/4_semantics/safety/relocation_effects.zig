@@ -199,9 +199,9 @@ pub const ReducedRelocations = struct {
         const effect = &result.?;
         const live_sites = try allocator.alloc(DiagnosticSite, effect.checks.items.len);
         if (live_sites.len != 0) std.debug.assert(effect.hasExclusiveRoots());
-        for (effect.checks.items, live_sites, 0..) |*check, *site, diagnostic_index| {
+        for (effect.checks.items, live_sites, 0..) |check, *site, diagnostic_index| {
             site.* = sites.items[@intFromEnum(check.origin.?)];
-            check.origin = @enumFromInt(diagnostic_index);
+            effect.setDiagnosticOrigin(diagnostic_index, @enumFromInt(diagnostic_index));
         }
         return .{ .effect = effect.*, .diagnostic_sites = live_sites };
     }
