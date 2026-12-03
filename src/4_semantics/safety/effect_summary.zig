@@ -951,12 +951,12 @@ pub const EffectSummary = struct {
                 if (!std.meta.eql(left, right)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len) return error.InvalidInterface;
-        if (prefix) |prior| {
-            if (self.ports.len == ports.len) positional: {
-                for (binding, self.ports, ports, 0..) |index, formal, actual, position|
-                    if (index != position or !std.meta.eql(formal, actual)) break :positional;
-                return prior.thenCompatible(allocator, self, diagnostics);
-            }
+        if (self.owner != null and self.ports.len == ports.len) positional: {
+            for (binding, self.ports, ports, 0..) |index, formal, actual, position|
+                if (index != position or !std.meta.eql(formal, actual)) break :positional;
+            if (prefix) |prior| return prior.thenCompatible(allocator, self, diagnostics);
+            if (diagnostics) |remap| return self.bindDiagnostics(allocator, remap);
+            return self.share();
         }
         var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer coordinates.deinit(allocator);
@@ -973,10 +973,10 @@ pub const EffectSummary = struct {
             entry.value_ptr.* = ports[index].region;
         }
 
-        // A terminal prefix already owns every reachable obligation. Validate
-        // the substitution above, then retain it without importing its DAG.
+        // A terminal prefix or an identity suffix leaves the prefix intact.
+        // Validate the substitution above before reusing its publication.
         if (prefix) |prior| {
-            if (prior.owner != null and !prior.has_normal_exit)
+            if (prior.owner != null and (!prior.has_normal_exit or self.identity))
                 return prior.share();
         }
 
@@ -3771,4 +3771,26 @@ test "sparse compositional graph a proven alias hides earlier writes before term
     try builder.known_alias.establish(allocator, 0, last, true);
     try std.testing.expectEqual(EffectSummary.Id.yes, try builder.read(allocator, 0, &ports));
     try std.testing.expectEqual(@as(usize, 2), builder.effect.nodes.items.len);
+}
+
+test "sparse compositional graph shares positional rebindings and framed identities" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 0, .kind = .occupancy };
+    const b: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .set = true });
+    var prefix = try EffectSummary.publish(allocator, &block, &.{ a, b });
+    defer prefix.deinit(allocator);
+    var identity = try EffectSummary.publish(allocator, &.{}, &.{a});
+    defer identity.deinit(allocator);
+
+    var no_allocations = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var rebound = try prefix.rebind(no_allocations.allocator(), prefix.ports, &.{ 0, 1 });
+    defer rebound.deinit(allocator);
+    try std.testing.expectEqual(prefix.owner, rebound.owner);
+
+    var composed = try prefix.thenBound(allocator, &identity, &.{1});
+    defer composed.deinit(allocator);
+    try std.testing.expectEqual(prefix.owner, composed.owner);
 }
