@@ -1530,8 +1530,8 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                 };
                 var first: [3]core.Value = undefined;
                 var second: [3]core.Value = undefined;
-                try std.testing.expectEqualDeep(core.Outcome.normal, publication.effect.execute(&.{ 0, 0, 0 }, &entry, &first, 1));
-                try std.testing.expectEqualDeep(core.Outcome.normal, publication.effect.execute(&.{ 0, 0, 0 }, &first, &second, 2));
+                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &.{ 0, 0, 0 }, &entry, &first, 1));
+                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &.{ 0, 0, 0 }, &first, &second, 2));
                 try std.testing.expect(!std.meta.eql(entry[2].generation, first[2].generation));
                 try std.testing.expect(!std.meta.eql(first[2].generation, second[2].generation));
                 return;

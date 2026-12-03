@@ -1325,6 +1325,31 @@ pub const EffectSummary = struct {
 
     pub const Outcome = union(enum) { normal, disabled, failure: DiagnosticId };
 
+    pub fn executeChecked(self: *const EffectSummary, allocator: std.mem.Allocator, mapping: []const u32, input: []const Value, output: []Value, invocation: u64) !Outcome {
+        if (mapping.len != self.ports.len or input.len != self.ports.len or output.len != self.ports.len)
+            return error.InvalidInterface;
+
+        var bindings: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer bindings.deinit(allocator);
+        var storage: std.AutoHashMapUnmanaged(Property, Value) = .empty;
+        defer storage.deinit(allocator);
+        for (self.ports, mapping, input) |formal, actual, value| {
+            const binding = try bindings.getOrPut(allocator, formal.region);
+            if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
+            binding.value_ptr.* = actual;
+
+            if ((formal.kind == .generation) != (value == .generation)) return error.InvalidInterface;
+            if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
+            const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = formal.kind });
+            if (cell.found_existing and !std.meta.eql(cell.value_ptr.*, value)) return error.InvalidInterface;
+            cell.value_ptr.* = value;
+        }
+        // Capture the entry before any caller-visible output is written.
+        const snapshot = try allocator.dupe(Value, input);
+        defer allocator.free(snapshot);
+        return self.execute(mapping, snapshot, output, invocation);
+    }
+
     pub fn execute(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64) Outcome {
         std.debug.assert(mapping.len == self.ports.len and input.len == self.ports.len and output.len == self.ports.len);
         for (self.checks.items) |check| {
@@ -3251,4 +3276,28 @@ test "sparse compositional graph projects discarded generations after repeated c
         try std.testing.expectEqual(@as(usize, 3), current.nodes.items.len);
     }
     try std.testing.expect(try renewal.sameEffect(allocator, &current));
+}
+
+test "sparse compositional graph validates evaluated region bindings and snapshots outputs" {
+    const allocator = std.testing.allocator;
+    const occupied: Property = .{ .region = 1, .kind = .occupancy };
+    const authority: Property = .{ .region = 1, .kind = .authority };
+    const generation: Property = .{ .region = 2, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, authority, occupied, .copy);
+    try block.emit(allocator, occupied, .{ .set = false });
+    var effect = try EffectSummary.publish(allocator, &block, &.{ occupied, authority, generation });
+    defer effect.deinit(allocator);
+
+    var values = [_]EffectSummary.Value{
+        .{ .boolean = true },
+        .{ .boolean = false },
+        .{ .generation = .{ .invocation = 0, .name = 7 } },
+    };
+    try std.testing.expectError(error.InvalidInterface, effect.executeChecked(allocator, &.{ 0, 1, 2 }, &values, &values, 1));
+    try std.testing.expectError(error.InvalidInterface, effect.executeChecked(allocator, &.{ 0, 0, 2 }, &values, &values, 0));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeChecked(allocator, &.{ 0, 0, 2 }, &values, &values, 1));
+    try std.testing.expect(!values[0].boolean);
+    try std.testing.expect(values[1].boolean);
 }
