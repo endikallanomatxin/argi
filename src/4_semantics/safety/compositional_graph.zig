@@ -4433,15 +4433,35 @@ const AliasEffect = struct {
         return result;
     }
 
-    // The positional interface and its alias predicates are shared by
-    // both operands. All suffix reads see the same prefix output vector.
-    fn then(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
+    fn checkInterface(first: *const AliasEffect, second: *const AliasEffect) !void {
         if (first.ports.len != second.ports.len) return error.InvalidInterface;
         if (first.ports.ptr != second.ports.ptr) {
             for (first.ports, second.ports) |left_port, right_port| {
                 if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
             }
         }
+    }
+
+    fn excludesSuccessor(first: *const AliasEffect, second: *const AliasEffect) bool {
+        // A prefix failure must survive even if the successor is disabled.
+        if (first.checks.items.len != 0 or second.checks.items.len == 0) return false;
+        const guard = second.checks.items[0];
+        if (guard.origin != null or guard.other != null) return false;
+        return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
+            .constant => |value| value != guard.expected,
+            .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
+            .fresh, .select => false,
+        };
+    }
+
+    // The positional interface and its alias predicates are shared by
+    // both operands. All suffix reads see the same prefix output vector.
+    fn then(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
+        try first.checkInterface(second);
+        return first.thenCompatible(allocator, second);
+    }
+
+    fn thenCompatible(first: *const AliasEffect, allocator: std.mem.Allocator, second: *const AliasEffect) !AliasEffect {
         if (first.identity and second.owner != null) return second.share();
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = first.outputs.items.len != first.ports.len;
@@ -4482,8 +4502,10 @@ const AliasEffect = struct {
             errdefer result.deinit(allocator);
             for (self.effects.items) |*prefix| {
                 for (suffixes) |suffix| {
+                    try prefix.checkInterface(suffix);
+                    if (prefix.excludesSuccessor(suffix)) continue;
                     try result.effects.ensureUnusedCapacity(allocator, 1);
-                    var composed = try prefix.then(allocator, suffix);
+                    var composed = try prefix.thenCompatible(allocator, suffix);
                     errdefer composed.deinit(allocator);
                     if (composed.alwaysDisabled()) {
                         composed.deinit(allocator);
@@ -6363,4 +6385,50 @@ test "sparse compositional graph composes correlated control alternatives" {
         }
         try std.testing.expectEqual(@as(usize, 1), outcomes);
     }
+}
+
+test "sparse compositional graph skips contradicted successor guards without losing failures" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, port, .{ .set = false });
+    var clear = try AliasEffect.publish(allocator, &write, &.{port});
+    defer clear.deinit(allocator);
+    var test_guard: Block = .{};
+    defer test_guard.deinit(allocator);
+    try test_guard.emit(allocator, port, .{ .require = true });
+    var guard = try AliasEffect.publishBlock(allocator, &test_guard, &.{port}, 0);
+    defer guard.deinit(allocator);
+
+    var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var alternatives = [_]AliasEffect{clear};
+    const choice: AliasEffect.Closure = .{ .effects = .fromOwnedSlice(&alternatives) };
+    var excluded = try choice.then(no_alloc.allocator(), &.{&guard});
+    defer excluded.deinit(no_alloc.allocator());
+    try std.testing.expectEqual(@as(usize, 0), excluded.effects.items.len);
+
+    var checked: Block = .{};
+    defer checked.deinit(allocator);
+    try checked.emit(allocator, port, .{ .require = true });
+    try checked.emit(allocator, port, .{ .set = false });
+    var check_then_clear = try AliasEffect.publish(allocator, &checked, &.{port});
+    defer check_then_clear.deinit(allocator);
+    alternatives[0] = check_then_clear;
+    var reachable = try choice.then(allocator, &.{&guard});
+    defer reachable.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), reachable.effects.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqualDeep(AliasEffect.Outcome{ .failure = @enumFromInt(0) }, reachable.effects.items[0].execute(
+        &.{0},
+        &[_]bool{false},
+        &output,
+        0,
+    ));
+    try std.testing.expectEqualDeep(AliasEffect.Outcome.disabled, reachable.effects.items[0].execute(
+        &.{0},
+        &[_]bool{true},
+        &output,
+        0,
+    ));
 }

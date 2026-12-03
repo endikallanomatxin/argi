@@ -1660,3 +1660,11 @@ Two of the four pairs disappear. All four entries have exactly one
 normal result with the correct correlation and no diagnostic.
 The implementation currently tries all pairs and requires a
 nonempty successor set.
+
+Alternative composition now rejects a provably disabled successor
+from its first guard and a constant boundary value before allocating.
+This shortcut applies to prefixes without checks. A prefix with
+a reachable diagnostic follows ordinary composition even when the
+successor cannot run. A failing allocator validates the allocation-free
+case, and a second case verifies that an earlier diagnostic survives.
+The alternative iterator still examines the pair interfaces.
