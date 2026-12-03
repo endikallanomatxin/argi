@@ -1789,3 +1789,12 @@ the empty relation. It skips those work items and omits them from
 the coverage certificate, while retaining reachable diagnostics.
 The guarded loop regression verifies closure without a disabled
 representative.
+
+Storage relocation now shares one ordered requirement description
+between the production primitive and the reduced effect lowering.
+Production consumes the occupancy requirements while retaining its
+existing access checks, diagnostics and place updates. The reduced
+summary consumes the same requirements and the projected updates.
+This is the first production consumer of the shared relocation
+semantics. The production checker continues to own concrete value
+transfer and generation publication.

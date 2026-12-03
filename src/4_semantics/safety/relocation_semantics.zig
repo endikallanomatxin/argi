@@ -1,0 +1,21 @@
+//! Ordered safety requirements and state updates of storage relocation.
+
+pub const State = enum(u1) { vacant, occupied };
+
+pub const RelocationStep = struct {
+    port: u1,
+    action: union(enum) {
+        require_write,
+        require_occupancy: State,
+        update: struct { value: State, retires_entry: bool = false },
+    },
+};
+
+pub const steps = [_]RelocationStep{
+    .{ .port = 0, .action = .require_write },
+    .{ .port = 1, .action = .require_write },
+    .{ .port = 0, .action = .{ .require_occupancy = .occupied } },
+    .{ .port = 1, .action = .{ .require_occupancy = .vacant } },
+    .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } },
+    .{ .port = 1, .action = .{ .update = .{ .value = .occupied } } },
+};

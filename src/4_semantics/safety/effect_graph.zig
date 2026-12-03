@@ -3,7 +3,8 @@
 const std = @import("std");
 
 pub const Region = enum(u32) { _ };
-pub const State = enum(u1) { vacant, occupied };
+const relocation_semantics = @import("relocation_semantics.zig");
+pub const State = relocation_semantics.State;
 const Outcome = enum {
     vacant,
     occupied,
@@ -406,7 +407,7 @@ const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
 pub fn emitRelocationEffects(block: *@import("effect_block.zig").Block, allocator: std.mem.Allocator, operands: [2]Region) !void {
-    for (relocation_steps) |step| {
+    for (relocation_semantics.steps) |step| {
         const region = @intFromEnum(operands[step.port]);
         switch (step.action) {
             .require_write => try block.emit(allocator, .{ .region = region, .kind = .authority }, .{ .require = true }),
@@ -634,24 +635,6 @@ fn recordRelocation(
     try effect.operations.append(allocator, .{ .move = .{ .regions = .{ @enumFromInt(source), @enumFromInt(target) }, .site = site } });
 }
 
-const RelocationStep = struct {
-    port: u1,
-    action: union(enum) {
-        require_write,
-        require_occupancy: State,
-        update: struct { value: State, retires_entry: bool = false },
-    },
-};
-
-pub const relocation_steps = [_]RelocationStep{
-    .{ .port = 0, .action = .require_write },
-    .{ .port = 1, .action = .require_write },
-    .{ .port = 0, .action = .{ .require_occupancy = .occupied } },
-    .{ .port = 1, .action = .{ .require_occupancy = .vacant } },
-    .{ .port = 0, .action = .{ .update = .{ .value = .vacant, .retires_entry = true } } },
-    .{ .port = 1, .action = .{ .update = .{ .value = .occupied } } },
-};
-
 fn appendRelocation(
     allocator: std.mem.Allocator,
     effect: *CheckedWrites,
@@ -659,7 +642,7 @@ fn appendRelocation(
     target: Region,
 ) !void {
     const regions = [2]Region{ source, target };
-    for (relocation_steps) |step| {
+    for (relocation_semantics.steps) |step| {
         const region = regions[step.port];
         switch (step.action) {
             .require_write => try effect.requireState(allocator, region, null),
@@ -1813,7 +1796,7 @@ pub const RelocationEvaluation = struct {
 
     fn transfer(entry: Entry) Trace {
         var trace: Trace = .{ .result = .{ .occupancy = entry.occupancy } };
-        for (relocation_steps) |step| {
+        for (relocation_semantics.steps) |step| {
             const port = step.port;
             const permitted = switch (step.action) {
                 .require_write => blk: {

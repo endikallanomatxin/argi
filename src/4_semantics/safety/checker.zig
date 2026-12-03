@@ -4128,13 +4128,24 @@ pub const SafetyChecker = struct {
             try self.report(source, "relocate requires distinct source and destination places", .{});
             return .{};
         }
-        const source_state = state.initializednessAtPlace(source_place);
-        if (source_state != .initialized) {
-            try self.requireInitialized(@enumFromInt(0), source, source_state);
-            return .{};
+        const places = [_]@TypeOf(source_place){ source_place, destination };
+        for (@import("relocation_semantics.zig").steps) |step| {
+            switch (step.action) {
+                // Primitive access checking runs before the transfer.
+                .require_write, .update => {},
+                .require_occupancy => |expected| {
+                    const initializedness = state.initializednessAtPlace(places[step.port]);
+                    switch (expected) {
+                        .occupied => if (initializedness != .initialized) {
+                            try self.requireInitialized(@enumFromInt(0), source, initializedness);
+                            return .{};
+                        },
+                        .vacant => if (!try self.requireAvailableRelocationDestination(source, initializedness)) return .{},
+                    }
+                },
+            }
         }
         const destination_state = state.initializednessAtPlace(destination);
-        if (!try self.requireAvailableRelocationDestination(source, destination_state)) return .{};
         if (destination_state == .deinitialized)
             try self.refreshStorageGenerationChecked(source, state, destination);
         const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
