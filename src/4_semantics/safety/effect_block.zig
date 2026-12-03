@@ -32,17 +32,6 @@ pub const Instruction = struct {
     diagnostic: ?DiagnosticId = null,
 };
 
-pub const InstructionStream = struct {
-    remaining: []const Instruction,
-
-    pub fn next(self: *InstructionStream) ?Instruction {
-        if (self.remaining.len == 0) return null;
-        const instruction = self.remaining[0];
-        self.remaining = self.remaining[1..];
-        return instruction;
-    }
-};
-
 pub const Block = struct {
     pub const Action = union(enum) {
         set: bool,

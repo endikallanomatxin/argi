@@ -1814,3 +1814,10 @@ The frontend fixture places the second relocation in a nested
 lexical block and verifies that the frontend retains that node.
 The reduced and stitched paths still agree on occupancy, authority
 and invalidation, including the first failing call site.
+
+Consecutive resolved relocation operations now stream into one
+publication. The builder carries the symbolic state through the
+sequence, so individual moves require no temporary summary or
+second substitution. Calls still compose across summary boundaries.
+The stream pulls another instruction only while the normal path
+remains reachable, preserving diagnostic order and provenance.

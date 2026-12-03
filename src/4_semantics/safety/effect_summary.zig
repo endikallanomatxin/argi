@@ -446,7 +446,7 @@ pub const EffectSummary = struct {
             guard: ?usize,
             index: usize = 0,
 
-            fn next(self: *@This()) ?effect_block.Instruction {
+            fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
                 if (self.index == self.block.operations.items.len) return null;
                 const index = self.index;
                 self.index += 1;
@@ -460,11 +460,11 @@ pub const EffectSummary = struct {
                 };
             }
         };
-        return publishInstructions(allocator, ports, BlockStream{ .block = block, .guard = guard_operation });
+        var stream: BlockStream = .{ .block = block, .guard = guard_operation };
+        return publishInstructions(allocator, ports, &stream);
     }
 
     pub fn publishInstructions(allocator: std.mem.Allocator, ports: []const Property, instructions: anytype) !EffectSummary {
-        var stream = instructions;
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -482,7 +482,7 @@ pub const EffectSummary = struct {
             if (entry.found_existing) return error.InvalidInterface;
             entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
         }
-        while (stream.next()) |operation| {
+        while (try instructions.next(allocator)) |operation| {
             const property = operation.target;
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             const is_generation = property.kind == .generation;

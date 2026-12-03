@@ -85,30 +85,68 @@ pub const ReducedRelocations = struct {
         return null;
     }
 
+    const MoveStream = struct {
+        summary: *const relocation.RelocationSummary,
+        mapping: []const relocation.Region,
+        sites: *std.ArrayList(DiagnosticSite),
+        call_site: ?Site,
+        index: usize,
+        move_site: ?Site = null,
+        instructions: ?relocation.RelocationInstructions = null,
+        offset: usize = 0,
+
+        pub fn next(self: *MoveStream, allocator: std.mem.Allocator) !?effect_block.Instruction {
+            if (self.instructions == null or self.offset == self.instructions.?.len) {
+                if (self.index == self.summary.operations.items.len) return null;
+                const operation = self.summary.operations.items[self.index];
+                if (operation != .move) return null;
+                const move = operation.move;
+                self.index += 1;
+                self.move_site = move.site;
+                self.instructions = relocation.relocationInstructions(.{
+                    self.mapping[@intFromEnum(move.regions[0])],
+                    self.mapping[@intFromEnum(move.regions[1])],
+                });
+                self.offset = 0;
+            }
+            var instruction = self.instructions.?.storage[self.offset];
+            self.offset += 1;
+            if (instruction.diagnostic) |diagnostic| {
+                const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
+                try self.sites.append(allocator, .{
+                    .move = self.move_site,
+                    .call = self.call_site,
+                    .step = @intFromEnum(diagnostic),
+                });
+                instruction.diagnostic = @enumFromInt(origin);
+            }
+            return instruction;
+        }
+    };
+
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site, cache: *Cache) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
-        for (summary.operations.items) |operation| {
+        var index: usize = 0;
+        while (index < summary.operations.items.len) {
             if (result) |effect| {
                 if (effect.outputs.items.len != ports.len) break;
             }
-            var next = switch (operation) {
-                .move => |local| move: {
-                    var instructions = relocation.relocationInstructions(.{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] });
-                    const operations = instructions.storage[0..instructions.len];
-                    for (operations) |*step| {
-                        if (step.diagnostic == null) continue;
-                        const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
-                        try sites.append(allocator, .{
-                            .move = local.site,
-                            .call = call_site,
-                            .step = @intFromEnum(step.diagnostic.?),
-                        });
-                        step.diagnostic = @enumFromInt(origin);
-                    }
-                    break :move try EffectSummary.publishInstructions(allocator, ports, effect_block.InstructionStream{ .remaining = operations });
+            var next = switch (summary.operations.items[index]) {
+                .move => move: {
+                    var stream: MoveStream = .{
+                        .summary = summary,
+                        .mapping = mapping,
+                        .sites = sites,
+                        .call_site = call_site,
+                        .index = index,
+                    };
+                    const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
+                    index = stream.index;
+                    break :move effect;
                 },
                 .call => |call| call: {
+                    index += 1;
                     var small: [8]relocation.Region = undefined;
                     const nested = if (call.mapping.len <= small.len)
                         small[0..call.mapping.len]

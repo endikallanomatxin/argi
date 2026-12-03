@@ -407,7 +407,7 @@ const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
 const effect_block = @import("effect_block.zig");
-const RelocationInstructions = struct {
+pub const RelocationInstructions = struct {
     storage: [2 * relocation_semantics.steps.len]effect_block.Instruction = undefined,
     len: usize = 0,
 };
