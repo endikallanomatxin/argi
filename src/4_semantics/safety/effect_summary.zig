@@ -1080,6 +1080,9 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    const EffectKey = struct { hash: u64, collision: usize = 0 };
+    const EffectIndex = std.AutoHashMapUnmanaged(EffectKey, usize);
+
     pub const Closure = struct {
         effects: std.ArrayList(EffectSummary) = .empty,
 
@@ -1091,34 +1094,40 @@ pub const EffectSummary = struct {
 
             var result: Closure = .{};
             errdefer result.deinit(allocator);
+            var index: EffectIndex = .empty;
+            defer index.deinit(allocator);
             var disabled: ?EffectSummary = null;
             defer if (disabled) |*effect| effect.deinit(allocator);
             for (self.effects.items) |*prefix| {
                 if (!prefix.has_normal_exit) {
-                    try result.appendDistinct(allocator, prefix.share());
+                    try result.appendDistinct(allocator, &index, prefix.share());
                     continue;
                 }
                 if (suffixes.len == 0) {
                     // Without a successor, only failures in the prefix survive.
                     if (disabled == null) disabled = try disabledEffect(allocator, interface.ports);
-                    try result.appendDistinct(allocator, try prefix.thenCompatible(allocator, &disabled.?, null));
+                    try result.appendDistinct(allocator, &index, try prefix.thenCompatible(allocator, &disabled.?, null));
                     continue;
                 }
                 for (suffixes) |suffix| {
                     if (prefix.excludesSuccessor(suffix)) continue;
-                    try result.appendDistinct(allocator, try prefix.thenCompatible(allocator, suffix, null));
+                    try result.appendDistinct(allocator, &index, try prefix.thenCompatible(allocator, suffix, null));
                 }
             }
             return result;
         }
 
-        fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, effect: EffectSummary) !void {
+        fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
             var owned = effect;
             defer owned.deinit(allocator);
             if (owned.alwaysDisabled()) return;
-            for (self.effects.items) |*existing|
-                if (try existing.sameEffect(allocator, &owned)) return;
-            try self.effects.append(allocator, owned.share());
+            var key: EffectKey = .{ .hash = try owned.rootHash() };
+            while (index.get(key)) |candidate| : (key.collision += 1) {
+                if (try self.effects.items[candidate].sameEffect(allocator, &owned)) return;
+            }
+            try self.effects.ensureUnusedCapacity(allocator, 1);
+            try index.put(allocator, key, self.effects.items.len);
+            self.effects.appendAssumeCapacity(owned.share());
         }
 
         pub fn deinit(self: *Closure, allocator: std.mem.Allocator) void {
@@ -1220,34 +1229,16 @@ pub const EffectSummary = struct {
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
-        try closure.effects.ensureUnusedCapacity(allocator, 1);
-        closure.effects.appendAssumeCapacity(try publish(allocator, &.{}, ports));
-        const Key = struct { hash: u64, collision: usize = 0 };
-        var index: std.AutoHashMapUnmanaged(Key, usize) = .empty;
+        var index: EffectIndex = .empty;
         defer index.deinit(allocator);
-        try index.put(allocator, .{ .hash = try closure.effects.items[0].rootHash() }, 0);
+        try closure.appendDistinct(allocator, &index, try publish(allocator, &.{}, ports));
         for (arms) |arm| try closure.effects.items[0].checkInterface(arm);
         var head: usize = 0;
         while (head < closure.effects.items.len) : (head += 1) {
             if (!closure.effects.items[head].has_normal_exit) continue;
             for (arms) |arm| {
-                try closure.effects.ensureUnusedCapacity(allocator, 1);
-                var next = try closure.effects.items[head].thenCompatible(allocator, arm, null);
-                errdefer next.deinit(allocator);
-                if (next.alwaysDisabled()) {
-                    next.deinit(allocator);
-                    continue;
-                }
-                var key: Key = .{ .hash = try next.rootHash() };
-                while (index.get(key)) |candidate| : (key.collision += 1) {
-                    if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
-                        next.deinit(allocator);
-                        break;
-                    }
-                } else {
-                    try index.put(allocator, key, closure.effects.items.len);
-                    closure.effects.appendAssumeCapacity(next);
-                }
+                const next = try closure.effects.items[head].thenCompatible(allocator, arm, null);
+                try closure.appendDistinct(allocator, &index, next);
             }
         }
         return closure;
