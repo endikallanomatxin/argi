@@ -937,6 +937,13 @@ pub const EffectSummary = struct {
             entry.value_ptr.* = ports[index].region;
         }
 
+        // A terminal prefix already owns every reachable obligation. Validate
+        // the substitution above, then retain it without importing its DAG.
+        if (prefix) |prior| {
+            if (prior.owner != null and prior.outputs.items.len != ports.len)
+                return prior.share();
+        }
+
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -3489,5 +3496,31 @@ test "sparse compositional graph reads only entry properties used by obligations
         const expected: EffectSummary.Outcome = if (initialized) .normal else .{ .failure = @enumFromInt(0) };
         try std.testing.expectEqualDeep(expected, outcome);
         try std.testing.expectEqual(@as(usize, 1), count);
+    }
+}
+
+test "sparse compositional graph shares terminal effects across non-positional calls" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 0, .kind = .occupancy };
+    const b: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, a, .{ .set = false });
+    try block.emit(allocator, a, .{ .require = true });
+    var prefix = try EffectSummary.publish(allocator, &block, &.{ a, b });
+    defer prefix.deinit(allocator);
+    var callee = try EffectSummary.publish(allocator, &.{}, &.{a});
+    defer callee.deinit(allocator);
+
+    try std.testing.expectError(error.InvalidInterface, prefix.thenBound(allocator, &callee, &.{2}));
+    var result = try prefix.thenBound(allocator, &callee, &.{1});
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+    try std.testing.expectEqual(prefix.checks.items.ptr, result.checks.items.ptr);
+    for ([_]bool{ false, true }, [_]u32{ 0, 2 }) |initialized, diagnostic| {
+        var output = [_]bool{ true, false };
+        try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(diagnostic)), result.apply(&.{ 0, 1 }, &.{ initialized, false }, &output));
+        try std.testing.expectEqual([2]bool{ true, false }, output);
     }
 }
