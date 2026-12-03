@@ -3013,7 +3013,15 @@ const SymbolicTransfer = struct {
         switch (compare(left, right)) {
             .equal => return true,
             .distinct => {
-                if (check.operation != null) try self.checks.append(allocator, check);
+                if (check.operation != null) {
+                    // Once the comparison is false on every continuation,
+                    // its diagnostic no longer needs either snapshot.
+                    try self.checks.append(allocator, .{
+                        .operation = check.operation,
+                        .left = .{ .boolean = false },
+                        .right = .{ .boolean = true },
+                    });
+                }
                 self.has_normal_exit = false;
                 return false;
             },
@@ -3307,6 +3315,8 @@ test "sparse compositional graph composes symbolic snapshot checks across renewa
     try std.testing.expect(!stale.has_normal_exit);
     try std.testing.expectEqual(@as(usize, 1), stale.checks.items.len);
     try std.testing.expectEqual(@as(usize, 0), stale.outputs.count());
+    try std.testing.expectEqual(@as(u64, 0), stale.fresh_extent);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), stale.checks.items[0].operation);
 
     var suffix = try fresh.then(allocator, &obligation);
     defer suffix.deinit(allocator);

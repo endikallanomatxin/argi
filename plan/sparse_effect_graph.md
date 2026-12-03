@@ -1516,3 +1516,11 @@ after inference. A differential test matches it against full-interface
 closure with an unrelated authority port between two potentially
 aliased occupancy ports. It compares normal values after framing
 and the first diagnostic for every consistent Boolean entry.
+
+The exact-coordinate generation oracle now reduces a comparison
+known false on every surviving path to a constant contradiction
+with the same diagnostic. The stale-snapshot regression retains no
+fresh names at failure, while preserving the original diagnostic
+under regrouping. This is the generation counterpart of projecting
+a proved terminal Boolean effect. Conditional comparisons still
+need their snapshots until their outcome is established.
