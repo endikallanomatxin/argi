@@ -1552,3 +1552,12 @@ takes precedence over a later generation check, that a stale
 snapshot fails with distinct storage, and that both outputs agree
 when the ports alias. This evaluator permits concrete comparison
 of mixed effects before extending the loop closure.
+
+Structural equality compares fresh names under a single bijection
+across checks and exits. Hashes omit name numbers, so equivalent
+renumberings reach the exact comparator. The comparator rejects
+merging two distinct fresh names or splitting a shared fresh name,
+even when some roots point to the same physical pool. This removes
+name allocation order from equivalence. A separate bound on the
+number of live names in residual obligations is still needed for
+general generation closure.

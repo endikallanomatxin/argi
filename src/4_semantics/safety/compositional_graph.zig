@@ -4020,6 +4020,7 @@ const AliasEffect = struct {
     identity: bool = false,
     checks_only: bool = false,
     boundary_only: bool = false,
+    boolean_interface: bool = true,
 
     fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
         if (self.graph_owner == null) {
@@ -4035,6 +4036,12 @@ const AliasEffect = struct {
         }
         self.owner = try allocator.create(Owner);
         self.owner.?.* = .{ .allocator = allocator };
+        for (self.ports) |port| {
+            if (port.kind == .generation) {
+                self.boolean_interface = false;
+                break;
+            }
+        }
         self.identity = self.checks.items.len == 0 and self.outputs.items.len == self.ports.len;
         if (self.identity) for (self.outputs.items, 0..) |id, port| {
             switch (self.nodes.items[@intFromEnum(id)]) {
@@ -4378,7 +4385,8 @@ const AliasEffect = struct {
             switch (node) {
                 .constant => |value| std.hash.autoHash(&hash, value),
                 .input => |port| std.hash.autoHash(&hash, port),
-                .fresh => |name| std.hash.autoHash(&hash, name),
+                // The exact comparison checks the identity relation.
+                .fresh => {},
                 .select => |select| {
                     std.hash.autoHash(&hash, aliasKey(select.read, select.write));
                     std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -4525,8 +4533,15 @@ const AliasEffect = struct {
         for (self.outputs.items, other.outputs.items) |left, right|
             try pending.append(allocator, .{ .left = left, .right = right });
 
+        var fresh_names: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer fresh_names.deinit(allocator);
+        var used_names: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer used_names.deinit(allocator);
         while (pending.pop()) |pair| {
-            if (self.nodes.items.ptr == other.nodes.items.ptr and pair.left == pair.right) continue;
+            // Fresh leaves in equal subgraphs still constrain the
+            // renaming used to compare other roots.
+            if (self.nodes.items.ptr == other.nodes.items.ptr and
+                self.boolean_interface and pair.left == pair.right) continue;
             const entry = try seen.getOrPut(allocator, pair);
             if (entry.found_existing) continue;
             const left = self.nodes.items[@intFromEnum(pair.left)];
@@ -4535,7 +4550,16 @@ const AliasEffect = struct {
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
                 .input => |port| if (port != right.input) return false,
-                .fresh => |name| if (name != right.fresh) return false,
+                .fresh => |name| {
+                    const binding = try fresh_names.getOrPut(allocator, name);
+                    if (binding.found_existing) {
+                        if (binding.value_ptr.* != right.fresh) return false;
+                    } else {
+                        const used = try used_names.getOrPut(allocator, right.fresh);
+                        if (used.found_existing) return false;
+                        binding.value_ptr.* = right.fresh;
+                    }
+                },
                 .select => |select| {
                     const rhs = right.select;
                     if (@min(select.read, select.write) != @min(rhs.read, rhs.write) or
@@ -5840,4 +5864,40 @@ test "sparse compositional graph evaluates mixed diagnostics in temporal order" 
     try std.testing.expect(output[0].boolean);
     try std.testing.expectEqualDeep(output[1], output[2]);
     try std.testing.expectEqual(@as(u64, 1), output[1].generation.invocation);
+}
+
+test "sparse compositional graph compares fresh names by a single bijection" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    var first = try AliasEffect.publish(allocator, &block, &.{generation});
+    defer first.deinit(allocator);
+    try block.emit(allocator, generation, .fresh);
+    var second = try AliasEffect.publish(allocator, &block, &.{generation});
+    defer second.deinit(allocator);
+    try std.testing.expect(first.nodes.items[2].fresh != second.nodes.items[2].fresh);
+    try std.testing.expectEqual(try first.rootHash(), try second.rootHash());
+    try std.testing.expect(try first.sameEffect(allocator, &second));
+
+    // The first root is shared physically, but still fixes the
+    // mapping of its fresh name for the second root.
+    const nodes = [_]AliasEffect.Node{
+        .{ .constant = false }, .{ .constant = true }, .{ .fresh = 0 }, .{ .fresh = 1 },
+    };
+    var shared_roots = [_]AliasEffect.Id{ @enumFromInt(2), @enumFromInt(2) };
+    var distinct_roots = [_]AliasEffect.Id{ @enumFromInt(2), @enumFromInt(3) };
+    var pool = nodes;
+    const ports = [_]Property{ generation, .{ .region = 2, .kind = .generation } };
+    const shared: AliasEffect = .{
+        .ports = &ports,
+        .nodes = .fromOwnedSlice(&pool),
+        .outputs = .fromOwnedSlice(&shared_roots),
+        .boolean_interface = false,
+    };
+    var distinct = shared;
+    distinct.outputs = .fromOwnedSlice(&distinct_roots);
+    try std.testing.expect(!try shared.sameEffect(allocator, &distinct));
+    try std.testing.expect(!try distinct.sameEffect(allocator, &shared));
 }
