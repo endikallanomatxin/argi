@@ -1499,3 +1499,13 @@ arms and including closure indexing and scratch. The experiment
 isolates the cost of the dense interface even where extra ports add
 no loop behavior. A sparse identity frame would address this cost
 more directly than further term hashing changes.
+
+The Boolean prototype can derive a loop interface before publishing
+its arms. Every mentioned property stays, as does every port of a
+written kind, since an unmentioned port may still alias the write.
+Other ports frame through unchanged under the Boolean graph's typed
+alias semantics. In the 1,025-port experiment the projected closure
+retains one port and has exactly the same allocator traffic and
+retained bytes as the one-port baseline. That accounting excludes
+the initial projection scan and construction of the arms. An
+unmentioned port of the written kind remains in the projection.

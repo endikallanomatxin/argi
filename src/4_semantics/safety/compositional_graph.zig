@@ -4346,6 +4346,31 @@ const AliasEffect = struct {
         return hash.final();
     }
 
+    // Frame a port only if no arm mentions it and no write can
+    // change it through aliasing. Coordinates retain interface order.
+    fn projectLoopPorts(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const Block) ![]Property {
+        var mentioned: std.AutoHashMapUnmanaged(Property, void) = .empty;
+        defer mentioned.deinit(allocator);
+        const Kind = @FieldType(Property, "kind");
+        var written: std.EnumSet(Kind) = .initEmpty();
+        for (blocks) |block| {
+            for (block.boundary.keys()) |property| try mentioned.put(allocator, property, {});
+            for (block.operations.items) |operation| {
+                switch (operation.action) {
+                    .require, .require_same => {},
+                    else => written.insert(block.propertyOf(operation.result).kind),
+                }
+            }
+        }
+        var result: std.ArrayList(Property) = .empty;
+        defer result.deinit(allocator);
+        for (ports) |port| {
+            if (written.contains(port.kind) or mentioned.contains(port))
+                try result.append(allocator, port);
+        }
+        return try result.toOwnedSlice(allocator);
+    }
+
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
@@ -5498,6 +5523,18 @@ test "sparse compositional graph closure measures the cost of framed ports" {
     defer read_block.deinit(allocator);
     try read_block.emit(allocator, ports[0], .{ .require = true });
 
+    const blocks = [_]*const Block{ &clear_block, &read_block };
+    const projected = try AliasEffect.projectLoopPorts(allocator, &ports, &blocks);
+    defer allocator.free(projected);
+    try std.testing.expectEqualSlices(Property, ports[0..1], projected);
+
+    // An unmentioned authority port may alias the write and cannot be framed.
+    ports[1].kind = .authority;
+    const may_alias = try AliasEffect.projectLoopPorts(allocator, &ports, &blocks);
+    defer allocator.free(may_alias);
+    try std.testing.expectEqualSlices(Property, ports[0..2], may_alias);
+    ports[1].kind = .occupancy;
+
     var traffic: [2]usize = undefined;
     var retained: [2]usize = undefined;
     for ([_]usize{ 1, ports.len }, &traffic, &retained) |width, *allocated, *live| {
@@ -5516,6 +5553,18 @@ test "sparse compositional graph closure measures the cost of framed ports" {
         }
         try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
     }
+    var projected_alloc = std.testing.FailingAllocator.init(allocator, .{});
+    const projected_gpa = projected_alloc.allocator();
+    var clear = try AliasEffect.publish(allocator, &clear_block, projected);
+    defer clear.deinit(allocator);
+    var read = try AliasEffect.publish(allocator, &read_block, projected);
+    defer read.deinit(allocator);
+    var closure = try AliasEffect.closeIterations(projected_gpa, projected, &.{ &clear, &read });
+    defer closure.deinit(projected_gpa);
+    try std.testing.expectEqual(@as(usize, 5), closure.effects.items.len);
+    try std.testing.expectEqual(traffic[0], projected_alloc.allocated_bytes);
+    try std.testing.expectEqual(retained[0], projected_alloc.allocated_bytes - projected_alloc.freed_bytes);
+
     for (traffic, retained) |allocated, live|
         try std.testing.expect(live <= allocated);
 }
