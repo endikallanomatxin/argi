@@ -4890,6 +4890,18 @@ pub const ReducedRelocations = struct {
         return .{ .effect = effect, .diagnostic_sites = live_sites };
     }
 
+    fn inheritedCallSite(summary: *const relocation.RelocationSummary, site: ?Site) ?Site {
+        if (site == null) return null;
+        for (summary.operations.items) |operation| {
+            switch (operation) {
+                .move => return site,
+                .call => |call| if (call.site == null) return site,
+            }
+        }
+        // Every child installs its own nearest call site.
+        return null;
+    }
+
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site, cache: *Cache) anyerror!AliasEffect {
         var result: ?AliasEffect = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
@@ -4921,7 +4933,11 @@ pub const ReducedRelocations = struct {
                         try allocator.alloc(relocation.Region, call.mapping.len);
                     defer if (call.mapping.len > small.len) allocator.free(nested);
                     for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
-                    var key: CacheKey = .{ .summary = call.summary, .mapping = nested, .call = call.site orelse call_site };
+                    var key: CacheKey = .{
+                        .summary = call.summary,
+                        .mapping = nested,
+                        .call = inheritedCallSite(call.summary, call.site orelse call_site),
+                    };
                     if (cache.getPtr(key)) |cached| break :call cached.share();
                     var compiled = try compile(allocator, call.summary, ports, nested, block, sites, key.call, cache);
                     errdefer compiled.deinit(allocator);
@@ -6621,8 +6637,12 @@ test "sparse compositional graph reuses reduced effects in a repeated relocation
     try summaries[0].operations.append(allocator, .{ .move = .{ .regions = binding } });
     try summaries[0].operations.append(allocator, .{ .move = .{ .regions = .{ binding[1], binding[0] } } });
     for (1..summaries.len) |index| {
-        for (0..2) |_| try summaries[index].operations.append(allocator, .{
-            .call = .{ .summary = &summaries[index - 1], .mapping = &binding },
+        for (0..2) |site| try summaries[index].operations.append(allocator, .{
+            .call = .{
+                .summary = &summaries[index - 1],
+                .mapping = &binding,
+                .site = @enumFromInt(index * 2 + site),
+            },
         });
     }
     var tracker = std.testing.FailingAllocator.init(allocator, .{});
@@ -6630,7 +6650,7 @@ test "sparse compositional graph reuses reduced effects in a repeated relocation
     {
         var reduced = try ReducedRelocations.init(gpa, &summaries[summaries.len - 1]);
         defer reduced.deinit(gpa);
-        try std.testing.expect(tracker.allocations < 1_000);
+        try std.testing.expect(tracker.allocations < 400);
         var occupancy = [2]bool{ true, false };
         var observations = [2]bool{ true, true };
         try std.testing.expect(try reduced.evaluate(allocator, &occupancy, &.{ true, true }, &observations));

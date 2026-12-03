@@ -1742,3 +1742,11 @@ summary. A synthetic graph of twelve doubling wrappers represents
 4,096 calls to a two-move leaf. Construction takes fewer than 1,000
 allocations and preserves occupancy and observation retirement.
 Distinct bindings or call sites can still require distinct reductions.
+
+Wrapper calls can share a cache entry across distinct incoming
+sites when every immediate child installs its own nearest site.
+A direct move or a child without a site keeps the incoming
+coordinate in the key. With distinct sites in all twelve doubling
+wrappers, the focused Debug test requested 307 allocations after
+this change, down from 494 with the previous key. The frontend
+fixture still distinguishes diagnostics at the two leaf calls.
