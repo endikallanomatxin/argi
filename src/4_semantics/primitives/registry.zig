@@ -313,6 +313,22 @@ pub const MemoryAccess = struct {
     region: enum { direct, allocation_backing } = .direct,
 };
 
+const relocation_accesses = blk: {
+    const steps = @import("../safety/relocation_semantics.zig").steps;
+    var count: usize = 0;
+    for (steps) |step| {
+        if (step.action == .require_write) count += 1;
+    }
+    var accesses: [count]MemoryAccess = undefined;
+    var index: usize = 0;
+    for (steps) |step| {
+        if (step.action != .require_write) continue;
+        accesses[index] = .{ .input = step.port, .write = true };
+        index += 1;
+    }
+    break :blk accesses;
+};
+
 pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAccess {
     return switch (primitive) {
         .float_math,
@@ -357,7 +373,8 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
         .trusted_opaque_move => &.{.{ .input = exact_opaque_move.destination, .write = true }},
         .trusted_opaque_move_in => &.{.{ .input = domain_opaque_move.destination, .write = true }},
         .trusted_opaque_move_out => &.{.{ .input = 1, .write = true }},
-        .relocate, .trusted_opaque_relocate => &.{
+        .relocate => &relocation_accesses,
+        .trusted_opaque_relocate => &.{
             .{ .input = 0, .write = true },
             .{ .input = 1, .write = true },
         },
