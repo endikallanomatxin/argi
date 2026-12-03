@@ -1085,34 +1085,40 @@ pub const EffectSummary = struct {
 
         pub fn then(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const EffectSummary) !Closure {
             if (self.effects.items.len == 0) return .{};
-            if (suffixes.len == 0) {
-                // No successor can return, but the prefix can still fail.
-                var disabled = try disabledEffect(allocator, self.effects.items[0].ports);
-                defer disabled.deinit(allocator);
-                return self.then(allocator, &.{&disabled});
-            }
+            const interface = &self.effects.items[0];
+            for (self.effects.items[1..]) |*effect| try interface.checkInterface(effect);
+            for (suffixes) |suffix| try interface.checkInterface(suffix);
+
             var result: Closure = .{};
             errdefer result.deinit(allocator);
+            var disabled: ?EffectSummary = null;
+            defer if (disabled) |*effect| effect.deinit(allocator);
             for (self.effects.items) |*prefix| {
+                if (!prefix.has_normal_exit) {
+                    try result.appendDistinct(allocator, prefix.share());
+                    continue;
+                }
+                if (suffixes.len == 0) {
+                    // Without a successor, only failures in the prefix survive.
+                    if (disabled == null) disabled = try disabledEffect(allocator, interface.ports);
+                    try result.appendDistinct(allocator, try prefix.thenCompatible(allocator, &disabled.?, null));
+                    continue;
+                }
                 for (suffixes) |suffix| {
-                    try prefix.checkInterface(suffix);
                     if (prefix.excludesSuccessor(suffix)) continue;
-                    try result.effects.ensureUnusedCapacity(allocator, 1);
-                    var composed = try prefix.thenCompatible(allocator, suffix, null);
-                    errdefer composed.deinit(allocator);
-                    if (composed.alwaysDisabled()) {
-                        composed.deinit(allocator);
-                        continue;
-                    }
-                    for (result.effects.items) |*existing| {
-                        if (try existing.sameEffect(allocator, &composed)) {
-                            composed.deinit(allocator);
-                            break;
-                        }
-                    } else result.effects.appendAssumeCapacity(composed);
+                    try result.appendDistinct(allocator, try prefix.thenCompatible(allocator, suffix, null));
                 }
             }
             return result;
+        }
+
+        fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, effect: EffectSummary) !void {
+            var owned = effect;
+            defer owned.deinit(allocator);
+            if (owned.alwaysDisabled()) return;
+            for (self.effects.items) |*existing|
+                if (try existing.sameEffect(allocator, &owned)) return;
+            try self.effects.append(allocator, owned.share());
         }
 
         pub fn deinit(self: *Closure, allocator: std.mem.Allocator) void {
@@ -1220,11 +1226,13 @@ pub const EffectSummary = struct {
         var index: std.AutoHashMapUnmanaged(Key, usize) = .empty;
         defer index.deinit(allocator);
         try index.put(allocator, .{ .hash = try closure.effects.items[0].rootHash() }, 0);
+        for (arms) |arm| try closure.effects.items[0].checkInterface(arm);
         var head: usize = 0;
         while (head < closure.effects.items.len) : (head += 1) {
+            if (!closure.effects.items[head].has_normal_exit) continue;
             for (arms) |arm| {
                 try closure.effects.ensureUnusedCapacity(allocator, 1);
-                var next = try closure.effects.items[head].then(allocator, arm);
+                var next = try closure.effects.items[head].thenCompatible(allocator, arm, null);
                 errdefer next.deinit(allocator);
                 if (next.alwaysDisabled()) {
                     next.deinit(allocator);
