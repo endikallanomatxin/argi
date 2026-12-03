@@ -1,5 +1,16 @@
 const std = @import("std");
 
+/// Relations between storage identities. Overlap includes identity and can
+/// also hold between distinct projections.
+pub const StorageRelation = enum {
+    identity,
+    overlap,
+
+    pub fn holds(self: StorageRelation, identical: bool, context: anytype, left: anytype, right: @TypeOf(left), mayOverlap: anytype) bool {
+        return identical or (self == .overlap and mayOverlap(context, left, right));
+    }
+};
+
 /// Projection vocabulary is independent of the graph representation.
 pub const Projection = union(enum) {
     field: u32,

@@ -425,10 +425,13 @@ pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
     for (relocation_semantics.steps) |step| {
         const region = @intFromEnum(operands[step.port]);
         switch (step.action) {
-            .require_distinct => instructions.appendAssumeCapacity(.{
-                .operation = .{ .disjoint = .{
-                    .{ .region = @intFromEnum(operands[0]), .kind = .occupancy },
-                    .{ .region = @intFromEnum(operands[1]), .kind = .occupancy },
+            .require_separation => |relation| instructions.appendAssumeCapacity(.{
+                .operation = .{ .require_separation = .{
+                    .relation = relation,
+                    .operands = .{
+                        .{ .region = @intFromEnum(operands[0]), .kind = .occupancy },
+                        .{ .region = @intFromEnum(operands[1]), .kind = .occupancy },
+                    },
                 } },
                 .diagnostic = @enumFromInt(relocation_semantics.separation_step),
             }),
@@ -733,7 +736,7 @@ fn appendRelocation(
     for (relocation_semantics.steps) |step| {
         const region = regions[step.port];
         switch (step.action) {
-            .require_distinct => {}, // The occupancy checks already rule out aliasing.
+            .require_separation => {}, // The occupancy checks already rule out aliasing.
             .require_write => try effect.requireState(allocator, region, null),
             .require_occupancy => |expected| try effect.requireState(allocator, region, expected),
             .update => |update| try effect.tail.update(allocator, region, update.value, update.retires_entry),
@@ -1897,7 +1900,7 @@ pub const RelocationEvaluation = struct {
         for (relocation_semantics.steps) |step| {
             const port = step.port;
             const permitted = switch (step.action) {
-                .require_distinct => true, // Compare the original occupancy-based oracle.
+                .require_separation => true, // Compare the original occupancy-based oracle.
                 .require_write => blk: {
                     trace.reads_writable |= mask(port);
                     break :blk entry.writable[port];

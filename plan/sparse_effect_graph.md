@@ -1976,3 +1976,9 @@ record transfers occupancy, while the union fails the separation obligation
 before publishing any exit. Place resolution and interning must precede
 application, and this binding does not model writes through unresolved
 projections or partially overlapping cells.
+
+The relocation recipe now names one forbidden storage relation. The
+concrete transfer, guarded relocation, and symbolic instruction publisher
+consume that relation, and both evaluators use the same relation semantics.
+An identity test remains available independently for substitutions that
+only compare coordinates.

@@ -4130,7 +4130,7 @@ pub const SafetyChecker = struct {
             switch (step.action) {
                 // Primitive access checking runs before the transfer.
                 .require_write => {},
-                .require_distinct => if (!try self.requireRelocationSeparation(source, source_place, destination)) return .{},
+                .require_separation => |relation| if (!try self.requireRelocationSeparation(source, source_place, destination, relation)) return .{},
                 .require_occupancy => |expected| {
                     const initializedness = state.initializednessAtPlace(place);
                     switch (expected) {
@@ -4158,8 +4158,8 @@ pub const SafetyChecker = struct {
         return .{};
     }
 
-    fn requireRelocationSeparation(self: *SafetyChecker, source: primitives.SourceRef, from: facts.Place, to: facts.Place) !bool {
-        if (!self.storageMayOverlap(from, to)) return true;
+    fn requireRelocationSeparation(self: *SafetyChecker, source: primitives.SourceRef, from: facts.Place, to: facts.Place, relation: @import("place.zig").StorageRelation) !bool {
+        if (!relation.holds(from.eql(to), self.graph, from, to, @import("access_bounds.zig").storageMayOverlap)) return true;
         try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{});
         return false;
     }
@@ -5068,7 +5068,7 @@ pub const SafetyChecker = struct {
         if (source_place != null and destination_place != null) {
             const from = source_place.?;
             const to = destination_place.?;
-            if (!try self.requireRelocationSeparation(source, from, to)) return;
+            if (!try self.requireRelocationSeparation(source, from, to, @import("relocation_semantics.zig").separation)) return;
             if (state.initializednessAtPlace(from) == .initialized and self.valueAtPlace(state, from) != null) {
                 const available_state = state.initializednessAtPlace(to);
                 if (!try self.requireAvailableRelocationDestination(source, available_state)) return;

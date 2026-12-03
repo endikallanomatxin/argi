@@ -32,8 +32,10 @@ pub const Instruction = struct {
             source: ?Property = null,
             other: ?Property = null,
         },
-        distinct: [2]Property,
-        disjoint: [2]Property,
+        require_separation: struct {
+            operands: [2]Property,
+            relation: @import("place.zig").StorageRelation,
+        },
     },
     diagnostic: ?DiagnosticId = null,
 };

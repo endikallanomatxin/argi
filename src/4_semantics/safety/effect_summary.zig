@@ -4,6 +4,7 @@ const effect_block = @import("effect_block.zig");
 const Block = effect_block.Block;
 const Property = effect_block.Property;
 const DiagnosticId = effect_block.DiagnosticId;
+const StorageRelation = @import("place.zig").StorageRelation;
 
 // A read retains only writes that can reach it under a later exact
 // substitution. Predicates compare coordinates directly, without
@@ -14,7 +15,7 @@ pub const EffectSummary = struct {
         constant: bool,
         input: u32,
         fresh: u32,
-        select: struct { read: u32, write: u32, value: Id, fallback: Id, overlap: bool = false },
+        select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity },
     };
     fn aliasKey(read: u32, write: u32) u64 {
         const high: u64 = @max(read, write);
@@ -26,11 +27,11 @@ pub const EffectSummary = struct {
     }
 
     fn predicateKey(ports: []const Property, select: @FieldType(Node, "select")) u65 {
-        return relationKey(aliasRegion(ports, select.read), aliasRegion(ports, select.write), select.overlap);
+        return relationKey(aliasRegion(ports, select.read), aliasRegion(ports, select.write), select.relation);
     }
 
-    fn relationKey(left: u32, right: u32, overlap: bool) u65 {
-        return (@as(u65, @intFromBool(overlap)) << 64) | aliasKey(left, right);
+    fn relationKey(left: u32, right: u32, relation: StorageRelation) u65 {
+        return (@as(u65, @intFromEnum(relation)) << 64) | aliasKey(left, right);
     }
 
     const Equivalence = struct {
@@ -156,7 +157,7 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                if (select.overlap) break;
+                if (select.relation != .identity) break;
                 const aliases = self.known_alias.get(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write)) orelse break;
                 current = if (aliases) select.value else select.fallback;
             }
@@ -242,7 +243,7 @@ pub const EffectSummary = struct {
                     continue;
                 };
                 const result = if (yes == no) yes else try self.intern(allocator, .{ .select = .{
-                    .overlap = decision.overlap,
+                    .relation = decision.relation,
                     .read = decision.read,
                     .write = decision.write,
                     .value = yes,
@@ -285,7 +286,7 @@ pub const EffectSummary = struct {
             entry.value_ptr.* = check.expected;
             if (@intFromEnum(check.operand) < self.effect.nodes.items.len) {
                 const node = self.effect.nodes.items[@intFromEnum(check.operand)];
-                if (node == .select and !node.select.overlap) {
+                if (node == .select and node.select.relation == .identity) {
                     const select = node.select;
                     if (self.knownValue(select.value)) |selected| {
                         if (self.knownValue(select.fallback)) |fallback| {
@@ -579,16 +580,16 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
-                .distinct, .disjoint => |pair| {
-                    const left = coordinates.get(pair[0]) orelse return error.InvalidInterface;
-                    const right = coordinates.get(pair[1]) orelse return error.InvalidInterface;
+                .require_separation => |separation| {
+                    const left = coordinates.get(separation.operands[0]) orelse return error.InvalidInterface;
+                    const right = coordinates.get(separation.operands[1]) orelse return error.InvalidInterface;
                     const condition = if (ports[left].region == ports[right].region)
                         Id.no
                     else
                         try builder.intern(allocator, .{ .select = .{
                             .read = left,
                             .write = right,
-                            .overlap = instruction.operation == .disjoint,
+                            .relation = separation.relation,
                             .value = .no,
                             .fallback = .yes,
                         } });
@@ -741,7 +742,7 @@ pub const EffectSummary = struct {
                                 current.id = select.value;
                                 continue;
                             }
-                            const key = relationKey(left, right, select.overlap);
+                            const key = relationKey(left, right, select.relation);
                             const decision = try self.assumptions.getOrPut(allocator, key);
                             if (!decision.found_existing) {
                                 decision.value_ptr.* = false;
@@ -1297,7 +1298,10 @@ pub const EffectSummary = struct {
             .select => |select| {
                 const left = mapping[select.read];
                 const right = mapping[select.write];
-                const selected = left == right or (select.overlap and overlap != null and overlap.?.mayOverlap(overlap.?.context, left, right));
+                const selected = if (overlap) |relation|
+                    select.relation.holds(left == right, relation.context, left, right, relation.mayOverlap)
+                else
+                    left == right;
                 current = if (selected)
                     select.value
                 else
@@ -3117,7 +3121,7 @@ test "sparse compositional graph shares separation across properties of a region
         }
     };
     const instructions = [_]effect_block.Instruction{
-        .{ .operation = .{ .distinct = .{ occupancy_a, occupancy_b } }, .diagnostic = @enumFromInt(0) },
+        .{ .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ occupancy_a, occupancy_b } } }, .diagnostic = @enumFromInt(0) },
         .{ .operation = .{ .property = .{ .target = authority_b, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(1) },
         .{ .operation = .{ .property = .{ .target = authority_a, .action = .{ .set = false } } } },
         .{ .operation = .{ .property = .{ .target = authority_b, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(2) },
@@ -3160,11 +3164,11 @@ test "sparse compositional graph compares alias predicates by region instead of 
         }
     };
     var occupancy: Stream = .{ .instruction = .{
-        .operation = .{ .distinct = .{ occupancy_a, occupancy_b } },
+        .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ occupancy_a, occupancy_b } } },
         .diagnostic = @enumFromInt(0),
     } };
     var authority: Stream = .{ .instruction = .{
-        .operation = .{ .distinct = .{ authority_b, authority_a } },
+        .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ authority_b, authority_a } } },
         .diagnostic = @enumFromInt(0),
     } };
     var left = try EffectSummary.publishInstructions(allocator, &ports, &occupancy);
@@ -3351,8 +3355,8 @@ test "sparse compositional graph separates storage overlap from coordinate equal
             return instruction;
         }
     };
-    var distinct: Stream = .{ .instruction = .{ .operation = .{ .distinct = .{ a, b } }, .diagnostic = @enumFromInt(0) } };
-    var disjoint: Stream = .{ .instruction = .{ .operation = .{ .disjoint = .{ a, b } }, .diagnostic = @enumFromInt(1) } };
+    var distinct: Stream = .{ .instruction = .{ .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ a, b } } }, .diagnostic = @enumFromInt(0) } };
+    var disjoint: Stream = .{ .instruction = .{ .operation = .{ .require_separation = .{ .relation = .overlap, .operands = .{ a, b } } }, .diagnostic = @enumFromInt(1) } };
     var first = try EffectSummary.publishInstructions(allocator, &ports, &distinct);
     defer first.deinit(allocator);
     var second = try EffectSummary.publishInstructions(allocator, &ports, &disjoint);
