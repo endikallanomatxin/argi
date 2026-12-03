@@ -1569,3 +1569,20 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
         }
     }.check);
 }
+
+test "safety relocation rejects overlapping union fields" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "relocation_union_overlap",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Number: CUnion = (.first: Int32, .second: Int32)
+        \\main := () -> () {
+        \\    number: Number = (.first = 1)
+        \\    relocate(.source = $&number.first, .destination = $&number.second)
+        \\}
+        }},
+        .diagnostic = .{ .message = "relocation requires distinct, non-overlapping source and destination storage" },
+    });
+}

@@ -4130,10 +4130,7 @@ pub const SafetyChecker = struct {
             switch (step.action) {
                 // Primitive access checking runs before the transfer.
                 .require_write => {},
-                .require_distinct => if (source_place.eql(destination)) {
-                    try self.report(source, "relocate requires distinct source and destination places", .{});
-                    return .{};
-                },
+                .require_distinct => if (!try self.requireRelocationSeparation(source, source_place, destination)) return .{},
                 .require_occupancy => |expected| {
                     const initializedness = state.initializednessAtPlace(place);
                     switch (expected) {
@@ -4159,6 +4156,12 @@ pub const SafetyChecker = struct {
             }
         }
         return .{};
+    }
+
+    fn requireRelocationSeparation(self: *SafetyChecker, source: primitives.SourceRef, from: facts.Place, to: facts.Place) !bool {
+        if (!self.storageMayOverlap(from, to)) return true;
+        try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{});
+        return false;
     }
 
     fn requireAvailableRelocationDestination(
@@ -5065,10 +5068,7 @@ pub const SafetyChecker = struct {
         if (source_place != null and destination_place != null) {
             const from = source_place.?;
             const to = destination_place.?;
-            if (self.storageMayOverlap(from, to)) {
-                try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{});
-                return;
-            }
+            if (!try self.requireRelocationSeparation(source, from, to)) return;
             if (state.initializednessAtPlace(from) == .initialized and self.valueAtPlace(state, from) != null) {
                 const available_state = state.initializednessAtPlace(to);
                 if (!try self.requireAvailableRelocationDestination(source, available_state)) return;

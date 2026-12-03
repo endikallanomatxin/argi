@@ -1956,3 +1956,8 @@ points in the same Semantic Graph. A direct query and a call reuse the same
 callee publication. Call-site diagnostics are bound during composition
 without modifying the cached callee. The frontend differential adapter still
 compacts diagnostic identifiers for its standalone result.
+
+Concrete relocation now checks typed storage overlap for both the primitive
+and outcome guards. Distinct projection identities can denote overlapping
+storage, as with C union fields. A future symbolic boundary for projected
+operands must represent that relation separately from coordinate equality.
