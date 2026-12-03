@@ -1650,3 +1650,13 @@ from iterations that never reach the exit. The test compares
 normal values and diagnostic reachability for all four inputs to
 a loop with a Boolean condition and an independent resource.
 Conditional disabling remains in the individual effects.
+
+Sequential composition accepts alternatives at both boundaries.
+Each valid pair uses the ordinary composer, and disabled pairs
+can disappear before publication. In the correlation regression,
+each prefix branch stores its guard value, and each successor
+guards on the stored value before checking the original condition.
+Two of the four pairs disappear. All four entries have exactly one
+normal result with the correct correlation and no diagnostic.
+The implementation currently tries all pairs and requires a
+nonempty successor set.

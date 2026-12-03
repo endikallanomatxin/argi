@@ -4474,23 +4474,28 @@ const AliasEffect = struct {
     const Closure = struct {
         effects: std.ArrayList(AliasEffect) = .empty,
 
-        fn then(self: *const Closure, allocator: std.mem.Allocator, suffix: *const AliasEffect) !Closure {
+        fn then(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const AliasEffect) !Closure {
+            // A sequence needs at least one successor arm to carry
+            // earlier failures, including paths that cannot return.
+            if (suffixes.len == 0) return error.MissingContinuation;
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             for (self.effects.items) |*prefix| {
-                try result.effects.ensureUnusedCapacity(allocator, 1);
-                var composed = try prefix.then(allocator, suffix);
-                errdefer composed.deinit(allocator);
-                if (composed.alwaysDisabled()) {
-                    composed.deinit(allocator);
-                    continue;
-                }
-                for (result.effects.items) |*existing| {
-                    if (try existing.sameEffect(allocator, &composed)) {
+                for (suffixes) |suffix| {
+                    try result.effects.ensureUnusedCapacity(allocator, 1);
+                    var composed = try prefix.then(allocator, suffix);
+                    errdefer composed.deinit(allocator);
+                    if (composed.alwaysDisabled()) {
                         composed.deinit(allocator);
-                        break;
+                        continue;
                     }
-                } else result.effects.appendAssumeCapacity(composed);
+                    for (result.effects.items) |*existing| {
+                        if (try existing.sameEffect(allocator, &composed)) {
+                            composed.deinit(allocator);
+                            break;
+                        }
+                    } else result.effects.appendAssumeCapacity(composed);
+                }
             }
             return result;
         }
@@ -6284,7 +6289,7 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
 
     var closure = try AliasEffect.closeIterations(allocator, &ports, &.{&body});
     defer closure.deinit(allocator);
-    var loop = try closure.then(allocator, &exit);
+    var loop = try closure.then(allocator, &.{&exit});
     defer loop.deinit(allocator);
 
     for (0..4) |bits| {
@@ -6308,5 +6313,54 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
         }
         try std.testing.expectEqual(should_fail, failure);
         try std.testing.expectEqual(!should_fail, normal);
+    }
+}
+
+test "sparse compositional graph composes correlated control alternatives" {
+    const allocator = std.testing.allocator;
+    const condition: Property = .{ .region = 1, .kind = .authority };
+    const stored: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ condition, stored };
+
+    var branches: [2]AliasEffect = undefined;
+    var initialized: usize = 0;
+    defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
+    var successors: [2]AliasEffect = undefined;
+    var initialized_successors: usize = 0;
+    defer for (successors[0..initialized_successors]) |*successor| successor.deinit(allocator);
+    for ([_]bool{ false, true }, &branches, &successors) |value, *branch, *successor| {
+        var write: Block = .{};
+        defer write.deinit(allocator);
+        try write.emit(allocator, condition, .{ .require = value });
+        try write.emit(allocator, stored, .{ .set = value });
+        branch.* = try AliasEffect.publishBlock(allocator, &write, &ports, 0);
+        initialized += 1;
+
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, stored, .{ .require = value });
+        try check.emit(allocator, condition, .{ .require = value });
+        successor.* = try AliasEffect.publishBlock(allocator, &check, &ports, 0);
+        initialized_successors += 1;
+    }
+    const choice: AliasEffect.Closure = .{ .effects = .fromOwnedSlice(&branches) };
+    var result = try choice.then(allocator, &.{ &successors[0], &successors[1] });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), result.effects.items.len);
+    for (0..4) |bits| {
+        const input = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+        var outcomes: usize = 0;
+        for (result.effects.items) |*effect| {
+            var output: [2]bool = undefined;
+            switch (effect.execute(&.{ 0, 1 }, &input, &output, 0)) {
+                .disabled => {},
+                .normal => {
+                    outcomes += 1;
+                    try std.testing.expectEqual([2]bool{ input[0], input[0] }, output);
+                },
+                .failure => return error.UnexpectedDiagnostic,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), outcomes);
     }
 }
