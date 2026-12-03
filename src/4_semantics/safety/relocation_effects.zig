@@ -2,7 +2,6 @@
 const std = @import("std");
 const relocation = @import("effect_graph.zig");
 const effect_block = @import("effect_block.zig");
-const Block = effect_block.Block;
 const Property = effect_block.Property;
 const DiagnosticId = effect_block.DiagnosticId;
 const EffectSummary = @import("effect_summary.zig").EffectSummary;
@@ -50,8 +49,6 @@ pub const ReducedRelocations = struct {
                 .{ .region = id, .kind = .observation },
             };
         }
-        var block: Block = .{};
-        defer block.deinit(allocator);
         var sites: std.ArrayList(DiagnosticSite) = .empty;
         defer sites.deinit(allocator);
         var effect = compiled: {
@@ -64,7 +61,7 @@ pub const ReducedRelocations = struct {
                 }
                 cache.deinit(allocator);
             }
-            break :compiled try compile(allocator, summary, ports, mapping, &block, &sites, null, &cache);
+            break :compiled try compile(allocator, summary, ports, mapping, &sites, null, &cache);
         };
         errdefer effect.deinit(allocator);
         std.debug.assert(effect.hasExclusiveRoots());
@@ -88,7 +85,7 @@ pub const ReducedRelocations = struct {
         return null;
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site, cache: *Cache) anyerror!EffectSummary {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site, cache: *Cache) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         for (summary.operations.items) |operation| {
@@ -97,9 +94,9 @@ pub const ReducedRelocations = struct {
             }
             var next = switch (operation) {
                 .move => |local| move: {
-                    block.clearRetainingCapacity(allocator);
-                    try relocation.emitRelocationEffects(block, allocator, .{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] });
-                    for (block.operations.items) |*step| {
+                    var instructions = relocation.relocationInstructions(.{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] });
+                    const operations = instructions.storage[0..instructions.len];
+                    for (operations) |*step| {
                         if (step.diagnostic == null) continue;
                         const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
                         try sites.append(allocator, .{
@@ -109,7 +106,7 @@ pub const ReducedRelocations = struct {
                         });
                         step.diagnostic = @enumFromInt(origin);
                     }
-                    break :move try EffectSummary.publish(allocator, block, ports);
+                    break :move try EffectSummary.publishInstructions(allocator, ports, effect_block.InstructionStream{ .remaining = operations });
                 },
                 .call => |call| call: {
                     var small: [8]relocation.Region = undefined;
@@ -125,7 +122,7 @@ pub const ReducedRelocations = struct {
                         .call = inheritedCallSite(call.summary, call.site orelse call_site),
                     };
                     if (cache.getPtr(key)) |cached| break :call cached.share();
-                    var compiled = try compile(allocator, call.summary, ports, nested, block, sites, key.call, cache);
+                    var compiled = try compile(allocator, call.summary, ports, nested, sites, key.call, cache);
                     errdefer compiled.deinit(allocator);
                     key.mapping = try allocator.dupe(relocation.Region, nested);
                     errdefer allocator.free(key.mapping);

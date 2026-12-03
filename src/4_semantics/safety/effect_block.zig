@@ -24,6 +24,25 @@ pub const Certificate = enum {
     }
 };
 
+pub const Instruction = struct {
+    action: Block.Action,
+    target: Property,
+    source: ?Property = null,
+    other: ?Property = null,
+    diagnostic: ?DiagnosticId = null,
+};
+
+pub const InstructionStream = struct {
+    remaining: []const Instruction,
+
+    pub fn next(self: *InstructionStream) ?Instruction {
+        if (self.remaining.len == 0) return null;
+        const instruction = self.remaining[0];
+        self.remaining = self.remaining[1..];
+        return instruction;
+    }
+};
+
 pub const Block = struct {
     pub const Action = union(enum) {
         set: bool,
@@ -73,18 +92,6 @@ pub const Block = struct {
         self.values.deinit(allocator);
         self.uses.deinit(allocator);
         self.boundary.deinit(allocator);
-    }
-
-    pub fn clearRetainingCapacity(self: *Block, allocator: std.mem.Allocator) void {
-        if (self.separation_footprint) |footprint| allocator.free(footprint);
-        self.separation_footprint = null;
-        self.operations.clearRetainingCapacity();
-        self.values.clearRetainingCapacity();
-        self.uses.clearRetainingCapacity();
-        self.boundary.clearRetainingCapacity();
-        self.certificate = .empty;
-        self.first_check = null;
-        self.last_check = null;
     }
 
     pub fn emit(self: *Block, allocator: std.mem.Allocator, property: Property, action: Action) !void {

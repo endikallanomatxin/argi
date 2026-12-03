@@ -406,19 +406,48 @@ test "safety effect graph repeated stitches retain only surviving writes" {
 const Graph = @import("../global/graph.zig");
 const move_lowering = @import("observation_store.zig");
 
-pub fn emitRelocationEffects(block: *@import("effect_block.zig").Block, allocator: std.mem.Allocator, operands: [2]Region) !void {
+const effect_block = @import("effect_block.zig");
+const RelocationInstructions = struct {
+    storage: [2 * relocation_semantics.steps.len]effect_block.Instruction = undefined,
+    len: usize = 0,
+};
+
+pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
+    var result: RelocationInstructions = .{};
+    var instructions = std.ArrayList(effect_block.Instruction).initBuffer(&result.storage);
     for (relocation_semantics.steps) |step| {
         const region = @intFromEnum(operands[step.port]);
         switch (step.action) {
-            .require_write => try block.emit(allocator, .{ .region = region, .kind = .authority }, .{ .require = true }),
-            .require_occupancy => |expected| try block.emit(allocator, .{ .region = region, .kind = .occupancy }, .{ .require = expected == .occupied }),
+            .require_write => instructions.appendAssumeCapacity(.{
+                .target = .{ .region = region, .kind = .authority },
+                .action = .{ .require = true },
+                .diagnostic = @enumFromInt(instructions.items.len),
+            }),
+            .require_occupancy => |expected| instructions.appendAssumeCapacity(.{
+                .target = .{ .region = region, .kind = .occupancy },
+                .action = .{ .require = expected == .occupied },
+                .diagnostic = @enumFromInt(instructions.items.len),
+            }),
             .update => |update| {
-                try block.emit(allocator, .{ .region = region, .kind = .occupancy }, .{ .set = update.value == .occupied });
-                if (update.retires_entry)
-                    try block.emit(allocator, .{ .region = region, .kind = .observation }, .{ .set = false });
+                instructions.appendAssumeCapacity(.{
+                    .target = .{ .region = region, .kind = .occupancy },
+                    .action = .{ .set = update.value == .occupied },
+                });
+                if (update.retires_entry) instructions.appendAssumeCapacity(.{
+                    .target = .{ .region = region, .kind = .observation },
+                    .action = .{ .set = false },
+                });
             },
         }
     }
+    result.len = instructions.items.len;
+    return result;
+}
+
+pub fn emitRelocationEffects(block: *effect_block.Block, allocator: std.mem.Allocator, operands: [2]Region) !void {
+    const instructions = relocationInstructions(operands);
+    for (instructions.storage[0..instructions.len]) |instruction|
+        try block.emit(allocator, instruction.target, instruction.action);
 }
 
 pub const RelocationSummary = struct {

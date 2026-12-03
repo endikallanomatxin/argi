@@ -1798,3 +1798,11 @@ summary consumes the same requirements and the projected updates.
 This is the first production consumer of the shared relocation
 semantics. The production checker continues to own concrete value
 transfer and generation publication.
+
+Reduced publication now consumes a stream of resolved elementary
+instructions. A def-use block is one source of such instructions.
+The inferred relocation adapter emits the same operations directly,
+without constructing temporary definitions, use lists or control
+links. The stitched oracle builds its block from that same
+instruction sequence. Type validation and ordered diagnostic
+interpretation live at the reduced publication boundary.

@@ -441,6 +441,30 @@ pub const EffectSummary = struct {
                 return error.InvalidGuard;
         }
         if (block.separation_footprint != null) return error.UnsupportedProjection;
+        const BlockStream = struct {
+            block: *const Block,
+            guard: ?usize,
+            index: usize = 0,
+
+            fn next(self: *@This()) ?effect_block.Instruction {
+                if (self.index == self.block.operations.items.len) return null;
+                const index = self.index;
+                self.index += 1;
+                const operation = self.block.operations.items[index];
+                return .{
+                    .action = operation.action,
+                    .target = self.block.propertyOf(operation.result),
+                    .source = self.block.propertyOf(operation.input),
+                    .other = if (operation.other) |other| self.block.propertyOf(other) else null,
+                    .diagnostic = if (self.guard == index) null else operation.diagnostic,
+                };
+            }
+        };
+        return publishInstructions(allocator, ports, BlockStream{ .block = block, .guard = guard_operation });
+    }
+
+    pub fn publishInstructions(allocator: std.mem.Allocator, ports: []const Property, instructions: anytype) !EffectSummary {
+        var stream = instructions;
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -458,16 +482,24 @@ pub const EffectSummary = struct {
             if (entry.found_existing) return error.InvalidInterface;
             entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
         }
-        for (block.operations.items, 0..) |operation, operation_index| {
-            const property = block.propertyOf(operation.result);
+        while (stream.next()) |operation| {
+            const property = operation.target;
             const port = coordinates.get(property) orelse return error.InvalidInterface;
+            const is_generation = property.kind == .generation;
+            switch (operation.action) {
+                .set, .require => if (is_generation) return error.InvalidProperty,
+                .fresh => if (!is_generation) return error.InvalidProperty,
+                .copy => if (is_generation != ((operation.source orelse property).kind == .generation)) return error.InvalidProperty,
+                .require_same => if (!is_generation or operation.other == null or operation.other.?.kind != .generation)
+                    return error.InvalidProperty,
+            }
             switch (operation.action) {
                 .set, .copy, .fresh => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => try builder.fresh(allocator),
                         .copy => capture: {
-                            const source = coordinates.get(block.propertyOf(operation.input)) orelse
+                            const source = coordinates.get(operation.source orelse property) orelse
                                 return error.InvalidInterface;
                             // Read and write name the same storage under every substitution.
                             if (source == port) continue;
@@ -483,21 +515,21 @@ pub const EffectSummary = struct {
                     try builder.writes.append(allocator, .{ .port = port, .value = value });
                 },
                 .require => |expected| {
-                    if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
+                    if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
                     const operand = try builder.read(allocator, port, ports);
                     if (!try builder.recordCheck(allocator, .{
                         .operand = operand,
                         .expected = expected,
-                        .origin = if (guard_operation == operation_index) null else operation.diagnostic.?,
+                        .origin = operation.diagnostic,
                     })) return builder.seal(allocator);
                 },
                 .require_same => {
-                    if (!std.meta.eql(property, block.propertyOf(operation.input))) return error.UnsupportedProjection;
-                    const other = coordinates.get(block.propertyOf(operation.other.?)) orelse return error.InvalidInterface;
+                    if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
+                    const other = coordinates.get(operation.other orelse return error.UnsupportedProjection) orelse return error.InvalidInterface;
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
                         .expected = true,
-                        .origin = if (guard_operation == operation_index) null else operation.diagnostic.?,
+                        .origin = operation.diagnostic,
                         .other = try builder.read(allocator, other, ports),
                     })) return builder.seal(allocator);
                 },
