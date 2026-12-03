@@ -108,16 +108,12 @@ pub const ReducedRelocations = struct {
     };
 
     fn bindCall(allocator: std.mem.Allocator, callee: *const ReducedRelocations, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
-        const effect = &callee.effect;
         const width = try std.math.mul(usize, mapping.len, region_width);
         var context: CallDiagnostics = .{ .sites = sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
-        const diagnostics: EffectSummary.DiagnosticBinding = .{ .context = &context, .resolve = CallDiagnostics.resolve };
-        if (width == ports.len) identity: {
-            for (mapping, 0..) |region, index|
-                if (@intFromEnum(region) != index) break :identity;
-            if (prefix == null) return effect.bindDiagnostics(allocator, diagnostics);
-            if (callee.diagnostic_sites.len == 0) return prefix.?.then(allocator, effect);
-        }
+        const diagnostics: ?EffectSummary.DiagnosticBinding = if (callee.diagnostic_sites.len == 0)
+            null
+        else
+            .{ .context = &context, .resolve = CallDiagnostics.resolve };
 
         var inline_binding: [24]u32 = undefined;
         const binding = if (width <= inline_binding.len) inline_binding[0..width] else try allocator.alloc(u32, width);
@@ -127,7 +123,7 @@ pub const ReducedRelocations = struct {
             for (binding[index * region_width ..][0..region_width], 0..) |*slot, offset|
                 slot.* = try std.math.add(u32, start, @intCast(offset));
         }
-        return effect.composeBound(allocator, ports, binding, prefix, diagnostics);
+        return callee.effect.composeBound(allocator, ports, binding, prefix, diagnostics);
     }
 
     fn deinitCache(allocator: std.mem.Allocator, cache: *Cache) void {
