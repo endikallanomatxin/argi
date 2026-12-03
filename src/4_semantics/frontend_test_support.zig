@@ -1454,6 +1454,14 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 const first = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ false, true, true, true }, &observed);
                 const second = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ true, false, true, true }, &observed);
                 try std.testing.expect(first != null and second != null and first != second);
+                const first_site = reduced.diagnostic_sites[first.?];
+                const second_site = reduced.diagnostic_sites[second.?];
+                try std.testing.expectEqual(first_site.step, second_site.step);
+                try std.testing.expect(first_site.move != null and second_site.move != null);
+                try std.testing.expect(first_site.call != null and second_site.call != null);
+                try std.testing.expect(first_site.call != second_site.call);
+                try std.testing.expect(graph.node(first_site.call.?).content == .function_call);
+                try std.testing.expect(graph.node(second_site.call.?).content == .function_call);
                 try std.testing.expectEqual(first, try reduced.evaluateDiagnostic(
                     allocator,
                     &occupancy,

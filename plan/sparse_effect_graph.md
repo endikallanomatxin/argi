@@ -1726,3 +1726,10 @@ so reusing the block does not retain or invalidate earlier effects.
 In the same Debug fixture this reduced allocation traffic again,
 from 67 allocations and 15,264 bytes to 61 and 13,308 bytes.
 Retained storage remains 1,432 bytes.
+
+Inferred relocations now retain the semantic node of each move
+and call. Reduced publication retains diagnostic metadata only
+for surviving checks. Each entry identifies the move, its nearest
+call site and the elementary check. The frontend fixture verifies
+that the two failing authority checks refer to distinct call
+nodes. The metadata keeps one call site rather than a call trace.

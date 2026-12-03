@@ -1955,7 +1955,7 @@ pub const CompiledRelocations = struct {
         var graph: ?Ref = null;
         for (summary.operations.items) |operation| {
             const next = switch (operation) {
-                .move => |local| try self.move(.{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] }),
+                .move => |local| try self.move(.{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] }),
                 .call => |call| blk: {
                     var small: [8]relocation.Region = undefined;
                     const nested = if (call.mapping.len <= small.len)
@@ -4824,7 +4824,11 @@ const AliasEffect = struct {
 // Exercise reduced publication on the relocation summaries inferred
 // from the semantic graph, using the same elementary move operations.
 pub const ReducedRelocations = struct {
+    const Site = @import("../global/graph.zig").GlobalNodeId;
+    pub const DiagnosticSite = struct { move: ?Site, call: ?Site, step: u32 };
+
     effect: AliasEffect,
+    diagnostic_sites: []DiagnosticSite,
 
     pub fn init(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary) !ReducedRelocations {
         const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
@@ -4842,11 +4846,20 @@ pub const ReducedRelocations = struct {
         }
         var block: Block = .{};
         defer block.deinit(allocator);
-        var next_diagnostic: u32 = 0;
-        return .{ .effect = try compile(allocator, summary, ports, mapping, &block, &next_diagnostic) };
+        var sites: std.ArrayList(DiagnosticSite) = .empty;
+        defer sites.deinit(allocator);
+        var effect = try compile(allocator, summary, ports, mapping, &block, &sites, null);
+        errdefer effect.deinit(allocator);
+        std.debug.assert(effect.owner.?.references == 1);
+        const live_sites = try allocator.alloc(DiagnosticSite, effect.checks.items.len);
+        for (effect.checks.items, live_sites, 0..) |*check, *site, index| {
+            site.* = sites.items[@intFromEnum(check.origin.?)];
+            check.origin = @enumFromInt(index);
+        }
+        return .{ .effect = effect, .diagnostic_sites = live_sites };
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, next_diagnostic: *u32) anyerror!AliasEffect {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, mapping: []const relocation.Region, block: *Block, sites: *std.ArrayList(DiagnosticSite), call_site: ?Site) anyerror!AliasEffect {
         var result: ?AliasEffect = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         for (summary.operations.items) |operation| {
@@ -4856,11 +4869,15 @@ pub const ReducedRelocations = struct {
             var next = switch (operation) {
                 .move => |local| move: {
                     block.clearRetainingCapacity(allocator);
-                    try CompiledRelocations.emitMove(block, allocator, .{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] });
+                    try CompiledRelocations.emitMove(block, allocator, .{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] });
                     for (block.operations.items) |*step| {
                         if (step.diagnostic == null) continue;
-                        const origin = next_diagnostic.*;
-                        next_diagnostic.* = std.math.add(u32, origin, 1) catch return error.GraphTooLarge;
+                        const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
+                        try sites.append(allocator, .{
+                            .move = local.site,
+                            .call = call_site,
+                            .step = @intFromEnum(step.diagnostic.?),
+                        });
                         step.diagnostic = @enumFromInt(origin);
                     }
                     break :move try AliasEffect.publish(allocator, block, ports);
@@ -4873,7 +4890,7 @@ pub const ReducedRelocations = struct {
                         try allocator.alloc(relocation.Region, call.mapping.len);
                     defer if (call.mapping.len > small.len) allocator.free(nested);
                     for (nested, call.mapping) |*region, local| region.* = mapping[@intFromEnum(local)];
-                    break :call try compile(allocator, call.summary, ports, nested, block, next_diagnostic);
+                    break :call try compile(allocator, call.summary, ports, nested, block, sites, call.site orelse call_site);
                 },
             };
             if (result) |*prefix| {
@@ -4890,6 +4907,7 @@ pub const ReducedRelocations = struct {
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {
         self.effect.deinit(allocator);
+        allocator.free(self.diagnostic_sites);
     }
 
     pub fn evaluate(self: *const ReducedRelocations, allocator: std.mem.Allocator, occupancy: []bool, writable: []const bool, observations: []bool) !bool {

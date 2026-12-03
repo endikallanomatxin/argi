@@ -407,8 +407,8 @@ const move_lowering = @import("observation_store.zig");
 
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
-        move: [2]Region,
-        call: struct { summary: *const RelocationSummary, mapping: []const Region },
+        move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
+        call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
     };
 
     formals: []const Graph.GlobalBindingId = &.{},
@@ -425,8 +425,8 @@ pub const RelocationSummary = struct {
             .move => |regions| try appendRelocation(
                 allocator,
                 target,
-                mapping[@intFromEnum(regions[0])],
-                mapping[@intFromEnum(regions[1])],
+                mapping[@intFromEnum(regions.regions[0])],
+                mapping[@intFromEnum(regions.regions[1])],
             ),
             .call => |call| {
                 var inline_mapping: [2]Region = undefined;
@@ -525,7 +525,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     const used: Region = @enumFromInt(0);
     for (summary.operations.items) |operation| {
         const ports = switch (operation) {
-            .move => |*move| move,
+            .move => |*move| &move.regions,
             .call => |call| call.mapping,
         };
         for (ports) |port| remap[@intFromEnum(port)] = used;
@@ -546,7 +546,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     }
     for (summary.operations.items) |*operation| switch (operation.*) {
         .move => |*move| {
-            for (move) |*port| port.* = remap[@intFromEnum(port.*)].?;
+            for (&move.regions) |*port| port.* = remap[@intFromEnum(port.*)].?;
         },
         .call => |*call| {
             const mapping = try allocator.alloc(Region, call.mapping.len);
@@ -590,7 +590,7 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         const source = graph.node(values[move.source].value).content.binding_use;
         const target = graph.node(values[move.destination].value).content.binding_use;
-        return recordRelocation(allocator, effect, formals, .{ source, target });
+        return recordRelocation(allocator, effect, formals, statement, .{ source, target });
     }
     if (node == .function_call) {
         const call = node.function_call;
@@ -600,22 +600,23 @@ fn lowerRelocation(
             const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals);
             errdefer allocator.free(mapping);
             effect.can_memoize = effect.can_memoize and callee.can_memoize;
-            return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping } });
+            return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
         }
     }
 
-    return recordRelocation(allocator, effect, formals, try move_lowering.moveOperands(graph, statement));
+    return recordRelocation(allocator, effect, formals, statement, try move_lowering.moveOperands(graph, statement));
 }
 
 fn recordRelocation(
     allocator: std.mem.Allocator,
     effect: *RelocationSummary,
     formals: []const Graph.GlobalBindingId,
+    site: Graph.GlobalNodeId,
     operands: [2]Graph.GlobalBindingId,
 ) !void {
     const source = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, operands[0]) orelse return error.UnsupportedBody;
     const target = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, operands[1]) orelse return error.UnsupportedBody;
-    try effect.operations.append(allocator, .{ .move = .{ @enumFromInt(source), @enumFromInt(target) } });
+    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ @enumFromInt(source), @enumFromInt(target) }, .site = site } });
 }
 
 const RelocationStep = struct {
@@ -1676,7 +1677,7 @@ pub const RelocationEvaluation = struct {
         for (summary.operations.items) |operation| {
             const failure = switch (operation) {
                 .move => |local| blk: {
-                    const ports = [2]Region{ mapping[@intFromEnum(local[0])], mapping[@intFromEnum(local[1])] };
+                    const ports = [2]Region{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] };
                     const trace = transfer(project(ports, occupancy, writable));
                     break :blk applyResult(trace.result, ports, occupancy, retired);
                 },
@@ -1759,7 +1760,7 @@ pub const RelocationEvaluation = struct {
         var trace: Trace = .{ .result = .{ .occupancy = entry.occupancy } };
         for (summary.operations.items) |operation| {
             const ports = switch (operation) {
-                .move => |ports| ports,
+                .move => |move| move.regions,
                 .call => |call| call.mapping[0..2].*,
             };
             const a: u1 = @intCast(@intFromEnum(ports[0]));
@@ -1835,8 +1836,8 @@ test "safety effect graph caches shared relocation evaluations across expanding 
     const b: Region = @enumFromInt(1);
     var summaries = [_]RelocationSummary{.{}} ** 25;
     defer for (&summaries) |*summary| summary.operations.deinit(allocator);
-    try summaries[0].operations.append(allocator, .{ .move = .{ a, b } });
-    try summaries[0].operations.append(allocator, .{ .move = .{ b, a } });
+    try summaries[0].operations.append(allocator, .{ .move = .{ .regions = .{ a, b } } });
+    try summaries[0].operations.append(allocator, .{ .move = .{ .regions = .{ b, a } } });
     for (1..summaries.len) |index| {
         const call: RelocationSummary.Operation = .{ .call = .{
             .summary = &summaries[index - 1],
@@ -1893,7 +1894,7 @@ test "safety effect graph retains updates preceding a failed cached call" {
     const b: Region = @enumFromInt(1);
     var callee: RelocationSummary = .{};
     defer callee.operations.deinit(allocator);
-    try callee.operations.append(allocator, .{ .move = .{ a, b } });
+    try callee.operations.append(allocator, .{ .move = .{ .regions = .{ a, b } } });
     var caller: RelocationSummary = .{};
     defer caller.operations.deinit(allocator);
     const call: RelocationSummary.Operation = .{ .call = .{ .summary = &callee, .mapping = &.{ a, b } } };
@@ -1916,7 +1917,7 @@ test "safety effect graph reuses early failure without keying on unobserved inpu
     const allocator = std.testing.allocator;
     var summary: RelocationSummary = .{};
     defer summary.operations.deinit(allocator);
-    try summary.operations.append(allocator, .{ .move = .{ @enumFromInt(0), @enumFromInt(1) } });
+    try summary.operations.append(allocator, .{ .move = .{ .regions = .{ @enumFromInt(0), @enumFromInt(1) } } });
     var evaluator: RelocationEvaluation = .{ .allocator = allocator };
     defer evaluator.deinit();
     for (0..8) |entry| {
