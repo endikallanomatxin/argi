@@ -84,6 +84,22 @@ pub fn instructions(operands: [2]u32) Instructions {
     return result;
 }
 
+pub fn invalidationInstructions(region: u32) Instructions {
+    var result: Instructions = .{ .len = 3 };
+    result.storage[0..3].* = .{
+        .{ .operation = .{ .property = .{
+            .target = .{ .region = region, .kind = .authority },
+            .action = .{ .require = true },
+        } }, .diagnostic = @enumFromInt(0) },
+        .{ .operation = .{ .property = .{
+            .target = .{ .region = region, .kind = .occupancy },
+            .action = .{ .require = true },
+        } }, .diagnostic = @enumFromInt(1) },
+        retireObservation(region),
+    };
+    return result;
+}
+
 pub const source_occupancy_step: u32 = 3;
 pub const destination_occupancy_step: u32 = 4;
 pub const properties_per_region = 4;
@@ -107,18 +123,42 @@ pub const destination_custody_port = portIndex(1, .custody);
 pub const mapping = [_]u32{0} ** properties_per_region ++ [_]u32{1} ** properties_per_region;
 
 pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").EffectSummary {
+    return publishRecipe(allocator, instructions(.{ 0, 1 }), &ports);
+}
+
+fn publishRecipe(allocator: std.mem.Allocator, recipe: Instructions, interface: []const effect_block.Property) !@import("effect_summary.zig").EffectSummary {
     const Stream = struct {
+        recipe: Instructions,
         instruction: usize = 0,
 
         pub fn next(self: *@This(), _: std.mem.Allocator) !?effect_block.Instruction {
-            const recipe = comptime instructions(.{ 0, 1 });
-            if (self.instruction == recipe.len) return null;
+            if (self.instruction == self.recipe.len) return null;
             defer self.instruction += 1;
-            return recipe.storage[self.instruction];
+            return self.recipe.storage[self.instruction];
         }
     };
-    var stream: Stream = .{};
-    return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, &ports, &stream);
+    var stream: Stream = .{ .recipe = recipe };
+    return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, interface, &stream);
+}
+
+pub fn projectInvalidation(allocator: std.mem.Allocator) !PostState {
+    const Summary = @import("effect_summary.zig").EffectSummary;
+    const input = [_]Summary.Value{
+        .{ .boolean = true },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 0 } },
+        .{ .custody = 0 },
+    };
+    var output: [input.len]Summary.Value = undefined;
+    var effect = try publishRecipe(allocator, invalidationInstructions(0), &regionPorts(0));
+    defer effect.deinit(allocator);
+    const outcome = effect.execute(&.{ 0, 0, 0, 0 }, &input, &output, 1);
+    // The production post-state preserves occupancy and custody and renews
+    // storage. Reject drift from the shared recipe at the translation boundary.
+    if (outcome != .normal or !output[0].boolean or !output[1].boolean or
+        output[2].generation.invocation != 1 or output[3].custody != input[3].custody)
+        return error.InvalidInvalidationEffect;
+    return .{ .occupied = output[0].boolean, .custody_input = output[3].custody, .renews_generation = true };
 }
 
 pub const PostState = struct {

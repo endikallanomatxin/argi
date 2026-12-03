@@ -72,7 +72,7 @@ pub const ReducedRelocations = struct {
                     },
                     .invalidate => |invalidate| {
                         self.operation_site = invalidate.site;
-                        self.instructions = relocation.invalidationInstructions(invalidate.region);
+                        self.instructions = semantics.invalidationInstructions(@intFromEnum(invalidate.region));
                     },
                 }
                 self.index += 1;

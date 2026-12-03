@@ -412,23 +412,6 @@ pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
     return relocation_semantics.instructions(.{ @intFromEnum(operands[0]), @intFromEnum(operands[1]) });
 }
 
-pub fn invalidationInstructions(region: Region) RelocationInstructions {
-    const id = @intFromEnum(region);
-    var result: RelocationInstructions = .{ .len = 3 };
-    result.storage[0..3].* = .{
-        .{ .operation = .{ .property = .{
-            .target = .{ .region = id, .kind = .authority },
-            .action = .{ .require = true },
-        } }, .diagnostic = @enumFromInt(0) },
-        .{ .operation = .{ .property = .{
-            .target = .{ .region = id, .kind = .occupancy },
-            .action = .{ .require = true },
-        } }, .diagnostic = @enumFromInt(1) },
-        relocation_semantics.retireObservation(id),
-    };
-    return result;
-}
-
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
