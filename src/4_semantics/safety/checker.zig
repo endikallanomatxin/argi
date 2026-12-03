@@ -4178,7 +4178,7 @@ pub const SafetyChecker = struct {
         const BoundStorage = @import("access_bounds.zig").BoundStorage;
         const storage: BoundStorage = .{ .graph = self.graph, .places = &.{ from, to } };
         const input: Entry = .{ .source_state = source_state, .destination_state = destination_state };
-        switch (self.relocation_effect.?.checkEntry(&.{ 0, 0, 0, 1, 1, 1 }, input, 1, .{
+        switch (self.relocation_effect.?.checkEntry(&semantics.mapping, input, 1, .{
             .context = &storage,
             .mayOverlap = BoundStorage.mayOverlap,
         })) {

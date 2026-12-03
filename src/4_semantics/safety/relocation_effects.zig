@@ -4,6 +4,8 @@ const relocation = @import("effect_graph.zig");
 const effect_block = @import("effect_block.zig");
 const Property = effect_block.Property;
 const DiagnosticId = effect_block.DiagnosticId;
+const semantics = @import("relocation_semantics.zig");
+const region_width = semantics.properties_per_region;
 const EffectSummary = @import("effect_summary.zig").EffectSummary;
 
 // Exercise reduced publication on the relocation summaries inferred
@@ -107,7 +109,7 @@ pub const ReducedRelocations = struct {
 
     fn bindCall(allocator: std.mem.Allocator, callee: *const ReducedRelocations, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
         const effect = &callee.effect;
-        const width = try std.math.mul(usize, mapping.len, 3);
+        const width = try std.math.mul(usize, mapping.len, region_width);
         var context: CallDiagnostics = .{ .sites = sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
         const diagnostics: EffectSummary.DiagnosticBinding = .{ .context = &context, .resolve = CallDiagnostics.resolve };
         if (width == ports.len) identity: {
@@ -121,8 +123,9 @@ pub const ReducedRelocations = struct {
         const binding = if (width <= inline_binding.len) inline_binding[0..width] else try allocator.alloc(u32, width);
         defer if (width > inline_binding.len) allocator.free(binding);
         for (mapping, 0..) |region, index| {
-            const start = try std.math.mul(u32, @intFromEnum(region), 3);
-            binding[index * 3 ..][0..3].* = .{ start, try std.math.add(u32, start, 1), try std.math.add(u32, start, 2) };
+            const start = try std.math.mul(u32, @intFromEnum(region), region_width);
+            for (binding[index * region_width ..][0..region_width], 0..) |*slot, offset|
+                slot.* = try std.math.add(u32, start, @intCast(offset));
         }
         return effect.composeBound(allocator, ports, binding, prefix, diagnostics);
     }
@@ -150,15 +153,11 @@ pub const ReducedRelocations = struct {
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!ReducedRelocations {
         var sites: std.ArrayList(DiagnosticSite) = .empty;
         defer sites.deinit(allocator);
-        const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, 3));
+        const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, region_width));
         defer allocator.free(ports);
         for (0..summary.formals.len) |region| {
             const id = std.math.cast(u32, region) orelse return error.InvalidInterface;
-            ports[region * 3 ..][0..3].* = .{
-                .{ .region = id, .kind = .occupancy },
-                .{ .region = id, .kind = .authority },
-                .{ .region = id, .kind = .generation },
-            };
+            ports[region * region_width ..][0..region_width].* = semantics.regionPorts(id);
         }
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
@@ -232,7 +231,7 @@ pub const ReducedRelocations = struct {
 
     fn evaluateWithMapping(self: *const ReducedRelocations, allocator: std.mem.Allocator, regions: ?[]const relocation.Region, occupancy: []bool, writable: []const bool, observations: []bool) !?DiagnosticId {
         const width = self.effect.ports.len;
-        const formals = width / 3;
+        const formals = width / region_width;
         if ((if (regions) |bindings| bindings.len else occupancy.len) != formals or
             occupancy.len != writable.len or occupancy.len != observations.len) return error.InvalidInterface;
         const mapping = try allocator.alloc(u32, width);
@@ -244,11 +243,12 @@ pub const ReducedRelocations = struct {
         for (0..formals) |formal| {
             const region = if (regions) |bindings| @intFromEnum(bindings[formal]) else @as(u32, @intCast(formal));
             if (region >= occupancy.len) return error.InvalidInterface;
-            @memset(mapping[formal * 3 ..][0..3], region);
-            input[formal * 3 ..][0..3].* = .{
+            @memset(mapping[formal * region_width ..][0..region_width], region);
+            input[formal * region_width ..][0..region_width].* = .{
                 .{ .boolean = occupancy[region] },
                 .{ .boolean = writable[region] },
                 .{ .generation = .{ .invocation = 0, .name = region } },
+                .{ .custody = if (occupancy[region]) region else null },
             };
         }
         switch (self.effect.execute(mapping, input, output, 1)) {
@@ -257,9 +257,9 @@ pub const ReducedRelocations = struct {
             .normal => {},
         }
         for (0..formals) |formal| {
-            const region = mapping[formal * 3];
-            occupancy[region] = output[formal * 3].boolean;
-            const generation = formal * 3 + 2;
+            const region = mapping[formal * region_width];
+            occupancy[region] = output[formal * region_width].boolean;
+            const generation = formal * region_width + 2;
             observations[region] = observations[region] and
                 std.meta.eql(input[generation].generation, output[generation].generation);
         }

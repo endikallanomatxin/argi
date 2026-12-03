@@ -2021,3 +2021,10 @@ reader. Full execution uses the same check phase before writing exits.
 Production relocation supplies occupancy and authority on demand, so its
 entry validation no longer constructs an exit vector or fabricates generation
 values for properties it does not read.
+
+Relocation publications now carry a custody slot for each region. The move
+copies the entry custody token to the destination and clears the source,
+independently of renewing the source storage generation. Both transfers
+use the ordinary term graph and composition. The token identifies an
+opaque caller value; production still materializes that payload and its
+lifetime facts through the existing tracker.

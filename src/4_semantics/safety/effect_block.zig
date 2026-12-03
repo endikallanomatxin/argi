@@ -3,7 +3,23 @@ const std = @import("std");
 
 pub const Property = struct {
     region: u32,
-    kind: enum { occupancy, authority, observation, generation },
+    kind: Kind,
+
+    pub const Kind = enum {
+        occupancy,
+        authority,
+        observation,
+        generation,
+        custody,
+
+        pub fn isBoolean(self: Kind) bool {
+            return self != .generation and self != .custody;
+        }
+
+        pub fn canCopyFrom(self: Kind, source: Kind) bool {
+            return self == source or (self.isBoolean() and source.isBoolean());
+        }
+    };
 };
 pub const ValueId = enum(u32) { _ };
 pub const OperationId = enum(u32) { _ };
@@ -46,13 +62,14 @@ pub const Block = struct {
         require: bool,
         copy,
         fresh,
+        clear_custody,
         require_same,
     };
 
     pub fn readsOperand(action: Action) bool {
         return switch (action) {
             .copy, .require, .require_same => true,
-            .set, .fresh => false,
+            .set, .fresh, .clear_custody => false,
         };
     }
 
@@ -104,8 +121,9 @@ pub const Block = struct {
         switch (action) {
             .require_same => if (!is_generation or source.kind != .generation or other == null or other.?.kind != .generation) return error.InvalidProperty,
             .fresh => if (!is_generation or source.kind != .generation) return error.InvalidProperty,
-            .copy => if (is_generation != (source.kind == .generation)) return error.InvalidProperty,
-            .set, .require => if (is_generation or source.kind == .generation) return error.InvalidProperty,
+            .copy => if (!property.kind.canCopyFrom(source.kind)) return error.InvalidProperty,
+            .clear_custody => if (property.kind != .custody or source.kind != .custody) return error.InvalidProperty,
+            .set, .require => if (!property.kind.isBoolean() or !source.kind.isBoolean()) return error.InvalidProperty,
         }
 
         if (self.uses.items.len >= @intFromEnum(UseId.none) - 1 or
@@ -132,7 +150,7 @@ pub const Block = struct {
         const certificate: Certificate = switch (action) {
             .set => .overwrite,
             .fresh => .fresh_overwrite,
-            .copy, .require_same => .none,
+            .copy, .require_same, .clear_custody => .none,
             .require => |expected| if (property.region == source.region and property.kind == source.kind and
                 (self.known(operand) orelse expected) == expected) .checks else .none,
         };
@@ -202,7 +220,7 @@ pub const Block = struct {
             const operation = self.operations.items[@intFromEnum(id)];
             const destination = self.propertyOf(operation.result);
             const source = switch (operation.action) {
-                .set, .fresh => destination,
+                .set, .fresh, .clear_custody => destination,
                 else => self.propertyOf(operation.input),
             };
             const other = if (operation.other) |value| self.propertyOf(value) else null;
@@ -250,7 +268,7 @@ pub const Block = struct {
             // The forwarded property is known on normal continuation.
             .require => |expected| expected,
             .copy => self.values.items[@intFromEnum(value)].known_copy,
-            .fresh, .require_same => null,
+            .fresh, .require_same, .clear_custody => null,
         };
     }
 };

@@ -15,6 +15,7 @@ pub const EffectSummary = struct {
         constant: bool,
         input: u32,
         fresh: u32,
+        vacant_custody,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity },
     };
     fn aliasKey(read: u32, write: u32) u64 {
@@ -468,7 +469,7 @@ pub const EffectSummary = struct {
             self.graph_owner.?.* = .{ .owner = .{ .allocator = allocator } };
             self.boundary_only = true;
             for (self.nodes.items) |node| {
-                if (node == .select or node == .fresh) {
+                if (node == .select or node == .fresh or node == .vacant_custody) {
                     self.boundary_only = false;
                     break;
                 }
@@ -477,7 +478,7 @@ pub const EffectSummary = struct {
         self.owner = try allocator.create(Owner);
         self.owner.?.* = .{ .allocator = allocator };
         for (self.ports) |port| {
-            if (port.kind == .generation) {
+            if (!port.kind.isBoolean()) {
                 self.boolean_interface = false;
                 break;
             }
@@ -627,17 +628,19 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             const is_generation = property.kind == .generation;
             switch (operation.action) {
-                .set, .require => if (is_generation) return error.InvalidProperty,
+                .set, .require => if (!property.kind.isBoolean()) return error.InvalidProperty,
                 .fresh => if (!is_generation) return error.InvalidProperty,
-                .copy => if (is_generation != ((operation.source orelse property).kind == .generation)) return error.InvalidProperty,
+                .clear_custody => if (property.kind != .custody) return error.InvalidProperty,
+                .copy => if (!property.kind.canCopyFrom((operation.source orelse property).kind)) return error.InvalidProperty,
                 .require_same => if (!is_generation or operation.other == null or operation.other.?.kind != .generation)
                     return error.InvalidProperty,
             }
             switch (operation.action) {
-                .set, .copy, .fresh => {
+                .set, .copy, .fresh, .clear_custody => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => try builder.fresh(allocator),
+                        .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .copy => capture: {
                             const source = coordinates.get(operation.source orelse property) orelse
                                 return error.InvalidInterface;
@@ -745,6 +748,7 @@ pub const EffectSummary = struct {
                     const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
                     switch (node) {
                         .constant => unreachable,
+                        .vacant_custody => break :descend try builder.intern(allocator, .vacant_custody),
                         .fresh => {
                             if (current.source.memo.get(current.id)) |existing| break :descend existing;
                             const translated = try builder.fresh(allocator);
@@ -843,7 +847,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(term)]) {
             .constant => term,
             .input => |input| first.outputs.items[input],
-            .select, .fresh => null,
+            .select, .fresh, .vacant_custody => null,
         };
     }
 
@@ -1013,7 +1017,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .fresh, .select => false,
+            .fresh, .select, .vacant_custody => false,
         };
     }
 
@@ -1103,7 +1107,7 @@ pub const EffectSummary = struct {
             .constant => |value| std.hash.autoHash(&hash, value),
             .input => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
-            .fresh => {},
+            .fresh, .vacant_custody => {},
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -1294,6 +1298,7 @@ pub const EffectSummary = struct {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
+                .vacant_custody => {},
                 .input => |port| if (port != right.input) return false,
                 .fresh => |name| {
                     const binding = try fresh_names.getOrPut(allocator, name);
@@ -1326,7 +1331,7 @@ pub const EffectSummary = struct {
     fn resolveLeaf(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap) Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .fresh => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .fresh, .vacant_custody => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 const left = mapping[select.read];
                 const right = mapping[select.write];
@@ -1344,6 +1349,7 @@ pub const EffectSummary = struct {
 
     pub const Value = union(enum) {
         boolean: bool,
+        custody: ?u32,
         generation: struct { invocation: u64, name: u64 },
     };
 
@@ -1355,6 +1361,7 @@ pub const EffectSummary = struct {
     fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
         return switch (self.resolveLeaf(id, mapping, overlap)) {
             .constant => |value| .{ .boolean = value },
+            .vacant_custody => .{ .custody = null },
             .input => |port| readEntry(input, port, self.ports[port]),
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .select => unreachable,
@@ -1410,7 +1417,11 @@ pub const EffectSummary = struct {
             if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
             binding.value_ptr.* = actual;
 
-            if ((formal.kind == .generation) != (value == .generation)) return error.InvalidInterface;
+            switch (value) {
+                .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
+                .custody => if (formal.kind != .custody) return error.InvalidInterface,
+                .generation => if (formal.kind != .generation) return error.InvalidInterface,
+            }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
             const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = formal.kind });
             if (cell.found_existing and !std.meta.eql(cell.value_ptr.*, value)) return error.InvalidInterface;

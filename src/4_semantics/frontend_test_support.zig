@@ -1546,20 +1546,22 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                     .{ .boolean = true },
                     .{ .boolean = true },
                     .{ .generation = .{ .invocation = 0, .name = 7 } },
+                    .{ .custody = 70 },
                     .{ .boolean = true },
                     .{ .boolean = true },
                     .{ .generation = .{ .invocation = 0, .name = 8 } },
+                    .{ .custody = 80 },
                 };
-                var first: [6]core.Value = undefined;
-                var second: [6]core.Value = undefined;
-                const mapping = [_]u32{ 0, 0, 0, 1, 1, 1 };
+                var first: [entry.len]core.Value = undefined;
+                var second: [entry.len]core.Value = undefined;
+                const mapping = @import("safety/relocation_semantics.zig").mapping;
                 try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &mapping, &entry, &first, 1));
                 try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &mapping, &first, &second, 2));
-                for ([_]usize{ 2, 5 }) |port| {
+                for ([_]usize{ 2, 6 }) |port| {
                     try std.testing.expect(!std.meta.eql(entry[port].generation, first[port].generation));
                     try std.testing.expect(!std.meta.eql(first[port].generation, second[port].generation));
                 }
-                try std.testing.expect(!std.meta.eql(second[2].generation, second[5].generation));
+                try std.testing.expect(!std.meta.eql(second[2].generation, second[6].generation));
                 return;
             }
             return error.MissingVirtualWrapper;

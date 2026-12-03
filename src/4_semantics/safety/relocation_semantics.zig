@@ -71,6 +71,11 @@ pub fn instructions(operands: [2]u32) Instructions {
                 emitted.appendAssumeCapacity(.{
                     .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .set = update.value == .occupied } } },
                 });
+                emitted.appendAssumeCapacity(.{ .operation = .{ .property = .{
+                    .target = .{ .region = region, .kind = .custody },
+                    .source = if (update.value == .occupied) .{ .region = operands[0], .kind = .custody } else null,
+                    .action = if (update.value == .occupied) .copy else .clear_custody,
+                } } });
                 if (update.retires_entry) emitted.appendAssumeCapacity(retireObservation(region));
             },
         }
@@ -81,14 +86,18 @@ pub fn instructions(operands: [2]u32) Instructions {
 
 pub const source_occupancy_step: u32 = 3;
 pub const destination_occupancy_step: u32 = 4;
-pub const ports = [_]effect_block.Property{
-    .{ .region = 0, .kind = .occupancy },
-    .{ .region = 0, .kind = .authority },
-    .{ .region = 0, .kind = .generation },
-    .{ .region = 1, .kind = .occupancy },
-    .{ .region = 1, .kind = .authority },
-    .{ .region = 1, .kind = .generation },
-};
+pub const properties_per_region = 4;
+pub fn regionPorts(region: u32) [properties_per_region]effect_block.Property {
+    return .{
+        .{ .region = region, .kind = .occupancy },
+        .{ .region = region, .kind = .authority },
+        .{ .region = region, .kind = .generation },
+        .{ .region = region, .kind = .custody },
+    };
+}
+
+pub const ports = regionPorts(0) ++ regionPorts(1);
+pub const mapping = [_]u32{0} ** properties_per_region ++ [_]u32{1} ** properties_per_region;
 
 pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").EffectSummary {
     const Stream = struct {
@@ -103,4 +112,30 @@ pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").Effe
     };
     var stream: Stream = .{};
     return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, &ports, &stream);
+}
+
+test "sparse compositional graph transfers custody without renewing the resource identity" {
+    const allocator = std.testing.allocator;
+    const Summary = @import("effect_summary.zig").EffectSummary;
+    var move = try publish(allocator);
+    defer move.deinit(allocator);
+    var round_trip = try move.thenBound(allocator, &move, &.{ 4, 5, 6, 7, 0, 1, 2, 3 });
+    defer round_trip.deinit(allocator);
+
+    const input = [_]Summary.Value{
+        .{ .boolean = true },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 1 } },
+        .{ .custody = 42 },
+        .{ .boolean = false },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 2 } },
+        .{ .custody = null },
+    };
+    var output: [input.len]Summary.Value = undefined;
+    try std.testing.expectEqualDeep(Summary.Outcome.normal, try round_trip.executeChecked(allocator, &mapping, &input, &output, 1));
+    try std.testing.expectEqualDeep(input[3], output[3]);
+    try std.testing.expectEqualDeep(input[7], output[7]);
+    for ([_]usize{ 2, 6 }) |port|
+        try std.testing.expect(!std.meta.eql(input[port], output[port]));
 }

@@ -376,7 +376,7 @@ const Composition = struct {
         return switch (action) {
             .require => |expected| expected == known,
             .copy => true,
-            .set, .fresh, .require_same => false,
+            .set, .fresh, .clear_custody, .require_same => false,
         };
     }
 
@@ -926,7 +926,7 @@ const StitchedCompositions = struct {
             },
             .copy => {},
             .require => |expected| if (fact.known != .boolean or fact.known.boolean != expected) return,
-            .set, .fresh => return,
+            .set, .fresh, .clear_custody => return,
         }
         const output: Value = .{ .instance = fact.value.instance, .local = operation.result };
         if (operation.action == .require or operation.action == .require_same)
@@ -988,7 +988,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
             for (sequence, 0..) |action, index| {
                 switch (action) {
                     .set => |value| expected = value,
-                    .copy, .fresh, .require_same => unreachable,
+                    .copy, .fresh, .clear_custody, .require_same => unreachable,
                     .require => |value| if (expected != value) {
                         expected_failure = index;
                         break;
@@ -1007,7 +1007,7 @@ test "sparse compositional graph does not bypass a failing obligation" {
                     switch (operation.action) {
                         .set => |value| actual = value,
                         .copy => actual = input,
-                        .fresh, .require_same => unreachable,
+                        .fresh, .clear_custody, .require_same => unreachable,
                         .require => |value| if (input != value) {
                             actual_failure = index;
                             break;
@@ -1313,6 +1313,7 @@ const Diagnostic = struct { instance: u64, origin: DiagnosticId };
 
 const Interpreter = struct {
     const Payload = union(enum) {
+        custody: ?u32,
         boolean: bool,
         generation: Generation,
     };
@@ -1406,6 +1407,7 @@ const Interpreter = struct {
                         const output: StitchedCompositions.Value = .{ .instance = coordinate.instance, .local = operation.result };
                         const result: Payload = switch (operation.action) {
                             .set => |value| .{ .boolean = value },
+                            .clear_custody => .{ .custody = null },
                             .fresh => .{ .generation = if (self.invocation) |invocation|
                                 .{ .scoped_definition = .{ .invocation = invocation, .value = output } }
                             else

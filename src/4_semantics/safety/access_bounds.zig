@@ -320,25 +320,21 @@ test "storage overlap respects union layout without merging field identities" {
         }
     };
     var stream: Stream = .{ .instructions = effects.relocationInstructions(.{ @enumFromInt(0), @enumFromInt(1) }) };
-    const effect = try EffectSummary.publishInstructions(a, &.{
-        .{ .region = 0, .kind = .occupancy },
-        .{ .region = 0, .kind = .authority },
-        .{ .region = 0, .kind = .generation },
-        .{ .region = 1, .kind = .occupancy },
-        .{ .region = 1, .kind = .authority },
-        .{ .region = 1, .kind = .generation },
-    }, &stream);
+    const relocation_model = @import("relocation_semantics.zig");
+    const effect = try EffectSummary.publishInstructions(a, &relocation_model.ports, &stream);
     const input = [_]EffectSummary.Value{
         .{ .boolean = true },
         .{ .boolean = true },
         .{ .generation = .{ .invocation = 0, .name = 0 } },
+        .{ .custody = 42 },
         .{ .boolean = false },
         .{ .boolean = true },
         .{ .generation = .{ .invocation = 0, .name = 1 } },
+        .{ .custody = null },
     };
     var output = input;
     var bound: BoundStorage = .{ .graph = &graph, .places = &.{ union_first, union_second } };
-    const mapping = [_]u32{ 0, 0, 0, 1, 1, 1 };
+    const mapping = relocation_model.mapping;
     const rejected = try effect.executeAtPlaces(a, &mapping, &input, &output, 1, &bound);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{
         .failure = @enumFromInt(@import("relocation_semantics.zig").separation_step),
@@ -347,5 +343,7 @@ test "storage overlap respects union layout without merging field identities" {
     bound.places = &.{ record_first, record_second };
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeAtPlaces(a, &mapping, &input, &output, 1, &bound));
     try std.testing.expect(!output[0].boolean);
-    try std.testing.expect(output[3].boolean);
+    try std.testing.expect(output[4].boolean);
+    try std.testing.expectEqual(@as(?u32, null), output[3].custody);
+    try std.testing.expectEqual(@as(?u32, 42), output[7].custody);
 }
