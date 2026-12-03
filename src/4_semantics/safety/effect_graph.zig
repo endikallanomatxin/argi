@@ -662,19 +662,20 @@ fn lowerRelocation(
         const target = graph.node(values[move.destination].value).content.binding_use;
         return recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
     }
-    if (node == .function_call) {
-        const call = node.function_call;
-        if (call.callee_value != null) return error.UnsupportedBody;
-        if (graph.function(call.callee).safety_primitive == .none) {
+    if (node != .function_call) return error.UnsupportedBody;
+    const call = node.function_call;
+    if (call.callee_value != null) return error.UnsupportedBody;
+    switch (graph.function(call.callee).safety_primitive) {
+        .relocate => return recordRelocation(allocator, effect, formals, statement, try move_lowering.moveOperands(graph, statement), aliases),
+        .none => {
             const callee = try summaries.infer(call.callee);
             const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals, aliases);
             errdefer allocator.free(mapping);
             effect.can_memoize = effect.can_memoize and callee.can_memoize;
             return effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
-        }
+        },
+        else => return error.UnsupportedBody,
     }
-
-    return recordRelocation(allocator, effect, formals, statement, try move_lowering.moveOperands(graph, statement), aliases);
 }
 
 fn recordRelocation(
@@ -2004,4 +2005,26 @@ test "safety effect graph reuses early failure without keying on unobserved inpu
         try std.testing.expectEqualDeep(RelocationEvaluation.Result{ .occupancy = occupancy, .failure = 0 }, result);
     }
     try std.testing.expectEqual(@as(usize, 1), evaluator.outcomes.get(&summary).?.items.len);
+}
+
+test "safety effect graph distinguishes moving a slot from relocating its referent" {
+    const allocator = std.testing.allocator;
+    var graph: Graph.GlobalSemanticGraph = .{};
+    defer graph.deinit(allocator);
+    const location: @import("../primitives/schema.zig").SourceRef = .{ .file_index = 0, .offset = 0 };
+    const source: Graph.GlobalBindingId = @enumFromInt(0);
+    const destination: Graph.GlobalBindingId = @enumFromInt(1);
+    try graph.nodes.appendSlice(allocator, &.{
+        .{ .source = location, .ty = null, .content = .{ .binding_use = source } },
+        .{ .source = location, .ty = null, .content = .{ .move_value = @enumFromInt(0) } },
+        .{ .source = location, .ty = null, .content = .{ .assignment = .{ .binding = destination, .value = @enumFromInt(1) } } },
+    });
+    var summaries: RelocationSummaries = .{ .allocator = allocator, .graph = &graph };
+    defer summaries.deinit();
+    var effect: RelocationSummary = .{};
+    defer effect.operations.deinit(allocator);
+    var aliases: InputAliases = .empty;
+    defer aliases.deinit(allocator);
+    try std.testing.expectError(error.UnsupportedBody, lowerRelocation(&summaries, &effect, @enumFromInt(2), &.{ source, destination }, &aliases));
+    try std.testing.expectEqual(@as(usize, 0), effect.operations.items.len);
 }
