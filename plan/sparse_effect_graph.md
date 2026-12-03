@@ -1524,3 +1524,13 @@ fresh names at failure, while preserving the original diagnostic
 under regrouping. This is the generation counterpart of projecting
 a proved terminal Boolean effect. Conditional comparisons still
 need their snapshots until their outcome is established.
+
+The alias decision graph now represents fresh generation leaves
+alongside Boolean constants and entry values. Each import operand
+memoizes its own fresh leaf translation, including visits under
+different alias assumptions. This preserves sharing within one
+instance and gives successive instances distinct names. The
+renew-copy-renew test keeps the older name when the properties are
+disjoint and observes the second write through both ports when
+they alias. Generation comparison and alpha-equivalent closure
+remain unsupported in this graph.

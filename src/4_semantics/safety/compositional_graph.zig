@@ -3756,6 +3756,7 @@ const AliasEffect = struct {
     const Node = union(enum) {
         constant: bool,
         input: u32,
+        fresh: u32,
         select: struct { read: u32, write: u32, value: Id, fallback: Id },
     };
     fn aliasKey(read: u32, write: u32) u64 {
@@ -3769,6 +3770,7 @@ const AliasEffect = struct {
         effect: AliasEffect = .{},
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
         writes: std.ArrayList(Write) = .empty,
+        next_fresh: u32 = 0,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: std.AutoHashMapUnmanaged(u64, bool) = .empty,
@@ -3858,6 +3860,12 @@ const AliasEffect = struct {
                 term;
             try self.effect.outputs.append(allocator, output);
             _ = self.unreferenced.remove(output);
+        }
+
+        fn fresh(self: *Builder, allocator: std.mem.Allocator) !Id {
+            const name = self.next_fresh;
+            self.next_fresh = std.math.add(u32, name, 1) catch return error.GraphTooLarge;
+            return self.intern(allocator, .{ .fresh = name });
         }
 
         fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
@@ -3996,7 +4004,7 @@ const AliasEffect = struct {
             self.graph_owner.?.* = .{ .owner = .{ .allocator = allocator } };
             self.boundary_only = true;
             for (self.nodes.items) |node| {
-                if (node == .select) {
+                if (node == .select or node == .fresh) {
                     self.boundary_only = false;
                     break;
                 }
@@ -4060,16 +4068,17 @@ const AliasEffect = struct {
         defer coordinates.deinit(allocator);
         for (ports, 0..) |property, index| {
             const entry = try coordinates.getOrPut(allocator, property);
-            if (entry.found_existing or property.kind == .generation) return error.InvalidInterface;
+            if (entry.found_existing) return error.InvalidInterface;
             entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
         }
         for (block.operations.items) |operation| {
             const property = block.propertyOf(operation.result);
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             switch (operation.action) {
-                .set, .copy => {
+                .set, .copy, .fresh => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
+                        .fresh => try builder.fresh(allocator),
                         .copy => capture: {
                             const source = coordinates.get(block.propertyOf(operation.input)) orelse
                                 return error.InvalidInterface;
@@ -4157,6 +4166,12 @@ const AliasEffect = struct {
                     const node = current.source.effect.nodes.items[@intFromEnum(current.id)];
                     switch (node) {
                         .constant => unreachable,
+                        .fresh => {
+                            if (current.source.memo.get(current.id)) |existing| break :descend existing;
+                            const translated = try builder.fresh(allocator);
+                            try current.source.memo.put(allocator, current.id, translated);
+                            break :descend translated;
+                        },
                         .input => {
                             const resolved = current.resolve();
                             if (resolved.source == current.source)
@@ -4225,7 +4240,7 @@ const AliasEffect = struct {
         return switch (second.nodes.items[@intFromEnum(term)]) {
             .constant => term,
             .input => |input| first.outputs.items[input],
-            .select => null,
+            .select, .fresh => null,
         };
     }
 
@@ -4327,6 +4342,7 @@ const AliasEffect = struct {
             switch (node) {
                 .constant => |value| std.hash.autoHash(&hash, value),
                 .input => |port| std.hash.autoHash(&hash, port),
+                .fresh => |name| std.hash.autoHash(&hash, name),
                 .select => |select| {
                     std.hash.autoHash(&hash, aliasKey(select.read, select.write));
                     std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -4399,6 +4415,7 @@ const AliasEffect = struct {
     }
 
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
+        for (ports) |port| if (port.kind == .generation) return error.UnsupportedProjection;
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
         try closure.effects.ensureUnusedCapacity(allocator, 1);
@@ -4478,6 +4495,7 @@ const AliasEffect = struct {
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
                 .input => |port| if (port != right.input) return false,
+                .fresh => |name| if (name != right.fresh) return false,
                 .select => |select| {
                     const rhs = right.select;
                     if (@min(select.read, select.write) != @min(rhs.read, rhs.write) or
@@ -4490,17 +4508,24 @@ const AliasEffect = struct {
         return true;
     }
 
-    fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
+    fn resolveLeaf(self: *const AliasEffect, id: Id, mapping: []const u32) Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant => |value| return value,
-            .input => |port| return input[port],
+            .constant, .input, .fresh => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 current = if (mapping[select.read] == mapping[select.write])
                     select.value
                 else
                     select.fallback;
             },
+        };
+    }
+
+    fn evaluate(self: *const AliasEffect, id: Id, mapping: []const u32, input: []const bool) bool {
+        return switch (self.resolveLeaf(id, mapping)) {
+            .constant => |value| value,
+            .input => |port| input[port],
+            .fresh, .select => unreachable,
         };
     }
 
@@ -5635,4 +5660,38 @@ test "sparse compositional graph projected block closure agrees with the full in
             }
         }
     }
+}
+
+test "sparse compositional graph scopes fresh leaves by composition operand" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ generation, snapshot };
+    var renew: Block = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var save: Block = .{};
+    defer save.deinit(allocator);
+    try save.emitFrom(allocator, snapshot, generation, .copy);
+    var fresh = try AliasEffect.publish(allocator, &renew, &ports);
+    defer fresh.deinit(allocator);
+    var capture = try AliasEffect.publish(allocator, &save, &ports);
+    defer capture.deinit(allocator);
+    var captured = try fresh.then(allocator, &capture);
+    defer captured.deinit(allocator);
+    var replaced = try captured.then(allocator, &fresh);
+    defer replaced.deinit(allocator);
+
+    const distinct = [2]u32{ 0, 1 };
+    const aliased = [2]u32{ 0, 0 };
+    try std.testing.expectEqualDeep(
+        captured.resolveLeaf(captured.outputs.items[0], &distinct),
+        captured.resolveLeaf(captured.outputs.items[1], &distinct),
+    );
+    try std.testing.expect(replaced.resolveLeaf(replaced.outputs.items[0], &distinct).fresh !=
+        replaced.resolveLeaf(replaced.outputs.items[1], &distinct).fresh);
+    try std.testing.expectEqualDeep(
+        replaced.resolveLeaf(replaced.outputs.items[0], &aliased),
+        replaced.resolveLeaf(replaced.outputs.items[1], &aliased),
+    );
 }
