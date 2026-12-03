@@ -4128,24 +4128,24 @@ pub const SafetyChecker = struct {
         const destination = values[1].referenced_place orelse return .{};
         const source_state = state.initializednessAtPlace(source_place);
         const destination_state = state.initializednessAtPlace(destination);
-        switch (try self.checkRelocation(source, source_place, destination, source_state, destination_state)) {
-            .ready => {},
+        const payload_place = switch (try self.checkRelocation(source, source_place, destination, source_state, destination_state)) {
+            .ready => |place| place,
             .rejected => return .{},
             .unavailable_source => {
                 try self.requireInitialized(@enumFromInt(0), source, source_state);
                 return .{};
             },
-        }
+        };
         // Materialize the transferred payload before retiring its source.
         if (destination_state == .deinitialized)
             try self.refreshStorageGenerationChecked(source, state, destination);
-        const value = try self.reconstructPlaceValue(state, source_place, self.valueAtPlace(state, source_place) orelse .{});
+        const value = try self.reconstructPlaceValue(state, payload_place, self.valueAtPlace(state, payload_place) orelse .{});
         try state.setPlace(destination, .initialized, value);
         try state.markMoved(source_place, .{}, source);
         return .{};
     }
 
-    const RelocationCheck = enum { ready, rejected, unavailable_source };
+    const RelocationCheck = union(enum) { ready: facts.Place, rejected, unavailable_source };
 
     fn checkRelocation(
         self: *SafetyChecker,
@@ -4163,6 +4163,10 @@ pub const SafetyChecker = struct {
             destination_state: value_state.Initializedness,
 
             pub fn load(entry: @This(), property: @import("effect_block.zig").Property) @import("effect_summary.zig").EffectSummary.Value {
+                if (property.kind == .custody) {
+                    const initializedness = if (property.region == 0) entry.source_state else entry.destination_state;
+                    return .{ .custody = if (initializedness == .initialized) property.region else null };
+                }
                 return .{ .boolean = switch (property.kind) {
                     // Call access checking precedes the relocation transfer.
                     .authority => true,
@@ -4178,10 +4182,12 @@ pub const SafetyChecker = struct {
         const BoundStorage = @import("access_bounds.zig").BoundStorage;
         const storage: BoundStorage = .{ .graph = self.graph, .places = &.{ from, to } };
         const input: Entry = .{ .source_state = source_state, .destination_state = destination_state };
-        switch (self.relocation_effect.?.checkEntry(&semantics.mapping, input, 1, .{
+        const overlap: @import("effect_summary.zig").EffectSummary.StorageOverlap = .{
             .context = &storage,
             .mayOverlap = BoundStorage.mayOverlap,
-        })) {
+        };
+        const effect = &self.relocation_effect.?;
+        switch (effect.checkEntry(&semantics.mapping, input, 1, overlap)) {
             .failure => |diagnostic| {
                 switch (@intFromEnum(diagnostic)) {
                     semantics.separation_step => try self.report(source, "relocation requires distinct, non-overlapping source and destination storage", .{}),
@@ -4191,7 +4197,10 @@ pub const SafetyChecker = struct {
                 }
                 return .rejected;
             },
-            .normal => return .ready,
+            .normal => {
+                const payload = effect.readExit(semantics.destination_custody_port, &semantics.mapping, input, 1, overlap).custody.?;
+                return .{ .ready = storage.places[payload] };
+            },
             .disabled => unreachable,
         }
     }
@@ -5107,7 +5116,7 @@ pub const SafetyChecker = struct {
             if (checked == .rejected) return;
             if (checked == .ready) {
                 const generation = try state.storageGeneration(from);
-                const current = current_value.?;
+                const current = self.valueAtPlace(state, checked.ready).?;
                 var owned = std.array_list.Managed(facts.ValidityRootId).init(self.allocator);
                 defer owned.deinit();
                 try collectOwnedRoots(current, &owned);

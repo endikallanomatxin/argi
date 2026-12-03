@@ -1452,12 +1452,17 @@ pub const EffectSummary = struct {
         return .normal;
     }
 
+    /// Read one normal exit after checking the same entry and bindings.
+    pub fn readExit(self: *const EffectSummary, port: usize, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
+        return self.valueAt(self.outputs.items[port], mapping, input, invocation, overlap);
+    }
+
     fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
         std.debug.assert(input.len == self.ports.len and output.len == self.ports.len);
         const checked = self.checkEntry(mapping, input, invocation, overlap);
         if (checked != .normal) return checked;
-        for (self.outputs.items, output) |id, *value| {
-            const result = self.valueAt(id, mapping, input, invocation, overlap);
+        for (output, 0..) |*value, port| {
+            const result = self.readExit(port, mapping, input, invocation, overlap);
             value.* = if (@TypeOf(value.*) == bool) result.boolean else result;
         }
         return .normal;

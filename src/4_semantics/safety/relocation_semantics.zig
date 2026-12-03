@@ -97,6 +97,11 @@ pub fn regionPorts(region: u32) [properties_per_region]effect_block.Property {
 }
 
 pub const ports = regionPorts(0) ++ regionPorts(1);
+pub const destination_custody_port = blk: {
+    for (ports, 0..) |port, index|
+        if (port.region == 1 and port.kind == .custody) break :blk index;
+    unreachable;
+};
 pub const mapping = [_]u32{0} ** properties_per_region ++ [_]u32{1} ** properties_per_region;
 
 pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").EffectSummary {

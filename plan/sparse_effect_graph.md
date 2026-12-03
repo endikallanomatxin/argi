@@ -2028,3 +2028,9 @@ independently of renewing the source storage generation. Both transfers
 use the ordinary term graph and composition. The token identifies an
 opaque caller value; production still materializes that payload and its
 lifetime facts through the existing tracker.
+
+Production relocation now queries the destination custody exit after the
+shared entry checks. The term identifies which entry place supplies the
+destination payload, for both direct and outcome-guarded relocation. The
+checker still materializes that payload and performs the ordered lifetime
+tracker updates, while avoiding evaluation of unrelated exits.
