@@ -1625,3 +1625,11 @@ three members. Its repeated effect agrees with four concrete
 iterations on the first diagnostic and output identity relations
 across five alias partitions and eight entries. Local predicate
 deduplication currently scans prior binary obligations.
+
+Residual generation predicates are indexed by the unordered pair
+of operand fingerprints. The builder hashes new terms once in
+dependency order and checks local alpha equivalence on matching
+keys. In the 1,024-obligation regression, distinct pairs require no
+exact comparisons and an appended reversed pair requires one
+candidate comparison. Fresh names are omitted from the hash, so
+fresh-heavy collisions and index memory still need measurement.

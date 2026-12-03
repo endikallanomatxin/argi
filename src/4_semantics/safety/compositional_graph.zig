@@ -3774,8 +3774,34 @@ const AliasEffect = struct {
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: std.AutoHashMapUnmanaged(u64, bool) = .empty,
-        checked_generations: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        checked_generations: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
+        check_hashes: std.ArrayList(u64) = .empty,
+        generation_comparisons: usize = 0,
+
         unreferenced: std.AutoHashMapUnmanaged(Id, void) = .empty,
+
+        const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
+
+        fn seenGenerationCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
+            const start = self.check_hashes.items.len;
+            try self.check_hashes.resize(allocator, self.effect.nodes.items.len);
+            for (self.effect.nodes.items[start..], start..) |node, index|
+                self.check_hashes.items[index] = hashNode(node, self.check_hashes.items[0..index]);
+            const left = self.check_hashes.items[@intFromEnum(check.operand)];
+            const right = self.check_hashes.items[@intFromEnum(check.other.?)];
+            var key: CheckKey = .{ .left = @min(left, right), .right = @max(left, right) };
+            while (self.checked_generations.get(key)) |index| : (key.collision += 1) {
+                if (@import("builtin").is_test) self.generation_comparisons += 1;
+                const previous = self.effect.checks.items[index];
+                if (try self.effect.sameGenerationCheck(allocator, previous, check)) return true;
+                var reversed = check;
+                reversed.operand = check.other.?;
+                reversed.other = check.operand;
+                if (try self.effect.sameGenerationCheck(allocator, previous, reversed)) return true;
+            }
+            try self.checked_generations.put(allocator, key, self.effect.checks.items.len);
+            return false;
+        }
 
         fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
             try self.effect.checks.append(allocator, check);
@@ -3892,14 +3918,8 @@ const AliasEffect = struct {
                     check.operand = condition;
                     check.other = null;
                 } else {
-                    const pair = aliasKey(@intFromEnum(check.operand), @intFromEnum(other));
-                    const entry = try self.checked_generations.getOrPut(allocator, pair);
-                    if (entry.found_existing) return true;
                     check.other = other;
-                    for (self.effect.checks.items) |previous| {
-                        if (previous.other == null) continue;
-                        if (try self.effect.sameGenerationCheck(allocator, previous, check)) return true;
-                    }
+                    if (try self.seenGenerationCheck(allocator, check)) return true;
                     try self.appendCheck(allocator, check);
                     return true;
                 }
@@ -4159,6 +4179,7 @@ const AliasEffect = struct {
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
@@ -4361,6 +4382,7 @@ const AliasEffect = struct {
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
         var published = false;
         defer if (!published) builder.effect.deinit(allocator);
 
@@ -4418,6 +4440,7 @@ const AliasEffect = struct {
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prefix: Import = .{ .effect = first };
         defer prefix.memo.deinit(allocator);
@@ -4443,27 +4466,30 @@ const AliasEffect = struct {
         }
     };
 
+    fn hashNode(node: Node, hashes: []const u64) u64 {
+        const tag = std.meta.activeTag(node);
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, tag);
+        switch (node) {
+            .constant => |value| std.hash.autoHash(&hash, value),
+            .input => |port| std.hash.autoHash(&hash, port),
+            // The exact comparison checks the identity relation.
+            .fresh => {},
+            .select => |select| {
+                std.hash.autoHash(&hash, aliasKey(select.read, select.write));
+                std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
+                std.hash.autoHash(&hash, hashes[@intFromEnum(select.fallback)]);
+            },
+        }
+        return hash.final();
+    }
+
     fn termHashes(self: *const AliasEffect) ![]const u64 {
         const graph = self.graph_owner.?;
         if (graph.hashes) |hashes| return hashes;
         const hashes = try graph.owner.allocator.alloc(u64, self.nodes.items.len);
-        for (self.nodes.items, 0..) |node, index| {
-            const tag = std.meta.activeTag(node);
-            var hash = std.hash.Wyhash.init(0);
-            std.hash.autoHash(&hash, tag);
-            switch (node) {
-                .constant => |value| std.hash.autoHash(&hash, value),
-                .input => |port| std.hash.autoHash(&hash, port),
-                // The exact comparison checks the identity relation.
-                .fresh => {},
-                .select => |select| {
-                    std.hash.autoHash(&hash, aliasKey(select.read, select.write));
-                    std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
-                    std.hash.autoHash(&hash, hashes[@intFromEnum(select.fallback)]);
-                },
-            }
-            hashes[index] = hash.final();
-        }
+        for (self.nodes.items, 0..) |node, index|
+            hashes[index] = hashNode(node, hashes[0..index]);
         graph.hashes = hashes;
         return hashes;
     }
@@ -6130,4 +6156,37 @@ test "sparse compositional graph closes residual checks modulo local fresh names
             }
         }
     }
+}
+
+test "sparse compositional graph indexes distinct generation obligations" {
+    const allocator = std.testing.allocator;
+    var builder: AliasEffect.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    defer builder.checked_generations.deinit(allocator);
+    defer builder.check_hashes.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const first = try builder.intern(allocator, .{ .input = 0 });
+    for (1..1025) |port| {
+        const second = try builder.intern(allocator, .{ .input = @intCast(port) });
+        try std.testing.expect(try builder.recordCheck(allocator, .{
+            .operand = first,
+            .other = second,
+            .expected = true,
+            .origin = @enumFromInt(port),
+        }));
+    }
+    try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), builder.generation_comparisons);
+
+    const other = builder.effect.checks.items[0].other.?;
+    try std.testing.expect(try builder.recordCheck(allocator, .{
+        .operand = other,
+        .other = first,
+        .expected = true,
+        .origin = @enumFromInt(0),
+    }));
+    try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), builder.generation_comparisons);
 }
