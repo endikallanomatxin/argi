@@ -1994,3 +1994,10 @@ imports the provenance of surviving checks into the caller's coordinates,
 preserving previously bound call sites. Temporary diagnostic metadata is
 freed after publication. A repeated-invalidation test checks that 256
 operations publish only the two reachable diagnostic sites.
+
+A successful storage separation check now rules out coordinate identity
+on the remaining path, so composition can remove a later identity check.
+Proven identity conversely implies overlap. Distinct identities alone
+leave overlap unresolved. Reversing the two checks in the regression
+preserves the first reachable diagnostic under both equality and overlap
+without equality.

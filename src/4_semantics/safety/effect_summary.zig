@@ -157,9 +157,10 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                if (select.relation != .identity) break;
-                const aliases = self.known_alias.get(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write)) orelse break;
-                current = if (aliases) select.value else select.fallback;
+                const identical = self.known_alias.get(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write)) orelse break;
+                // Identity proves overlap. Distinct identities can still overlap.
+                if (select.relation == .overlap and !identical) break;
+                current = if (identical) select.value else select.fallback;
             }
             return current;
         }
@@ -286,16 +287,20 @@ pub const EffectSummary = struct {
             entry.value_ptr.* = check.expected;
             if (@intFromEnum(check.operand) < self.effect.nodes.items.len) {
                 const node = self.effect.nodes.items[@intFromEnum(check.operand)];
-                if (node == .select and node.select.relation == .identity) {
+                if (node == .select) {
                     const select = node.select;
                     if (self.knownValue(select.value)) |selected| {
                         if (self.knownValue(select.fallback)) |fallback| {
-                            if (selected != fallback) try self.known_alias.establish(
-                                allocator,
-                                aliasRegion(self.effect.ports, select.read),
-                                aliasRegion(self.effect.ports, select.write),
-                                check.expected == selected,
-                            );
+                            const relation_holds = check.expected == selected;
+                            // Successful separation also rules out identity.
+                            // Successful overlap cannot merge identity classes.
+                            if (selected != fallback and (select.relation == .identity or !relation_holds))
+                                try self.known_alias.establish(
+                                    allocator,
+                                    aliasRegion(self.effect.ports, select.read),
+                                    aliasRegion(self.effect.ports, select.write),
+                                    relation_holds,
+                                );
                         }
                     }
                 }
@@ -3390,6 +3395,11 @@ test "sparse compositional graph separates storage overlap from coordinate equal
     defer second.deinit(allocator);
     var effect = try first.thenBound(allocator, &second, &.{ 1, 0 });
     defer effect.deinit(allocator);
+    var separated_first = try second.thenBound(allocator, &first, &.{ 1, 0 });
+    defer separated_first.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), separated_first.checks.items.len);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(1)), separated_first.checks.items[0].origin);
+
     const Relation = struct {
         fn mayOverlap(context: *const anyopaque, left: u32, right: u32) bool {
             const overlapping: *const bool = @ptrCast(@alignCast(context));
@@ -3411,5 +3421,13 @@ test "sparse compositional graph separates storage overlap from coordinate equal
         });
         try std.testing.expectEqualDeep(case.expected, outcome);
         try std.testing.expectEqualDeep(if (outcome == .normal) values else before, output);
+        output = before;
+        const reversed = try separated_first.executeCheckedWithOverlap(allocator, &case.mapping, &values, &output, 1, .{
+            .context = &case.overlaps,
+            .mayOverlap = Relation.mayOverlap,
+        });
+        const expected: EffectSummary.Outcome = if (case.expected == .normal) .normal else .{ .failure = @enumFromInt(1) };
+        try std.testing.expectEqualDeep(expected, reversed);
+        try std.testing.expectEqualDeep(if (reversed == .normal) values else before, output);
     }
 }
