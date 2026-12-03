@@ -21,35 +21,50 @@ pub const EffectSummary = struct {
         return (high << 32) | @min(read, write);
     }
 
-    const AliasFacts = struct {
+    const Equivalence = struct {
         parents: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-        separated: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
-        fn deinit(self: *AliasFacts, allocator: std.mem.Allocator) void {
+        fn deinit(self: *Equivalence, allocator: std.mem.Allocator) void {
             self.parents.deinit(allocator);
-            self.separated.deinit(allocator);
         }
 
-        fn representative(self: *const AliasFacts, port: u32) u32 {
-            var current = port;
+        fn representative(self: *const Equivalence, id: u32) u32 {
+            var current = id;
             while (self.parents.get(current)) |parent| current = parent;
             return current;
         }
 
-        fn get(self: *const AliasFacts, left: u32, right: u32) ?bool {
+        fn merge(self: *Equivalence, allocator: std.mem.Allocator, left: u32, right: u32) !bool {
             const a = self.representative(left);
             const b = self.representative(right);
+            if (a == b) return false;
+            try self.parents.put(allocator, @max(a, b), @min(a, b));
+            return true;
+        }
+    };
+
+    const AliasFacts = struct {
+        classes: Equivalence = .{},
+        separated: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        fn deinit(self: *AliasFacts, allocator: std.mem.Allocator) void {
+            self.classes.deinit(allocator);
+            self.separated.deinit(allocator);
+        }
+
+        fn get(self: *const AliasFacts, left: u32, right: u32) ?bool {
+            const a = self.classes.representative(left);
+            const b = self.classes.representative(right);
             if (a == b) return true;
             if (self.separated.contains(aliasKey(a, b))) return false;
             return null;
         }
 
         fn establish(self: *AliasFacts, allocator: std.mem.Allocator, left: u32, right: u32, aliases: bool) !void {
-            const a = self.representative(left);
-            const b = self.representative(right);
+            const a = self.classes.representative(left);
+            const b = self.classes.representative(right);
             if (!aliases) return self.separated.put(allocator, aliasKey(a, b), {});
-            if (a == b) return;
-            try self.parents.put(allocator, @max(a, b), @min(a, b));
+            if (!try self.classes.merge(allocator, a, b)) return;
             if (self.separated.count() == 0) return;
 
             var merged: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -57,8 +72,8 @@ pub const EffectSummary = struct {
             try merged.ensureTotalCapacity(allocator, self.separated.count());
             var pairs = self.separated.keyIterator();
             while (pairs.next()) |pair| {
-                const low = self.representative(@truncate(pair.*));
-                const high = self.representative(@intCast(pair.* >> 32));
+                const low = self.classes.representative(@truncate(pair.*));
+                const high = self.classes.representative(@intCast(pair.* >> 32));
                 std.debug.assert(low != high);
                 merged.putAssumeCapacity(aliasKey(low, high), {});
             }
@@ -77,6 +92,7 @@ pub const EffectSummary = struct {
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: AliasFacts = .{},
+        generation_equality: Equivalence = .{},
         checked_generations: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
         check_hashes: std.ArrayList(u64) = .empty,
         generation_comparisons: usize = 0,
@@ -149,11 +165,14 @@ pub const EffectSummary = struct {
         }
 
         fn compareGenerationLeaves(self: *const Builder, left: Id, right: Id) ?Id {
-            if (left == right) return .yes;
+            if (left == right or self.generation_equality.representative(@intFromEnum(left)) ==
+                self.generation_equality.representative(@intFromEnum(right))) return .yes;
             const left_node = self.effect.nodes.items[@intFromEnum(left)];
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh) return .no;
+            if (left_node == .input and right_node == .input and
+                self.known_alias.get(left_node.input, right_node.input) == true) return .yes;
             return null;
         }
 
@@ -222,8 +241,9 @@ pub const EffectSummary = struct {
                     check.other = null;
                 } else {
                     check.other = other;
-                    if (try self.seenGenerationCheck(allocator, check)) return true;
-                    try self.appendCheck(allocator, check);
+                    if (!try self.seenGenerationCheck(allocator, check))
+                        try self.appendCheck(allocator, check);
+                    _ = try self.generation_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
                     return true;
                 }
             }
@@ -520,6 +540,7 @@ pub const EffectSummary = struct {
         defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
+        defer builder.generation_equality.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         defer builder.writes.deinit(allocator);
@@ -767,6 +788,7 @@ pub const EffectSummary = struct {
         var builder: Builder = .{};
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
+        defer builder.generation_equality.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         var published = false;
@@ -845,6 +867,7 @@ pub const EffectSummary = struct {
         defer builder.unreferenced.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
+        defer builder.generation_equality.deinit(allocator);
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -2617,6 +2640,7 @@ test "sparse compositional graph indexes distinct generation obligations" {
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
     defer builder.unreferenced.deinit(allocator);
+    defer builder.generation_equality.deinit(allocator);
     defer builder.checked_generations.deinit(allocator);
     defer builder.check_hashes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -2641,7 +2665,7 @@ test "sparse compositional graph indexes distinct generation obligations" {
         .origin = @enumFromInt(0),
     }));
     try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
-    try std.testing.expectEqual(@as(usize, 1), builder.generation_comparisons);
+    try std.testing.expectEqual(@as(usize, 0), builder.generation_comparisons);
 }
 
 test "sparse compositional graph composes guarded control with ordered diagnostics" {
@@ -2858,4 +2882,29 @@ test "sparse compositional graph propagates separation through proven aliases" {
     try std.testing.expect(!try builder.recordCheck(allocator, .{ .operand = implied, .expected = false, .origin = @enumFromInt(3) }));
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(3)), builder.effect.checks.items[2].origin);
     try std.testing.expectEqual(EffectSummary.Id.yes, builder.effect.checks.items[2].operand);
+}
+
+test "sparse compositional graph propagates generation equality across a call boundary" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .generation };
+    const b: Property = .{ .region = 2, .kind = .generation };
+    const c: Property = .{ .region = 3, .kind = .generation };
+    const ports = [_]Property{ a, b, c };
+    var prefix: Block = .{};
+    defer prefix.deinit(allocator);
+    try prefix.emitOperands(allocator, a, a, b, .require_same);
+    try prefix.emitOperands(allocator, b, b, c, .require_same);
+    var first = try EffectSummary.publish(allocator, &prefix, &ports);
+    defer first.deinit(allocator);
+
+    var suffix: Block = .{};
+    defer suffix.deinit(allocator);
+    try suffix.emitOperands(allocator, a, a, c, .require_same);
+    suffix.operations.items[0].diagnostic = @enumFromInt(17);
+    var second = try EffectSummary.publish(allocator, &suffix, &ports);
+    defer second.deinit(allocator);
+    var combined = try first.then(allocator, &second);
+    defer combined.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), combined.checks.items.len);
+    try std.testing.expect(try first.sameEffect(allocator, &combined));
 }

@@ -1837,3 +1837,12 @@ after a merge. A regression checks separation before merging two
 ports and then proves the implied separation of the new class.
 A later contradictory check still publishes its own diagnostic.
 Merges currently rebuild the sparse separation index.
+
+Generation obligations now establish equality classes on their
+successful continuations. The same sparse equivalence mechanism
+represents alias classes and generation term classes in separate
+namespaces. A proven alias can establish equality of entry
+generations. Generation equality never establishes storage aliasing.
+The call-boundary test discharges a third equality from two
+retained checks and confirms that the composed publication keeps
+the original diagnostics.
