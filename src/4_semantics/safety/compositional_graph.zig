@@ -4371,6 +4371,23 @@ const AliasEffect = struct {
         return try result.toOwnedSlice(allocator);
     }
 
+    fn closeBlocks(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const Block) !Closure {
+        const projected = try projectLoopPorts(allocator, ports, blocks);
+        defer allocator.free(projected);
+        const arms = try allocator.alloc(AliasEffect, blocks.len);
+        defer allocator.free(arms);
+        var initialized: usize = 0;
+        defer for (arms[0..initialized]) |*arm| arm.deinit(allocator);
+        const references = try allocator.alloc(*const AliasEffect, blocks.len);
+        defer allocator.free(references);
+        for (blocks, arms, references) |block, *arm, *reference| {
+            arm.* = try publish(allocator, block, projected);
+            initialized += 1;
+            reference.* = arm;
+        }
+        return closeIterations(allocator, projected, references);
+    }
+
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const AliasEffect) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
@@ -5567,4 +5584,45 @@ test "sparse compositional graph closure measures the cost of framed ports" {
 
     for (traffic, retained) |allocated, live|
         try std.testing.expect(live <= allocated);
+}
+
+test "sparse compositional graph projected block closure agrees with the full interface" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const framed: Property = .{ .region = 3, .kind = .authority };
+    const ports = [_]Property{ a, framed, b };
+
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, b, .{ .set = false });
+    var arm = try AliasEffect.publish(allocator, &block, &ports);
+    defer arm.deinit(allocator);
+    var full = try AliasEffect.closeIterations(allocator, &ports, &.{&arm});
+    defer full.deinit(allocator);
+    var projected = try AliasEffect.closeBlocks(allocator, &ports, &.{&block});
+    defer projected.deinit(allocator);
+
+    try std.testing.expectEqual(full.effects.items.len, projected.effects.items.len);
+    for (full.effects.items, projected.effects.items) |*dense, *sparse| {
+        try std.testing.expectEqualSlices(Property, &.{ a, b }, sparse.ports);
+        for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+            for (0..8) |bits| {
+                const values = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
+                const framed_value = bits & 4 != 0;
+                const input = [2]bool{ values[mapping[0]], values[mapping[1]] };
+                var dense_output: [3]bool = undefined;
+                var sparse_output: [2]bool = undefined;
+                const expected = dense.apply(
+                    &.{ mapping[0], 0, mapping[1] },
+                    &.{ input[0], framed_value, input[1] },
+                    &dense_output,
+                );
+                try std.testing.expectEqual(expected, sparse.apply(&mapping, &input, &sparse_output));
+                if (expected == null)
+                    try std.testing.expectEqual(dense_output, [3]bool{ sparse_output[0], framed_value, sparse_output[1] });
+            }
+        }
+    }
 }

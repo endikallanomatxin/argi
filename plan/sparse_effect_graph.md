@@ -1509,3 +1509,10 @@ retains one port and has exactly the same allocator traffic and
 retained bytes as the one-port baseline. That accounting excludes
 the initial projection scan and construction of the arms. An
 unmentioned port of the written kind remains in the projection.
+
+Block-level closure now derives the projected interface, publishes
+all arms in those coordinates and releases the temporary publications
+after inference. A differential test matches it against full-interface
+closure with an unrelated authority port between two potentially
+aliased occupancy ports. It compares normal values after framing
+and the first diagnostic for every consistent Boolean entry.
