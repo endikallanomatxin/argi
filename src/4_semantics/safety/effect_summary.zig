@@ -3596,6 +3596,23 @@ test "sparse compositional graph skips a large branch after a prefix separation 
     const check = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .no, .fallback = .yes } });
     try std.testing.expect(try builder.recordCheck(allocator, .{ .operand = check, .expected = true, .origin = @enumFromInt(0) }));
 
+    const Stream = struct {
+        emitted: bool = false,
+        fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+            if (self.emitted) return null;
+            self.emitted = true;
+            return .{
+                .operation = .{ .require_separation = .{ .operands = .{ a, b }, .relation = .identity } },
+                .diagnostic = @enumFromInt(0),
+            };
+        }
+    };
+    var stream: Stream = .{};
+    var prefix = try EffectSummary.publishInstructions(allocator, &ports, &stream);
+    defer prefix.deinit(allocator);
+    const Allocation = struct { count: usize, total: usize, retained: usize };
+    var baseline: ?Allocation = null;
+
     for ([_]usize{ 1, 4096 }) |depth| {
         var callee: EffectSummary = .{ .ports = try allocator.dupe(Property, &ports) };
         defer callee.deinit(allocator);
@@ -3619,5 +3636,28 @@ test "sparse compositional graph skips a large branch after a prefix separation 
         const reduced = try imported.term(&builder, allocator, @enumFromInt(callee.nodes.items.len - 1));
         try std.testing.expectEqualDeep(EffectSummary.Node{ .input = 1 }, builder.effect.nodes.items[@intFromEnum(reduced)]);
         try std.testing.expectEqual(@as(usize, 2), imported.visited);
+
+        try callee.nodes.append(allocator, .{ .input = 0 });
+        try callee.outputs.appendSlice(allocator, &.{ @enumFromInt(callee.nodes.items.len - 1), @enumFromInt(callee.nodes.items.len - 2) });
+        var tracker = std.testing.FailingAllocator.init(allocator, .{});
+        const tracked = tracker.allocator();
+        {
+            var composed = try prefix.then(tracked, &callee);
+            defer composed.deinit(tracked);
+            const measured: Allocation = .{
+                .count = tracker.allocations,
+                .total = tracker.allocated_bytes,
+                .retained = tracker.allocated_bytes - tracker.freed_bytes,
+            };
+            if (baseline) |expected| {
+                try std.testing.expectEqualDeep(expected, measured);
+            } else baseline = measured;
+
+            var output: [2]bool = undefined;
+            try std.testing.expectEqual(null, composed.apply(&.{ 0, 1 }, &.{ false, true }, &output));
+            try std.testing.expectEqual([2]bool{ false, true }, output);
+            try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), composed.apply(&.{ 0, 0 }, &.{ true, true }, &output));
+        }
+        try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
     }
 }
