@@ -66,6 +66,10 @@ pub const ReducedRelocations = struct {
                 const operation = self.summary.operations.items[self.index];
                 switch (operation) {
                     .call => return null,
+                    .stop => {
+                        self.index += 1;
+                        return .{ .operation = .stop };
+                    },
                     .move => |move| {
                         self.operation_site = move.site;
                         self.instructions = relocation.relocationInstructions(move.regions);
@@ -163,7 +167,7 @@ pub const ReducedRelocations = struct {
                 if (!effect.has_normal_exit) break;
             }
             var next = switch (summary.operations.items[index]) {
-                .move, .invalidate => move: {
+                .move, .invalidate, .stop => move: {
                     var stream: MoveStream = .{
                         .summary = summary,
                         .sites = &sites,
@@ -193,11 +197,15 @@ pub const ReducedRelocations = struct {
         }
         if (result == null) result = try EffectSummary.publish(allocator, &.{}, ports);
         const effect = &result.?;
-        const live_sites = try allocator.alloc(DiagnosticSite, effect.checks.items.len);
-        if (live_sites.len != 0) std.debug.assert(effect.hasExclusiveRoots());
-        for (effect.checks.items, live_sites, 0..) |check, *site, diagnostic_index| {
-            site.* = sites.items[@intFromEnum(check.origin.?)];
-            effect.setDiagnosticOrigin(diagnostic_index, @enumFromInt(diagnostic_index));
+        var diagnostic_count: usize = 0;
+        for (effect.checks.items) |check| diagnostic_count += @intFromBool(check.origin != null);
+        const live_sites = try allocator.alloc(DiagnosticSite, diagnostic_count);
+        var diagnostic_index: usize = 0;
+        for (effect.checks.items, 0..) |check, check_index| {
+            const origin = check.origin orelse continue;
+            live_sites[diagnostic_index] = sites.items[@intFromEnum(origin)];
+            effect.setDiagnosticOrigin(check_index, @enumFromInt(diagnostic_index));
+            diagnostic_index += 1;
         }
         return .{ .effect = effect.*, .diagnostic_sites = live_sites };
     }
@@ -249,7 +257,7 @@ pub const ReducedRelocations = struct {
         }
         switch (self.effect.execute(mapping, input, output, 1)) {
             .failure => |diagnostic| return diagnostic,
-            .disabled => unreachable,
+            .disabled => return error.NoNormalExit,
             .normal => {},
         }
         for (0..formals) |formal| {

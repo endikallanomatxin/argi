@@ -413,6 +413,7 @@ pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
 
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
+        stop,
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
         invalidate: struct { region: Region, site: Graph.GlobalNodeId },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
@@ -428,8 +429,9 @@ pub const RelocationSummary = struct {
         allocator: std.mem.Allocator,
         target: *CheckedWrites,
         mapping: []const Region,
-    ) (std.mem.Allocator.Error || error{TooManyRegions})!void {
+    ) (std.mem.Allocator.Error || error{ TooManyRegions, UnsupportedBody })!void {
         for (self.operations.items) |operation| switch (operation) {
+            .stop => return error.UnsupportedBody,
             .move => |regions| try appendRelocation(
                 allocator,
                 target,
@@ -544,6 +546,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     const used: Region = @enumFromInt(0);
     for (summary.operations.items) |operation| {
         const ports = switch (operation) {
+            .stop => &.{},
             .move => |*move| &move.regions,
             .invalidate => |*effect| (&effect.region)[0..1],
             .call => |call| call.mapping,
@@ -565,6 +568,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
         if (port) |mapped| formals[@intFromEnum(mapped)] = binding;
     }
     for (summary.operations.items) |*operation| switch (operation.*) {
+        .stop => {},
         .move => |*move| {
             for (&move.regions) |*port| port.* = remap[@intFromEnum(port.*)].?;
         },
@@ -594,8 +598,12 @@ fn lowerRelocationBlock(
     const graph = summaries.graph;
     const block = graph.blocks.items[@intFromEnum(block_id)];
     const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    for (statements) |statement|
+    for (statements) |statement| {
         try lowerRelocation(summaries, effect, statement, formals, aliases);
+        if (effect.operations.getLastOrNull()) |last| {
+            if (last == .stop) return;
+        }
+    }
     if (block.ret_val) |result_node| {
         if (statements.len == 0 or statements[statements.len - 1] != result_node)
             try lowerRelocation(summaries, effect, result_node, formals, aliases);
@@ -614,6 +622,10 @@ fn lowerRelocation(
     const node = graph.node(statement).content;
     switch (node) {
         .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
+        .abort_statement => {
+            effect.can_memoize = false;
+            return effect.operations.append(allocator, .stop);
+        },
         .binding_declaration => |binding| {
             const local = graph.binding(binding);
             if (local.mutability != .constant or local.deferred_initialization or graph.semanticType(local.ty) != .pointer)
@@ -1731,7 +1743,7 @@ pub const RelocationEvaluation = struct {
         occupancy: []State,
         writable: []const bool,
         retired: []bool,
-    ) std.mem.Allocator.Error!?Region {
+    ) (std.mem.Allocator.Error || error{UnsupportedBody})!?Region {
         if (summary.can_memoize) {
             const ports = mapping[0..2].*;
             const result = try self.evaluate(summary, project(ports, occupancy, writable));
@@ -1740,6 +1752,7 @@ pub const RelocationEvaluation = struct {
 
         for (summary.operations.items) |operation| {
             const failure = switch (operation) {
+                .stop => return error.UnsupportedBody,
                 .move => |local| blk: {
                     const ports = [2]Region{ mapping[@intFromEnum(local.regions[0])], mapping[@intFromEnum(local.regions[1])] };
                     const trace = transfer(project(ports, occupancy, writable));
@@ -1832,7 +1845,7 @@ pub const RelocationEvaluation = struct {
         for (summary.operations.items) |operation| {
             const ports = switch (operation) {
                 .move => |move| move.regions,
-                .invalidate => unreachable,
+                .invalidate, .stop => unreachable,
                 .call => |call| call.mapping[0..2].*,
             };
             const a: u1 = @intCast(@intFromEnum(ports[0]));
@@ -1844,7 +1857,7 @@ pub const RelocationEvaluation = struct {
             };
             const next = switch (operation) {
                 .move => transfer(local),
-                .invalidate => unreachable,
+                .invalidate, .stop => unreachable,
                 .call => |call| try self.query(call.summary, local),
             };
 

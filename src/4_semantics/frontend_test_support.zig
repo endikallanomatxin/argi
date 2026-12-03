@@ -1600,3 +1600,44 @@ test "safety relocation rejects overlapping union fields" {
         .diagnostic = .{ .message = "relocation requires distinct, non-overlapping source and destination storage" },
     });
 }
+
+test "sparse compositional graph publishes abort after a real relocation call" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "relocation_then_abort",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\stop := () -> () { abort }
+        \\transfer_then_stop := (.source: $&Int32, .destination: $&Int32) -> () {
+        \\    relocate(source, destination)
+        \\    stop()
+        \\}
+        \\main := () -> () {
+        \\    source :: Int32 = 1
+        \\    destination : Int32
+        \\    transfer_then_stop($&source, $&destination)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                for (graph.functions.items, 0..) |function, index| {
+                    if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_then_stop")) continue;
+                    const publication = try publisher.infer(@enumFromInt(index));
+                    try std.testing.expect(!publication.effect.has_normal_exit);
+                    var occupancy = [2]bool{ true, false };
+                    var observed = [2]bool{ true, true };
+                    try std.testing.expectError(error.NoNormalExit, publication.evaluateDiagnostic(allocator, &occupancy, &.{ true, true }, &observed));
+                    try std.testing.expectEqual([2]bool{ true, false }, occupancy);
+                    try std.testing.expectEqual([2]bool{ true, true }, observed);
+                    try std.testing.expect((try publication.evaluateDiagnostic(allocator, &occupancy, &.{ false, true }, &observed)) != null);
+                    return;
+                }
+                return error.MissingRelocation;
+            }
+        }.check,
+    });
+}
