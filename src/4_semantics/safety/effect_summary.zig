@@ -74,6 +74,13 @@ pub const EffectSummary = struct {
             return null;
         }
 
+        fn relation(self: *const AliasFacts, left: u32, right: u32, kind: StorageRelation) ?bool {
+            if (left == right) return true;
+            const identical = self.get(left, right) orelse return null;
+            // Distinct identities can still overlap.
+            return if (kind == .overlap and !identical) null else identical;
+        }
+
         fn establish(self: *AliasFacts, allocator: std.mem.Allocator, left: u32, right: u32, aliases: bool) !void {
             const a = self.classes.representative(left);
             const b = self.classes.representative(right);
@@ -158,10 +165,8 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                const identical = self.known_alias.get(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write)) orelse break;
-                // Identity proves overlap. Distinct identities can still overlap.
-                if (select.relation == .overlap and !identical) break;
-                current = if (identical) select.value else select.fallback;
+                const holds = self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) orelse break;
+                current = if (holds) select.value else select.fallback;
             }
             return current;
         }
@@ -774,8 +779,8 @@ pub const EffectSummary = struct {
                         .select => |select| {
                             const left = aliasRegion(builder.effect.ports, current.source.coordinate(select.read));
                             const right = aliasRegion(builder.effect.ports, current.source.coordinate(select.write));
-                            if (left == right) {
-                                current.id = select.value;
+                            if (builder.known_alias.relation(left, right, select.relation)) |holds| {
+                                current.id = if (holds) select.value else select.fallback;
                                 continue;
                             }
                             const key = relationKey(left, right, select.relation);
