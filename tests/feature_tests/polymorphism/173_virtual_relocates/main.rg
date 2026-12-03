@@ -18,6 +18,9 @@ implement Deinit#(Resource) (
 drops :: Int32 = 0
 
 relocate_helper := (.destination: $&Resource, .source: $&Resource) -> () {
+    while false {
+        abort
+    }
     if true {
         relocate(source, destination)
         return

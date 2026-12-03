@@ -626,6 +626,16 @@ fn lowerRelocation(
             const selected = (if (take_then) branch.then_block else branch.else_block) orelse return false;
             return lowerRelocationBlock(summaries, effect, selected, formals, aliases);
         },
+        .while_statement, .for_statement => {
+            const loop = @import("finite_dataflow.zig").SemanticLoop.fromNode(graph.node(statement));
+            const incoming_aliases = aliases.count();
+            defer aliases.shrinkRetainingCapacity(incoming_aliases);
+            if (loop.initializer) |initializer| {
+                if (try lowerRelocation(summaries, effect, initializer, formals, aliases)) return true;
+            }
+            if (!loop.bodyIsUnreachable(graph)) return error.UnsupportedBody;
+            return false;
+        },
         .abort_statement => {
             effect.has_normal_exit = false;
             effect.can_memoize = false;
