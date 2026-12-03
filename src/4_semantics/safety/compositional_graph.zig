@@ -3866,7 +3866,21 @@ const AliasEffect = struct {
         }
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !AliasEffect {
-            if (self.unreferenced.count() != 0) try self.compact(allocator);
+            var needs_packing = self.unreferenced.count() != 0;
+            const checks = self.effect.checks.items;
+            if (self.effect.outputs.items.len == 0 and checks.len != 0) {
+                const origin = checks[0].origin;
+                for (checks[1..]) |check| {
+                    if (check.origin != origin) break;
+                } else {
+                    // There is no normal path, and every failure has
+                    // the same observable diagnostic.
+                    checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
+                    self.effect.checks.shrinkAndFree(allocator, 1);
+                    needs_packing = self.effect.nodes.items.len > 2;
+                }
+            }
+            if (needs_packing) try self.compact(allocator);
             return self.effect.seal(allocator);
         }
 
@@ -5245,7 +5259,9 @@ test "sparse compositional graph closure covers interactions between loop arms" 
     defer clear_read.deinit(allocator);
     var read_clear_read = try read_clear.then(allocator, &read);
     defer read_clear_read.deinit(allocator);
-    const closure = [_]*const AliasEffect{ &identity, &clear, &read, &read_clear, &clear_read, &read_clear_read };
+    try std.testing.expect(try clear_read.sameEffect(allocator, &read_clear_read));
+    try std.testing.expectEqual(@as(usize, 2), read_clear_read.nodes.items.len);
+    const closure = [_]*const AliasEffect{ &identity, &clear, &read, &read_clear, &clear_read };
     try std.testing.expect(try AliasEffect.coversIterations(allocator, &arms, &closure));
 
     var output: [1]bool = undefined;

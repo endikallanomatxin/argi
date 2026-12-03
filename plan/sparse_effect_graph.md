@@ -1453,3 +1453,10 @@ coverage without a step limit. The two-arm case discovers five
 semantic effects where the structural certificate required six
 representatives. The reference key grows exponentially with the
 interface and is intended for comparison with sparse solvers.
+
+Terminal effects whose reachable checks all report one diagnostic
+publish a single unconditional failure. Earlier Boolean terms are
+then reclaimed. This brings the structural two-arm closure down
+to the same five representatives as the semantic oracle. The
+existing two-diagnostic terminal tests still distinguish the first
+failure by input.
