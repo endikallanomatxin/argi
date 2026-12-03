@@ -1437,3 +1437,10 @@ Both the periodic and delayed-failure regressions reject the union
 of zero and one step and accept the union that adds two steps.
 This verifies candidates without a step limit. It does not construct
 them or guarantee that structural equality can recognize all closures.
+
+A two-arm regression checks that closure must be joint. A write
+and a read check each stabilize in isolation. Their combined
+closure has mixed effects, including a successful check followed
+by a write and a diagnostic reached when the write precedes the
+check. The certificate rejects the union of the isolated closures
+and accepts the six effects obtained by composing the arms.

@@ -5215,3 +5215,41 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
     try std.testing.expectEqual(null, three_times.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
     try std.testing.expectEqual([3]bool{ false, true, true }, output);
 }
+
+test "sparse compositional graph closure covers interactions between loop arms" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    var identity = try AliasEffect.publish(allocator, &block, &.{port});
+    defer identity.deinit(allocator);
+    try block.emit(allocator, port, .{ .set = false });
+    var clear = try AliasEffect.publish(allocator, &block, &.{port});
+    defer clear.deinit(allocator);
+
+    var reader: Block = .{};
+    defer reader.deinit(allocator);
+    try reader.emit(allocator, port, .{ .require = true });
+    reader.operations.items[0].diagnostic = @enumFromInt(17);
+    var read = try AliasEffect.publish(allocator, &reader, &.{port});
+    defer read.deinit(allocator);
+
+    try std.testing.expect(try AliasEffect.coversIterations(allocator, &.{&clear}, &.{ &identity, &clear }));
+    try std.testing.expect(try AliasEffect.coversIterations(allocator, &.{&read}, &.{ &identity, &read }));
+    const arms = [_]*const AliasEffect{ &clear, &read };
+    try std.testing.expect(!try AliasEffect.coversIterations(allocator, &arms, &.{ &identity, &clear, &read }));
+
+    var read_clear = try read.then(allocator, &clear);
+    defer read_clear.deinit(allocator);
+    var clear_read = try clear.then(allocator, &read);
+    defer clear_read.deinit(allocator);
+    var read_clear_read = try read_clear.then(allocator, &read);
+    defer read_clear_read.deinit(allocator);
+    const closure = [_]*const AliasEffect{ &identity, &clear, &read, &read_clear, &clear_read, &read_clear_read };
+    try std.testing.expect(try AliasEffect.coversIterations(allocator, &arms, &closure));
+
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(null, read_clear.apply(&.{0}, &.{true}, &output));
+    try std.testing.expectEqual([1]bool{false}, output);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), clear_read.apply(&.{0}, &.{true}, &output));
+}
