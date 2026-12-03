@@ -3965,20 +3965,25 @@ const AliasEffect = struct {
         references: usize = 1,
     };
 
+    const GraphOwner = struct {
+        owner: Owner,
+        hashes: ?[]const u64 = null,
+    };
+
     ports: []const Property = &.{},
     nodes: std.ArrayList(Node) = .empty,
     checks: std.ArrayList(Check) = .empty,
     outputs: std.ArrayList(Id) = .empty,
     owner: ?*Owner = null,
-    graph_owner: ?*Owner = null,
+    graph_owner: ?*GraphOwner = null,
     identity: bool = false,
     checks_only: bool = false,
     boundary_only: bool = false,
 
     fn seal(self: *AliasEffect, allocator: std.mem.Allocator) !AliasEffect {
         if (self.graph_owner == null) {
-            self.graph_owner = try allocator.create(Owner);
-            self.graph_owner.?.* = .{ .allocator = allocator };
+            self.graph_owner = try allocator.create(GraphOwner);
+            self.graph_owner.?.* = .{ .owner = .{ .allocator = allocator } };
             self.boundary_only = true;
             for (self.nodes.items) |node| {
                 if (node == .select) {
@@ -4014,12 +4019,14 @@ const AliasEffect = struct {
             original.destroy(owner);
             break :blk original;
         } else allocator;
-        if (self.graph_owner) |owner| {
-            owner.references -= 1;
-            if (owner.references == 0) {
-                owner.allocator.free(self.ports);
-                self.nodes.deinit(owner.allocator);
-                owner.allocator.destroy(owner);
+        if (self.graph_owner) |graph| {
+            graph.owner.references -= 1;
+            if (graph.owner.references == 0) {
+                const gpa = graph.owner.allocator;
+                if (graph.hashes) |hashes| gpa.free(hashes);
+                gpa.free(self.ports);
+                self.nodes.deinit(gpa);
+                gpa.destroy(graph);
             }
         } else {
             storage_allocator.free(self.ports);
@@ -4243,7 +4250,7 @@ const AliasEffect = struct {
 
         // Every old root still has a direct reference. If an old exit
         // has been cut, the general path discovers the remaining terms.
-        graph_owner.references += 1;
+        graph_owner.owner.references += 1;
         builder.effect.graph_owner = graph_owner;
         builder.effect.nodes = first.nodes;
         builder.effect.ports = first.ports;
@@ -4299,11 +4306,10 @@ const AliasEffect = struct {
         }
     };
 
-    // Numbering and physical sharing do not contribute to this hash.
-    // The closure has one fixed interface, validated by composition.
-    fn rootHash(self: *const AliasEffect, allocator: std.mem.Allocator, scratch: *std.ArrayList(u64)) !u64 {
-        try scratch.resize(allocator, self.nodes.items.len);
-        const hashes = scratch.items;
+    fn termHashes(self: *const AliasEffect) ![]const u64 {
+        const graph = self.graph_owner.?;
+        if (graph.hashes) |hashes| return hashes;
+        const hashes = try graph.owner.allocator.alloc(u64, self.nodes.items.len);
         for (self.nodes.items, 0..) |node, index| {
             const tag = std.meta.activeTag(node);
             var hash = std.hash.Wyhash.init(0);
@@ -4319,6 +4325,14 @@ const AliasEffect = struct {
             }
             hashes[index] = hash.final();
         }
+        graph.hashes = hashes;
+        return hashes;
+    }
+
+    // Numbering and physical sharing do not contribute to this hash.
+    // The closure has one fixed interface, validated by composition.
+    fn rootHash(self: *const AliasEffect) !u64 {
+        const hashes = try self.termHashes();
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, self.checks.items.len);
         for (self.checks.items) |check| {
@@ -4340,16 +4354,14 @@ const AliasEffect = struct {
         const Key = struct { hash: u64, collision: usize = 0 };
         var index: std.AutoHashMapUnmanaged(Key, usize) = .empty;
         defer index.deinit(allocator);
-        var scratch: std.ArrayList(u64) = .empty;
-        defer scratch.deinit(allocator);
-        try index.put(allocator, .{ .hash = try closure.effects.items[0].rootHash(allocator, &scratch) }, 0);
+        try index.put(allocator, .{ .hash = try closure.effects.items[0].rootHash() }, 0);
         var head: usize = 0;
         while (head < closure.effects.items.len) : (head += 1) {
             for (arms) |arm| {
                 try closure.effects.ensureUnusedCapacity(allocator, 1);
                 var next = try closure.effects.items[head].then(allocator, arm);
                 errdefer next.deinit(allocator);
-                var key: Key = .{ .hash = try next.rootHash(allocator, &scratch) };
+                var key: Key = .{ .hash = try next.rootHash() };
                 while (index.get(key)) |candidate| : (key.collision += 1) {
                     if (try next.sameEffect(allocator, &closure.effects.items[candidate])) {
                         next.deinit(allocator);
@@ -5153,7 +5165,7 @@ test "sparse compositional graph shares large term pools without retaining opera
                 try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
                 const term_bytes = prefix.nodes.capacity * @sizeOf(AliasEffect.Node);
                 const interface_bytes = prefix.ports.len * @sizeOf(Property);
-                break :blk .{ result, term_bytes + interface_bytes + @sizeOf(AliasEffect.Owner) };
+                break :blk .{ result, term_bytes + interface_bytes + @sizeOf(AliasEffect.GraphOwner) };
             };
             defer composed.deinit(composition_gpa);
             try std.testing.expectEqual(retained_bytes, prefix_alloc.allocated_bytes - prefix_alloc.freed_bytes);
@@ -5440,4 +5452,34 @@ test "sparse compositional graph infers a finite semantic closure for small inte
     try std.testing.expect(seen.contains(.{ 0, 0 }));
     const failure: u64 = (@as(u64, 1) << 32) | 17;
     try std.testing.expect(seen.contains(.{ failure, failure }));
+}
+
+test "sparse compositional graph reuses term hashes across shared publications" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var tracked = std.testing.FailingAllocator.init(allocator, .{});
+    const gpa = tracked.allocator();
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .set = true });
+    {
+        var prefix = try AliasEffect.publish(gpa, &block, &ports);
+        defer prefix.deinit(gpa);
+        var check: Block = .{};
+        defer check.deinit(allocator);
+        try check.emit(allocator, b, .{ .require = true });
+        var suffix = try AliasEffect.publish(allocator, &check, &ports);
+        defer suffix.deinit(allocator);
+        var result = try prefix.then(allocator, &suffix);
+        defer result.deinit(allocator);
+
+        _ = try prefix.rootHash();
+        const allocated = tracked.allocated_bytes;
+        _ = try result.rootHash();
+        try std.testing.expectEqual(allocated, tracked.allocated_bytes);
+        try std.testing.expectEqual((try prefix.termHashes()).ptr, (try result.termHashes()).ptr);
+    }
+    try std.testing.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
 }

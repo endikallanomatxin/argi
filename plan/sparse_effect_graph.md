@@ -1482,3 +1482,10 @@ still verifies matching hashes, including collisions. One scratch
 array is reused across candidates. Hashing currently visits every
 term in the candidate pool, so it remains a cost to measure on
 large summaries that share most of their terms.
+
+Term hashes are computed lazily once per shared graph owner.
+Subsequent publications over the same graph hash only their root
+arrays. Allocation tracking verifies that the second publication
+uses the same hash array and that the last graph release frees it.
+This trades eight retained bytes per hashed term for reuse. The
+prototype's ownership and lazy cache are thread-confined.
