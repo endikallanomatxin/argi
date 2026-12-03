@@ -1410,3 +1410,13 @@ For the stable-power regression this proves the second iteration's
 conditional obligation from the first check and the intervening
 write. The first and second powers therefore have the same
 published effect, including the first diagnostic.
+
+Two further controls distinguish stabilization from recurring
+powers. A check followed by a clear through a potentially aliased
+port can fail for the first time on its second application. The
+second and third powers agree on the tested concrete entries, but
+structural comparison does not certify their equivalence. A swap
+through temporary storage has period two: its first and third
+powers match, while its adjacent powers differ. A closure must
+retain both outcomes rather than publish the first repeated power
+as the only exit.

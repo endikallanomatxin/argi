@@ -5083,3 +5083,57 @@ test "sparse compositional graph certifies stable powers by their published root
     defer different_squared.deinit(allocator);
     try std.testing.expect(!try squared.sameEffect(allocator, &different_squared));
 }
+
+test "sparse compositional graph retains failures reached only after another iteration" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, a, .{ .require = true });
+    try block.emit(allocator, b, .{ .set = false });
+    var body = try AliasEffect.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    try std.testing.expect(!try body.sameEffect(allocator, &twice));
+    var three_times = try twice.then(allocator, &body);
+    defer three_times.deinit(allocator);
+
+    for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 } }) |mapping| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(null, body.apply(&mapping, &.{ true, true }, &output));
+        const expected: ?DiagnosticId = if (mapping[1] == 0) @enumFromInt(0) else null;
+        try std.testing.expectEqual(expected, twice.apply(&mapping, &.{ true, true }, &output));
+        if (expected == null) try std.testing.expectEqual([2]bool{ true, false }, output);
+        try std.testing.expectEqual(expected, three_times.apply(&mapping, &.{ true, true }, &output));
+        if (expected == null) try std.testing.expectEqual([2]bool{ true, false }, output);
+    }
+}
+
+test "sparse compositional graph distinguishes periodic powers from stabilization" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .authority };
+    const temporary: Property = .{ .region = 3, .kind = .observation };
+    const ports = [_]Property{ a, b, temporary };
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, temporary, a, .copy);
+    try block.emitFrom(allocator, a, b, .copy);
+    try block.emitFrom(allocator, b, temporary, .copy);
+    var body = try AliasEffect.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    var three_times = try twice.then(allocator, &body);
+    defer three_times.deinit(allocator);
+    try std.testing.expect(!try body.sameEffect(allocator, &twice));
+    try std.testing.expect(try body.sameEffect(allocator, &three_times));
+    var output: [3]bool = undefined;
+    try std.testing.expectEqual(null, twice.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
+    try std.testing.expectEqual([3]bool{ true, false, false }, output);
+    try std.testing.expectEqual(null, three_times.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
+    try std.testing.expectEqual([3]bool{ false, true, true }, output);
+}
