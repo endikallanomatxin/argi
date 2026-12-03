@@ -1346,6 +1346,16 @@ pub const EffectSummary = struct {
         return self.executeCheckedWithOverlap(allocator, mapping, input, output, invocation, null);
     }
 
+    /// The caller resolves and interns places before application. Place
+    /// identity controls state substitution; layout controls separation.
+    pub fn executeAtPlaces(self: *const EffectSummary, allocator: std.mem.Allocator, mapping: []const u32, input: []const Value, output: []Value, invocation: u64, storage: *const @import("access_bounds.zig").BoundStorage) !Outcome {
+        for (mapping) |region| if (region >= storage.places.len) return error.InvalidInterface;
+        return self.executeCheckedWithOverlap(allocator, mapping, input, output, invocation, .{
+            .context = storage,
+            .mayOverlap = @import("access_bounds.zig").BoundStorage.mayOverlap,
+        });
+    }
+
     pub fn executeCheckedWithOverlap(self: *const EffectSummary, allocator: std.mem.Allocator, mapping: []const u32, input: []const Value, output: []Value, invocation: u64, overlap: ?StorageOverlap) !Outcome {
         if (mapping.len != self.ports.len or input.len != self.ports.len or output.len != self.ports.len)
             return error.InvalidInterface;

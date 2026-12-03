@@ -1968,3 +1968,11 @@ predicate key during substitution, reduction, and effect comparison. The
 evaluation boundary can query a caller-provided overlap relation without
 identifying the two cells or merging their abstract values. The atomic-cell
 oracle still interprets overlap as identity.
+
+The reduced evaluator can bind resolved places to the same typed overlap
+query as the production checker. A differential test uses one relocation
+summary with sibling fields in an ordinary record and in a C union. The
+record transfers occupancy, while the union fails the separation obligation
+before publishing any exit. Place resolution and interning must precede
+application, and this binding does not model writes through unresolved
+projections or partially overlapping cells.

@@ -78,6 +78,18 @@ pub fn storageMayOverlap(graph: *const g.GlobalSemanticGraph, left: @import("pla
     return false;
 }
 
+/// Supplies layout information for already resolved storage identities.
+pub const BoundStorage = struct {
+    graph: *const g.GlobalSemanticGraph,
+    places: []const @import("place.zig").PlaceFor(g.GlobalBindingId),
+
+    pub fn mayOverlap(context: *const anyopaque, left: u32, right: u32) bool {
+        const self: *const BoundStorage = @ptrCast(@alignCast(context));
+        if (left >= self.places.len or right >= self.places.len) return true;
+        return storageMayOverlap(self.graph, self.places[left], self.places[right]);
+    }
+};
+
 pub fn fieldsMayOverlap(graph: *const g.GlobalSemanticGraph, container: ?g.GlobalTypeId) bool {
     return if (container) |ty| types.isCUnion(graph, ty) else true;
 }
@@ -293,4 +305,47 @@ test "storage overlap respects union layout without merging field identities" {
     try std.testing.expect(storageMayOverlap(&graph, union_second, union_first));
     try std.testing.expect(!storageMayOverlap(&graph, record_first, union_first));
     try std.testing.expect(storageMayOverlap(&graph, .{ .root = @enumFromInt(2), .projections = &.{ .{ .field = 0 }, .{ .field = 0 } } }, .{ .root = @enumFromInt(2), .projections = &.{ .{ .field = 0 }, .{ .field = 1 } } }));
+    // Bind one reduced relocation to both layouts using the production
+    // overlap query. The two field coordinates stay distinct in both cases.
+    const EffectSummary = @import("effect_summary.zig").EffectSummary;
+    const effects = @import("effect_graph.zig");
+    const Stream = struct {
+        instructions: effects.RelocationInstructions,
+        index: usize = 0,
+
+        pub fn next(self: *@This(), _: std.mem.Allocator) !?@import("effect_block.zig").Instruction {
+            if (self.index == self.instructions.len) return null;
+            defer self.index += 1;
+            return self.instructions.storage[self.index];
+        }
+    };
+    var stream: Stream = .{ .instructions = effects.relocationInstructions(.{ @enumFromInt(0), @enumFromInt(1) }) };
+    const effect = try EffectSummary.publishInstructions(a, &.{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 0, .kind = .authority },
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 1, .kind = .authority },
+        .{ .region = 1, .kind = .generation },
+    }, &stream);
+    const input = [_]EffectSummary.Value{
+        .{ .boolean = true },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 0 } },
+        .{ .boolean = false },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 1 } },
+    };
+    var output = input;
+    var bound: BoundStorage = .{ .graph = &graph, .places = &.{ union_first, union_second } };
+    const mapping = [_]u32{ 0, 0, 0, 1, 1, 1 };
+    const rejected = try effect.executeAtPlaces(a, &mapping, &input, &output, 1, &bound);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{
+        .failure = @enumFromInt(@import("relocation_semantics.zig").separation_step),
+    }, rejected);
+    try std.testing.expectEqualDeep(input, output);
+    bound.places = &.{ record_first, record_second };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeAtPlaces(a, &mapping, &input, &output, 1, &bound));
+    try std.testing.expect(!output[0].boolean);
+    try std.testing.expect(output[3].boolean);
 }
