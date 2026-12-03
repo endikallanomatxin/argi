@@ -1905,3 +1905,10 @@ The differential regression compares this path with separate
 rebinding and composition over all three-port Boolean entries
 and alias partitions. The relocation adapter still binds its
 diagnostic sites before composing.
+
+Inferred calls now use fused bound composition. A diagnostic
+binding supplies the call site only when the importer retains a
+callee obligation. Proved checks do not request new provenance
+entries, and prefix diagnostics bypass the callee binding. The
+frontend tests compare state and diagnostic sites against the
+previous relocation path.

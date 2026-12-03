@@ -80,7 +80,22 @@ pub const ReducedRelocations = struct {
         }
     };
 
-    fn bindCall(allocator: std.mem.Allocator, effect: *const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
+    const CallDiagnostics = struct {
+        sites: *std.ArrayList(DiagnosticSite),
+        call: Site,
+
+        fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, origin: DiagnosticId) anyerror!DiagnosticId {
+            const self: *CallDiagnostics = @ptrCast(@alignCast(raw));
+            var site = self.sites.items[@intFromEnum(origin)];
+            if (site.call != null) return origin;
+            site.call = self.call;
+            const bound = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
+            try self.sites.append(allocator, site);
+            return @enumFromInt(bound);
+        }
+    };
+
+    fn bindCall(allocator: std.mem.Allocator, effect: *const EffectSummary, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
         const width = try std.math.mul(usize, mapping.len, 3);
         if (width == ports.len) identity: {
             for (mapping, 0..) |region, index|
@@ -89,7 +104,7 @@ pub const ReducedRelocations = struct {
                 for (effect.checks.items) |check|
                     if (sites.items[@intFromEnum(check.origin.?)].call == null) break :identity;
             }
-            return effect.share();
+            return if (prefix) |prior| prior.then(allocator, effect) else effect.share();
         }
 
         var inline_binding: [24]u32 = undefined;
@@ -99,19 +114,12 @@ pub const ReducedRelocations = struct {
             const start = try std.math.mul(u32, @intFromEnum(region), 3);
             binding[index * 3 ..][0..3].* = .{ start, try std.math.add(u32, start, 1), try std.math.add(u32, start, 2) };
         }
-        var bound = try effect.rebind(allocator, ports, binding);
-        errdefer bound.deinit(allocator);
-        if (call_site != null) {
-            for (bound.checks.items) |*check| {
-                var site = sites.items[@intFromEnum(check.origin.?)];
-                if (site.call != null) continue;
-                site.call = call_site;
-                const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
-                try sites.append(allocator, site);
-                check.origin = @enumFromInt(origin);
-            }
-        }
-        return bound;
+        var context: CallDiagnostics = undefined;
+        const diagnostics: ?EffectSummary.DiagnosticBinding = if (call_site) |site| bind: {
+            context = .{ .sites = sites, .call = site };
+            break :bind .{ .context = &context, .resolve = CallDiagnostics.resolve };
+        } else null;
+        return effect.composeBound(allocator, ports, binding, prefix, diagnostics);
     }
 
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache) anyerror!EffectSummary {
@@ -143,16 +151,18 @@ pub const ReducedRelocations = struct {
                     index = stream.index;
                     break :move effect;
                 },
-                .call => |call| call: {
+                .call => |call| {
                     index += 1;
-                    if (cache.getPtr(call.summary)) |cached|
-                        break :call try bindCall(allocator, cached, call.mapping, ports, call.site, sites);
-                    var compiled = try compile(allocator, call.summary, sites, cache);
-                    {
+                    const callee = cache.get(call.summary) orelse infer: {
+                        var compiled = try compile(allocator, call.summary, sites, cache);
                         errdefer compiled.deinit(allocator);
                         try cache.put(allocator, call.summary, compiled);
-                    }
-                    break :call try bindCall(allocator, &compiled, call.mapping, ports, call.site, sites);
+                        break :infer compiled;
+                    };
+                    const bound = try bindCall(allocator, &callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, sites);
+                    if (result) |*prefix| prefix.deinit(allocator);
+                    result = bound;
+                    continue;
                 },
             };
             if (result) |*prefix| {

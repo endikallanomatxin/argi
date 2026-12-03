@@ -90,6 +90,11 @@ pub const EffectSummary = struct {
         }
     };
 
+    pub const DiagnosticBinding = struct {
+        context: *anyopaque,
+        resolve: *const fn (*anyopaque, std.mem.Allocator, DiagnosticId) anyerror!DiagnosticId,
+    };
+
     const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null };
     const Write = struct { port: u32, value: Id };
     const Builder = struct {
@@ -97,6 +102,7 @@ pub const EffectSummary = struct {
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
         writes: std.ArrayList(Write) = .empty,
         next_fresh: u32 = 0,
+        diagnostic_binding: ?DiagnosticBinding = null,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: AliasFacts = .{},
@@ -130,7 +136,11 @@ pub const EffectSummary = struct {
             return false;
         }
 
-        fn appendCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !void {
+        fn appendCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !void {
+            var check = original;
+            if (self.diagnostic_binding) |binding| {
+                if (check.origin) |origin| check.origin = try binding.resolve(binding.context, allocator, origin);
+            }
             try self.effect.checks.append(allocator, check);
             _ = self.unreferenced.remove(check.operand);
             if (check.other) |other| _ = self.unreferenced.remove(other);
@@ -857,14 +867,19 @@ pub const EffectSummary = struct {
     // Bind a publication in a caller interface without replaying its
     // body. Unbound caller slots may still observe a write via aliasing.
     pub fn rebind(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32) !EffectSummary {
-        return self.composeBound(allocator, ports, binding, null);
+        return self.composeBound(allocator, ports, binding, null, null);
     }
 
     pub fn thenBound(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary, binding: []const u32) !EffectSummary {
-        return second.composeBound(allocator, first.ports, binding, first);
+        return second.composeBound(allocator, first.ports, binding, first, null);
     }
 
-    fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary) !EffectSummary {
+    pub fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
+        if (prefix) |effect| {
+            if (effect.ports.len != ports.len) return error.InvalidInterface;
+            for (effect.ports, ports) |left, right|
+                if (!std.meta.eql(left, right)) return error.InvalidInterface;
+        }
         if (binding.len != self.ports.len) return error.InvalidInterface;
         var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer coordinates.deinit(allocator);
@@ -901,7 +916,9 @@ pub const EffectSummary = struct {
             .inputs = if (prefix != null) &prior else null,
         };
         defer imported.deinit(allocator);
+        builder.diagnostic_binding = diagnostics;
         if (!try imported.checks(&builder, allocator)) return builder.seal(allocator);
+        builder.diagnostic_binding = null;
 
         const exits = try allocator.alloc(?Id, ports.len);
         defer allocator.free(exits);
@@ -3180,4 +3197,31 @@ test "sparse compositional graph rebinding skips exits after a definite diagnost
         try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), bound.apply(&.{0}, &.{false}, &values));
     }
     try std.testing.expectEqual(requested[0], requested[1]);
+}
+
+test "sparse compositional graph binds provenance only for surviving callee checks" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    var write: Block = .{};
+    defer write.deinit(allocator);
+    try write.emit(allocator, port, .{ .set = true });
+    var first = try EffectSummary.publish(allocator, &write, &.{port});
+    defer first.deinit(allocator);
+    var check: Block = .{};
+    defer check.deinit(allocator);
+    try check.emit(allocator, port, .{ .require = true });
+    var callee = try EffectSummary.publish(allocator, &check, &.{port});
+    defer callee.deinit(allocator);
+    const Binding = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: DiagnosticId) anyerror!DiagnosticId {
+            return error.UnexpectedDiagnosticBinding;
+        }
+    };
+    var result = try callee.composeBound(allocator, &.{port}, &.{0}, &first, .{
+        .context = &write,
+        .resolve = Binding.resolve,
+    });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), result.checks.items.len);
+    try std.testing.expectEqualSlices(EffectSummary.Id, &.{.yes}, result.outputs.items);
 }
