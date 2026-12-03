@@ -124,6 +124,7 @@ pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").Effe
 pub const PostState = struct {
     occupied: bool,
     custody_input: ?u32,
+    renews_generation: bool,
 };
 
 /// Project the normal exit for the valid entry of this primitive. The input
@@ -136,6 +137,7 @@ pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
                 .occupancy => .{ .boolean = property.region == 0 },
                 .authority => .{ .boolean = true },
                 .custody => .{ .custody = if (property.region == 0) property.region else null },
+                .generation => .{ .generation = .{ .invocation = 0, .name = property.region } },
                 else => unreachable,
             };
         }
@@ -147,9 +149,12 @@ pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
     var result: [2]PostState = undefined;
     for (&result, 0..) |*post, index| {
         const region: u32 = @intCast(index);
+        const generation_port = portIndex(region, .generation);
+        const generation = effect.readExit(generation_port, &mapping, input, 1, null).generation;
         post.* = .{
             .occupied = effect.readExit(portIndex(region, .occupancy), &mapping, input, 1, null).boolean,
             .custody_input = effect.readExit(portIndex(region, .custody), &mapping, input, 1, null).custody,
+            .renews_generation = generation.invocation == 1,
         };
     }
     return result;
@@ -158,6 +163,10 @@ pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
 test "sparse compositional graph transfers custody without renewing the resource identity" {
     const allocator = std.testing.allocator;
     const Summary = @import("effect_summary.zig").EffectSummary;
+    try std.testing.expectEqualDeep([2]PostState{
+        .{ .occupied = false, .custody_input = null, .renews_generation = true },
+        .{ .occupied = true, .custody_input = 0, .renews_generation = false },
+    }, try projectPostStates(allocator));
     var move = try publish(allocator);
     defer move.deinit(allocator);
     var round_trip = try move.thenBound(allocator, &move, &.{ 4, 5, 6, 7, 0, 1, 2, 3 });

@@ -610,21 +610,30 @@ pub const Infer = struct {
         return .{ .unknown_access = !contract.bounded_access, .input_accesses = try access_bounds.toOwnedSlice(self.allocator), .outputs = outputs, .required_live_inputs = required_paths, .storage_observations = required_paths, .input_post_states = try states.toOwnedSlice(), .invalidated_domains = contract.invalidated_domains, .opaque_storage_empties = contract.emptied_inputs, .completed_executions = contract.completed_executions, .opaque_storage_effects = try retained.toOwnedSlice(self.allocator) };
     }
 
-    fn relocationPostState(self: *Infer, port: u1, targets: [2]facts.InputPath) !facts.PlacePostState {
+    fn relocationProjection(self: *Infer) ![2]relocation_semantics.PostState {
         if (self.relocation_projection == null)
             self.relocation_projection = try relocation_semantics.projectPostStates(self.storage_allocator);
-        const target = targets[port];
-        const post = self.relocation_projection.?[port];
-        if (!post.occupied) {
-            std.debug.assert(post.custody_input == null);
-            return .{ .target = target, .initializedness = .moved };
-        }
-        // The legacy boundary expresses entry custody as a place-value effect.
+        return self.relocation_projection.?;
+    }
+
+    fn relocationSourcePost(self: *Infer, source: facts.InputPath) !facts.PlacePostState {
+        const post = (try self.relocationProjection())[0];
+        // Moving a place implicitly retires its generation at this boundary.
+        if (post.occupied or post.custody_input != null or !post.renews_generation)
+            return error.InvalidRelocationEffect;
+        return .{ .target = source, .initializedness = .moved };
+    }
+
+    fn relocationDestinationPost(self: *Infer, source: facts.InputPath, destination: facts.InputPath) !facts.PlacePostState {
+        const post = (try self.relocationProjection())[1];
+        // Destination refresh is supplied by the legacy initialization path.
+        if (!post.occupied or post.renews_generation) return error.InvalidRelocationEffect;
+        const inputs = [2]facts.InputPath{ source, destination };
         const custody_input = post.custody_input orelse return error.InvalidRelocationEffect;
         return .{
-            .target = target,
+            .target = destination,
             .initializedness = .initialized,
-            .value = try self.inputPlaceValueEffect(targets[custody_input]),
+            .value = try self.inputPlaceValueEffect(inputs[custody_input]),
             .requires_available_destination = true,
             .refreshes_storage_generation = true,
         };
@@ -634,8 +643,8 @@ pub const Infer = struct {
         for (contract.invalidates) |path| try states.append(.{ .target = path, .initializedness = .initialized, .refreshes_storage_generation = true });
         for (contract.consumed_inputs) |path| try states.append(.{ .target = path, .initializedness = .deinitialized, .ends_previous_roots = true });
         for (contract.relocations) |relocation| {
-            try states.append(try self.relocationPostState(0, .{ relocation.source, relocation.destination }));
-            try states.append(try self.relocationPostState(1, .{ relocation.source, relocation.destination }));
+            try states.append(try self.relocationSourcePost(relocation.source));
+            try states.append(try self.relocationDestinationPost(relocation.source, relocation.destination));
         }
     }
 
@@ -3979,10 +3988,10 @@ pub const Infer = struct {
             const source_targets = try self.inferInputPaths(function_id, arguments[0].value);
             const destination_targets = try self.inferInputPaths(function_id, arguments[1].value);
             for (source_targets) |source| {
-                const retired = try self.relocationPostState(0, .{ source, source });
+                const retired = try self.relocationSourcePost(source);
                 try self.recordInputPostState(states, &.{retired.target}, value_state.Initialization.fromLegacy(retired.initializedness), retired.value, false, false, false, false, .preserved);
                 for (destination_targets) |destination| {
-                    const initialized = try self.relocationPostState(1, .{ source, destination });
+                    const initialized = try self.relocationDestinationPost(source, destination);
                     try self.recordInputPostState(
                         states,
                         &.{initialized.target},
