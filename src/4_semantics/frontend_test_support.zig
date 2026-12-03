@@ -1377,14 +1377,13 @@ test "safety effect graph derives a four-region interface from compiled calls" {
     }.check);
 }
 
-test "sparse compositional graph shares compiled relocation operations across calls" {
+test "sparse compositional graph matches inferred relocation effects against concrete storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
-            const common = @import("safety/compositional_graph.zig");
             for (graph.functions.items) |function| {
                 if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_pair")) continue;
                 const body = graph.blocks.items[@intFromEnum(function.body orelse continue)];
@@ -1400,16 +1399,6 @@ test "sparse compositional graph shares compiled relocation operations across ca
                 var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
-                var stitched_memory = std.testing.FailingAllocator.init(allocator, .{});
-                const stitched_allocator = stitched_memory.allocator();
-                const stitched_start = std.Io.Clock.awake.now(std.testing.io);
-                var compiled = try common.CompiledRelocations.init(stitched_allocator, summary);
-                const stitched_time = stitched_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
-                defer {
-                    compiled.deinit();
-                    std.debug.assert(stitched_memory.allocated_bytes == stitched_memory.freed_bytes);
-                }
-
                 var reduced_memory = std.testing.FailingAllocator.init(allocator, .{});
                 const reduced_allocator = reduced_memory.allocator();
                 const reduced_start = std.Io.Clock.awake.now(std.testing.io);
@@ -1419,82 +1408,61 @@ test "sparse compositional graph shares compiled relocation operations across ca
                     reduced.deinit(reduced_allocator);
                     std.debug.assert(reduced_memory.allocated_bytes == reduced_memory.freed_bytes);
                 }
-                if (@import("builtin").mode == .ReleaseSafe) std.debug.print("relocation publication: stitched {d} ns, {d} allocations, {d} requested and {d} retained bytes; reduced {d} ns, {d} allocations, {d} requested and {d} retained bytes\n", .{
-                    stitched_time,                                                 stitched_memory.allocations,                                 stitched_memory.allocated_bytes,
-                    stitched_memory.allocated_bytes - stitched_memory.freed_bytes, reduced_time,                                                reduced_memory.allocations,
-                    reduced_memory.allocated_bytes,                                reduced_memory.allocated_bytes - reduced_memory.freed_bytes,
+                if (@import("builtin").mode == .ReleaseSafe) std.debug.print("relocation publication: {d} ns, {d} allocations, {d} requested and {d} retained bytes\n", .{
+                    reduced_time,                                                reduced_memory.allocations, reduced_memory.allocated_bytes,
+                    reduced_memory.allocated_bytes - reduced_memory.freed_bytes,
                 });
-                for (0..4096) |bits| {
-                    var dense_occupancy: [4]bool = undefined;
-                    var dense_observed: [4]bool = undefined;
-                    var writable_bits: [4]bool = undefined;
-                    for (0..4) |slot| {
-                        dense_occupancy[slot] = bits & (@as(usize, 1) << @intCast(slot)) != 0;
-                        dense_observed[slot] = bits & (@as(usize, 1) << @intCast(slot + 4)) != 0;
-                        writable_bits[slot] = bits & (@as(usize, 1) << @intCast(slot + 8)) != 0;
-                    }
-                    var reduced_occupancy = dense_occupancy;
-                    var reduced_observed = dense_observed;
-                    try std.testing.expectEqual(
-                        try compiled.evaluate(allocator, &dense_occupancy, &writable_bits, &dense_observed),
-                        try reduced.evaluate(allocator, &reduced_occupancy, &writable_bits, &reduced_observed),
-                    );
-                    try std.testing.expectEqual(dense_occupancy, reduced_occupancy);
-                    try std.testing.expectEqual(dense_observed, reduced_observed);
-                }
 
-                const aliases = [_][4]effects.Region{
+                const bindings = [_][4]effects.Region{
+                    .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) },
                     .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(1), @enumFromInt(2) },
                     .{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) },
                     .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(2) },
                 };
-                for (aliases) |mapping| {
+                for (bindings, 0..) |mapping, binding_index| {
                     var baseline: effects.CheckedWrites = .{};
                     defer baseline.deinit(allocator);
                     try summary.stitch(allocator, &baseline, &mapping);
-                    for (0..512) |bits| {
-                        var occupied: [3]bool = undefined;
-                        var observed: [3]bool = undefined;
-                        var writable: [3]bool = undefined;
-                        var storage: [3]effects.State = undefined;
-                        var retired: [3]bool = undefined;
-                        for (0..3) |slot| {
+                    const width: usize = if (binding_index == 0) 4 else 3;
+                    for (0..(@as(usize, 1) << @intCast(3 * width))) |bits| {
+                        var occupied: [4]bool = undefined;
+                        var observed: [4]bool = undefined;
+                        var writable: [4]bool = undefined;
+                        var storage: [4]effects.State = undefined;
+                        var retired: [4]bool = undefined;
+                        for (0..width) |slot| {
                             occupied[slot] = bits & (@as(usize, 1) << @intCast(slot)) != 0;
-                            observed[slot] = bits & (@as(usize, 1) << @intCast(slot + 3)) != 0;
-                            writable[slot] = bits & (@as(usize, 1) << @intCast(slot + 6)) != 0;
+                            observed[slot] = bits & (@as(usize, 1) << @intCast(slot + width)) != 0;
+                            writable[slot] = bits & (@as(usize, 1) << @intCast(slot + 2 * width)) != 0;
                             storage[slot] = if (occupied[slot]) .occupied else .vacant;
                             retired[slot] = !observed[slot];
                         }
-                        const expected = baseline.applyWithAccess(&storage, &retired, &writable) == null;
-                        const before_occupied = occupied;
-                        const before_observed = observed;
-                        try std.testing.expectEqual(expected, try reduced.evaluateMapped(allocator, &mapping, &occupied, &writable, &observed));
+                        const expected = baseline.applyWithAccess(storage[0..width], retired[0..width], writable[0..width]) == null;
+                        var before_occupied: [4]bool = undefined;
+                        @memcpy(before_occupied[0..width], occupied[0..width]);
+                        var before_observed: [4]bool = undefined;
+                        @memcpy(before_observed[0..width], observed[0..width]);
+                        try std.testing.expectEqual(expected, try reduced.evaluateMapped(allocator, &mapping, occupied[0..width], writable[0..width], observed[0..width]));
                         if (expected) {
-                            for (0..3) |slot| {
+                            for (0..width) |slot| {
                                 try std.testing.expectEqual(storage[slot] == .occupied, occupied[slot]);
                                 try std.testing.expectEqual(!retired[slot], observed[slot]);
                             }
                         } else {
-                            try std.testing.expectEqual(before_occupied, occupied);
-                            try std.testing.expectEqual(before_observed, observed);
+                            try std.testing.expectEqualSlices(bool, before_occupied[0..width], occupied[0..width]);
+                            try std.testing.expectEqualSlices(bool, before_observed[0..width], observed[0..width]);
                         }
                     }
                 }
-                try std.testing.expectEqual(@as(usize, 2), compiled.moves.count());
-                try std.testing.expectEqual(@as(usize, 4), compiled.functions.count());
-                var instances = compiled.moves.valueIterator();
-                while (instances.next()) |instance|
-                    try std.testing.expectEqual(compiled.elementary, instance.leaf.blocks.items[0]);
-
                 var occupancy = [4]bool{ true, true, false, false };
                 var observed = [4]bool{ true, true, true, true };
-                try std.testing.expect(try compiled.evaluate(allocator, &occupancy, &.{ true, true, true, true }, &observed));
+                try std.testing.expect(try reduced.evaluate(allocator, &occupancy, &.{ true, true, true, true }, &observed));
                 try std.testing.expectEqual([4]bool{ false, false, true, true }, occupancy);
                 try std.testing.expectEqual([4]bool{ false, false, true, true }, observed);
 
                 occupancy = .{ true, true, false, false };
                 observed = .{ true, true, true, true };
-                try std.testing.expect(!try compiled.evaluate(allocator, &occupancy, &.{ true, true, true, false }, &observed));
+                try std.testing.expect(!try reduced.evaluate(allocator, &occupancy, &.{ true, true, true, false }, &observed));
                 try std.testing.expectEqual([4]bool{ true, true, false, false }, occupancy);
                 try std.testing.expectEqual([4]bool{ true, true, true, true }, observed);
                 const first = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ false, true, true, true }, &observed);

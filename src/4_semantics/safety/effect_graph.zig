@@ -412,28 +412,20 @@ pub const RelocationInstructions = struct {
     len: usize = 0,
 };
 
-pub const ObservationModel = enum { reference, generational };
-
-fn retireObservation(region: u32, model: ObservationModel) effect_block.Instruction {
-    return switch (model) {
-        .reference => .{ .operation = .{ .property = .{
-            .target = .{ .region = region, .kind = .observation },
-            .action = .{ .set = false },
-        } } },
-        .generational => .{ .operation = .{ .property = .{
-            .target = .{ .region = region, .kind = .generation },
-            .action = .fresh,
-        } } },
-    };
+fn retireObservation(region: u32) effect_block.Instruction {
+    return .{ .operation = .{ .property = .{
+        .target = .{ .region = region, .kind = .generation },
+        .action = .fresh,
+    } } };
 }
 
-pub fn relocationInstructions(operands: [2]Region, model: ObservationModel) RelocationInstructions {
+pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
     var result: RelocationInstructions = .{};
     var instructions = std.ArrayList(effect_block.Instruction).initBuffer(&result.storage);
     for (relocation_semantics.steps) |step| {
         const region = @intFromEnum(operands[step.port]);
         switch (step.action) {
-            .require_distinct => if (model == .generational) instructions.appendAssumeCapacity(.{
+            .require_distinct => instructions.appendAssumeCapacity(.{
                 .operation = .{ .distinct = .{
                     .{ .region = @intFromEnum(operands[0]), .kind = .occupancy },
                     .{ .region = @intFromEnum(operands[1]), .kind = .occupancy },
@@ -452,7 +444,7 @@ pub fn relocationInstructions(operands: [2]Region, model: ObservationModel) Relo
                 instructions.appendAssumeCapacity(.{
                     .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .set = update.value == .occupied } } },
                 });
-                if (update.retires_entry) instructions.appendAssumeCapacity(retireObservation(region, model));
+                if (update.retires_entry) instructions.appendAssumeCapacity(retireObservation(region));
             },
         }
     }
@@ -460,13 +452,7 @@ pub fn relocationInstructions(operands: [2]Region, model: ObservationModel) Relo
     return result;
 }
 
-pub fn emitRelocationEffects(block: *effect_block.Block, allocator: std.mem.Allocator, operands: [2]Region) !void {
-    const instructions = relocationInstructions(operands, .reference);
-    for (instructions.storage[0..instructions.len]) |instruction|
-        try block.emit(allocator, instruction.operation.property.target, instruction.operation.property.action);
-}
-
-pub fn invalidationInstructions(region: Region, model: ObservationModel) RelocationInstructions {
+pub fn invalidationInstructions(region: Region) RelocationInstructions {
     const id = @intFromEnum(region);
     var result: RelocationInstructions = .{ .len = 3 };
     result.storage[0..3].* = .{
@@ -478,7 +464,7 @@ pub fn invalidationInstructions(region: Region, model: ObservationModel) Relocat
             .target = .{ .region = id, .kind = .occupancy },
             .action = .{ .require = true },
         } }, .diagnostic = @enumFromInt(1) },
-        retireObservation(id, model),
+        retireObservation(id),
     };
     return result;
 }

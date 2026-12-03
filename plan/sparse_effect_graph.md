@@ -1930,3 +1930,10 @@ also applies the same publication twice with distinct invocation
 namespaces and verifies that each application renews the generation.
 The stitched interpreter still evaluates Boolean observation validity
 as an independent reference model.
+
+The compiled stitched relocation adapter has been removed. The
+frontend test retains its full distinct and aliased input matrix
+using the concrete storage oracle, and still measures reduced
+publication in ReleaseSafe. Relocation instructions now publish
+generational effects directly. The old stitched graph experiments
+remain isolated from frontend publication.

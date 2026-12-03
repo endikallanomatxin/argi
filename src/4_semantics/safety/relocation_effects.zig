@@ -63,11 +63,11 @@ pub const ReducedRelocations = struct {
                     .call => return null,
                     .move => |move| {
                         self.operation_site = move.site;
-                        self.instructions = relocation.relocationInstructions(move.regions, .generational);
+                        self.instructions = relocation.relocationInstructions(move.regions);
                     },
                     .invalidate => |invalidate| {
                         self.operation_site = invalidate.site;
-                        self.instructions = relocation.invalidationInstructions(invalidate.region, .generational);
+                        self.instructions = relocation.invalidationInstructions(invalidate.region);
                     },
                 }
                 self.index += 1;
