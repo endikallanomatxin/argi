@@ -4375,6 +4375,14 @@ const AliasEffect = struct {
         }
     };
 
+    fn disabledEffect(allocator: std.mem.Allocator, ports: []const Property) !AliasEffect {
+        var effect: AliasEffect = .{ .ports = try allocator.dupe(Property, ports) };
+        errdefer effect.deinit(allocator);
+        try effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        try effect.checks.append(allocator, .{ .operand = .no, .expected = true, .origin = null });
+        return effect.seal(allocator);
+    }
+
     fn alwaysDisabled(self: *const AliasEffect) bool {
         return self.outputs.items.len == 0 and self.checks.items.len == 1 and
             self.checks.items[0].origin == null and self.checks.items[0].other == null and
@@ -4507,9 +4515,13 @@ const AliasEffect = struct {
         effects: std.ArrayList(AliasEffect) = .empty,
 
         fn then(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const AliasEffect) !Closure {
-            // A sequence needs at least one successor arm to carry
-            // earlier failures, including paths that cannot return.
-            if (suffixes.len == 0) return error.MissingContinuation;
+            if (self.effects.items.len == 0) return .{};
+            if (suffixes.len == 0) {
+                // No successor can return, but the prefix can still fail.
+                var disabled = try disabledEffect(allocator, self.effects.items[0].ports);
+                defer disabled.deinit(allocator);
+                return self.then(allocator, &.{&disabled});
+            }
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             for (self.effects.items) |*prefix| {
@@ -6626,6 +6638,10 @@ test "sparse compositional graph skips contradicted successor guards without los
         &output,
         0,
     ));
+    var no_successor = try choice.then(allocator, &.{});
+    defer no_successor.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), no_successor.effects.items.len);
+    try std.testing.expect(try reachable.effects.items[0].sameEffect(allocator, &no_successor.effects.items[0]));
 }
 
 test "sparse compositional graph reuses reduced effects in a repeated relocation call graph" {

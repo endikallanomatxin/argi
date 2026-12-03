@@ -1766,3 +1766,8 @@ an aliased binding. Failure leaves the caller state intact and keeps
 the Virtual call node as its diagnostic site. This covers the
 declared relocation projection. Other receiver and captured effects
 are outside this experiment.
+
+An empty successor set now composes as an unconditional disabled
+continuation. Earlier failures still survive, while normal exits
+from the prefix disappear. The regression compares this result
+with a successor guard known to fail on every normal prefix exit.
