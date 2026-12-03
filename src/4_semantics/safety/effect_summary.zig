@@ -3579,3 +3579,45 @@ test "sparse compositional graph reduces separated writes before building read t
     try std.testing.expectEqualDeep(EffectSummary.Node{ .input = 1 }, builder.effect.nodes.items[@intFromEnum(separated)]);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
 }
+
+test "sparse compositional graph skips a large branch after a prefix separation check" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 0, .kind = .occupancy };
+    const b: Property = .{ .region = 1, .kind = .occupancy };
+    const ports = [_]Property{ a, b };
+
+    var builder: EffectSummary.Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, &ports) } };
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    defer builder.passed.deinit(allocator);
+    defer builder.known_alias.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const check = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .no, .fallback = .yes } });
+    try std.testing.expect(try builder.recordCheck(allocator, .{ .operand = check, .expected = true, .origin = @enumFromInt(0) }));
+
+    for ([_]usize{ 1, 4096 }) |depth| {
+        var callee: EffectSummary = .{ .ports = try allocator.dupe(Property, &ports) };
+        defer callee.deinit(allocator);
+        try callee.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true }, .{ .input = 1 } });
+        var branch: EffectSummary.Id = @enumFromInt(2);
+        // Use the layout relation so these terms remain conditional even
+        // after establishing that the coordinates have different identities.
+        for (0..depth) |index| {
+            try callee.nodes.append(allocator, .{ .select = .{
+                .read = 0,
+                .write = 1,
+                .relation = .overlap,
+                .value = if (index % 2 == 0) .no else .yes,
+                .fallback = branch,
+            } });
+            branch = @enumFromInt(callee.nodes.items.len - 1);
+        }
+        try callee.nodes.append(allocator, .{ .select = .{ .read = 0, .write = 1, .value = branch, .fallback = @enumFromInt(2) } });
+        var imported: EffectSummary.Import = .{ .effect = &callee };
+        defer imported.deinit(allocator);
+        const reduced = try imported.term(&builder, allocator, @enumFromInt(callee.nodes.items.len - 1));
+        try std.testing.expectEqualDeep(EffectSummary.Node{ .input = 1 }, builder.effect.nodes.items[@intFromEnum(reduced)]);
+        try std.testing.expectEqual(@as(usize, 2), imported.visited);
+    }
+}
