@@ -698,7 +698,7 @@ pub const EffectSummary = struct {
             interface.lifetime.references -= 1;
             if (interface.lifetime.references == 0) {
                 const gpa = interface.lifetime.allocator;
-                if (interface.coordinates) |*coordinates| coordinates.deinit(gpa);
+                self.releaseInstructionIndex();
                 gpa.free(self.ports);
                 gpa.destroy(interface);
             }
@@ -743,6 +743,14 @@ pub const EffectSummary = struct {
     /// stays alive independently of either effect's terms and checks.
     pub fn publishOnInterface(self: *const EffectSummary, allocator: std.mem.Allocator, instructions: anytype) !EffectSummary {
         return publishStream(allocator, self.ports, self, instructions);
+    }
+
+    pub fn releaseInstructionIndex(self: *const EffectSummary) void {
+        const owner = self.interface_owner orelse return;
+        if (owner.coordinates) |*coordinates| {
+            coordinates.deinit(owner.lifetime.allocator);
+            owner.coordinates = null;
+        }
     }
 
     fn indexPorts(allocator: std.mem.Allocator, ports: []const Property) !Coordinates {
@@ -4829,6 +4837,10 @@ test "sparse compositional graph indexes the interface once for multiple instruc
             }
             try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, edge.exitLeaf(0, &.{0}, null).?);
         }
+        const freed_before = tracker.freed_bytes;
+        interface.releaseInstructionIndex();
+        try std.testing.expect(interface.interface_owner.?.coordinates == null);
+        try std.testing.expect(tracker.freed_bytes > freed_before);
     }
     try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
 }

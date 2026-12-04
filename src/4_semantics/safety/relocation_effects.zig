@@ -141,6 +141,7 @@ pub const ReducedRelocations = struct {
             defer sites.deinit(allocator);
             var identity = try EffectSummary.publishIdentity(allocator, ports.items);
             defer identity.deinit(allocator);
+            defer identity.releaseInstructionIndex();
             @memset(edges, &.{});
             var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.blocks.len);
             defer seen.deinit(allocator);
@@ -246,7 +247,7 @@ pub const ReducedRelocations = struct {
                             var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
                             defer lowered.releaseOperations(allocator);
                             try relocation.lowerStatement(&self.lowering, &lowered, statement);
-                            break :blk try compileSequence(allocator, lowered.operations.items, ports.items, &sites, &self.cache, &self.lowering);
+                            break :blk try compileSequence(allocator, lowered.operations.items, identity.ports, &identity, &sites, &self.cache, &self.lowering);
                         },
                         .condition => |condition| blk: {
                             const expected = edge.outcome == .matched;
@@ -459,21 +460,21 @@ pub const ReducedRelocations = struct {
         }
         const operations = summary.operations.items;
         var result = if (summary.backedge_start) |start| loop: {
-            var prefix = try compileSequence(allocator, operations[0..start], ports, &sites, cache, lowering);
+            var prefix = try compileSequence(allocator, operations[0..start], ports, null, &sites, cache, lowering);
             defer prefix.deinit(allocator);
             if (!prefix.has_normal_exit) break :loop prefix.share();
-            var body = try compileSequence(allocator, operations[start..], ports, &sites, cache, lowering);
+            var body = try compileSequence(allocator, operations[start..], ports, null, &sites, cache, lowering);
             defer body.deinit(allocator);
             var closed = try body.repeatForever(allocator);
             defer closed.deinit(allocator);
             break :loop try prefix.then(allocator, &closed);
-        } else try compileSequence(allocator, operations, ports, &sites, cache, lowering);
+        } else try compileSequence(allocator, operations, ports, null, &sites, cache, lowering);
         errdefer result.deinit(allocator);
         const live_sites = try compactDiagnostics(allocator, (&result)[0..1], sites.items);
         return .{ .effect = result, .diagnostic_sites = live_sites };
     }
 
-    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
+    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, interface: ?*const EffectSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         var index: usize = 0;
@@ -488,7 +489,10 @@ pub const ReducedRelocations = struct {
                         .sites = sites,
                         .index = index,
                     };
-                    const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
+                    const effect = if (interface) |shared|
+                        try shared.publishOnInterface(allocator, &stream)
+                    else
+                        try EffectSummary.publishInstructions(allocator, ports, &stream);
                     index = stream.index;
                     break :elementary effect;
                 },
@@ -510,7 +514,7 @@ pub const ReducedRelocations = struct {
                 result = next;
             }
         }
-        return result orelse try EffectSummary.publishIdentity(allocator, ports);
+        return result orelse if (interface) |shared| shared.share() else try EffectSummary.publishIdentity(allocator, ports);
     }
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {
