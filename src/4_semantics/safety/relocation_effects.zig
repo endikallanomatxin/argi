@@ -230,7 +230,7 @@ pub const ReducedRelocations = struct {
                                         .input => |ordinal| .{ .target = update.target, .source = .{ .region = @intCast(ordinal), .kind = .control }, .action = .copy },
                                     };
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = operation } }} };
-                                break :blk try EffectSummary.publishInstructions(allocator, ports.items, &instructions);
+                                break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             if (node == .binding_declaration) {
                                 const binding = node.binding_declaration;
@@ -262,7 +262,7 @@ pub const ReducedRelocations = struct {
                                 .target = property,
                                 .action = .{ .require = expected },
                             } } }} };
-                            break :blk try EffectSummary.publishInstructions(allocator, ports.items, &guard);
+                            break :blk try identity.publishOnInterface(allocator, &guard);
                         },
                         .switch_value, .switch_case => return error.UnsupportedBody,
                     };

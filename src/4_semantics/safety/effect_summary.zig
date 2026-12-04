@@ -576,11 +576,22 @@ pub const EffectSummary = struct {
     owner: ?*RootOwner = null,
     graph_owner: ?*GraphOwner = null,
     exit_owner: ?*Owner = null,
+    interface_owner: ?*Owner = null,
     has_normal_exit: bool = true,
     identity: bool = false,
     checks_only: bool = false,
     boundary_only: bool = false,
     boolean_interface: bool = true,
+
+    fn initWithInterface(allocator: std.mem.Allocator, ports: []const Property, prefix: ?*const EffectSummary) !EffectSummary {
+        if (prefix) |prior| {
+            if (prior.interface_owner) |owner| {
+                owner.references += 1;
+                return .{ .ports = prior.ports, .interface_owner = owner };
+            }
+        }
+        return .{ .ports = try allocator.dupe(Property, ports) };
+    }
 
     fn seal(self: *EffectSummary, allocator: std.mem.Allocator) !EffectSummary {
         if (self.graph_owner == null) {
@@ -593,6 +604,10 @@ pub const EffectSummary = struct {
                     break;
                 }
             }
+        }
+        if (self.interface_owner == null and self.ports.len != 0) {
+            self.interface_owner = try allocator.create(Owner);
+            self.interface_owner.?.* = .{ .allocator = allocator };
         }
         if (self.exit_owner == null and self.outputs.capacity != 0) {
             self.exit_owner = try allocator.create(Owner);
@@ -644,6 +659,7 @@ pub const EffectSummary = struct {
         result.owner = null;
         result.checks = .empty;
         graph.owner.references += 1;
+        if (result.interface_owner) |interface| interface.references += 1;
         if (result.exit_owner) |exit| exit.references += 1;
         errdefer result.deinit(allocator);
         try result.checks.appendSlice(allocator, self.checks.items);
@@ -666,13 +682,20 @@ pub const EffectSummary = struct {
             graph.owner.references -= 1;
             if (graph.owner.references == 0) {
                 const gpa = graph.owner.allocator;
-                gpa.free(self.ports);
                 self.nodes.deinit(gpa);
                 gpa.destroy(graph);
             }
         } else {
-            storage_allocator.free(self.ports);
             self.nodes.deinit(storage_allocator);
+        }
+        if (self.interface_owner) |interface| {
+            interface.references -= 1;
+            if (interface.references == 0) {
+                interface.allocator.free(self.ports);
+                interface.allocator.destroy(interface);
+            }
+        } else {
+            storage_allocator.free(self.ports);
         }
         self.checks.deinit(storage_allocator);
         if (self.exit_owner) |exit| {
@@ -705,7 +728,17 @@ pub const EffectSummary = struct {
     }
 
     pub fn publishInstructions(allocator: std.mem.Allocator, ports: []const Property, instructions: anytype) !EffectSummary {
-        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
+        return publishStream(allocator, ports, null, instructions);
+    }
+
+    /// Build a new effect in a published coordinate system. The interface
+    /// stays alive independently of either effect's terms and checks.
+    pub fn publishOnInterface(self: *const EffectSummary, allocator: std.mem.Allocator, instructions: anytype) !EffectSummary {
+        return publishStream(allocator, self.ports, self, instructions);
+    }
+
+    fn publishStream(allocator: std.mem.Allocator, ports: []const Property, interface: ?*const EffectSummary, instructions: anytype) !EffectSummary {
+        var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, interface) };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
         defer builder.uses.deinit(allocator);
@@ -1052,7 +1085,9 @@ pub const EffectSummary = struct {
         graph_owner.owner.references += 1;
         builder.effect.graph_owner = graph_owner;
         builder.effect.nodes = first.nodes;
-        builder.effect.ports = first.ports;
+        const interface = try initWithInterface(allocator, first.ports, first);
+        builder.effect.ports = interface.ports;
+        builder.effect.interface_owner = interface.interface_owner;
         builder.effect.boundary_only = first.boundary_only;
         builder.effect.checks_only = first.checks_only and second.checks_only;
         const result = try builder.effect.seal(allocator);
@@ -1120,7 +1155,7 @@ pub const EffectSummary = struct {
     }
 
     fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
-        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
+        var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
         defer builder.uses.deinit(allocator);
@@ -2710,7 +2745,7 @@ test "sparse compositional graph shares large term pools without retaining opera
                 try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
                 try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
                 const term_bytes = prefix.nodes.capacity * @sizeOf(EffectSummary.Node);
-                const interface_bytes = prefix.ports.len * @sizeOf(Property);
+                const interface_bytes = prefix.ports.len * @sizeOf(Property) + @sizeOf(EffectSummary.Owner);
                 break :blk .{ result, term_bytes + interface_bytes + @sizeOf(EffectSummary.GraphOwner) };
             };
             defer composed.deinit(composition_gpa);
@@ -4524,6 +4559,46 @@ test "sparse compositional graph reuses a large published interface when binding
         try std.testing.expectError(error.InvalidInterface, prefix.thenBound(allocator, &suffix, &.{@intCast(count)}));
     }
     try std.testing.expectEqual(allocated[0], allocated[1]);
+}
+
+test "sparse compositional graph shares coordinates without retaining replaced terms" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const storage: Property = .{ .region = 1, .kind = .occupancy };
+    const ports = [_]Property{ generation, storage };
+    var renew: InstructionList = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, generation, .fresh);
+    var overwrite: InstructionList = .{};
+    defer overwrite.deinit(allocator);
+    try overwrite.emit(allocator, generation, .fresh);
+    try overwrite.emit(allocator, storage, .{ .set = true });
+    var suffix = try EffectSummary.publish(allocator, &overwrite, &ports);
+    defer suffix.deinit(allocator);
+
+    var tracker = std.testing.FailingAllocator.init(allocator, .{});
+    const owner = tracker.allocator();
+    var composed = blk: {
+        var prefix = try EffectSummary.publish(owner, &renew, &ports);
+        defer prefix.deinit(owner);
+        var result = try prefix.then(allocator, &suffix);
+        errdefer result.deinit(allocator);
+        try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
+        try std.testing.expect(prefix.nodes.items.ptr != result.nodes.items.ptr);
+        break :blk result;
+    };
+    {
+        defer composed.deinit(allocator);
+        const retained = tracker.allocated_bytes - tracker.freed_bytes;
+        try std.testing.expectEqual(@sizeOf(EffectSummary.Owner) + @sizeOf(@TypeOf(ports)), retained);
+        try std.testing.expectEqualDeep(storage, composed.ports[1]);
+        const input = [_]EffectSummary.Value{ .{ .generation = .{ .invocation = 0, .name = 0 } }, .{ .boolean = false } };
+        var output: [input.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try composed.executeChecked(allocator, &.{ 0, 0 }, &input, &output, 1));
+        try std.testing.expectEqual(@as(u64, 1), output[0].generation.invocation);
+        try std.testing.expect(output[1].boolean);
+    }
+    try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
 }
 
 test "sparse compositional graph projects a local control slot after loop closure" {
