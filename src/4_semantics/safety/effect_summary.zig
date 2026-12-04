@@ -131,7 +131,7 @@ pub const EffectSummary = struct {
         generation_comparisons: usize = 0,
 
         uses: std.ArrayList(Uses) = .empty,
-        unreferenced: usize = 0,
+        unreferenced: Id = .no,
 
         // Each edge is addressed by its consumer and operand position.
         // The producer lives in the node; these links index its consumers.
@@ -152,6 +152,8 @@ pub const EffectSummary = struct {
         const Uses = struct {
             first: Edge = .none,
             roots: u32 = 0,
+            dead_previous: Id = .no,
+            dead_next: Id = .no,
             operands: [2]Link = @splat(.{}),
 
             fn empty(self: Uses) bool {
@@ -159,11 +161,33 @@ pub const EffectSummary = struct {
             }
         };
 
+        fn enqueueUnreferenced(self: *Builder, id: Id) void {
+            const uses = &self.uses.items[@intFromEnum(id)];
+            uses.dead_next = self.unreferenced;
+            if (self.unreferenced != .no)
+                self.uses.items[@intFromEnum(self.unreferenced)].dead_previous = id;
+            self.unreferenced = id;
+        }
+
+        fn dequeueUnreferenced(self: *Builder, id: Id) void {
+            const uses = &self.uses.items[@intFromEnum(id)];
+            if (uses.dead_previous == .no) {
+                std.debug.assert(self.unreferenced == id);
+                self.unreferenced = uses.dead_next;
+            } else {
+                self.uses.items[@intFromEnum(uses.dead_previous)].dead_next = uses.dead_next;
+            }
+            if (uses.dead_next != .no)
+                self.uses.items[@intFromEnum(uses.dead_next)].dead_previous = uses.dead_previous;
+            uses.dead_previous = .no;
+            uses.dead_next = .no;
+        }
+
         fn addRoot(self: *Builder, id: Id) void {
             const index = @intFromEnum(id);
             if (index < 2 or index >= self.uses.items.len) return;
             const uses = &self.uses.items[index];
-            if (uses.empty()) self.unreferenced -= 1;
+            if (uses.empty()) self.dequeueUnreferenced(id);
             uses.roots += 1;
         }
 
@@ -172,7 +196,7 @@ pub const EffectSummary = struct {
             if (index < 2 or index >= self.uses.items.len) return;
             const uses = &self.uses.items[index];
             uses.roots -= 1;
-            if (uses.empty()) self.unreferenced += 1;
+            if (uses.empty()) self.enqueueUnreferenced(id);
         }
 
         fn link(self: *Builder, edge: Edge) *Link {
@@ -182,7 +206,7 @@ pub const EffectSummary = struct {
         fn connect(self: *Builder, producer: Id, edge: Edge) void {
             if (@intFromEnum(producer) < 2) return;
             const uses = &self.uses.items[@intFromEnum(producer)];
-            if (uses.empty()) self.unreferenced -= 1;
+            if (uses.empty()) self.dequeueUnreferenced(producer);
             self.link(edge).* = .{ .next = uses.first };
             if (uses.first != .none) self.link(uses.first).previous = edge;
             uses.first = edge;
@@ -199,7 +223,7 @@ pub const EffectSummary = struct {
             }
             if (removed.next != .none) self.link(removed.next).previous = removed.previous;
             self.link(edge).* = .{};
-            if (uses.empty()) self.unreferenced += 1;
+            if (uses.empty()) self.enqueueUnreferenced(producer);
         }
 
         const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
@@ -438,7 +462,7 @@ pub const EffectSummary = struct {
                 const previous_len = self.uses.items.len;
                 try self.uses.resize(allocator, self.effect.nodes.items.len);
                 @memset(self.uses.items[previous_len..], .{});
-                self.unreferenced += 1;
+                self.enqueueUnreferenced(result.value_ptr.*);
                 if (node == .select) {
                     self.connect(node.select.value, Edge.of(result.value_ptr.*, 0));
                     self.connect(node.select.fallback, Edge.of(result.value_ptr.*, 1));
@@ -482,13 +506,13 @@ pub const EffectSummary = struct {
                 }
             }
             try self.trimDeadSuffix(allocator);
-            if (self.unreferenced != 0) try self.compact(allocator);
+            if (self.unreferenced != .no) try self.compact(allocator);
             return self.effect.seal(allocator);
         }
 
         fn detachDeadNode(self: *Builder, index: usize) void {
             std.debug.assert(self.uses.items[index].empty());
-            self.unreferenced -= 1;
+            self.dequeueUnreferenced(@enumFromInt(index));
             const node = self.effect.nodes.items[index];
             if (node == .select) {
                 const consumer: Id = @enumFromInt(index);
@@ -502,7 +526,7 @@ pub const EffectSummary = struct {
             var live_len = original_len;
             // Nodes follow their producers. Removing an unused tail node
             // can release its producers without consulting the other roots.
-            while (self.unreferenced != 0 and live_len > 2 and
+            while (self.unreferenced != .no and live_len > 2 and
                 self.uses.items[live_len - 1].empty())
             {
                 live_len -= 1;
@@ -521,14 +545,10 @@ pub const EffectSummary = struct {
 
         fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
             const nodes = self.effect.nodes.items;
-            // Each consumer follows its producers. A reverse pass disconnects
-            // dead edges before inspecting the liveness of their producers.
-            var index = nodes.len;
-            while (index > 2 and self.unreferenced != 0) {
-                index -= 1;
-                if (!self.uses.items[index].empty()) continue;
-                self.detachDeadNode(index);
-            }
+            // Disconnecting a dead consumer can enqueue its producers.
+            // Live nodes need no visit until their indices are packed.
+            while (self.unreferenced != .no)
+                self.detachDeadNode(@intFromEnum(self.unreferenced));
 
             // Publication discards the mutable use index. Reuse its root
             // counts for the forwarding map once liveness has been decided.
@@ -4882,7 +4902,7 @@ test "sparse compositional graph trims a dead consumer chain without renumbering
     try std.testing.expect(term_count > 4096);
     try builder.trimDeadSuffix(allocator);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
-    try std.testing.expectEqual(@as(usize, 0), builder.unreferenced);
+    try std.testing.expectEqual(EffectSummary.Id.no, builder.unreferenced);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
     try std.testing.expectEqual(EffectSummary.Builder.Edge.none, builder.uses.items[indexed].first);
     try std.testing.expectEqual(output, builder.effect.outputs.items[0]);
