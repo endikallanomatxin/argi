@@ -74,9 +74,9 @@ fn benchmark(io: std.Io, files: []const sf.SourceFile, name: []const u8, edit: ?
 
 // Measure the shapes that a replacement call binder must handle. This
 // samples inference before temporal body feedback and measures static rows.
-const SafetyExperiment = enum { footprint, transformers };
+const SafetyExperiment = enum { footprint, transformers, effect_dags };
 
-fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize, experiment: SafetyExperiment) !void {
+fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize, experiment: SafetyExperiment, effects_allocator: std.mem.Allocator) !void {
     var diagnostics = try diag.Diagnostics.init(&allocator, files);
     defer diagnostics.deinit();
     const AllocationCounter = @import("1_base/profile.zig").AllocationCounter;
@@ -108,6 +108,7 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
     });
     switch (experiment) {
         .transformers => return measureTransformers(io, allocator, &pipeline),
+        .effect_dags => return measureEffectDags(io, effects_allocator, &pipeline),
         .footprint => {},
     }
 
@@ -217,6 +218,57 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
 
 const SafetyDecision = @import("4_semantics/safety/decision_transformer.zig");
 
+fn measureEffectDags(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
+    const Graph = @import("4_semantics/global/graph.zig");
+    const Publisher = @import("4_semantics/safety/relocation_effects.zig").ReducedRelocations.Publisher;
+    const AllocationCounter = @import("1_base/profile.zig").AllocationCounter;
+    var requested: u64 = 0;
+    var live: AllocationCounter.LiveBytes = .{};
+    var counter: AllocationCounter = .{ .child = allocator, .requested_bytes = &requested, .live = &live };
+    var publisher = Publisher.init(counter.allocator(), &pipeline.global_graph.?);
+    defer publisher.deinit();
+    var failures: std.StringHashMapUnmanaged(usize) = .empty;
+    defer failures.deinit(allocator);
+    const graph = &pipeline.global_graph.?;
+    var inferred: usize = 0;
+    var unsupported: usize = 0;
+    var alternatives: usize = 0;
+    var nodes: usize = 0;
+    var maximum_nodes: usize = 0;
+    var elapsed: i96 = 0;
+    for (graph.functions.items, 0..) |function, index| {
+        const id: Graph.GlobalFunctionId = @enumFromInt(index);
+        if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
+        if (function.body == null or function.safety_primitive != .none) continue;
+        const start = std.Io.Clock.awake.now(io);
+        const result = publisher.inferFlow(id);
+        elapsed += start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+        const publication = result catch |err| {
+            switch (err) {
+                error.UnsupportedBody, error.RecursiveEffect => {},
+                else => return err,
+            }
+            const entry = try failures.getOrPutValue(allocator, @errorName(err), 0);
+            entry.value_ptr.* += 1;
+            unsupported += 1;
+            continue;
+        };
+        inferred += 1;
+        alternatives += publication.effects.effects.items.len;
+        for (publication.effects.effects.items) |effect| {
+            nodes += effect.nodes.items.len;
+            maximum_nodes = @max(maximum_nodes, effect.nodes.items.len);
+        }
+    }
+    std.debug.print("effect_dag_coverage inferred={d} unsupported={d} alternatives={d} nodes={d} max_nodes={d} inference_us={d} requested_bytes={d} peak_live_bytes={d}\n", .{
+        inferred, unsupported, alternatives, nodes, maximum_nodes, @divTrunc(elapsed, 1000), requested, live.peak,
+    });
+    var reasons = failures.iterator();
+    while (reasons.next()) |reason| {
+        std.debug.print("effect_dag_unsupported reason={s} count={d}\n", .{ reason.key_ptr.*, reason.value_ptr.* });
+    }
+}
+
 fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
     const inference = @import("4_semantics/safety/transformer_graph.zig");
     const graph = &pipeline.global_graph.?;
@@ -320,7 +372,7 @@ pub fn main(init: std.process.Init) !void {
     var allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len < 2 or args.len > 4) {
-        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--transformers] [frontend-jobs]\n", .{});
+        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--transformers|--effect-dags] [frontend-jobs]\n", .{});
         return error.InvalidArguments;
     }
     const experiment: ?SafetyExperiment = if (args.len < 3)
@@ -329,6 +381,8 @@ pub fn main(init: std.process.Init) !void {
         .footprint
     else if (std.mem.eql(u8, args[2], "--transformers"))
         .transformers
+    else if (std.mem.eql(u8, args[2], "--effect-dags"))
+        .effect_dags
     else
         null;
     const iterations = if (args.len >= 3 and experiment == null) try std.fmt.parseInt(usize, args[2], 10) else 10;
@@ -338,7 +392,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Frontend jobs: {d}\n", .{jobs});
     const dir = try std.fs.path.resolve(allocator, &.{args[1]});
     const files = try sf.collectModule(&allocator, init.io, "core", dir);
-    if (experiment) |mode| return measureSafety(init.io, allocator, files.items, jobs, mode);
+    if (experiment) |mode| return measureSafety(init.io, allocator, files.items, jobs, mode, init.gpa);
     var local: ?usize = null;
     var imported: ?usize = null;
     var core: ?usize = null;
