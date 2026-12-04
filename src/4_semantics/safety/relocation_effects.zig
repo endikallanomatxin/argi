@@ -46,9 +46,10 @@ pub const ReducedRelocations = struct {
             return publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
         }
 
-        fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !void {
+        fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !bool {
             const self: *Publisher = @ptrCast(@alignCast(context));
-            _ = try publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
+            const publication = try publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
+            return publication.effect.has_normal_exit;
         }
     };
 

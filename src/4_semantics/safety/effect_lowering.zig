@@ -61,7 +61,7 @@ pub const RelocationSummary = struct {
 pub const RelocationSummaries = struct {
     pub const Publication = struct {
         context: *anyopaque,
-        publish: *const fn (*anyopaque, *const RelocationSummary) anyerror!void,
+        publish: *const fn (*anyopaque, *const RelocationSummary) anyerror!bool,
     };
 
     allocator: std.mem.Allocator,
@@ -94,8 +94,10 @@ pub const RelocationSummaries = struct {
         summary.* = try inferRelocationBody(self, function);
         errdefer summary.deinitOwned(self.allocator);
         self.entries.getPtr(function).?.* = summary;
+        // The reduced effect can prove an exit unreachable even when the
+        // syntax has a return edge. Callers need that stronger reachability.
         if (self.publication) |publication|
-            try publication.publish(publication.context, summary);
+            summary.has_normal_exit = try publication.publish(publication.context, summary);
         return summary;
     }
 };
