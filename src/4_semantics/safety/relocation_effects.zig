@@ -59,18 +59,26 @@ pub const ReducedRelocations = struct {
             defer flow.deinit(allocator);
             var ports: std.ArrayList(Property) = .empty;
             defer ports.deinit(allocator);
+            var boundary: std.ArrayList(FlowPublication.InputPort) = .empty;
+            defer boundary.deinit(allocator);
             var storage_formals: std.ArrayList(@import("../global/graph.zig").GlobalBindingId) = .empty;
             defer storage_formals.deinit(allocator);
             for (input) |binding| {
                 const ty = graph.semanticType(graph.binding(binding).ty);
                 if (ty != .pointer or ty.pointer.mutability != .read_write) continue;
-                try ports.appendSlice(allocator, &semantics.regionPorts(@intCast(storage_formals.items.len)));
+                for (semantics.regionPorts(@intCast(storage_formals.items.len))) |property| {
+                    try ports.append(allocator, property);
+                    try boundary.append(allocator, .{ .binding = binding, .property = property });
+                }
                 try storage_formals.append(allocator, binding);
             }
             for (input, 0..) |binding, index| {
                 const ty = graph.semanticType(graph.binding(binding).ty);
-                if (ty == .builtin and ty.builtin == .Bool)
-                    try ports.append(allocator, .{ .region = @intCast(index), .kind = .control });
+                if (ty == .builtin and ty.builtin == .Bool) {
+                    const property: Property = .{ .region = @intCast(index), .kind = .control };
+                    try ports.append(allocator, property);
+                    try boundary.append(allocator, .{ .binding = binding, .property = property });
+                }
             }
 
             const Row = struct {
@@ -144,7 +152,13 @@ pub const ReducedRelocations = struct {
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
-            return .{ .effects = effects, .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items) };
+            const inputs = try boundary.toOwnedSlice(allocator);
+            errdefer allocator.free(inputs);
+            return .{
+                .effects = effects,
+                .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items),
+                .inputs = inputs,
+            };
         }
 
         fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !bool {
@@ -155,11 +169,19 @@ pub const ReducedRelocations = struct {
     };
 
     pub const FlowPublication = struct {
+        pub const InputPort = struct {
+            binding: @import("../global/graph.zig").GlobalBindingId,
+            property: Property,
+        };
+
+        // Indexed in the same order as every alternative's interface.
+        inputs: []const InputPort,
         effects: EffectSummary.Closure,
         diagnostic_sites: []DiagnosticSite,
 
         pub fn deinit(self: *FlowPublication, allocator: std.mem.Allocator) void {
             self.effects.deinit(allocator);
+            allocator.free(self.inputs);
             allocator.free(self.diagnostic_sites);
         }
     };

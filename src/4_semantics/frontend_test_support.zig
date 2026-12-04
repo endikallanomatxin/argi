@@ -1671,6 +1671,16 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                 };
                 try std.testing.expectEqual(publication.diagnostic_sites.len, live_sites.count());
 
+                const signature = graph.function(function);
+                const formals = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+                try std.testing.expectEqual(@as(usize, 9), publication.inputs.len);
+                var binding_map: [9]u32 = undefined;
+                for (publication.inputs, &binding_map) |port, *slot| {
+                    const ordinal = std.mem.indexOfScalar(@TypeOf(port.binding), formals, port.binding) orelse
+                        return error.UnboundEffectInput;
+                    slot.* = @intCast(ordinal);
+                    try std.testing.expectEqual(ordinal == 2, port.property.kind == .control);
+                }
                 for ([_]bool{ false, true }) |flag| {
                     const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                     const entry = [_]Effect.Value{
@@ -1681,7 +1691,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                     var normal: usize = 0;
                     for (publication.effects.effects.items) |*effect| {
                         var output: [entry.len]Effect.Value = undefined;
-                        switch (try effect.executeChecked(allocator, &.{ 0, 0, 0, 0, 1, 1, 1, 1, 0 }, &entry, &output, 1)) {
+                        switch (try effect.executeChecked(allocator, &binding_map, &entry, &output, 1)) {
                             .disabled => {},
                             .failure => return error.UnexpectedDiagnostic,
                             .normal => {
