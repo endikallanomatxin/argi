@@ -569,6 +569,12 @@ pub const EffectSummary = struct {
         owner: Owner,
     };
 
+    const Coordinates = std.AutoHashMapUnmanaged(Property, u32);
+    const InterfaceOwner = struct {
+        lifetime: Owner,
+        coordinates: ?Coordinates = null,
+    };
+
     ports: []const Property = &.{},
     nodes: std.ArrayList(Node) = .empty,
     checks: std.ArrayList(Check) = .empty,
@@ -576,7 +582,7 @@ pub const EffectSummary = struct {
     owner: ?*RootOwner = null,
     graph_owner: ?*GraphOwner = null,
     exit_owner: ?*Owner = null,
-    interface_owner: ?*Owner = null,
+    interface_owner: ?*InterfaceOwner = null,
     has_normal_exit: bool = true,
     identity: bool = false,
     checks_only: bool = false,
@@ -586,7 +592,7 @@ pub const EffectSummary = struct {
     fn initWithInterface(allocator: std.mem.Allocator, ports: []const Property, prefix: ?*const EffectSummary) !EffectSummary {
         if (prefix) |prior| {
             if (prior.interface_owner) |owner| {
-                owner.references += 1;
+                owner.lifetime.references += 1;
                 return .{ .ports = prior.ports, .interface_owner = owner };
             }
         }
@@ -606,8 +612,8 @@ pub const EffectSummary = struct {
             }
         }
         if (self.interface_owner == null and self.ports.len != 0) {
-            self.interface_owner = try allocator.create(Owner);
-            self.interface_owner.?.* = .{ .allocator = allocator };
+            self.interface_owner = try allocator.create(InterfaceOwner);
+            self.interface_owner.?.* = .{ .lifetime = .{ .allocator = allocator } };
         }
         if (self.exit_owner == null and self.outputs.capacity != 0) {
             self.exit_owner = try allocator.create(Owner);
@@ -659,7 +665,7 @@ pub const EffectSummary = struct {
         result.owner = null;
         result.checks = .empty;
         graph.owner.references += 1;
-        if (result.interface_owner) |interface| interface.references += 1;
+        if (result.interface_owner) |interface| interface.lifetime.references += 1;
         if (result.exit_owner) |exit| exit.references += 1;
         errdefer result.deinit(allocator);
         try result.checks.appendSlice(allocator, self.checks.items);
@@ -689,10 +695,12 @@ pub const EffectSummary = struct {
             self.nodes.deinit(storage_allocator);
         }
         if (self.interface_owner) |interface| {
-            interface.references -= 1;
-            if (interface.references == 0) {
-                interface.allocator.free(self.ports);
-                interface.allocator.destroy(interface);
+            interface.lifetime.references -= 1;
+            if (interface.lifetime.references == 0) {
+                const gpa = interface.lifetime.allocator;
+                if (interface.coordinates) |*coordinates| coordinates.deinit(gpa);
+                gpa.free(self.ports);
+                gpa.destroy(interface);
             }
         } else {
             storage_allocator.free(self.ports);
@@ -737,6 +745,17 @@ pub const EffectSummary = struct {
         return publishStream(allocator, self.ports, self, instructions);
     }
 
+    fn indexPorts(allocator: std.mem.Allocator, ports: []const Property) !Coordinates {
+        var coordinates: Coordinates = .empty;
+        errdefer coordinates.deinit(allocator);
+        for (ports, 0..) |property, index| {
+            const entry = try coordinates.getOrPut(allocator, property);
+            if (entry.found_existing) return error.InvalidInterface;
+            entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
+        }
+        return coordinates;
+    }
+
     fn publishStream(allocator: std.mem.Allocator, ports: []const Property, interface: ?*const EffectSummary, instructions: anytype) !EffectSummary {
         var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, interface) };
         errdefer builder.effect.deinit(allocator);
@@ -749,13 +768,16 @@ pub const EffectSummary = struct {
         defer builder.check_hashes.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        var coordinates: std.AutoHashMapUnmanaged(Property, u32) = .empty;
-        defer coordinates.deinit(allocator);
-        for (ports, 0..) |property, index| {
-            const entry = try coordinates.getOrPut(allocator, property);
-            if (entry.found_existing) return error.InvalidInterface;
-            entry.value_ptr.* = std.math.cast(u32, index) orelse return error.GraphTooLarge;
-        }
+        var scratch: Coordinates = .empty;
+        defer scratch.deinit(allocator);
+        const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
+            if (owner.coordinates == null)
+                owner.coordinates = try indexPorts(owner.lifetime.allocator, ports);
+            break :indexed &owner.coordinates.?;
+        } else transient: {
+            scratch = try indexPorts(allocator, ports);
+            break :transient &scratch;
+        };
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
@@ -2745,7 +2767,7 @@ test "sparse compositional graph shares large term pools without retaining opera
                 try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
                 try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
                 const term_bytes = prefix.nodes.capacity * @sizeOf(EffectSummary.Node);
-                const interface_bytes = prefix.ports.len * @sizeOf(Property) + @sizeOf(EffectSummary.Owner);
+                const interface_bytes = prefix.ports.len * @sizeOf(Property) + @sizeOf(EffectSummary.InterfaceOwner);
                 break :blk .{ result, term_bytes + interface_bytes + @sizeOf(EffectSummary.GraphOwner) };
             };
             defer composed.deinit(composition_gpa);
@@ -4590,7 +4612,7 @@ test "sparse compositional graph shares coordinates without retaining replaced t
     {
         defer composed.deinit(allocator);
         const retained = tracker.allocated_bytes - tracker.freed_bytes;
-        try std.testing.expectEqual(@sizeOf(EffectSummary.Owner) + @sizeOf(@TypeOf(ports)), retained);
+        try std.testing.expectEqual(@sizeOf(EffectSummary.InterfaceOwner) + @sizeOf(@TypeOf(ports)), retained);
         try std.testing.expectEqualDeep(storage, composed.ports[1]);
         const input = [_]EffectSummary.Value{ .{ .generation = .{ .invocation = 0, .name = 0 } }, .{ .boolean = false } };
         var output: [input.len]EffectSummary.Value = undefined;
@@ -4779,4 +4801,34 @@ test "sparse compositional graph trims a dead consumer chain without renumbering
     try std.testing.expectEqual(@as(usize, 0), builder.unreferenced);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
     try std.testing.expectEqual(output, builder.effect.outputs.items[0]);
+}
+
+test "sparse compositional graph indexes the interface once for multiple instruction streams" {
+    const allocator = std.testing.allocator;
+    var tracker = std.testing.FailingAllocator.init(allocator, .{});
+    const owner = tracker.allocator();
+    {
+        const port: Property = .{ .region = 0, .kind = .local_control };
+        var interface = try EffectSummary.publishIdentity(owner, &.{port});
+        defer interface.deinit(owner);
+        try std.testing.expect(interface.interface_owner.?.coordinates == null);
+        const allocated_before = tracker.allocated_bytes;
+        for ([_]bool{ true, false }, 0..) |value, index| {
+            const instruction: elementary.Instruction = .{ .operation = .{ .property = .{
+                .target = port,
+                .action = .{ .set = value },
+            } } };
+            var stream: elementary.Instruction.Cursor = .{ .remaining = &.{instruction} };
+            const old = tracker.allocated_bytes;
+            var edge = try interface.publishOnInterface(allocator, &stream);
+            defer edge.deinit(allocator);
+            if (index == 0) {
+                try std.testing.expect(tracker.allocated_bytes > allocated_before);
+            } else {
+                try std.testing.expectEqual(old, tracker.allocated_bytes);
+            }
+            try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, edge.exitLeaf(0, &.{0}, null).?);
+        }
+    }
+    try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
 }
