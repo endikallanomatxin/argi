@@ -2067,3 +2067,52 @@ test "sparse compositional graph preserves reference read obligations across cal
         }.check,
     });
 }
+
+test "sparse compositional graph preserves a returned choice tag across a call" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "choice_effect_result",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Outcome: Type = (..ok, ..failed)
+        \\select := (.flag: Bool) -> (.result: Outcome) {
+        \\    if flag { result = ..ok } else { result = ..failed }
+        \\}
+        \\check := (.flag: Bool) -> (.result: Bool) {
+        \\    outcome := select(flag)
+        \\    if outcome == ..ok { result = true } else { result = false }
+        \\}
+        \\main := () -> () {
+        \\    if check(true) {} else { abort }
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "check"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const publication = try publisher.inferFlow(function);
+                for ([_]bool{ false, true }) |flag| {
+                    var normal: usize = 0;
+                    for (publication.effects.effects.items) |*effect| {
+                        var output: [2]bool = undefined;
+                        switch (effect.execute(&.{ 0, 1 }, &[_]bool{ flag, false }, &output, 0)) {
+                            .disabled => {},
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => {
+                                normal += 1;
+                                try std.testing.expectEqual(flag, output[1]);
+                            },
+                        }
+                    }
+                    try std.testing.expectEqual(@as(usize, 1), normal);
+                }
+            }
+        }.check,
+    });
+}

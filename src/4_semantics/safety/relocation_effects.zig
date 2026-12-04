@@ -218,6 +218,8 @@ pub const ReducedRelocations = struct {
                                 const operand = graph.node(argument.value);
                                 if (operand.ty != null and valueFact(graph, operand.ty.?) == .initialization) {
                                     try requirePlainValue(allocator, graph, argument.value, input, storage_formals.items, &locals, ports.items, &sites, &reads);
+                                } else if (operand.ty != null and valueFact(graph, operand.ty.?) == .choice_tag) {
+                                    return error.UnsupportedBody;
                                 } else switch (operand.content) {
                                     .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                                     else => return error.UnsupportedBody,
@@ -285,13 +287,17 @@ pub const ReducedRelocations = struct {
                             if (write) |update| {
                                 const target = ports.items[update.target];
                                 const value = graph.node(update.operand).content;
-                                if (update.kind == .initialization) {
+                                if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     try requirePlainValue(allocator, graph, update.operand, input, storage_formals.items, &locals, ports.items, &sites, &operations);
+                                    const bit = if (update.kind == .choice_tag)
+                                        try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
+                                    else
+                                        true;
                                     try operations.append(allocator, .{ .operation = .{ .property = .{
                                         .target = target,
-                                        .action = .{ .set = true },
+                                        .action = .{ .set = bit },
                                     } } });
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -346,6 +352,19 @@ pub const ReducedRelocations = struct {
                         },
                         .condition => |condition| blk: {
                             const expected = edge.outcome == .matched;
+                            if (condition.choice_test) |test_info| {
+                                const choice = graph.node(test_info.choice_value).content;
+                                if (choice == .binding_use and valueFact(graph, test_info.choice_type) == .choice_tag) {
+                                    const coordinate = locals.get(choice.binding_use) orelse return error.UnsupportedBody;
+                                    const tag = try choiceTag(graph, test_info.choice_type, test_info.variant);
+                                    const matches = expected == test_info.then_has_variant;
+                                    var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
+                                        .target = ports.items[coordinate],
+                                        .action = .{ .require = matches == tag },
+                                    } } }} };
+                                    break :blk try identity.publishOnInterface(allocator, &guard);
+                                }
+                            }
                             const value = graph.node(condition.expression).content;
                             if (value == .comparison and
                                 usesInitializationOnly(graph, value.comparison.left) and
@@ -402,7 +421,7 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        const ValueFact = enum { boolean, initialization };
+        const ValueFact = enum { boolean, choice_tag, initialization };
 
         fn valueFact(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) ?ValueFact {
             if (@intFromEnum(ty) >= graph.types.items.len) return null;
@@ -410,7 +429,19 @@ pub const ReducedRelocations = struct {
             if (types.hasDestructor(graph, ty)) return null;
             const value = graph.semanticType(ty);
             if (value == .builtin and value.builtin == .Bool) return .boolean;
-            return if (@import("value_shape.zig").isPlainValue(graph, ty)) .initialization else null;
+            if (!@import("value_shape.zig").isPlainValue(graph, ty)) return null;
+            if (types.variants(graph, ty)) |variants| {
+                if (variants.len == 2) return .choice_tag;
+            }
+            return .initialization;
+        }
+
+        fn choiceTag(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, variant: Graph.GlobalVariantId) !bool {
+            const variants = @import("../global/types.zig").variants(graph, ty) orelse return error.UnsupportedBody;
+            const index = @intFromEnum(variant);
+            if (variants.len != 2 or index < variants.start or index - variants.start >= 2)
+                return error.UnsupportedBody;
+            return index != variants.start;
         }
 
         fn usesInitializationOnly(graph: *const Graph.GlobalSemanticGraph, site: Site) bool {
