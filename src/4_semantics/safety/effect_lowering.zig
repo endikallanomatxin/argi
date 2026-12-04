@@ -288,23 +288,29 @@ fn recordRelocation(
     try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site } });
 }
 
-fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+pub fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
     const local = graph.binding(id);
-    if (local.mutability != .constant or local.deferred_initialization or graph.semanticType(local.ty) != .pointer)
+    const ty = graph.semanticType(local.ty);
+    if (local.mutability != .constant or local.deferred_initialization or
+        (ty != .pointer and !(ty == .builtin and ty.builtin == .Bool)))
         return error.UnsupportedBody;
     return forwardedBinding(graph, local.initialization orelse return error.UnsupportedBody);
 }
 
-pub fn resolveInputRegion(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.GlobalBindingId, binding: Graph.GlobalBindingId) !Region {
+pub fn resolveInputBinding(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.GlobalBindingId, binding: Graph.GlobalBindingId) !usize {
     // Binding identities encode lexical resolution. A checked constant
-    // declaration contributes the same forwarded handle on every visit.
+    // declaration contributes the same forwarded value on every visit.
     var current = binding;
     for (0..graph.bindings.items.len) |_| {
         if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, current)) |index|
-            return @enumFromInt(index);
+            return index;
         current = try aliasInitializer(graph, current);
     }
     return error.UnsupportedBody;
+}
+
+pub fn resolveInputRegion(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.GlobalBindingId, binding: Graph.GlobalBindingId) !Region {
+    return @enumFromInt(try resolveInputBinding(graph, formals, binding));
 }
 
 pub fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {

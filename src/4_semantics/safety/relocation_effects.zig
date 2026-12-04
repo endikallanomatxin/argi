@@ -166,10 +166,8 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 const binding = try relocation.forwardedBinding(graph, argument);
-                                const root = if (formal.property.kind == .control) binding else blk: {
-                                    const region = try relocation.resolveInputRegion(graph, storage_formals.items, binding);
-                                    break :blk storage_formals.items[@intFromEnum(region)];
-                                };
+                                const ordinal = try relocation.resolveInputBinding(graph, input, binding);
+                                const root = input[ordinal];
                                 slot.* = for (boundary.items, 0..) |actual, coordinate| {
                                     if (actual.binding == root and actual.property.kind == formal.property.kind)
                                         break @intCast(coordinate);
@@ -191,6 +189,16 @@ pub const ReducedRelocations = struct {
                     const effect = switch (block.action) {
                         .none, .leave_scope => identity.share(),
                         .statement => |statement| blk: {
+                            const node = graph.node(statement).content;
+                            if (node == .binding_declaration) {
+                                const binding = node.binding_declaration;
+                                const ty = graph.semanticType(graph.binding(binding).ty);
+                                if (ty == .builtin and ty.builtin == .Bool) {
+                                    const initializer = try relocation.aliasInitializer(graph, binding);
+                                    _ = try relocation.resolveInputBinding(graph, input, initializer);
+                                    break :blk identity.share();
+                                }
+                            }
                             var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
                             defer lowered.releaseOperations(allocator);
                             try relocation.lowerStatement(&self.lowering, &lowered, statement);
@@ -199,9 +207,8 @@ pub const ReducedRelocations = struct {
                         .condition => |condition| blk: {
                             const expression = graph.node(condition.expression).content;
                             if (expression != .binding_use) return error.UnsupportedBody;
-                            const ordinal = std.mem.indexOfScalar(@TypeOf(expression.binding_use), input, expression.binding_use) orelse
-                                return error.UnsupportedBody;
-                            const binding = graph.binding(expression.binding_use);
+                            const ordinal = try relocation.resolveInputBinding(graph, input, expression.binding_use);
+                            const binding = graph.binding(input[ordinal]);
                             const ty = graph.semanticType(binding.ty);
                             if (binding.mutability != .constant or ty != .builtin or ty.builtin != .Bool) return error.UnsupportedBody;
                             var guard: effect_block.Block = .{};
