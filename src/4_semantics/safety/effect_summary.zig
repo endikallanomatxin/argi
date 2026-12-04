@@ -505,6 +505,7 @@ pub const EffectSummary = struct {
     outputs: std.ArrayList(Id) = .empty,
     owner: ?*RootOwner = null,
     graph_owner: ?*GraphOwner = null,
+    exit_owner: ?*Owner = null,
     has_normal_exit: bool = true,
     identity: bool = false,
     checks_only: bool = false,
@@ -523,8 +524,11 @@ pub const EffectSummary = struct {
                 }
             }
         }
-        self.owner = try allocator.create(RootOwner);
-        self.owner.?.* = .{ .lifetime = .{ .allocator = allocator } };
+        if (self.exit_owner == null and self.outputs.capacity != 0) {
+            self.exit_owner = try allocator.create(Owner);
+            self.exit_owner.?.* = .{ .allocator = allocator };
+        }
+        try self.sealRoots(allocator);
         for (self.ports) |port| {
             if (!port.kind.isBoolean()) {
                 self.boolean_interface = false;
@@ -541,6 +545,11 @@ pub const EffectSummary = struct {
             break;
         };
         return self.*;
+    }
+
+    fn sealRoots(self: *EffectSummary, allocator: std.mem.Allocator) !void {
+        self.owner = try allocator.create(RootOwner);
+        self.owner.?.* = .{ .lifetime = .{ .allocator = allocator } };
     }
 
     pub fn hasExclusiveRoots(self: *const EffectSummary) bool {
@@ -564,15 +573,15 @@ pub const EffectSummary = struct {
         var result = self.*;
         result.owner = null;
         result.checks = .empty;
-        result.outputs = .empty;
         graph.owner.references += 1;
+        if (result.exit_owner) |exit| exit.references += 1;
         errdefer result.deinit(allocator);
         try result.checks.appendSlice(allocator, self.checks.items);
-        try result.outputs.appendSlice(allocator, self.outputs.items);
         for (result.checks.items) |*check| {
             if (check.origin) |origin| check.origin = try binding.resolve(binding.context, allocator, origin);
         }
-        return result.seal(allocator);
+        try result.sealRoots(allocator);
+        return result;
     }
 
     pub fn deinit(self: *EffectSummary, allocator: std.mem.Allocator) void {
@@ -596,7 +605,15 @@ pub const EffectSummary = struct {
             self.nodes.deinit(storage_allocator);
         }
         self.checks.deinit(storage_allocator);
-        self.outputs.deinit(storage_allocator);
+        if (self.exit_owner) |exit| {
+            exit.references -= 1;
+            if (exit.references == 0) {
+                self.outputs.deinit(exit.allocator);
+                exit.allocator.destroy(exit);
+            }
+        } else {
+            self.outputs.deinit(storage_allocator);
+        }
     }
 
     pub fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !EffectSummary {
@@ -3843,6 +3860,7 @@ test "sparse compositional graph keeps diagnostic fingerprints local to publishe
     var rebound = try original.bindDiagnostics(allocator, .{ .context = &context, .resolve = Remap.resolve });
     defer rebound.deinit(allocator);
     try std.testing.expectEqual(original.nodes.items.ptr, rebound.nodes.items.ptr);
+    try std.testing.expectEqual(original.outputs.items.ptr, rebound.outputs.items.ptr);
     try std.testing.expect(original_hash != try rebound.rootHash());
     try std.testing.expect(!try original.sameEffect(allocator, &rebound));
 
@@ -4048,4 +4066,44 @@ test "sparse compositional graph closes renewal without updating a snapshot of t
         }
     }
     try std.testing.expect(fails);
+}
+
+test "sparse compositional graph rebinds diagnostics without copying large exits" {
+    const allocator = std.testing.allocator;
+    const Remap = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, origin: DiagnosticId) anyerror!DiagnosticId {
+            return @enumFromInt(@intFromEnum(origin) + 1);
+        }
+    };
+    var context: u8 = 0;
+    var allocated: [2]usize = undefined;
+    for ([_]usize{ 1, 4096 }, &allocated) |count, *bytes| {
+        var original_allocator = std.testing.FailingAllocator.init(allocator, .{});
+        const owner = original_allocator.allocator();
+        const ports = try allocator.alloc(Property, count);
+        defer allocator.free(ports);
+        for (ports, 0..) |*port, index|
+            port.* = .{ .region = @intCast(index), .kind = .occupancy };
+        var body: Block = .{};
+        defer body.deinit(allocator);
+        try body.emit(allocator, ports[0], .{ .require = true });
+
+        var tracker = std.testing.FailingAllocator.init(allocator, .{});
+        const caller = tracker.allocator();
+        var rebound = blk: {
+            var original = try EffectSummary.publish(owner, &body, ports);
+            defer original.deinit(owner);
+            break :blk try original.bindDiagnostics(caller, .{ .context = &context, .resolve = Remap.resolve });
+        };
+        {
+            defer rebound.deinit(caller);
+            bytes.* = tracker.allocated_bytes;
+            try std.testing.expectEqual(count, rebound.outputs.items.len);
+            try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = true }, rebound.exitLeaf(0, &.{}, null).?);
+            try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(1)), rebound.checks.items[0].origin);
+        }
+        try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
+        try std.testing.expectEqual(original_allocator.allocated_bytes, original_allocator.freed_bytes);
+    }
+    try std.testing.expectEqual(allocated[0], allocated[1]);
 }
