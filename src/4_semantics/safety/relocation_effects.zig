@@ -107,8 +107,8 @@ pub const ReducedRelocations = struct {
                 try storage_formals.append(allocator, binding);
             }
             for (input, 0..) |binding, index| {
-                const ty = graph.semanticType(graph.binding(binding).ty);
-                if (ty == .builtin and ty.builtin == .Bool) {
+                const fact = valueFact(graph, graph.binding(binding).ty);
+                if (fact == .boolean or fact == .choice_tag) {
                     const property: Property = .{ .region = @intCast(index), .kind = .control };
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });
@@ -216,10 +216,9 @@ pub const ReducedRelocations = struct {
                             defer reads.deinit(allocator);
                             for (arguments) |argument| {
                                 const operand = graph.node(argument.value);
-                                if (operand.ty != null and valueFact(graph, operand.ty.?) == .initialization) {
+                                const fact = if (operand.ty) |ty| valueFact(graph, ty) else null;
+                                if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal)) {
                                     try requirePlainValue(allocator, graph, argument.value, input, storage_formals.items, &locals, ports.items, &sites, &reads);
-                                } else if (operand.ty != null and valueFact(graph, operand.ty.?) == .choice_tag) {
-                                    return error.UnsupportedBody;
                                 } else switch (operand.content) {
                                     .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                                     else => return error.UnsupportedBody,
@@ -246,6 +245,15 @@ pub const ReducedRelocations = struct {
                                             continue;
                                         }
                                     }
+                                }
+                                if (formal.property.kind == .control and valueFact(graph, graph.binding(formal.binding).ty) == .choice_tag) {
+                                    const operand = graph.node(argument).content;
+                                    slot.* = switch (operand) {
+                                        .binding_use => |binding| choiceCoordinate(&locals, boundary.items, binding) orelse return error.UnsupportedBody,
+                                        .choice_literal => |literal| EffectSummary.literalControlBinding(try choiceTag(graph, literal.choice_type, literal.variant)),
+                                        else => return error.UnsupportedBody,
+                                    };
+                                    continue;
                                 }
                                 const ordinal = if (formal.property.kind == .control) control: {
                                     switch (try relocation.resolveControl(graph, input, argument)) {
@@ -355,7 +363,7 @@ pub const ReducedRelocations = struct {
                             if (condition.choice_test) |test_info| {
                                 const choice = graph.node(test_info.choice_value).content;
                                 if (choice == .binding_use and valueFact(graph, test_info.choice_type) == .choice_tag) {
-                                    const coordinate = locals.get(choice.binding_use) orelse return error.UnsupportedBody;
+                                    const coordinate = choiceCoordinate(&locals, boundary.items, choice.binding_use) orelse return error.UnsupportedBody;
                                     const tag = try choiceTag(graph, test_info.choice_type, test_info.variant);
                                     const matches = expected == test_info.then_has_variant;
                                     var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
@@ -434,6 +442,14 @@ pub const ReducedRelocations = struct {
                 if (variants.len == 2) return .choice_tag;
             }
             return .initialization;
+        }
+
+        fn choiceCoordinate(locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), inputs: []const FlowPublication.InputPort, binding: Graph.GlobalBindingId) ?u32 {
+            if (locals.get(binding)) |coordinate| return coordinate;
+            for (inputs, 0..) |formal, coordinate| {
+                if (formal.binding == binding and formal.property.kind == .control) return @intCast(coordinate);
+            }
+            return null;
         }
 
         fn choiceTag(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, variant: Graph.GlobalVariantId) !bool {
