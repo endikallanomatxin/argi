@@ -1639,7 +1639,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\transfer := (.source: $&Int32, .destination: $&Int32, .flag: Bool) -> () {
         \\    if false { unused := 4 }
         \\    enabled := flag
-        \\    if enabled {
+        \\    if enabled == false {} else {
         \\        while true {
         \\            relocate(source, destination)
         \\            relocate(destination, source)

@@ -239,6 +239,12 @@ const Builder = struct {
 
     fn lowerCondition(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId, take: usize, skip: usize) anyerror!usize {
         if (dataflow.constantCondition(self.semantic, expression)) |value| return if (value) take else skip;
+        if (self.booleanLiteralComparison(expression)) |test_info| {
+            return if (test_info.expected)
+                self.lowerCondition(test_info.operand, statement, take, skip)
+            else
+                self.lowerCondition(test_info.operand, statement, skip, take);
+        }
         switch (self.semantic.node(expression).content) {
             .logical_operation => |logic| {
                 const right = try self.lowerCondition(logic.right, statement, take, skip);
@@ -256,6 +262,23 @@ const Builder = struct {
                 .successors = .{ take, skip },
             }),
         }
+    }
+
+    fn booleanLiteralComparison(self: *const Builder, expression: graph.GlobalNodeId) ?struct { operand: graph.GlobalNodeId, expected: bool } {
+        const node = self.semantic.node(expression).content;
+        if (node != .comparison) return null;
+        const comparison = node.comparison;
+        if (comparison.operator != .equal and comparison.operator != .not_equal) return null;
+        const operands = [2]graph.GlobalNodeId{ comparison.left, comparison.right };
+        for (operands, 0..) |literal_id, index| {
+            const literal = self.semantic.node(literal_id).content;
+            if (literal != .bool_literal) continue;
+            const operand = operands[1 - index];
+            const ty = self.semantic.node(operand).ty orelse return null;
+            if (!types.isBuiltin(self.semantic, ty, .Bool)) return null;
+            return .{ .operand = operand, .expected = literal.bool_literal == (comparison.operator == .equal) };
+        }
+        return null;
     }
 
     fn conditionChoiceTest(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId) ?primitives.ChoiceTagTest(graph.Ids) {
