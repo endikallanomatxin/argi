@@ -37,6 +37,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
+          # A restored Zig cache can reference a missing compiler_rt.lib.
+          use-cache: 'false'
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
