@@ -127,9 +127,38 @@ fn inferRelocationBody(
     errdefer result.deinitOwned(allocator);
     var aliases: InputAliases = .empty;
     defer aliases.deinit(allocator);
-    switch (try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases)) {
-        .next, .leave_function => {},
-        .break_loop, .continue_loop => return error.UnsupportedBody,
+    const Flow = @import("structured_flow.zig").Flow;
+    const flow = try Flow.lower(allocator, graph, body);
+    defer allocator.free(flow.blocks);
+    const visited = try allocator.alloc(?usize, flow.blocks.len);
+    defer allocator.free(visited);
+    @memset(visited, null);
+    var current = flow.entry;
+    while (current != flow.normal_exit and current != flow.return_exit) {
+        if (visited[current]) |start| {
+            try result.operations.insert(allocator, start, .repeat_forever);
+            result.has_normal_exit = false;
+            break;
+        }
+        visited[current] = result.operations.items.len;
+        const block = flow.blocks[current];
+        switch (block.action) {
+            .none => {},
+            .statement => |statement| {
+                _ = try lowerRelocation(summaries, &result, statement, result.formals, &aliases);
+                if (!result.has_normal_exit) break;
+            },
+            .leave_scope => |scope| {
+                const lexical = graph.blocks.items[@intFromEnum(scope)];
+                const nodes = graph.node_refs.items[lexical.nodes.start..][0..lexical.nodes.len];
+                if (lexical.ret_val) |value| {
+                    if (nodes.len == 0 or nodes[nodes.len - 1] != value)
+                        return error.UnsupportedBody;
+                }
+            },
+            .condition, .switch_value, .switch_case => return error.UnsupportedBody,
+        }
+        current = block.successors[0] orelse return error.UnsupportedBody;
     }
     try compactRelocationBoundary(allocator, &result);
     return result;
@@ -182,7 +211,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
 
 const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
 
-const Flow = enum { next, leave_function, break_loop, continue_loop };
+const StatementFlow = enum { next, leave_function };
 
 fn lowerRelocationBlock(
     summaries: *RelocationSummaries,
@@ -190,7 +219,7 @@ fn lowerRelocationBlock(
     block_id: Graph.GlobalBlockId,
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
-) anyerror!Flow {
+) anyerror!StatementFlow {
     const incoming_aliases = aliases.count();
     defer aliases.shrinkRetainingCapacity(incoming_aliases);
     const graph = summaries.graph;
@@ -213,45 +242,12 @@ fn lowerRelocation(
     statement: Graph.GlobalNodeId,
     formals: []const Graph.GlobalBindingId,
     aliases: *InputAliases,
-) anyerror!Flow {
+) anyerror!StatementFlow {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
     const node = graph.node(statement).content;
     switch (node) {
-        .code_block, .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
-        .if_statement => |branch| {
-            const take_then = @import("finite_dataflow.zig").constantCondition(graph, branch.condition) orelse return error.UnsupportedBody;
-            const selected = (if (take_then) branch.then_block else branch.else_block) orelse return .next;
-            return lowerRelocationBlock(summaries, effect, selected, formals, aliases);
-        },
-        .while_statement, .for_statement => {
-            const loop = @import("finite_dataflow.zig").SemanticLoop.fromNode(graph.node(statement));
-            const incoming_aliases = aliases.count();
-            defer aliases.shrinkRetainingCapacity(incoming_aliases);
-            if (loop.initializer) |initializer| {
-                const flow = try lowerRelocation(summaries, effect, initializer, formals, aliases);
-                if (flow != .next) return flow;
-            }
-            const enters = loop.literalCondition(graph) orelse return error.UnsupportedBody;
-            if (!enters) return .next;
-            const start = effect.operations.items.len;
-            switch (try lowerRelocationBlock(summaries, effect, loop.body, formals, aliases)) {
-                .break_loop => return .next,
-                .leave_function => return .leave_function,
-                .next, .continue_loop => {},
-            }
-            if (loop.control.increment) |increment| {
-                if (try lowerRelocation(summaries, effect, increment, formals, aliases) != .next)
-                    return error.UnsupportedBody;
-            }
-            // The body always reaches the backedge. Nothing in this
-            // function can execute after the loop.
-            try effect.operations.insert(allocator, start, .repeat_forever);
-            effect.has_normal_exit = false;
-            return .leave_function;
-        },
-        .break_statement => return .break_loop,
-        .continue_statement => return .continue_loop,
+        .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
         .abort_statement => {
             effect.has_normal_exit = false;
             try effect.operations.append(allocator, .stop);
