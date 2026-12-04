@@ -46,10 +46,108 @@ pub const ReducedRelocations = struct {
             return publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
         }
 
+        pub fn inferFlow(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !FlowPublication {
+            const allocator = self.lowering.allocator;
+            const graph = self.lowering.graph;
+            const signature = graph.function(function);
+            if (signature.output.len != 0 or signature.input.len != signature.input_bindings.len)
+                return error.UnsupportedBody;
+            const input = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+            const body = signature.body orelse return error.UnsupportedBody;
+            const Flow = @import("structured_flow.zig").Flow;
+            const flow = try Flow.lowerEffects(allocator, graph, body);
+            defer flow.deinit(allocator);
+            var ports: std.ArrayList(Property) = .empty;
+            defer ports.deinit(allocator);
+            var storage_formals: std.ArrayList(@import("../global/graph.zig").GlobalBindingId) = .empty;
+            defer storage_formals.deinit(allocator);
+            for (input) |binding| {
+                const ty = graph.semanticType(graph.binding(binding).ty);
+                if (ty != .pointer or ty.pointer.mutability != .read_write) continue;
+                try ports.appendSlice(allocator, &semantics.regionPorts(@intCast(storage_formals.items.len)));
+                try storage_formals.append(allocator, binding);
+            }
+            for (input, 0..) |binding, index| {
+                const ty = graph.semanticType(graph.binding(binding).ty);
+                if (ty == .builtin and ty.builtin == .Bool)
+                    try ports.append(allocator, .{ .region = @intCast(index), .kind = .control });
+            }
+
+            const Row = struct {
+                effects: [2]?EffectSummary = .{ null, null },
+                edges: [2]EffectSummary.FlowEdge = undefined,
+            };
+            const rows = try allocator.alloc(Row, flow.blocks.len);
+            @memset(rows, .{});
+            defer {
+                for (rows) |*row| for (&row.effects) |*effect| {
+                    if (effect.*) |*owned| owned.deinit(allocator);
+                };
+                allocator.free(rows);
+            }
+            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len);
+            defer allocator.free(edges);
+            var sites: std.ArrayList(DiagnosticSite) = .empty;
+            errdefer sites.deinit(allocator);
+            self.lowering.publication = .{ .context = self, .publish = publishInferred };
+            defer self.lowering.publication = null;
+            var identity = try EffectSummary.publish(allocator, &.{}, ports.items);
+            defer identity.deinit(allocator);
+            for (flow.blocks, rows, edges, 0..) |block, *row, *out, index| {
+                if (index == flow.return_exit) {
+                    row.edges[0] = .{ .target = flow.normal_exit, .effect = &identity };
+                    out.* = row.edges[0..1];
+                    continue;
+                }
+                var buffer: [2]Flow.Edge = undefined;
+                const successors = flow.edges(index, &buffer);
+                out.* = row.edges[0..successors.len];
+                for (successors, 0..) |edge, slot| {
+                    row.effects[slot] = switch (block.action) {
+                        .none, .leave_scope => identity.share(),
+                        .statement => |statement| blk: {
+                            var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
+                            defer lowered.releaseOperations(allocator);
+                            try relocation.lowerStatement(&self.lowering, &lowered, statement);
+                            break :blk try compileSequence(allocator, lowered.operations.items, ports.items, &sites, &self.cache, &self.lowering);
+                        },
+                        .condition => |condition| blk: {
+                            const expression = graph.node(condition.expression).content;
+                            if (expression != .binding_use) return error.UnsupportedBody;
+                            const ordinal = std.mem.indexOfScalar(@TypeOf(expression.binding_use), input, expression.binding_use) orelse
+                                return error.UnsupportedBody;
+                            const binding = graph.binding(expression.binding_use);
+                            const ty = graph.semanticType(binding.ty);
+                            if (binding.mutability != .constant or ty != .builtin or ty.builtin != .Bool) return error.UnsupportedBody;
+                            var guard: effect_block.Block = .{};
+                            defer guard.deinit(allocator);
+                            try guard.emit(allocator, .{ .region = @intCast(ordinal), .kind = .control }, .{ .require = edge.outcome == .matched });
+                            break :blk try EffectSummary.publishBlock(allocator, &guard, ports.items, 0);
+                        },
+                        .switch_value, .switch_case => return error.UnsupportedBody,
+                    };
+                    row.edges[slot] = .{ .target = edge.destination, .effect = &row.effects[slot].? };
+                }
+            }
+            var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
+            errdefer effects.deinit(allocator);
+            return .{ .effects = effects, .diagnostic_sites = try sites.toOwnedSlice(allocator) };
+        }
+
         fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !bool {
             const self: *Publisher = @ptrCast(@alignCast(context));
             const publication = try publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
             return publication.effect.has_normal_exit;
+        }
+    };
+
+    pub const FlowPublication = struct {
+        effects: EffectSummary.Closure,
+        diagnostic_sites: []DiagnosticSite,
+
+        pub fn deinit(self: *FlowPublication, allocator: std.mem.Allocator) void {
+            self.effects.deinit(allocator);
+            allocator.free(self.diagnostic_sites);
         }
     };
 

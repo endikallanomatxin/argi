@@ -42,7 +42,7 @@ pub const RelocationSummary = struct {
     operations: std.ArrayList(Operation) = .empty,
     backedge_start: ?usize = null,
 
-    fn releaseOperations(self: *RelocationSummary, allocator: std.mem.Allocator) void {
+    pub fn releaseOperations(self: *RelocationSummary, allocator: std.mem.Allocator) void {
         for (self.operations.items) |operation| {
             if (operation == .call) allocator.free(operation.call.mapping);
         }
@@ -202,6 +202,15 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     };
     allocator.free(summary.formals);
     summary.formals = formals;
+}
+
+/// Lower a statement whose inputs are already named by the function boundary.
+pub fn lowerStatement(summaries: *RelocationSummaries, effect: *RelocationSummary, statement: Graph.GlobalNodeId) !void {
+    // Declarations require a binding environment shared across CFG edges.
+    if (summaries.graph.node(statement).content == .binding_declaration) return error.UnsupportedBody;
+    var aliases: InputAliases = .empty;
+    defer aliases.deinit(summaries.allocator);
+    try lowerRelocation(summaries, effect, statement, effect.formals, &aliases);
 }
 
 const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);

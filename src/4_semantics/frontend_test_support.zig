@@ -1628,3 +1628,60 @@ test "sparse compositional graph publishes divergence after a real relocation ca
         }.check,
     });
 }
+
+test "sparse compositional graph publishes a runtime branch over a real relocation" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "conditional_relocation",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\transfer := (.source: $&Int32, .destination: $&Int32, .flag: Bool) -> () {
+        \\    if flag { relocate(source, destination) }
+        \\}
+        \\main := () -> () {
+        \\    source :: Int32 = 1
+        \\    destination : Int32
+        \\    transfer($&source, $&destination, true)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "transfer"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingRelocation;
+                var publication = try publisher.inferFlow(function);
+                defer publication.deinit(allocator);
+
+                for ([_]bool{ false, true }) |flag| {
+                    const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+                    const entry = [_]Effect.Value{
+                        .{ .boolean = true },  .{ .boolean = true }, generation, .{ .custody = 0 },
+                        .{ .boolean = false }, .{ .boolean = true }, generation, .{ .custody = null },
+                        .{ .boolean = flag },
+                    };
+                    var normal: usize = 0;
+                    for (publication.effects.effects.items) |*effect| {
+                        var output: [entry.len]Effect.Value = undefined;
+                        switch (try effect.executeChecked(allocator, &.{ 0, 0, 0, 0, 1, 1, 1, 1, 0 }, &entry, &output, 1)) {
+                            .disabled => {},
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => {
+                                normal += 1;
+                                try std.testing.expectEqual(!flag, output[0].boolean);
+                                try std.testing.expectEqual(flag, output[4].boolean);
+                                try std.testing.expectEqual(if (flag) @as(?u32, 0) else null, output[7].custody);
+                            },
+                        }
+                    }
+                    try std.testing.expectEqual(@as(usize, 1), normal);
+                }
+            }
+        }.check,
+    });
+}
