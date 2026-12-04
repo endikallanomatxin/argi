@@ -5,12 +5,36 @@ pub const Region = relocation_semantics.Region;
 const Graph = @import("../global/graph.zig");
 
 pub const RelocationSummary = struct {
-    const Operation = union(enum) {
+    pub const Operation = union(enum) {
         stop,
         repeat_forever,
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
         invalidate: struct { region: Region, site: Graph.GlobalNodeId },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
+
+        pub const Elementary = struct {
+            instructions: relocation_semantics.Instructions,
+            site: ?Graph.GlobalNodeId = null,
+        };
+
+        pub fn elementary(self: Operation) ?Elementary {
+            return switch (self) {
+                .call, .repeat_forever => null,
+                .stop => stop: {
+                    var instructions: relocation_semantics.Instructions = .{ .len = 1 };
+                    instructions.storage[0] = .{ .operation = .stop };
+                    break :stop .{ .instructions = instructions };
+                },
+                .move => |move| .{
+                    .instructions = relocation_semantics.instructions(.{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) }),
+                    .site = move.site,
+                },
+                .invalidate => |effect| .{
+                    .instructions = relocation_semantics.invalidationInstructions(@intFromEnum(effect.region)),
+                    .site = effect.site,
+                },
+            };
+        }
     };
 
     function: ?Graph.GlobalFunctionId = null,

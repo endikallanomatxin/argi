@@ -52,7 +52,7 @@ pub const ReducedRelocations = struct {
         return compile(allocator, summary, &cache, null);
     }
 
-    const MoveStream = struct {
+    const InstructionStream = struct {
         summary: *const relocation.RelocationSummary,
         sites: *std.ArrayList(DiagnosticSite),
         index: usize,
@@ -60,25 +60,12 @@ pub const ReducedRelocations = struct {
         instructions: ?semantics.Instructions = null,
         offset: usize = 0,
 
-        pub fn next(self: *MoveStream, allocator: std.mem.Allocator) !?effect_block.Instruction {
+        pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_block.Instruction {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
                 if (self.index == self.summary.operations.items.len) return null;
-                const operation = self.summary.operations.items[self.index];
-                switch (operation) {
-                    .call, .repeat_forever => return null,
-                    .stop => {
-                        self.index += 1;
-                        return .{ .operation = .stop };
-                    },
-                    .move => |move| {
-                        self.operation_site = move.site;
-                        self.instructions = semantics.instructions(.{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) });
-                    },
-                    .invalidate => |invalidate| {
-                        self.operation_site = invalidate.site;
-                        self.instructions = semantics.invalidationInstructions(@intFromEnum(invalidate.region));
-                    },
-                }
+                const elementary = self.summary.operations.items[self.index].elementary() orelse return null;
+                self.operation_site = elementary.site;
+                self.instructions = elementary.instructions;
                 self.index += 1;
                 self.offset = 0;
             }
@@ -89,7 +76,7 @@ pub const ReducedRelocations = struct {
             }
             return instruction;
         }
-        fn recordSite(self: *MoveStream, allocator: std.mem.Allocator, step: u32) !DiagnosticId {
+        fn recordSite(self: *InstructionStream, allocator: std.mem.Allocator, step: u32) !DiagnosticId {
             const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
             try self.sites.append(allocator, .{ .operation = self.operation_site, .call = null, .step = step });
             return @enumFromInt(origin);
@@ -184,15 +171,15 @@ pub const ReducedRelocations = struct {
                 if (!effect.has_normal_exit) break;
             }
             var next = switch (summary.operations.items[index]) {
-                .move, .invalidate, .stop => move: {
-                    var stream: MoveStream = .{
+                else => elementary: {
+                    var stream: InstructionStream = .{
                         .summary = summary,
                         .sites = sites,
                         .index = index,
                     };
                     const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
                     index = stream.index;
-                    break :move effect;
+                    break :elementary effect;
                 },
                 .repeat_forever => loop: {
                     var body = try compileSequence(allocator, summary, ports, sites, cache, lowering, index + 1);
