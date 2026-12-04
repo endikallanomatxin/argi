@@ -1637,7 +1637,8 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         .name = "conditional_relocation_loop",
         .files = &.{.{ .path = "main.rg", .code =
         \\transfer := (.source: $&Int32, .destination: $&Int32, .flag: Bool, .expected: Bool) -> () {
-        \\    if false { unused := 4 }
+        \\    skip := false
+        \\    if skip { unused := 4 }
         \\    enabled := flag
         \\    if enabled == expected {} else {
         \\        while true {
@@ -1653,7 +1654,8 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\    transfer(.flag = enabled, .destination = destination, .source = alias, .expected = false)
         \\}
         \\fixed := (.source: $&Int32, .destination: $&Int32) -> () {
-        \\    forward(source, destination, false)
+        \\    disabled := false
+        \\    forward(source, destination, disabled)
         \\}
         \\main := () -> () {
         \\    source :: Int32 = 1

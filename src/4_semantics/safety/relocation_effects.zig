@@ -160,13 +160,15 @@ pub const ReducedRelocations = struct {
                                     if (std.mem.eql(u8, graph.text(name), graph.text(argument.name)))
                                         break argument.value;
                                 } else return error.UnsupportedBody;
-                                const value = graph.node(argument).content;
-                                if (formal.property.kind == .control and value == .bool_literal) {
-                                    slot.* = EffectSummary.literalControlBinding(value.bool_literal);
-                                    continue;
-                                }
-                                const binding = try relocation.forwardedBinding(graph, argument);
-                                const ordinal = try relocation.resolveInputBinding(graph, input, binding);
+                                const ordinal = if (formal.property.kind == .control) control: {
+                                    switch (try relocation.resolveControl(graph, input, argument)) {
+                                        .literal => |value| {
+                                            slot.* = EffectSummary.literalControlBinding(value);
+                                            continue;
+                                        },
+                                        .input => |formal_index| break :control formal_index,
+                                    }
+                                } else try relocation.resolveInputBinding(graph, input, try relocation.forwardedBinding(graph, argument));
                                 const root = input[ordinal];
                                 slot.* = for (boundary.items, 0..) |actual, coordinate| {
                                     if (actual.binding == root and actual.property.kind == formal.property.kind)
@@ -194,8 +196,10 @@ pub const ReducedRelocations = struct {
                                 const binding = node.binding_declaration;
                                 const ty = graph.semanticType(graph.binding(binding).ty);
                                 if (ty == .builtin and ty.builtin == .Bool) {
-                                    const initializer = try relocation.aliasInitializer(graph, binding);
-                                    _ = try relocation.resolveInputBinding(graph, input, initializer);
+                                    const declaration = graph.binding(binding);
+                                    if (declaration.mutability != .constant or declaration.deferred_initialization)
+                                        return error.UnsupportedBody;
+                                    _ = try relocation.resolveControl(graph, input, declaration.initialization orelse return error.UnsupportedBody);
                                     break :blk identity.share();
                                 }
                             }
@@ -205,15 +209,14 @@ pub const ReducedRelocations = struct {
                             break :blk try compileSequence(allocator, lowered.operations.items, ports.items, &sites, &self.cache, &self.lowering);
                         },
                         .condition => |condition| blk: {
-                            const expression = graph.node(condition.expression).content;
-                            if (expression != .binding_use) return error.UnsupportedBody;
-                            const ordinal = try relocation.resolveInputBinding(graph, input, expression.binding_use);
-                            const binding = graph.binding(input[ordinal]);
-                            const ty = graph.semanticType(binding.ty);
-                            if (binding.mutability != .constant or ty != .builtin or ty.builtin != .Bool) return error.UnsupportedBody;
+                            const expected = edge.outcome == .matched;
+                            const ordinal = switch (try relocation.resolveControl(graph, input, condition.expression)) {
+                                .literal => |value| if (value == expected) break :blk identity.share() else continue,
+                                .input => |formal_index| formal_index,
+                            };
                             var guard: effect_block.Block = .{};
                             defer guard.deinit(allocator);
-                            try guard.emit(allocator, .{ .region = @intCast(ordinal), .kind = .control }, .{ .require = edge.outcome == .matched });
+                            try guard.emit(allocator, .{ .region = @intCast(ordinal), .kind = .control }, .{ .require = expected });
                             break :blk try EffectSummary.publishBlock(allocator, &guard, ports.items, 0);
                         },
                         .switch_value, .switch_case => return error.UnsupportedBody,

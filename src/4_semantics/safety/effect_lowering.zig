@@ -288,13 +288,39 @@ fn recordRelocation(
     try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site } });
 }
 
-pub fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+fn constantInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalNodeId {
     const local = graph.binding(id);
     const ty = graph.semanticType(local.ty);
     if (local.mutability != .constant or local.deferred_initialization or
         (ty != .pointer and !(ty == .builtin and ty.builtin == .Bool)))
         return error.UnsupportedBody;
-    return forwardedBinding(graph, local.initialization orelse return error.UnsupportedBody);
+    return local.initialization orelse error.UnsupportedBody;
+}
+
+fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+    return forwardedBinding(graph, try constantInitializer(graph, id));
+}
+
+pub const ControlOperand = union(enum) { input: usize, literal: bool };
+
+pub fn resolveControl(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.GlobalBindingId, expression: Graph.GlobalNodeId) !ControlOperand {
+    var current = expression;
+    for (0..graph.nodes.items.len) |_| {
+        switch (graph.node(current).content) {
+            .bool_literal => |value| return .{ .literal = value },
+            .binding_use => |binding| {
+                const local = graph.binding(binding);
+                const ty = graph.semanticType(local.ty);
+                if (local.mutability != .constant or ty != .builtin or ty.builtin != .Bool)
+                    return error.UnsupportedBody;
+                if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, binding)) |index|
+                    return .{ .input = index };
+                current = try constantInitializer(graph, binding);
+            },
+            else => return error.UnsupportedBody,
+        }
+    }
+    return error.UnsupportedBody;
 }
 
 pub fn resolveInputBinding(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.GlobalBindingId, binding: Graph.GlobalBindingId) !usize {
