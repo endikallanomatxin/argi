@@ -1919,9 +1919,17 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\forward := (.source: &Int32) -> (.result: Int32) {
         \\    result = read(source)
         \\}
+        \\store := (.destination: $&Int32, .value: Int32) -> () {
+        \\    destination&= value
+        \\}
+        \\update := (.destination: $&Int32) -> (.result: Int32) {
+        \\    store(destination, 42)
+        \\    result = destination&
+        \\}
         \\main := () -> (.status_code: Int32) {
-        \\    source := 42
+        \\    source :: Int32 = 42
         \\    status_code = forward(&source)
+        \\    status_code = update($&source)
         \\}
         }},
         .check_graph = struct {
@@ -1968,6 +1976,36 @@ test "sparse compositional graph preserves reference read obligations across cal
                                 const diagnostic = publication.diagnostic_sites[@intFromEnum(id)];
                                 try std.testing.expectEqual(expected_failure, @as(?u32, diagnostic.step));
                                 try std.testing.expect(diagnostic.call != null);
+                            },
+                        }
+                        reached += 1;
+                    }
+                    try std.testing.expect(reached != 0);
+                }
+
+                const update = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "update"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const updating = try publisher.inferFlow(update);
+                for ([_]bool{ true, false }) |write_allowed| {
+                    var entry = valid;
+                    entry[0] = .{ .boolean = false };
+                    entry[1] = .{ .boolean = write_allowed };
+                    var reached: usize = 0;
+                    for (updating.effects.effects.items) |*effect| {
+                        var output: [valid.len]Effect.Value = undefined;
+                        switch (try effect.executeChecked(allocator, &mapping, &entry, &output, 1)) {
+                            .disabled => continue,
+                            .normal => {
+                                try std.testing.expect(write_allowed);
+                                try std.testing.expect(output[0].boolean);
+                                try std.testing.expect(output[6].boolean);
+                            },
+                            .failure => |id| {
+                                try std.testing.expect(!write_allowed);
+                                const diagnostic = updating.diagnostic_sites[@intFromEnum(id)];
+                                try std.testing.expectEqual(Reduced.DiagnosticSite.write_authority_step, diagnostic.step);
                             },
                         }
                         reached += 1;

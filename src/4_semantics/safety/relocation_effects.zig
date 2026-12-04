@@ -21,6 +21,8 @@ pub const ReducedRelocations = struct {
         pub const read_generation_step = std.math.maxInt(u32) - 1;
         pub const read_authority_step = std.math.maxInt(u32) - 2;
         pub const read_occupancy_step = std.math.maxInt(u32) - 3;
+        pub const write_generation_step = std.math.maxInt(u32) - 4;
+        pub const write_authority_step = std.math.maxInt(u32) - 5;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
@@ -303,6 +305,27 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
+                            if (node == .pointer_assignment) {
+                                const assignment = node.pointer_assignment;
+                                const pointer_type = graph.node(assignment.pointer).ty orelse return error.UnsupportedBody;
+                                const pointer = graph.semanticType(pointer_type);
+                                if (pointer != .pointer or pointer.pointer.mutability != .read_write or
+                                    valueFact(graph, pointer.pointer.child) == null)
+                                    return error.UnsupportedBody;
+                                const binding = try relocation.forwardedBinding(graph, assignment.pointer);
+                                const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage_formals.items, binding));
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, generationCheck(region));
+                                try requirePlainValue(allocator, graph, assignment.value, input, storage_formals.items, &locals, ports.items, &sites, &operations);
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
+                                try operations.append(allocator, .{ .operation = .{ .property = .{
+                                    .target = .{ .region = region, .kind = .occupancy },
+                                    .action = .{ .set = true },
+                                } } });
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                break :blk try identity.publishOnInterface(allocator, &instructions);
+                            }
                             if (node == .binding_declaration) {
                                 const declaration = graph.binding(node.binding_declaration);
                                 const ty = graph.semanticType(declaration.ty);
@@ -426,26 +449,9 @@ pub const ReducedRelocations = struct {
                     .dereference => |read| {
                         const binding = try relocation.forwardedBinding(graph, read.pointer);
                         const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage, binding));
-                        const requirements = [_]struct { operation: effect_instruction.Instruction.PropertyOperation, step: u32 }{
-                            .{ .operation = .{
-                                .target = .{ .region = region, .kind = .generation },
-                                .other = .{ .region = region, .kind = .generation_snapshot },
-                                .action = .require_same,
-                            }, .step = DiagnosticSite.read_generation_step },
-                            .{ .operation = .{
-                                .target = .{ .region = region, .kind = .read_authority },
-                                .action = .{ .require = true },
-                            }, .step = DiagnosticSite.read_authority_step },
-                            .{ .operation = .{
-                                .target = .{ .region = region, .kind = .occupancy },
-                                .action = .{ .require = true },
-                            }, .step = DiagnosticSite.read_occupancy_step },
-                        };
-                        for (requirements) |requirement| {
-                            const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
-                            try sites.append(allocator, .{ .operation = site, .call = null, .step = requirement.step });
-                            try operations.append(allocator, .{ .operation = .{ .property = requirement.operation }, .diagnostic = diagnostic });
-                        }
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, generationCheck(region));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     },
                     .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
                     .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
@@ -460,6 +466,31 @@ pub const ReducedRelocations = struct {
                     else => return error.UnsupportedBody,
                 }
             }
+        }
+
+        fn generationCheck(region: u32) effect_instruction.Instruction.PropertyOperation {
+            return .{
+                .target = .{ .region = region, .kind = .generation },
+                .other = .{ .region = region, .kind = .generation_snapshot },
+                .action = .require_same,
+            };
+        }
+
+        fn booleanCheck(region: u32, kind: Property.Kind) effect_instruction.Instruction.PropertyOperation {
+            return .{ .target = .{ .region = region, .kind = kind }, .action = .{ .require = true } };
+        }
+
+        fn appendAccessCheck(
+            allocator: std.mem.Allocator,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+            site: Site,
+            step: u32,
+            operation: effect_instruction.Instruction.PropertyOperation,
+        ) !void {
+            const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
+            try sites.append(allocator, .{ .operation = site, .call = null, .step = step });
+            try operations.append(allocator, .{ .operation = .{ .property = operation }, .diagnostic = diagnostic });
         }
 
         const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact };
