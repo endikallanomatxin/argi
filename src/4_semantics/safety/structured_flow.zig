@@ -246,6 +246,18 @@ const Builder = struct {
                 self.lowerCondition(test_info.operand, statement, skip, take);
         }
         switch (self.semantic.node(expression).content) {
+            .comparison => |comparison| {
+                if (self.expand_sequences and self.isBooleanEquality(comparison)) {
+                    const equal = if (comparison.operator == .equal) take else skip;
+                    const unequal = if (comparison.operator == .equal) skip else take;
+                    // Each path evaluates the RHS once. Keep it as a
+                    // condition node instead of recursively expanding it
+                    // twice when it is itself a compound expression.
+                    const left_true = try self.conditionNode(comparison.right, statement, equal, unequal);
+                    const left_false = try self.conditionNode(comparison.right, statement, unequal, equal);
+                    return self.lowerCondition(comparison.left, statement, left_true, left_false);
+                }
+            },
             .logical_operation => |logic| {
                 const right = try self.lowerCondition(logic.right, statement, take, skip);
                 return switch (logic.operator) {
@@ -253,15 +265,29 @@ const Builder = struct {
                     .or_ => self.lowerCondition(logic.left, statement, take, right),
                 };
             },
-            else => return self.append(.{
-                .action = .{ .condition = .{
-                    .expression = expression,
-                    .statement = statement,
-                    .choice_test = self.conditionChoiceTest(expression, statement),
-                } },
-                .successors = .{ take, skip },
-            }),
+            else => {},
         }
+        return self.conditionNode(expression, statement, take, skip);
+    }
+
+    fn conditionNode(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId, take: usize, skip: usize) !usize {
+        return self.append(.{
+            .action = .{ .condition = .{
+                .expression = expression,
+                .statement = statement,
+                .choice_test = self.conditionChoiceTest(expression, statement),
+            } },
+            .successors = .{ take, skip },
+        });
+    }
+
+    fn isBooleanEquality(self: *const Builder, comparison: @FieldType(graph.Node.Content, "comparison")) bool {
+        if (comparison.operator != .equal and comparison.operator != .not_equal) return false;
+        for ([_]graph.GlobalNodeId{ comparison.left, comparison.right }) |id| {
+            const ty = self.semantic.node(id).ty orelse return false;
+            if (!types.isBuiltin(self.semantic, ty, .Bool)) return false;
+        }
+        return true;
     }
 
     fn booleanLiteralComparison(self: *const Builder, expression: graph.GlobalNodeId) ?struct { operand: graph.GlobalNodeId, expected: bool } {
