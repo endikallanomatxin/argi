@@ -511,6 +511,7 @@ pub const EffectSummary = struct {
         const TermCopy = struct {
             offset: u32,
             redirects: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+            inputs: std.ArrayList(Id) = .empty,
             dirty: std.PriorityQueue(Id, void, compare) = .empty,
 
             fn compare(_: void, left: Id, right: Id) std.math.Order {
@@ -519,6 +520,7 @@ pub const EffectSummary = struct {
 
             fn deinit(self: *TermCopy, allocator: std.mem.Allocator) void {
                 self.redirects.deinit(allocator);
+                self.inputs.deinit(allocator);
                 self.dirty.deinit(allocator);
             }
 
@@ -548,6 +550,17 @@ pub const EffectSummary = struct {
                 std.debug.assert(builder.effect.nodes.items[@intFromEnum(local)] == .input);
                 std.debug.assert(@intFromEnum(producer) < self.offset + 2);
                 try self.redirect(builder, allocator, local, producer);
+            }
+
+            fn connectEntries(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, caller: ?*const EffectSummary, prior: ?*const TermCopy) !void {
+                for (self.inputs.items) |input| {
+                    const port = builder.effect.nodes.items[@intFromEnum(input)].input;
+                    const producer = boundControl(port) orelse if (caller) |summary|
+                        prior.?.root(summary.outputs.items[port])
+                    else
+                        continue;
+                    try self.redirect(builder, allocator, input, producer);
+                }
             }
 
             fn recordChecks(copy: *const TermCopy, builder: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary) !bool {
@@ -647,13 +660,8 @@ pub const EffectSummary = struct {
                 }
                 const id = try self.appendTerm(allocator, node);
                 if (changed) try copy.dirty.push(allocator, id);
-            }
-            if (binding != null) {
-                for (self.effect.nodes.items[start..], start..) |node, index| {
-                    if (node != .input) continue;
-                    const literal = boundControl(node.input) orelse continue;
-                    try copy.redirect(self, allocator, @enumFromInt(index), literal);
-                }
+                if (node == .input and (prefix != null or boundControl(node.input) != null))
+                    try copy.inputs.append(allocator, id);
             }
             return copy;
         }
@@ -1324,14 +1332,7 @@ pub const EffectSummary = struct {
         }
         var imported = try builder.copyTerms(allocator, self, substitution, prefix);
         defer imported.deinit(allocator);
-        if (prefix) |effect| {
-            for (self.nodes.items[2..], 2..) |node, index| {
-                if (node != .input) continue;
-                const port = if (substitution) |binding| binding[node.input] else node.input;
-                if (boundControl(port) != null) continue;
-                try imported.connectInput(&builder, allocator, @enumFromInt(index), prior.root(effect.outputs.items[port]));
-            }
-        }
+        try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
         try coalesceCopiedTerms(&builder, allocator, &imported);
         builder.diagnostic_binding = diagnostics;
@@ -5008,6 +5009,7 @@ test "sparse compositional graph reduces copied alias and control predicates aft
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null);
     defer copy.deinit(allocator);
+    try copy.connectEntries(&target, allocator, null, null);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
     try std.testing.expectEqual(EffectSummary.Id.yes, copy.root(control));
     try std.testing.expectEqual(EffectSummary.Id.no, copy.root(guard));
