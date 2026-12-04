@@ -661,7 +661,7 @@ pub const EffectSummary = struct {
                                 select.read = switch (control) {
                                     .input => |port| port,
                                     .constant => |value| literalControlBinding(value),
-                                    else => unreachable,
+                                    else => return error.UnsupportedControlValue,
                                 };
                                 select.write = select.read;
                             }
@@ -1291,10 +1291,7 @@ pub const EffectSummary = struct {
             if (index >= ports.len) return error.InvalidInterface;
             const actual = ports[index].kind;
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
-            if (formal.kind.isControl()) {
-                if (formal.kind == .local_control and !std.meta.eql(formal, ports[index])) return error.InvalidInterface;
-                continue;
-            }
+            if (formal.kind.isControl()) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;

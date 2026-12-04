@@ -245,7 +245,7 @@ fn measureEffectDags(io: std.Io, allocator: std.mem.Allocator, pipeline: *const 
         elapsed += start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
         const publication = result catch |err| {
             switch (err) {
-                error.UnsupportedBody, error.RecursiveEffect => {},
+                error.UnsupportedBody, error.RecursiveEffect, error.UnsupportedControlValue => {},
                 else => return err,
             }
             const entry = try failures.getOrPutValue(allocator, @errorName(err), 0);

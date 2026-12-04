@@ -105,13 +105,13 @@ pub const ReducedRelocations = struct {
             }
 
             const input_count = ports.items.len;
-            var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Property) = .empty;
+            var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer locals.deinit(allocator);
             for (results) |result| {
                 const ty = graph.semanticType(graph.binding(result).ty);
                 if (ty != .builtin or ty.builtin != .Bool) return error.UnsupportedBody;
                 const property: Property = .{ .region = @intFromEnum(result), .kind = .local_control };
-                try locals.put(allocator, result, property);
+                try locals.put(allocator, result, @intCast(ports.items.len));
                 try ports.append(allocator, property);
             }
             const public_count = ports.items.len;
@@ -121,11 +121,15 @@ pub const ReducedRelocations = struct {
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
                 const ty = graph.semanticType(binding.ty);
-                if (ty != .builtin or ty.builtin != .Bool or binding.mutability != .variable or
-                    binding.deferred_initialization or binding.initialization == null) continue;
+                if (ty != .builtin or ty.builtin != .Bool or binding.deferred_initialization or binding.initialization == null) continue;
+                if (binding.mutability == .constant) {
+                    const value = graph.node(binding.initialization.?).content;
+                    const candidate = if (value == .struct_field_access) graph.node(value.struct_field_access.value).content else value;
+                    if (candidate != .function_call) continue;
+                }
                 const property: Property = .{ .region = @intFromEnum(node.binding_declaration), .kind = .local_control };
                 if (locals.contains(node.binding_declaration)) continue;
-                try locals.put(allocator, node.binding_declaration, property);
+                try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
                 try ports.append(allocator, property);
             }
 
@@ -172,8 +176,19 @@ pub const ReducedRelocations = struct {
                 var buffer: [2]Flow.Edge = undefined;
                 const successors = flow.edges(index, &buffer);
                 for (successors) |edge| {
-                    if (block.action == .statement) {
-                        const node = graph.node(block.action.statement).content;
+                    const statement_site = if (block.action == .statement) block.action.statement else null;
+                    const write = if (statement_site) |site| controlWrite(graph, site, &locals) else null;
+                    if (statement_site) |site| {
+                        var call_site = if (write) |update| update.operand else site;
+                        var result_index: u32 = 0;
+                        if (write != null) {
+                            const value = graph.node(call_site).content;
+                            if (value == .struct_field_access) {
+                                result_index = value.struct_field_access.field_index;
+                                call_site = value.struct_field_access.value;
+                            }
+                        }
+                        const node = graph.node(call_site).content;
                         if (node == .function_call and node.function_call.callee_value == null and
                             graph.function(node.function_call.callee).safety_primitive == .none)
                         {
@@ -191,9 +206,7 @@ pub const ReducedRelocations = struct {
                                     const operand = graph.node(argument).content;
                                     if (operand == .binding_use) {
                                         if (locals.get(operand.binding_use)) |local| {
-                                            slot.* = @intCast(for (ports.items, 0..) |property, coordinate| {
-                                                if (std.meta.eql(property, local)) break coordinate;
-                                            } else unreachable);
+                                            slot.* = local;
                                             continue;
                                         }
                                     }
@@ -213,10 +226,13 @@ pub const ReducedRelocations = struct {
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }
-                            // A statement discards Bool results. Inference
-                            // has already ruled out reads of their entry slots.
-                            @memset(mapping[callee.inputs.len..], EffectSummary.literalControlBinding(false));
-                            var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = block.action.statement };
+                            const results_mapping = mapping[callee.inputs.len..];
+                            @memset(results_mapping, EffectSummary.literalControlBinding(false));
+                            if (write) |update| {
+                                if (result_index >= results_mapping.len) return error.UnsupportedBody;
+                                results_mapping[result_index] = update.target;
+                            }
+                            var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
                             for (callee.effects.effects.items) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 const bound = try alternative.composeBound(allocator, ports.items, mapping, null, .{
@@ -232,35 +248,24 @@ pub const ReducedRelocations = struct {
                     const effect = switch (block.action) {
                         .none, .leave_scope => identity.share(),
                         .statement => |statement| blk: {
-                            const node = graph.node(statement).content;
-                            const write: ?struct { target: Property, operand: Site } = switch (node) {
-                                .binding_declaration => |binding| if (locals.get(binding)) |target|
-                                    .{ .target = target, .operand = graph.binding(binding).initialization.? }
-                                else
-                                    null,
-                                .assignment => |assignment| if (locals.get(assignment.binding)) |target|
-                                    .{ .target = target, .operand = assignment.value }
-                                else
-                                    null,
-                                else => null,
-                            };
                             if (write) |update| {
+                                const target = ports.items[update.target];
                                 const value = graph.node(update.operand).content;
                                 const operation: effect_instruction.Instruction.PropertyOperation =
                                     if (value == .binding_use and locals.contains(value.binding_use))
-                                        .{ .target = update.target, .source = locals.get(value.binding_use).?, .action = .copy }
+                                        .{ .target = target, .source = ports.items[locals.get(value.binding_use).?], .action = .copy }
                                     else switch (try relocation.resolveControl(graph, input, update.operand)) {
-                                        .literal => |boolean| .{ .target = update.target, .action = .{ .set = boolean } },
-                                        .input => |ordinal| .{ .target = update.target, .source = .{ .region = @intCast(ordinal), .kind = .control }, .action = .copy },
+                                        .literal => |boolean| .{ .target = target, .action = .{ .set = boolean } },
+                                        .input => |ordinal| .{ .target = target, .source = .{ .region = @intCast(ordinal), .kind = .control }, .action = .copy },
                                     };
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = operation } }} };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
+                            const node = graph.node(statement).content;
                             if (node == .binding_declaration) {
-                                const binding = node.binding_declaration;
-                                const ty = graph.semanticType(graph.binding(binding).ty);
+                                const declaration = graph.binding(node.binding_declaration);
+                                const ty = graph.semanticType(declaration.ty);
                                 if (ty == .builtin and ty.builtin == .Bool) {
-                                    const declaration = graph.binding(binding);
                                     if (declaration.mutability != .constant or declaration.deferred_initialization)
                                         return error.UnsupportedBody;
                                     _ = try relocation.resolveControl(graph, input, declaration.initialization orelse return error.UnsupportedBody);
@@ -276,7 +281,7 @@ pub const ReducedRelocations = struct {
                             const expected = edge.outcome == .matched;
                             const value = graph.node(condition.expression).content;
                             const local = if (value == .binding_use) locals.get(value.binding_use) else null;
-                            const property = local orelse control: {
+                            const property = if (local) |coordinate| ports.items[coordinate] else control: {
                                 switch (try relocation.resolveControl(graph, input, condition.expression)) {
                                     .literal => |boolean| if (boolean == expected) break :blk identity.share() else continue,
                                     .input => |ordinal| break :control Property{ .region = @intCast(ordinal), .kind = .control },
@@ -314,6 +319,22 @@ pub const ReducedRelocations = struct {
                 .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items),
                 .inputs = inputs,
                 .results = results,
+            };
+        }
+
+        const ControlWrite = struct { target: u32, operand: Site };
+
+        fn controlWrite(graph: *const Graph.GlobalSemanticGraph, site: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32)) ?ControlWrite {
+            return switch (graph.node(site).content) {
+                .binding_declaration => |binding| .{
+                    .target = locals.get(binding) orelse return null,
+                    .operand = graph.binding(binding).initialization orelse return null,
+                },
+                .assignment => |assignment| .{
+                    .target = locals.get(assignment.binding) orelse return null,
+                    .operand = assignment.value,
+                },
+                else => null,
             };
         }
 
