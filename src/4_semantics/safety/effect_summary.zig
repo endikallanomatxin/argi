@@ -130,7 +130,24 @@ pub const EffectSummary = struct {
         check_hashes: std.ArrayList(u64) = .empty,
         generation_comparisons: usize = 0,
 
-        unreferenced: std.AutoHashMapUnmanaged(Id, void) = .empty,
+        uses: std.ArrayList(usize) = .empty,
+        unreferenced: usize = 0,
+
+        fn addUse(self: *Builder, id: Id) void {
+            const index = @intFromEnum(id);
+            if (index < 2 or index >= self.uses.items.len) return;
+            const count = &self.uses.items[index];
+            if (count.* == 0) self.unreferenced -= 1;
+            count.* += 1;
+        }
+
+        fn removeUse(self: *Builder, id: Id) void {
+            const index = @intFromEnum(id);
+            if (index < 2 or index >= self.uses.items.len) return;
+            const count = &self.uses.items[index];
+            count.* -= 1;
+            if (count.* == 0) self.unreferenced += 1;
+        }
 
         const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
 
@@ -161,8 +178,8 @@ pub const EffectSummary = struct {
                 if (check.origin) |origin| check.origin = try binding.resolve(binding.context, allocator, origin);
             }
             try self.effect.checks.append(allocator, check);
-            _ = self.unreferenced.remove(check.operand);
-            if (check.other) |other| _ = self.unreferenced.remove(other);
+            self.addUse(check.operand);
+            if (check.other) |other| self.addUse(other);
         }
 
         fn followKnownAlias(self: *const Builder, term: Id) Id {
@@ -342,7 +359,7 @@ pub const EffectSummary = struct {
             else
                 term;
             try self.effect.outputs.append(allocator, output);
-            _ = self.unreferenced.remove(output);
+            self.addUse(output);
         }
 
         fn fresh(self: *Builder, allocator: std.mem.Allocator) !Id {
@@ -364,10 +381,13 @@ pub const EffectSummary = struct {
                 const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
                 try self.effect.nodes.append(allocator, node);
                 result.value_ptr.* = @enumFromInt(index);
-                try self.unreferenced.put(allocator, result.value_ptr.*, {});
+                const previous_len = self.uses.items.len;
+                try self.uses.resize(allocator, self.effect.nodes.items.len);
+                @memset(self.uses.items[previous_len..], 0);
+                self.unreferenced += 1;
                 if (node == .select) {
-                    _ = self.unreferenced.remove(node.select.value);
-                    _ = self.unreferenced.remove(node.select.fallback);
+                    self.addUse(node.select.value);
+                    self.addUse(node.select.fallback);
                 }
             }
             return result.value_ptr.*;
@@ -391,7 +411,6 @@ pub const EffectSummary = struct {
         }
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
-            var needs_packing = self.unreferenced.count() != 0;
             const checks = self.effect.checks.items;
             if (!self.effect.has_normal_exit and checks.len != 0) {
                 const origin = checks[0].origin;
@@ -400,13 +419,37 @@ pub const EffectSummary = struct {
                 } else {
                     // There is no normal path, and every failure has
                     // the same observable diagnostic.
+                    for (checks) |check| {
+                        self.removeUse(check.operand);
+                        if (check.other) |other| self.removeUse(other);
+                    }
                     checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
                     self.effect.checks.shrinkAndFree(allocator, 1);
-                    needs_packing = self.effect.nodes.items.len > 2;
                 }
             }
-            if (needs_packing) try self.compact(allocator);
+            self.trimDeadSuffix(allocator);
+            if (self.unreferenced != 0) try self.compact(allocator);
             return self.effect.seal(allocator);
+        }
+
+        fn trimDeadSuffix(self: *Builder, allocator: std.mem.Allocator) void {
+            const original_len = self.effect.nodes.items.len;
+            var live_len = original_len;
+            // Nodes follow their producers. Removing an unused tail node
+            // can release its producers without consulting the other roots.
+            while (self.unreferenced != 0 and live_len > 2 and
+                self.uses.items[live_len - 1] == 0)
+            {
+                live_len -= 1;
+                self.unreferenced -= 1;
+                const node = self.effect.nodes.items[live_len];
+                if (node == .select) {
+                    self.removeUse(node.select.value);
+                    self.removeUse(node.select.fallback);
+                }
+            }
+            if (live_len != original_len)
+                self.effect.nodes.shrinkAndFree(allocator, live_len);
         }
 
         const Packing = struct {
@@ -665,7 +708,7 @@ pub const EffectSummary = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
-        defer builder.unreferenced.deinit(allocator);
+        defer builder.uses.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
         defer builder.generation_equality.deinit(allocator);
@@ -1076,7 +1119,7 @@ pub const EffectSummary = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
-        defer builder.unreferenced.deinit(allocator);
+        defer builder.uses.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
         defer builder.generation_equality.deinit(allocator);
@@ -1182,7 +1225,7 @@ pub const EffectSummary = struct {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
-        defer builder.unreferenced.deinit(allocator);
+        defer builder.uses.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
         defer builder.generation_equality.deinit(allocator);
@@ -1305,7 +1348,7 @@ pub const EffectSummary = struct {
             var builder: Builder = .{ .effect = try initWithInterface(allocator, first.ports, first) };
             errdefer builder.effect.deinit(allocator);
             defer builder.interned.deinit(allocator);
-            defer builder.unreferenced.deinit(allocator);
+            defer builder.uses.deinit(allocator);
             try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
             var yes: Import = .{ .effect = if (a.expected) first else second };
             defer yes.deinit(allocator);
@@ -2374,7 +2417,7 @@ test "sparse compositional graph imports a shared boundary producer once" {
     var builder: EffectSummary.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, left.nodes.items[0..2]);
     var prefix: EffectSummary.Import = .{ .effect = &left };
     defer prefix.memo.deinit(allocator);
@@ -3178,7 +3221,7 @@ test "sparse compositional graph reduces definite generation comparisons" {
     var builder: EffectSummary.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const first_name = try builder.fresh(allocator);
     const second_name = try builder.fresh(allocator);
@@ -3413,7 +3456,7 @@ test "sparse compositional graph indexes distinct generation obligations" {
     var builder: EffectSummary.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     defer builder.generation_equality.deinit(allocator);
     defer builder.checked_generations.deinit(allocator);
     defer builder.check_hashes.deinit(allocator);
@@ -3654,7 +3697,7 @@ test "sparse compositional graph propagates separation through proven aliases" {
     var builder: EffectSummary.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     defer builder.passed.deinit(allocator);
     defer builder.known_alias.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -4106,7 +4149,7 @@ test "sparse compositional graph reduces separated writes before building read t
     var builder: EffectSummary.Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, &.{ a, b }) } };
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     defer builder.known_alias.deinit(allocator);
     defer builder.writes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -4127,7 +4170,7 @@ test "sparse compositional graph skips a large branch after a prefix separation 
     var builder: EffectSummary.Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, &ports) } };
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     defer builder.passed.deinit(allocator);
     defer builder.known_alias.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -4247,7 +4290,7 @@ test "sparse compositional graph bounds write storage by distinct ports" {
     defer builder.effect.deinit(tracked);
     defer builder.writes.deinit(tracked);
     defer builder.interned.deinit(tracked);
-    defer builder.unreferenced.deinit(tracked);
+    defer builder.uses.deinit(tracked);
 
     for (0..ports.len) |port| try builder.write(tracked, @intCast(port), .occupancy, .no);
     const allocated = tracker.allocated_bytes;
@@ -4274,7 +4317,7 @@ test "sparse compositional graph a proven alias hides earlier writes before term
     defer builder.writes.deinit(allocator);
     defer builder.known_alias.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     for (1..ports.len - 1) |port| try builder.write(allocator, @intCast(port), .occupancy, if (port % 2 == 0) .no else .yes);
     const last = ports.len - 1;
@@ -4636,7 +4679,7 @@ test "sparse compositional graph reduces repeated decisions at the producer edge
     var builder: EffectSummary.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
-    defer builder.unreferenced.deinit(allocator);
+    defer builder.uses.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const nested = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .yes, .fallback = .no } });
     const same = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = nested, .fallback = .no } });
@@ -4644,4 +4687,21 @@ test "sparse compositional graph reduces repeated decisions at the producer edge
     const eliminated = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .no, .fallback = nested } });
     try std.testing.expectEqual(EffectSummary.Id.no, eliminated);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
+}
+
+test "sparse compositional graph trims a dead consumer chain without renumbering live roots" {
+    const allocator = std.testing.allocator;
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.uses.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const output = try builder.intern(allocator, .{ .input = 0 });
+    try builder.appendOutput(allocator, output);
+    const dead = try builder.intern(allocator, .{ .input = 1 });
+    _ = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = dead, .fallback = output } });
+    builder.trimDeadSuffix(allocator);
+    try std.testing.expectEqual(@as(usize, 0), builder.unreferenced);
+    try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
+    try std.testing.expectEqual(output, builder.effect.outputs.items[0]);
 }
