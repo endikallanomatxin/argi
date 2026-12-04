@@ -103,6 +103,23 @@ pub const ReducedRelocations = struct {
                 }
             }
 
+            const public_count = ports.items.len;
+            var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Property) = .empty;
+            defer locals.deinit(allocator);
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const node = graph.node(block.action.statement).content;
+                if (node != .binding_declaration) continue;
+                const binding = graph.binding(node.binding_declaration);
+                const ty = graph.semanticType(binding.ty);
+                if (ty != .builtin or ty.builtin != .Bool or binding.mutability != .variable or
+                    binding.deferred_initialization or binding.initialization == null) continue;
+                const property: Property = .{ .region = @intFromEnum(node.binding_declaration), .kind = .local_control };
+                if (locals.contains(node.binding_declaration)) continue;
+                try locals.put(allocator, node.binding_declaration, property);
+                try ports.append(allocator, property);
+            }
+
             const Transition = struct { effect: EffectSummary, target: usize };
             const Row = struct {
                 transitions: std.ArrayList(Transition) = .empty,
@@ -192,6 +209,29 @@ pub const ReducedRelocations = struct {
                         .none, .leave_scope => identity.share(),
                         .statement => |statement| blk: {
                             const node = graph.node(statement).content;
+                            const write: ?struct { target: Property, operand: Site } = switch (node) {
+                                .binding_declaration => |binding| if (locals.get(binding)) |target|
+                                    .{ .target = target, .operand = graph.binding(binding).initialization.? }
+                                else
+                                    null,
+                                .assignment => |assignment| if (locals.get(assignment.binding)) |target|
+                                    .{ .target = target, .operand = assignment.value }
+                                else
+                                    null,
+                                else => null,
+                            };
+                            if (write) |update| {
+                                var instructions: effect_block.Block = .{};
+                                defer instructions.deinit(allocator);
+                                const value = graph.node(update.operand).content;
+                                if (value == .binding_use and locals.contains(value.binding_use)) {
+                                    try instructions.emitFrom(allocator, update.target, locals.get(value.binding_use).?, .copy);
+                                } else switch (try relocation.resolveControl(graph, input, update.operand)) {
+                                    .literal => |boolean| try instructions.emit(allocator, update.target, .{ .set = boolean }),
+                                    .input => |ordinal| try instructions.emitFrom(allocator, update.target, .{ .region = @intCast(ordinal), .kind = .control }, .copy),
+                                }
+                                break :blk try EffectSummary.publish(allocator, &instructions, ports.items);
+                            }
                             if (node == .binding_declaration) {
                                 const binding = node.binding_declaration;
                                 const ty = graph.semanticType(graph.binding(binding).ty);
@@ -210,13 +250,17 @@ pub const ReducedRelocations = struct {
                         },
                         .condition => |condition| blk: {
                             const expected = edge.outcome == .matched;
-                            const ordinal = switch (try relocation.resolveControl(graph, input, condition.expression)) {
-                                .literal => |value| if (value == expected) break :blk identity.share() else continue,
-                                .input => |formal_index| formal_index,
+                            const value = graph.node(condition.expression).content;
+                            const local = if (value == .binding_use) locals.get(value.binding_use) else null;
+                            const property = local orelse control: {
+                                switch (try relocation.resolveControl(graph, input, condition.expression)) {
+                                    .literal => |boolean| if (boolean == expected) break :blk identity.share() else continue,
+                                    .input => |ordinal| break :control Property{ .region = @intCast(ordinal), .kind = .control },
+                                }
                             };
                             var guard: effect_block.Block = .{};
                             defer guard.deinit(allocator);
-                            try guard.emit(allocator, .{ .region = @intCast(ordinal), .kind = .control }, .{ .require = expected });
+                            try guard.emit(allocator, property, .{ .require = expected });
                             break :blk try EffectSummary.publishBlock(allocator, &guard, ports.items, 0);
                         },
                         .switch_value, .switch_case => return error.UnsupportedBody,
@@ -233,6 +277,15 @@ pub const ReducedRelocations = struct {
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
+            if (public_count != ports.items.len) {
+                const binding = try allocator.alloc(u32, ports.items.len);
+                defer allocator.free(binding);
+                for (binding[0..public_count], 0..) |*slot, index| slot.* = @intCast(index);
+                @memset(binding[public_count..], EffectSummary.literalControlBinding(false));
+                const projected = try effects.project(allocator, ports.items[0..public_count], binding);
+                effects.deinit(allocator);
+                effects = projected;
+            }
             const inputs = try boundary.toOwnedSlice(allocator);
             errdefer allocator.free(inputs);
             return .{

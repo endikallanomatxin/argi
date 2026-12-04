@@ -1216,6 +1216,18 @@ pub const EffectSummary = struct {
             return result;
         }
 
+        /// Eliminate local slots from all exits with one interface binding.
+        /// Alternatives that differ only in discarded slots share one result.
+        pub fn project(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32) !Closure {
+            var result: Closure = .{};
+            errdefer result.deinit(allocator);
+            var index: EffectIndex = .empty;
+            defer index.deinit(allocator);
+            for (self.effects.items) |*effect|
+                try result.appendDistinct(allocator, &index, try effect.rebind(allocator, ports, binding));
+            return result;
+        }
+
         fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
             var owned = effect;
             defer owned.deinit(allocator);
