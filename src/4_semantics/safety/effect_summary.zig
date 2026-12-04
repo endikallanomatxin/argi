@@ -1535,6 +1535,12 @@ pub const EffectSummary = struct {
     pub fn closeFlow(allocator: std.mem.Allocator, ports: []const Property, edges: []const []const FlowEdge, entry: usize, exit: usize) !Closure {
         if (entry >= edges.len or exit >= edges.len or edges[exit].len != 0)
             return error.InvalidInterface;
+        // A flow has one immutable interface. Check each edge once,
+        // before any symbolic alternative enters the worklist.
+        for (edges) |outgoing| for (outgoing) |edge| {
+            if (edge.target >= edges.len or !sameInterface(ports, edge.effect.ports))
+                return error.InvalidInterface;
+        };
         const Header = struct {
             effects: Closure = .{},
             index: EffectIndex = .empty,
@@ -1569,12 +1575,12 @@ pub const EffectSummary = struct {
             // A prefix can fail even if its successful path diverges.
             for (prefix.checks.items) |check| {
                 if (check.origin == null) continue;
-                try result.appendDistinct(allocator, &results, try prefix.then(allocator, &stop));
+                try result.appendDistinct(allocator, &results, try prefix.thenCompatible(allocator, &stop, null));
                 break;
             }
             for (edges[visit.block]) |edge| {
-                if (edge.target >= edges.len) return error.InvalidInterface;
-                var next = try prefix.then(allocator, edge.effect);
+                if (prefix.excludesSuccessor(edge.effect)) continue;
+                var next = try prefix.thenCompatible(allocator, edge.effect, null);
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
                     try result.appendDistinct(allocator, &results, next.share());
@@ -3474,6 +3480,8 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
         &.{.{ .target = 0, .effect = &identity }},
         &.{},
     };
+    const invalid = [_][]const Edge{ edges[0], edges[1], edges[2], &.{.{ .target = 4, .effect = &identity }} };
+    try std.testing.expectError(error.InvalidInterface, EffectSummary.closeFlow(allocator, &ports, &invalid, 0, 2));
     var loop = try EffectSummary.closeFlow(allocator, &ports, &edges, 0, 2);
     defer loop.deinit(allocator);
 
