@@ -476,29 +476,82 @@ pub const EffectSummary = struct {
             return id;
         }
 
+        fn replaceOperand(self: *Builder, edge: Edge, producer: Id) void {
+            const select = &self.effect.nodes.items[@intFromEnum(edge.consumer())].select;
+            const operand = if (@intFromEnum(edge) & 1 == 0) &select.value else &select.fallback;
+            if (operand.* == producer) return;
+            self.disconnect(operand.*, edge);
+            operand.* = producer;
+            self.connect(producer, edge);
+        }
+
         const TermCopy = struct {
             offset: u32,
+            redirects: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+            dirty: std.PriorityQueue(Id, void, compare) = .empty,
 
-            fn translate(self: TermCopy, id: Id) Id {
+            fn compare(_: void, left: Id, right: Id) std.math.Order {
+                return std.math.order(@intFromEnum(left), @intFromEnum(right));
+            }
+
+            fn deinit(self: *TermCopy, allocator: std.mem.Allocator) void {
+                self.redirects.deinit(allocator);
+                self.dirty.deinit(allocator);
+            }
+
+            fn translate(self: *const TermCopy, id: Id) Id {
                 const index = @intFromEnum(id);
                 return if (index < 2) id else @enumFromInt(index + self.offset);
             }
 
-            // Connect a copied input to an earlier producer before publishing
-            // any roots of the copy. The boundary owner translates direct roots.
-            fn connectInput(self: TermCopy, builder: *Builder, input: Id, producer: Id) void {
-                const local = self.translate(input);
-                const index = @intFromEnum(local);
-                std.debug.assert(builder.effect.nodes.items[index] == .input);
-                std.debug.assert(@intFromEnum(producer) < self.offset + 2);
-                while (builder.uses.items[index].first != .none) {
-                    const edge = builder.uses.items[index].first;
-                    const select = &builder.effect.nodes.items[@intFromEnum(edge.consumer())].select;
-                    const operand = if (@intFromEnum(edge) & 1 == 0) &select.value else &select.fallback;
-                    builder.disconnect(local, edge);
-                    operand.* = producer;
-                    builder.connect(producer, edge);
+            fn root(self: *const TermCopy, original: Id) Id {
+                var current = self.translate(original);
+                while (self.redirects.get(current)) |next| current = next;
+                return current;
+            }
+
+            fn redirect(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, local: Id, producer: Id) !void {
+                try self.redirects.put(allocator, local, producer);
+                while (builder.uses.items[@intFromEnum(local)].first != .none) {
+                    const edge = builder.uses.items[@intFromEnum(local)].first;
+                    try self.dirty.push(allocator, edge.consumer());
+                    builder.replaceOperand(edge, producer);
                 }
+            }
+
+            // Connect copied inputs before publishing checks and exits.
+            fn connectInput(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, input: Id, producer: Id) !void {
+                const local = self.translate(input);
+                std.debug.assert(builder.effect.nodes.items[@intFromEnum(local)] == .input);
+                std.debug.assert(@intFromEnum(producer) < self.offset + 2);
+                try self.redirect(builder, allocator, local, producer);
+            }
+
+            fn reduce(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator) !usize {
+                var visited: usize = 0;
+                while (self.dirty.pop()) |id| {
+                    // Every replacement points earlier in the DAG. Process
+                    // producers before consumers and skip parallel notifications.
+                    while (self.dirty.peek() == id) _ = self.dirty.pop();
+                    visited += 1;
+                    const select = builder.effect.nodes.items[@intFromEnum(id)].select;
+                    const key = predicateKey(builder.effect.ports, select);
+                    const value = builder.followDecision(select.value, key, true);
+                    const fallback = builder.followDecision(select.fallback, key, false);
+                    if (value == fallback) {
+                        try self.redirect(builder, allocator, id, value);
+                        continue;
+                    }
+                    builder.replaceOperand(Edge.of(id, 0), value);
+                    builder.replaceOperand(Edge.of(id, 1), fallback);
+                    var edge = builder.uses.items[@intFromEnum(id)].first;
+                    while (edge != .none) : (edge = builder.link(edge).next) {
+                        const next = builder.effect.nodes.items[@intFromEnum(edge.consumer())].select;
+                        if (predicateKey(builder.effect.ports, next) == key)
+                            try self.dirty.push(allocator, edge.consumer());
+                    }
+                }
+                return visited;
             }
         };
 
@@ -5020,8 +5073,10 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    const copy = try target.copyTerms(allocator, &source.effect);
-    copy.connectInput(&target, input, prior_generation);
+    var copy = try target.copyTerms(allocator, &source.effect);
+    defer copy.deinit(allocator);
+    try copy.connectInput(&target, allocator, input, prior_generation);
+    try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
     try std.testing.expectEqual(prior_generation, target.effect.nodes.items[@intFromEnum(copy.translate(left))].select.value);
     try std.testing.expectEqual(prior_generation, target.effect.nodes.items[@intFromEnum(copy.translate(right))].select.fallback);
     try std.testing.expectEqual(input, source.effect.nodes.items[@intFromEnum(left)].select.value);
@@ -5030,4 +5085,32 @@ test "sparse compositional graph connects a copied input to every consumer" {
     const published = try target.seal(allocator);
     try std.testing.expectEqual(@as(usize, 6), published.nodes.items.len);
     try std.testing.expect(published.nodes.items[2].fresh != published.nodes.items[3].fresh);
+}
+
+test "sparse compositional graph reduces a cascade from its copied boundary" {
+    const allocator = std.testing.allocator;
+    var source: EffectSummary.Builder = .{};
+    defer source.effect.deinit(allocator);
+    defer source.uses.deinit(allocator);
+    defer source.interned.deinit(allocator);
+    try source.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const input = try source.intern(allocator, .{ .input = 0 });
+    for (1..1025) |port| _ = try source.intern(allocator, .{ .input = @intCast(port) });
+    const inner = try source.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .yes, .fallback = input } });
+    const outer = try source.intern(allocator, .{ .select = .{ .read = 0, .write = 2, .value = inner, .fallback = .yes } });
+
+    var target: EffectSummary.Builder = .{};
+    defer target.effect.deinit(allocator);
+    defer target.uses.deinit(allocator);
+    try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    var copy = try target.copyTerms(allocator, &source.effect);
+    defer copy.deinit(allocator);
+    try copy.connectInput(&target, allocator, input, .yes);
+    try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
+    try std.testing.expectEqual(EffectSummary.Id.yes, copy.root(outer));
+    try std.testing.expectEqual(EffectSummary.Id.yes, copy.root(input));
+    try target.appendOutput(allocator, copy.root(outer));
+    for (3..1027) |index| try target.appendOutput(allocator, copy.root(@enumFromInt(index)));
+    const publication = try target.seal(allocator);
+    try std.testing.expectEqual(@as(usize, 1026), publication.nodes.items.len);
 }
