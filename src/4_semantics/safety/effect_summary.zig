@@ -1298,6 +1298,15 @@ pub const EffectSummary = struct {
         return current.share();
     }
 
+    /// Backedges include the condition that admits the iteration. Exits
+    /// start at the header and can describe condition-false or break paths.
+    /// Failures reached on a backedge survive even if no exit is enabled.
+    pub fn closeLoop(allocator: std.mem.Allocator, ports: []const Property, backedges: []const *const EffectSummary, exits: []const *const EffectSummary) !Closure {
+        var iterations = try closeIterations(allocator, ports, backedges);
+        defer iterations.deinit(allocator);
+        return iterations.then(allocator, exits);
+    }
+
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);
@@ -3076,9 +3085,7 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
     var exit = try EffectSummary.publishBlock(allocator, &exit_block, &ports, 0);
     defer exit.deinit(allocator);
 
-    var closure = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
-    defer closure.deinit(allocator);
-    var loop = try closure.then(allocator, &.{&exit});
+    var loop = try EffectSummary.closeLoop(allocator, &ports, &.{&body}, &.{&exit});
     defer loop.deinit(allocator);
 
     for (0..4) |bits| {
