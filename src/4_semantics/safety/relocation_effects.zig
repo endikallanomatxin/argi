@@ -316,7 +316,7 @@ pub const ReducedRelocations = struct {
                                 const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage_formals.items, binding));
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, generationCheck(region));
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, semantics.requireObservedGeneration(region));
                                 try requirePlainValue(allocator, graph, assignment.value, input, storage_formals.items, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                 try operations.append(allocator, .{ .operation = .{ .property = .{
@@ -449,7 +449,7 @@ pub const ReducedRelocations = struct {
                     .dereference => |read| {
                         const binding = try relocation.forwardedBinding(graph, read.pointer);
                         const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage, binding));
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, generationCheck(region));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, semantics.requireObservedGeneration(region));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     },
@@ -466,14 +466,6 @@ pub const ReducedRelocations = struct {
                     else => return error.UnsupportedBody,
                 }
             }
-        }
-
-        fn generationCheck(region: u32) effect_instruction.Instruction.PropertyOperation {
-            return .{
-                .target = .{ .region = region, .kind = .generation },
-                .other = .{ .region = region, .kind = .generation_snapshot },
-                .action = .require_same,
-            };
         }
 
         fn booleanCheck(region: u32, kind: Property.Kind) effect_instruction.Instruction.PropertyOperation {
@@ -588,13 +580,19 @@ pub const ReducedRelocations = struct {
         operation_site: ?Site = null,
         instructions: ?semantics.Instructions = null,
         offset: usize = 0,
+        observe_references: bool = false,
 
         pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_instruction.Instruction {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
                 if (self.index == self.operations.len) return null;
-                const elementary = self.operations[self.index].elementary() orelse return null;
+                const operation = self.operations[self.index];
+                const elementary = operation.elementary() orelse return null;
                 self.operation_site = elementary.site;
-                self.instructions = elementary.instructions;
+                self.instructions = if (self.observe_references) switch (operation) {
+                    .move => |move| semantics.observedRelocation(.{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) }),
+                    .invalidate => |effect| semantics.observedInvalidation(@intFromEnum(effect.region)),
+                    else => elementary.instructions,
+                } else elementary.instructions;
                 self.index += 1;
                 self.offset = 0;
             }
@@ -707,6 +705,7 @@ pub const ReducedRelocations = struct {
                         .operations = operations,
                         .sites = sites,
                         .index = index,
+                        .observe_references = interface != null,
                     };
                     const effect = if (interface) |shared|
                         try shared.publishOnInterface(allocator, &stream)

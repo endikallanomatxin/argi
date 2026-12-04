@@ -1743,6 +1743,20 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         }
                     }
                     try std.testing.expectEqual(flag, separation_failed);
+
+                    var stale = entry;
+                    stale[9] = .{ .generation = .{ .invocation = 0, .name = 1 } };
+                    var stale_source_failed = false;
+                    for (publication.effects.effects.items) |*effect| {
+                        var output: [entry.len]Effect.Value = undefined;
+                        const outcome = try effect.executeChecked(allocator, &binding_map, &stale, &output, 1);
+                        if (outcome == .failure) {
+                            const site = publication.diagnostic_sites[@intFromEnum(outcome.failure)];
+                            try std.testing.expectEqual(@import("safety/relocation_semantics.zig").source_generation_step, site.step);
+                            stale_source_failed = true;
+                        }
+                    }
+                    try std.testing.expectEqual(flag, stale_source_failed);
                 }
             }
         }.check,

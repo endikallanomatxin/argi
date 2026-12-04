@@ -104,6 +104,35 @@ pub fn instructions(operands: [2]u32) Instructions {
     return result;
 }
 
+pub const source_generation_step = std.math.maxInt(u32) - 6;
+pub const invalidation_generation_step = std.math.maxInt(u32) - 7;
+
+pub fn requireObservedGeneration(region: u32) elementary.Instruction.PropertyOperation {
+    return .{
+        .target = .{ .region = region, .kind = .generation },
+        .other = .{ .region = region, .kind = .generation_snapshot },
+        .action = .require_same,
+    };
+}
+
+pub fn observedRelocation(operands: [2]u32) Instructions {
+    const base = instructions(operands);
+    var result: Instructions = .{ .len = base.len + 2 };
+    result.storage[0] = .{
+        .operation = .{ .property = requireObservedGeneration(operands[0]) },
+        .diagnostic = @enumFromInt(source_generation_step),
+    };
+    @memcpy(result.storage[1..][0..base.len], base.storage[0..base.len]);
+    // The destination is vacant and this exact observation is selected
+    // for initialization. Other observations retain their old snapshots.
+    result.storage[base.len + 1] = .{ .operation = .{ .property = .{
+        .target = .{ .region = operands[1], .kind = .generation_snapshot },
+        .source = .{ .region = operands[1], .kind = .generation },
+        .action = .copy,
+    } } };
+    return result;
+}
+
 pub fn invalidationInstructions(region: u32) Instructions {
     var result: Instructions = .{ .len = 3 };
     result.storage[0..3].* = .{
@@ -117,6 +146,17 @@ pub fn invalidationInstructions(region: u32) Instructions {
         } }, .diagnostic = @enumFromInt(1) },
         retireObservation(region),
     };
+    return result;
+}
+
+pub fn observedInvalidation(region: u32) Instructions {
+    const base = invalidationInstructions(region);
+    var result: Instructions = .{ .len = base.len + 1 };
+    result.storage[0] = .{
+        .operation = .{ .property = requireObservedGeneration(region) },
+        .diagnostic = @enumFromInt(invalidation_generation_step),
+    };
+    @memcpy(result.storage[1..][0..base.len], base.storage[0..base.len]);
     return result;
 }
 
