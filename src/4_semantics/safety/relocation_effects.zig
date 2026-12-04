@@ -120,6 +120,7 @@ pub const ReducedRelocations = struct {
                 const node = graph.node(block.action.statement).content;
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
+                if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
                 const ty = graph.semanticType(binding.ty);
                 if (ty != .builtin or ty.builtin != .Bool or binding.deferred_initialization or binding.initialization == null) continue;
                 if (binding.mutability == .constant) {

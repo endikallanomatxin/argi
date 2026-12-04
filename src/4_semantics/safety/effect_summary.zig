@@ -511,6 +511,7 @@ pub const EffectSummary = struct {
 
         const TermCopy = struct {
             offset: u32,
+            translation: std.ArrayList(Id) = .empty,
             redirects: std.AutoHashMapUnmanaged(Id, Id) = .empty,
             inputs: std.ArrayList(Id) = .empty,
             dirty: std.PriorityQueue(Id, void, compare) = .empty,
@@ -520,6 +521,7 @@ pub const EffectSummary = struct {
             }
 
             fn deinit(self: *TermCopy, allocator: std.mem.Allocator) void {
+                self.translation.deinit(allocator);
                 self.redirects.deinit(allocator);
                 self.inputs.deinit(allocator);
                 self.dirty.deinit(allocator);
@@ -527,7 +529,7 @@ pub const EffectSummary = struct {
 
             fn translate(self: *const TermCopy, id: Id) Id {
                 const index = @intFromEnum(id);
-                return if (index < 2) id else @enumFromInt(index + self.offset);
+                return if (index < 2) id else self.translation.items[index - 2];
             }
 
             fn root(self: *const TermCopy, original: Id) Id {
@@ -629,6 +631,60 @@ pub const EffectSummary = struct {
             }
         };
 
+        fn stageCopiedTerm(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, node: Node, connects: bool, changed: bool, normalize: bool) !Id {
+            const id = try self.appendTerm(allocator, node);
+            const pending = changed or connects or (node == .select and
+                (self.uses.items[@intFromEnum(node.select.value)].pending_binding or
+                    self.uses.items[@intFromEnum(node.select.fallback)].pending_binding));
+            self.uses.items[@intFromEnum(id)].pending_binding = pending;
+            if (connects) {
+                try copy.inputs.append(allocator, id);
+            } else if (pending) {
+                try copy.dirty.push(allocator, id);
+            } else {
+                try copy.indexTerm(self, allocator, id, normalize);
+            }
+            return id;
+        }
+
+        // Substitute a Boolean producer into a control decision. Share the
+        // arms and rebuild only decisions in the substituted predicate.
+        fn graftControl(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, caller: *const EffectSummary, condition: Id, arms: @FieldType(Node, "select")) !Id {
+            var results: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer results.deinit(allocator);
+            var pending: std.ArrayList(Id) = .empty;
+            defer pending.deinit(allocator);
+            try pending.append(allocator, condition);
+            while (pending.items.len != 0) {
+                const id = pending.items[pending.items.len - 1];
+                var node = caller.nodes.items[@intFromEnum(id)];
+                const value = switch (node) {
+                    .constant => |value| if (value) arms.value else arms.fallback,
+                    .input => |port| value: {
+                        var select = arms;
+                        select.read = port;
+                        select.write = port;
+                        break :value try self.stageCopiedTerm(allocator, copy, .{ .select = select }, false, true, true);
+                    },
+                    .select => |*decision| value: {
+                        decision.value = results.get(decision.value) orelse {
+                            try pending.append(allocator, decision.value);
+                            continue;
+                        };
+                        decision.fallback = results.get(decision.fallback) orelse {
+                            try pending.append(allocator, decision.fallback);
+                            continue;
+                        };
+                        break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
+                    },
+                    .fresh, .vacant_custody => return error.InvalidProperty,
+                };
+                try results.put(allocator, id, value);
+                _ = pending.pop();
+            }
+            return results.get(condition).?;
+        }
+
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
         fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary) !TermCopy {
@@ -640,6 +696,7 @@ pub const EffectSummary = struct {
             const fresh_offset = self.next_fresh;
             try self.effect.nodes.ensureTotalCapacity(allocator, size);
             try self.uses.ensureTotalCapacity(allocator, size);
+            try copy.translation.ensureTotalCapacity(allocator, source.nodes.items.len - 2);
             for (source.nodes.items[2..]) |original| {
                 var node = original;
                 var changed = false;
@@ -657,11 +714,17 @@ pub const EffectSummary = struct {
                         }
                         if (select.control and boundControl(select.read) == null) {
                             if (prefix) |caller| {
-                                const control = caller.nodes.items[@intFromEnum(caller.outputs.items[select.read])];
+                                const condition = caller.outputs.items[select.read];
+                                const control = caller.nodes.items[@intFromEnum(condition)];
                                 select.read = switch (control) {
                                     .input => |port| port,
                                     .constant => |value| literalControlBinding(value),
-                                    else => return error.UnsupportedControlValue,
+                                    .select => {
+                                        const id = try self.graftControl(allocator, &copy, caller, condition, select.*);
+                                        copy.translation.appendAssumeCapacity(id);
+                                        continue;
+                                    },
+                                    .fresh, .vacant_custody => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -677,19 +740,9 @@ pub const EffectSummary = struct {
                     },
                     else => {},
                 }
-                const id = try self.appendTerm(allocator, node);
                 const connects = node == .input and (prefix != null or boundControl(node.input) != null);
-                const pending = changed or connects or (node == .select and
-                    (self.uses.items[@intFromEnum(node.select.value)].pending_binding or
-                        self.uses.items[@intFromEnum(node.select.fallback)].pending_binding));
-                self.uses.items[@intFromEnum(id)].pending_binding = pending;
-                if (connects) {
-                    try copy.inputs.append(allocator, id);
-                } else if (pending) {
-                    try copy.dirty.push(allocator, id);
-                } else {
-                    try copy.indexTerm(self, allocator, id, source.owner == null);
-                }
+                const id = try self.stageCopiedTerm(allocator, &copy, node, connects, changed, source.owner == null);
+                copy.translation.appendAssumeCapacity(id);
             }
             return copy;
         }

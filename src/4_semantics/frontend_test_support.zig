@@ -1758,8 +1758,12 @@ test "sparse compositional graph publishes a boolean result from ordinary assign
         \\choose := (.flag: Bool) -> (.answer: Bool) {
         \\    if flag { answer = false } else { answer = true }
         \\}
+        \\relay := (.flag: Bool) -> (.answer: Bool) {
+        \\    intermediate := choose(flag)
+        \\    answer = choose(intermediate)
+        \\}
         \\main := () -> () {
-        \\    value := choose(false)
+        \\    value := relay(true)
         \\    if value {} else { abort }
         \\}
         }},
@@ -1775,6 +1779,11 @@ test "sparse compositional graph publishes a boolean result from ordinary assign
                 const publication = try publisher.inferFlow(function);
                 try std.testing.expectEqual(@as(usize, 1), publication.inputs.len);
                 try std.testing.expectEqual(@as(usize, 1), publication.results.len);
+                const relay = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "relay"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const composed = try publisher.inferFlow(relay);
                 const main = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "main"))
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
@@ -1796,6 +1805,19 @@ test "sparse compositional graph publishes a boolean result from ordinary assign
                         }
                     }
                     try std.testing.expectEqual(@as(usize, 1), normal);
+                    var relay_returns: usize = 0;
+                    for (composed.effects.effects.items) |*effect| {
+                        var output: [2]bool = undefined;
+                        switch (effect.execute(&.{ 0, 1 }, &[_]bool{ flag, false }, &output, 0)) {
+                            .disabled => {},
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => {
+                                relay_returns += 1;
+                                try std.testing.expectEqual(flag, output[1]);
+                            },
+                        }
+                    }
+                    try std.testing.expectEqual(@as(usize, 1), relay_returns);
                 }
             }
         }.check,
