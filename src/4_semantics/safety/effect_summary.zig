@@ -1344,7 +1344,7 @@ pub const EffectSummary = struct {
             if (index >= ports.len) return error.InvalidInterface;
             const actual = ports[index].kind;
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
-            if (!formal.kind.followsStorageAlias()) continue;
+            if (formal.kind.isControl()) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -2122,13 +2122,14 @@ pub const EffectSummary = struct {
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
-            // Each observation has its own generation, even if several
-            // observations identify the same physical cell.
-            if (!formal.kind.followsStorageAlias()) continue;
+            if (formal.kind.isControl()) continue;
             const binding = try bindings.getOrPut(allocator, formal.region);
             if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
             binding.value_ptr.* = actual;
 
+            // Observations retain independent values while still naming
+            // the same referent as the other properties of their formal.
+            if (!formal.kind.followsStorageAlias()) continue;
             const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = formal.kind });
             if (cell.found_existing and !std.meta.eql(cell.value_ptr.*, value)) return error.InvalidInterface;
             cell.value_ptr.* = value;
@@ -5224,6 +5225,7 @@ test "sparse compositional graph renews only the selected observation of aliased
     defer direct.deinit(allocator);
     var narrow = try EffectSummary.publish(allocator, &instructions, ports[0..2]);
     defer narrow.deinit(allocator);
+    try std.testing.expectError(error.InvalidInterface, narrow.rebind(allocator, &ports, &.{ 0, 3 }));
     var rebound = try narrow.rebind(allocator, &ports, &.{ 0, 1 });
     defer rebound.deinit(allocator);
 
@@ -5233,6 +5235,7 @@ test "sparse compositional graph renews only the selected observation of aliased
     const entry = [_]EffectSummary.Value{ now, stale, now, older };
     for ([_]*const EffectSummary{ &direct, &rebound }) |effect| {
         var exit: [entry.len]EffectSummary.Value = undefined;
+        try std.testing.expectError(error.InvalidInterface, effect.executeChecked(allocator, &.{ 0, 1, 0, 0 }, &entry, &exit, 1));
         try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeChecked(allocator, &.{ 0, 0, 0, 0 }, &entry, &exit, 1));
         try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, now, now, older }, exit);
     }
