@@ -1116,6 +1116,10 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics);
+    }
+
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
         var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, ports) } };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -1132,7 +1136,7 @@ pub const EffectSummary = struct {
         if (prefix != null and !try prior.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         var imported: Import = .{
             .effect = self,
-            .binding = binding,
+            .binding = substitution,
             .inputs = if (prefix != null) &prior else null,
         };
         defer imported.deinit(allocator);
@@ -1140,6 +1144,12 @@ pub const EffectSummary = struct {
         if (!try imported.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         builder.diagnostic_binding = null;
 
+        builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
+        const binding = substitution orelse {
+            for (self.outputs.items) |output|
+                try builder.appendOutput(allocator, try imported.term(&builder, allocator, output));
+            return builder.seal(allocator);
+        };
         const exits = try allocator.alloc(?Id, ports.len);
         defer allocator.free(exits);
         @memset(exits, null);
@@ -1179,7 +1189,6 @@ pub const EffectSummary = struct {
             };
             try builder.appendOutput(allocator, output);
         }
-        builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         return builder.seal(allocator);
     }
 
@@ -1222,27 +1231,7 @@ pub const EffectSummary = struct {
         if (diagnostics == null) {
             if (try first.thenAtBoundary(allocator, second)) |result| return result;
         }
-        var builder: Builder = .{ .effect = .{ .ports = try allocator.dupe(Property, first.ports) } };
-        errdefer builder.effect.deinit(allocator);
-        defer builder.interned.deinit(allocator);
-        defer builder.uses.deinit(allocator);
-        defer builder.passed.deinit(allocator);
-        defer builder.known_alias.deinit(allocator);
-        defer builder.generation_equality.deinit(allocator);
-        defer builder.checked_generations.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
-        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        var prefix: Import = .{ .effect = first };
-        defer prefix.deinit(allocator);
-        if (!try prefix.checks(&builder, allocator)) return builder.sealTerminal(allocator);
-        var suffix: Import = .{ .effect = second, .inputs = &prefix };
-        defer suffix.deinit(allocator);
-        builder.diagnostic_binding = diagnostics;
-        if (!try suffix.checks(&builder, allocator)) return builder.sealTerminal(allocator);
-        for (second.outputs.items) |output|
-            try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
-        builder.effect.checks_only = first.checks_only and second.checks_only;
-        return builder.seal(allocator);
+        return second.composeTerms(allocator, first.ports, null, first, diagnostics);
     }
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
