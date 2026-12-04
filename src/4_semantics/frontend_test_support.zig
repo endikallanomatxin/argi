@@ -1824,19 +1824,21 @@ test "sparse compositional graph publishes a boolean result from ordinary assign
     });
 }
 
-test "sparse compositional graph publishes initialized scalar results without their values" {
+test "sparse compositional graph publishes initialized record results without their values" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     _ = try environment.check(.{
-        .name = "scalar_effect_result",
+        .name = "record_effect_result",
         .files = &.{.{ .path = "main.rg", .code =
-        \\produce := (.initial: Int32) -> (.result: Int32) {
-        \\    result = initial
+        \\Payload := (.count: Int32)
+        \\Record := (.payload: Payload, .flag: Bool)
+        \\produce := (.initial: Int32) -> (.result: Record) {
+        \\    result = (.payload = (.count = initial), .flag = true)
         \\}
         \\relay := () -> (.result: Int32) {
-        \\    number := produce(42)
-        \\    result = number
+        \\    record := produce(42)
+        \\    result = record.payload.count
         \\}
         \\main := () -> (.status_code: Int32) {
         \\    status_code = relay()
