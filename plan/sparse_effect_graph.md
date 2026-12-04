@@ -2040,3 +2040,27 @@ exits projected from its reduced publication. The direct primitive path
 and Virtual contract translation use that same projection to populate
 their legacy post-state boundary. Availability and storage-generation
 materialization at that boundary retain their existing contract semantics.
+
+## Production growth loop comparison
+
+A Debug compiler based on `456aab051` with the local backedge-loan patch ran
+`183_dynamic_array_push_through_loop_parameter` with one frontend worker and
+the frontend cache disabled. Temporary logging observed the state after
+joining the entry with the backedge and running the existing normalization.
+The proof and its iteration limit were unchanged.
+
+| Header | Root slots | Symbolic pointees | Symbolic stored values | Opaque stores |
+| --- | ---: | ---: | ---: | ---: |
+| Entry | 10 | 3 | 0 | 0 |
+| First join | 24 | 8 | 4 | 1 |
+| Eighth join | 94 | 36 | 25 | 1 |
+
+Every join after the first added ten root slots, four symbolic pointees and
+three symbolic values. Lexical places and their storage-generation table each
+stayed at five entries. The coverage check therefore fails at table
+cardinality before comparing individual facts in this function. The trace
+counts slots, including retired identities, and does not establish that the
+new pointees or their current observations are equivalent. A loop summary
+needs an abstraction for the reachable symbolic storage and payloads, with
+generation and custody carried separately, before these tables can stabilize
+without discarding live evidence.
