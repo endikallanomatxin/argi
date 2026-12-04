@@ -278,11 +278,7 @@ pub const ReducedRelocations = struct {
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
             if (public_count != ports.items.len) {
-                const binding = try allocator.alloc(u32, ports.items.len);
-                defer allocator.free(binding);
-                for (binding[0..public_count], 0..) |*slot, index| slot.* = @intCast(index);
-                @memset(binding[public_count..], EffectSummary.literalControlBinding(false));
-                const projected = try effects.project(allocator, ports.items[0..public_count], binding);
+                const projected = try effects.projectLocals(allocator, ports.items[0..public_count]);
                 effects.deinit(allocator);
                 effects = projected;
             }
