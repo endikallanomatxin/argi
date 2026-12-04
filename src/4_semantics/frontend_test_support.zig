@@ -1936,14 +1936,15 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\store := (.destination: $&Int32, .value: Int32) -> () {
         \\    destination&= value
         \\}
-        \\update := (.destination: $&Int32) -> (.result: Int32) {
+        \\update := (.destination: $&Int32, .source: &Int32) -> (.result: Int32) {
         \\    store(destination, 42)
-        \\    result = destination&
+        \\    result = source&
         \\}
         \\main := () -> (.status_code: Int32) {
         \\    source :: Int32 = 42
         \\    status_code = forward(&source)
-        \\    status_code = update($&source)
+        \\    other :: Int32 = 0
+        \\    status_code = update($&other, &source)
         \\}
         }},
         .check_graph = struct {
@@ -2002,24 +2003,43 @@ test "sparse compositional graph preserves reference read obligations across cal
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingEffectFunction;
                 const updating = try publisher.inferFlow(update);
-                for ([_]bool{ true, false }) |write_allowed| {
-                    var entry = valid;
-                    entry[0] = .{ .boolean = false };
-                    entry[1] = .{ .boolean = write_allowed };
+                const AccessCase = struct { aliases: bool, writable: bool = true, stale: bool = false, failure: ?u32 = null };
+                for ([_]AccessCase{
+                    .{ .aliases = true },
+                    .{ .aliases = false, .failure = Reduced.DiagnosticSite.read_occupancy_step },
+                    .{ .aliases = true, .writable = false, .failure = Reduced.DiagnosticSite.write_authority_step },
+                    .{ .aliases = true, .stale = true, .failure = Reduced.DiagnosticSite.read_generation_step },
+                }) |scenario| {
+                    const vacant: Effect.Value = .{ .boolean = false };
+                    const writable: Effect.Value = .{ .boolean = scenario.writable };
+                    const readable: Effect.Value = .{ .boolean = true };
+                    const empty_custody: Effect.Value = .{ .custody = null };
+                    const observed = if (scenario.stale)
+                        Effect.Value{ .generation = .{ .invocation = 0, .name = 1 } }
+                    else
+                        generation;
+                    const entry = [_]Effect.Value{
+                        vacant,     writable, generation, empty_custody,
+                        vacant,     writable, generation, empty_custody,
+                        generation, readable, observed,   readable,
+                        vacant,
+                    };
+                    const source_region: u32 = if (scenario.aliases) 0 else 1;
+                    const regions = [_]u32{ 0, 0, 0, 0, source_region, source_region, source_region, source_region, 0, 0, source_region, source_region, 2 };
                     var reached: usize = 0;
                     for (updating.effects.effects.items) |*effect| {
-                        var output: [valid.len]Effect.Value = undefined;
-                        switch (try effect.executeChecked(allocator, &mapping, &entry, &output, 1)) {
+                        var output: [entry.len]Effect.Value = undefined;
+                        switch (try effect.executeChecked(allocator, &regions, &entry, &output, 1)) {
                             .disabled => continue,
                             .normal => {
-                                try std.testing.expect(write_allowed);
+                                try std.testing.expectEqual(@as(?u32, null), scenario.failure);
                                 try std.testing.expect(output[0].boolean);
-                                try std.testing.expect(output[6].boolean);
+                                try std.testing.expect(output[4].boolean);
+                                try std.testing.expect(output[12].boolean);
                             },
                             .failure => |id| {
-                                try std.testing.expect(!write_allowed);
                                 const diagnostic = updating.diagnostic_sites[@intFromEnum(id)];
-                                try std.testing.expectEqual(Reduced.DiagnosticSite.write_authority_step, diagnostic.step);
+                                try std.testing.expectEqual(scenario.failure, @as(?u32, diagnostic.step));
                             },
                         }
                         reached += 1;
