@@ -1288,7 +1288,9 @@ pub const EffectSummary = struct {
                 if (!formal.kind.isControl()) return error.InvalidInterface;
                 continue;
             }
-            if (index >= ports.len or formal.kind != ports[index].kind) return error.InvalidInterface;
+            if (index >= ports.len) return error.InvalidInterface;
+            const actual = ports[index].kind;
+            if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
             if (formal.kind.isControl()) {
                 if (formal.kind == .local_control and !std.meta.eql(formal, ports[index])) return error.InvalidInterface;
                 continue;
@@ -1628,6 +1630,7 @@ pub const EffectSummary = struct {
             switch (self.nodes.items[index]) {
                 .input => |port| if (port >= public_count) return error.UninitializedLocalControl,
                 .select => |select| {
+                    if (select.control and select.read >= public_count) return error.UninitializedLocalControl;
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },

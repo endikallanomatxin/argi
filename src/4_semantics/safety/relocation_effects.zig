@@ -178,6 +178,17 @@ pub const ReducedRelocations = struct {
                                     if (std.mem.eql(u8, graph.text(name), graph.text(argument.name)))
                                         break argument.value;
                                 } else return error.UnsupportedBody;
+                                if (formal.property.kind == .control) {
+                                    const operand = graph.node(argument).content;
+                                    if (operand == .binding_use) {
+                                        if (locals.get(operand.binding_use)) |local| {
+                                            slot.* = @intCast(for (ports.items, 0..) |property, coordinate| {
+                                                if (std.meta.eql(property, local)) break coordinate;
+                                            } else unreachable);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 const ordinal = if (formal.property.kind == .control) control: {
                                     switch (try relocation.resolveControl(graph, input, argument)) {
                                         .literal => |value| {
