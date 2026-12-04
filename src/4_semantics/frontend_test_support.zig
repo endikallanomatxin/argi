@@ -1868,3 +1868,39 @@ test "sparse compositional graph publishes initialized record results without th
         }.check,
     });
 }
+
+test "sparse compositional graph closes numeric loops using initialization only" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "numeric_loop_effect",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\count := (.limit: Int32) -> (.result: Int32) {
+        \\    index :: Int32 = 0
+        \\    while index < limit { index = index + 1 }
+        \\    result = index
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    status_code = count(42)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "main"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const publication = try publisher.inferFlow(function);
+                try std.testing.expectEqual(@as(usize, 1), publication.effects.effects.items.len);
+                const effect = &publication.effects.effects.items[0];
+                var output: [1]bool = undefined;
+                try std.testing.expectEqual(.normal, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
+                try std.testing.expect(output[0]);
+            }
+        }.check,
+    });
+}

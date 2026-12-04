@@ -310,6 +310,19 @@ pub const ReducedRelocations = struct {
                         .condition => |condition| blk: {
                             const expected = edge.outcome == .matched;
                             const value = graph.node(condition.expression).content;
+                            if (value == .comparison and
+                                usesInitializationOnly(graph, value.comparison.left) and
+                                usesInitializationOnly(graph, value.comparison.right))
+                            {
+                                // Both outcomes remain possible. A loop
+                                // can re-evaluate the comparison with new
+                                // operands, so it has no stable guard token.
+                                var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer reads.deinit(allocator);
+                                try requirePlainValue(allocator, graph, condition.expression, input, &locals, ports.items, &reads);
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
+                                break :blk try identity.publishOnInterface(allocator, &instructions);
+                            }
                             const local = if (value == .binding_use) locals.get(value.binding_use) else null;
                             const property = if (local) |coordinate| ports.items[coordinate] else control: {
                                 switch (try relocation.resolveControl(graph, input, condition.expression)) {
@@ -363,6 +376,11 @@ pub const ReducedRelocations = struct {
             return if (@import("value_shape.zig").isPlainValue(graph, ty)) .initialization else null;
         }
 
+        fn usesInitializationOnly(graph: *const Graph.GlobalSemanticGraph, site: Site) bool {
+            const ty = graph.node(site).ty orelse return false;
+            return valueFact(graph, ty) == .initialization;
+        }
+
         fn requirePlainValue(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
@@ -392,6 +410,8 @@ pub const ReducedRelocations = struct {
                             .action = .{ .require = true },
                         } } });
                     },
+                    .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
+                    .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
                     .struct_field_access => |field| try pending.append(allocator, field.value),
                     .struct_value_literal => |record| {
                         const fields = @import("../global/types.zig").fields(graph, ty) orelse return error.UnsupportedBody;
