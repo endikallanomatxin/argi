@@ -188,7 +188,6 @@ fn portIndex(region: u32, kind: elementary.Property.Kind) usize {
     unreachable;
 }
 
-pub const destination_custody_port = portIndex(1, .custody);
 pub const mapping = [_]u32{0} ** properties_per_region ++ [_]u32{1} ** properties_per_region;
 
 pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").EffectSummary {
@@ -235,12 +234,18 @@ pub const PostState = struct {
 pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
     var effect = try publish(allocator);
     defer effect.deinit(allocator);
+    return projectBoundPostStates(&effect, &mapping, null);
+}
+
+const EffectSummary = @import("effect_summary.zig").EffectSummary;
+
+pub fn projectBoundPostStates(effect: *const EffectSummary, binding: []const u32, overlap: ?EffectSummary.StorageOverlap) ![2]PostState {
     var result: [2]PostState = undefined;
     for (&result, 0..) |*post, index| {
         const region: u32 = @intCast(index);
-        const occupancy = effect.exitLeaf(portIndex(region, .occupancy), &mapping, null) orelse return error.InvalidRelocationEffect;
-        const custody = effect.exitLeaf(portIndex(region, .custody), &mapping, null) orelse return error.InvalidRelocationEffect;
-        const generation = effect.exitLeaf(portIndex(region, .generation), &mapping, null) orelse return error.InvalidRelocationEffect;
+        const occupancy = effect.exitLeaf(portIndex(region, .occupancy), binding, overlap) orelse return error.InvalidRelocationEffect;
+        const custody = effect.exitLeaf(portIndex(region, .custody), binding, overlap) orelse return error.InvalidRelocationEffect;
+        const generation = effect.exitLeaf(portIndex(region, .generation), binding, overlap) orelse return error.InvalidRelocationEffect;
         if (occupancy != .boolean) return error.InvalidRelocationEffect;
         post.* = .{
             .occupied = occupancy.boolean,

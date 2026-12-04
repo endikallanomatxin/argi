@@ -4196,11 +4196,15 @@ pub const SafetyChecker = struct {
                 return .rejected;
             },
             .normal => {
-                const payload = effect.exitLeaf(semantics.destination_custody_port, &semantics.mapping, overlap) orelse
+                const post = try semantics.projectBoundPostStates(effect, &semantics.mapping, overlap);
+                // The concrete store can represent moving out and taking
+                // custody. Validate the complete projection before doing so.
+                if (post[0].occupied or post[0].custody_input != null or !post[0].renews_generation or
+                    !post[1].occupied or post[1].renews_generation)
                     return error.InvalidRelocationEffect;
-                if (payload != .entry or payload.entry.kind != .custody)
-                    return error.InvalidRelocationEffect;
-                return .{ .ready = storage.places[payload.entry.region] };
+                const payload = post[1].custody_input orelse return error.InvalidRelocationEffect;
+                if (payload >= storage.places.len) return error.InvalidRelocationEffect;
+                return .{ .ready = storage.places[payload] };
             },
             .disabled => unreachable,
         }
