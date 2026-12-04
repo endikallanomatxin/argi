@@ -1255,15 +1255,33 @@ pub const EffectSummary = struct {
         return closeIterations(allocator, projected, references);
     }
 
-    /// Repeating one deterministic body has no normal exit. The last
-    /// distinct power has accumulated all reachable failures when the
-    /// next power repeats an earlier one or the body cannot continue.
+    /// Repeating a deterministic body has no normal exit. Detect a periodic
+    /// power with a moving checkpoint, so discarded powers release their DAGs.
     pub fn repeatForever(self: *const EffectSummary, allocator: std.mem.Allocator) !EffectSummary {
-        var powers = try closeIterations(allocator, self.ports, &.{self});
-        defer powers.deinit(allocator);
-        var stop = try disabledEffect(allocator, self.ports);
-        defer stop.deinit(allocator);
-        return powers.effects.items[powers.effects.items.len - 1].then(allocator, &stop);
+        var current = self.share();
+        defer current.deinit(allocator);
+        var checkpoint = current.share();
+        defer checkpoint.deinit(allocator);
+        var interval: usize = 1;
+        var remaining = interval;
+        while (current.has_normal_exit) {
+            const next = try current.thenCompatible(allocator, self, null);
+            current.deinit(allocator);
+            current = next;
+            if (try checkpoint.sameEffect(allocator, &current)) {
+                var stop = try disabledEffect(allocator, self.ports);
+                defer stop.deinit(allocator);
+                return current.thenCompatible(allocator, &stop, null);
+            }
+            remaining -= 1;
+            if (remaining == 0) {
+                checkpoint.deinit(allocator);
+                checkpoint = current.share();
+                interval = interval *| 2;
+                remaining = interval;
+            }
+        }
+        return current.share();
     }
 
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
@@ -2382,6 +2400,9 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
     var inferred = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
     defer inferred.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), inferred.effects.items.len);
+    var divergent = try body.repeatForever(allocator);
+    defer divergent.deinit(allocator);
+    try std.testing.expect(divergent.alwaysDisabled());
     var output: [3]bool = undefined;
     try std.testing.expectEqual(null, twice.apply(&.{ 0, 1, 2 }, &.{ true, false, false }, &output));
     try std.testing.expectEqual([3]bool{ true, false, false }, output);
