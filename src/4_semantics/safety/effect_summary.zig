@@ -427,12 +427,12 @@ pub const EffectSummary = struct {
                     self.effect.checks.shrinkAndFree(allocator, 1);
                 }
             }
-            self.trimDeadSuffix(allocator);
+            try self.trimDeadSuffix(allocator);
             if (self.unreferenced != 0) try self.compact(allocator);
             return self.effect.seal(allocator);
         }
 
-        fn trimDeadSuffix(self: *Builder, allocator: std.mem.Allocator) void {
+        fn trimDeadSuffix(self: *Builder, allocator: std.mem.Allocator) !void {
             const original_len = self.effect.nodes.items.len;
             var live_len = original_len;
             // Nodes follow their producers. Removing an unused tail node
@@ -449,7 +449,7 @@ pub const EffectSummary = struct {
                 }
             }
             if (live_len != original_len)
-                self.effect.nodes.shrinkAndFree(allocator, live_len);
+                try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
         }
 
         const Packing = struct {
@@ -4699,8 +4699,19 @@ test "sparse compositional graph trims a dead consumer chain without renumbering
     const output = try builder.intern(allocator, .{ .input = 0 });
     try builder.appendOutput(allocator, output);
     const dead = try builder.intern(allocator, .{ .input = 1 });
-    _ = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = dead, .fallback = output } });
-    builder.trimDeadSuffix(allocator);
+    var tail = dead;
+    for (2..4098) |port| {
+        tail = try builder.intern(allocator, .{ .select = .{
+            .read = 0,
+            .write = @intCast(port),
+            .value = tail,
+            .fallback = output,
+        } });
+    }
+    const term_count = builder.effect.nodes.items.len;
+    try std.testing.expect(term_count > 4096);
+    try builder.trimDeadSuffix(allocator);
+    try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
     try std.testing.expectEqual(@as(usize, 0), builder.unreferenced);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
     try std.testing.expectEqual(output, builder.effect.outputs.items[0]);
