@@ -72,9 +72,10 @@ pub const ReducedRelocations = struct {
             const allocator = self.lowering.allocator;
             const graph = self.lowering.graph;
             const signature = graph.function(function);
-            if (signature.output.len != 0 or signature.input.len != signature.input_bindings.len)
+            if (signature.output.len != signature.output_bindings.len or signature.input.len != signature.input_bindings.len)
                 return error.UnsupportedBody;
             const input = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+            const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
             const body = signature.body orelse return error.UnsupportedBody;
             const Flow = @import("structured_flow.zig").Flow;
             const flow = try Flow.lowerEffects(allocator, graph, body);
@@ -103,9 +104,17 @@ pub const ReducedRelocations = struct {
                 }
             }
 
-            const public_count = ports.items.len;
+            const input_count = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Property) = .empty;
             defer locals.deinit(allocator);
+            for (results) |result| {
+                const ty = graph.semanticType(graph.binding(result).ty);
+                if (ty != .builtin or ty.builtin != .Bool) return error.UnsupportedBody;
+                const property: Property = .{ .region = @intFromEnum(result), .kind = .local_control };
+                try locals.put(allocator, result, property);
+                try ports.append(allocator, property);
+            }
+            const public_count = ports.items.len;
             for (flow.blocks) |block| {
                 if (block.action != .statement) continue;
                 const node = graph.node(block.action.statement).content;
@@ -170,9 +179,9 @@ pub const ReducedRelocations = struct {
                         {
                             const callee = try self.inferFlow(node.function_call.callee);
                             const arguments = try relocation.forwardedArguments(graph, node.function_call.input);
-                            const mapping = try allocator.alloc(u32, callee.inputs.len);
+                            const mapping = try allocator.alloc(u32, callee.inputs.len + callee.results.len);
                             defer allocator.free(mapping);
-                            for (callee.inputs, mapping) |formal, *slot| {
+                            for (callee.inputs, mapping[0..callee.inputs.len]) |formal, *slot| {
                                 const name = graph.binding(formal.binding).name;
                                 const argument = for (arguments) |argument| {
                                     if (std.mem.eql(u8, graph.text(name), graph.text(argument.name)))
@@ -204,6 +213,9 @@ pub const ReducedRelocations = struct {
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }
+                            // A statement discards Bool results. Inference
+                            // has already ruled out reads of their entry slots.
+                            @memset(mapping[callee.inputs.len..], EffectSummary.literalControlBinding(false));
                             var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = block.action.statement };
                             for (callee.effects.effects.items) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -290,8 +302,8 @@ pub const ReducedRelocations = struct {
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
-            if (public_count != ports.items.len) {
-                const projected = try effects.projectLocals(allocator, ports.items[0..public_count]);
+            if (input_count != ports.items.len) {
+                const projected = try effects.projectLocals(allocator, ports.items[0..public_count], input_count);
                 effects.deinit(allocator);
                 effects = projected;
             }
@@ -301,6 +313,7 @@ pub const ReducedRelocations = struct {
                 .effects = effects,
                 .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items),
                 .inputs = inputs,
+                .results = results,
             };
         }
 
@@ -319,6 +332,7 @@ pub const ReducedRelocations = struct {
 
         // Indexed in the same order as every alternative's interface.
         inputs: []const InputPort,
+        results: []const Graph.GlobalBindingId,
         effects: EffectSummary.Closure,
         diagnostic_sites: []DiagnosticSite,
 

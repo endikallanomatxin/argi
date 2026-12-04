@@ -1478,13 +1478,13 @@ pub const EffectSummary = struct {
 
         /// Discard local control slots only after proving that the
         /// published roots do not read them at function entry.
-        pub fn projectLocals(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
+        pub fn projectLocals(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize) !Closure {
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             if (self.effects.items.len == 0) return result;
             const source_ports = self.effects.items[0].ports;
             const public_count = ports.len;
-            if (public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
+            if (input_count > public_count or public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
                 return error.InvalidInterface;
             const binding = try allocator.alloc(u32, source_ports.len);
             defer allocator.free(binding);
@@ -1497,7 +1497,7 @@ pub const EffectSummary = struct {
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                try effect.checkLocalProjection(allocator, public_count);
+                try effect.checkLocalProjection(allocator, public_count, input_count);
                 try result.appendDistinct(allocator, &index, try effect.rebind(allocator, ports, binding));
             }
             return result;
@@ -1612,7 +1612,7 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize) !void {
+    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize) !void {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
         if (self.has_normal_exit)
@@ -1628,9 +1628,9 @@ pub const EffectSummary = struct {
             if (seen.isSet(index)) continue;
             seen.set(index);
             switch (self.nodes.items[index]) {
-                .input => |port| if (port >= public_count) return error.UninitializedLocalControl,
+                .input => |port| if (port >= input_count) return error.UninitializedLocalControl,
                 .select => |select| {
-                    if (select.control and select.read >= public_count) return error.UninitializedLocalControl;
+                    if (select.control and select.read >= input_count) return error.UninitializedLocalControl;
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
@@ -4751,11 +4751,11 @@ test "sparse compositional graph projects a local control slot after loop closur
     var uninitialized = try backedge.rebind(allocator, &ordered, &.{ 1, 0 });
     defer uninitialized.deinit(allocator);
     const before_entry: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&uninitialized)[0..1]) };
-    try std.testing.expectError(error.UninitializedLocalControl, before_entry.projectLocals(allocator, &.{storage}));
+    try std.testing.expectError(error.UninitializedLocalControl, before_entry.projectLocals(allocator, &.{storage}, 1));
     var initialized = try closure.effects.items[0].rebind(allocator, &ordered, &.{ 1, 0 });
     defer initialized.deinit(allocator);
     const after_entry: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&initialized)[0..1]) };
-    var published = try after_entry.projectLocals(allocator, &.{storage});
+    var published = try after_entry.projectLocals(allocator, &.{storage}, 1);
     defer published.deinit(allocator);
     var output: [1]bool = undefined;
     try std.testing.expectEqual(null, published.effects.items[0].apply(&.{0}, &.{false}, &output));
