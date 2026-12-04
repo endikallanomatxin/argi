@@ -130,23 +130,76 @@ pub const EffectSummary = struct {
         check_hashes: std.ArrayList(u64) = .empty,
         generation_comparisons: usize = 0,
 
-        uses: std.ArrayList(usize) = .empty,
+        uses: std.ArrayList(Uses) = .empty,
         unreferenced: usize = 0,
 
-        fn addUse(self: *Builder, id: Id) void {
+        // Each edge is addressed by its consumer and operand position.
+        // The producer lives in the node; these links index its consumers.
+        const Edge = enum(u32) {
+            none = std.math.maxInt(u32),
+            _,
+
+            fn of(user: Id, arm: u1) Edge {
+                return @enumFromInt(@intFromEnum(user) * 2 + @as(u32, arm));
+            }
+
+            fn consumer(self: Edge) Id {
+                return @enumFromInt(@intFromEnum(self) / 2);
+            }
+        };
+
+        const Link = struct { previous: Edge = .none, next: Edge = .none };
+        const Uses = struct {
+            first: Edge = .none,
+            roots: u32 = 0,
+            operands: [2]Link = @splat(.{}),
+
+            fn empty(self: Uses) bool {
+                return self.first == .none and self.roots == 0;
+            }
+        };
+
+        fn addRoot(self: *Builder, id: Id) void {
             const index = @intFromEnum(id);
             if (index < 2 or index >= self.uses.items.len) return;
-            const count = &self.uses.items[index];
-            if (count.* == 0) self.unreferenced -= 1;
-            count.* += 1;
+            const uses = &self.uses.items[index];
+            if (uses.empty()) self.unreferenced -= 1;
+            uses.roots += 1;
         }
 
-        fn removeUse(self: *Builder, id: Id) void {
+        fn removeRoot(self: *Builder, id: Id) void {
             const index = @intFromEnum(id);
             if (index < 2 or index >= self.uses.items.len) return;
-            const count = &self.uses.items[index];
-            count.* -= 1;
-            if (count.* == 0) self.unreferenced += 1;
+            const uses = &self.uses.items[index];
+            uses.roots -= 1;
+            if (uses.empty()) self.unreferenced += 1;
+        }
+
+        fn link(self: *Builder, edge: Edge) *Link {
+            return &self.uses.items[@intFromEnum(edge.consumer())].operands[@intFromEnum(edge) & 1];
+        }
+
+        fn connect(self: *Builder, producer: Id, edge: Edge) void {
+            if (@intFromEnum(producer) < 2) return;
+            const uses = &self.uses.items[@intFromEnum(producer)];
+            if (uses.empty()) self.unreferenced -= 1;
+            self.link(edge).* = .{ .next = uses.first };
+            if (uses.first != .none) self.link(uses.first).previous = edge;
+            uses.first = edge;
+        }
+
+        fn disconnect(self: *Builder, producer: Id, edge: Edge) void {
+            if (@intFromEnum(producer) < 2) return;
+            const uses = &self.uses.items[@intFromEnum(producer)];
+            const removed = self.link(edge).*;
+            if (removed.previous == .none) {
+                uses.first = removed.next;
+            } else {
+                self.link(removed.previous).next = removed.next;
+            }
+            if (removed.next != .none) self.link(removed.next).previous = removed.previous;
+            self.link(edge).* = .{};
+            if (uses.empty()) self.unreferenced += 1;
         }
 
         const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
@@ -178,8 +231,8 @@ pub const EffectSummary = struct {
                 if (check.origin) |origin| check.origin = try binding.resolve(binding.context, allocator, origin);
             }
             try self.effect.checks.append(allocator, check);
-            self.addUse(check.operand);
-            if (check.other) |other| self.addUse(other);
+            self.addRoot(check.operand);
+            if (check.other) |other| self.addRoot(other);
         }
 
         fn followKnownAlias(self: *const Builder, term: Id) Id {
@@ -359,7 +412,7 @@ pub const EffectSummary = struct {
             else
                 term;
             try self.effect.outputs.append(allocator, output);
-            self.addUse(output);
+            self.addRoot(output);
         }
 
         fn fresh(self: *Builder, allocator: std.mem.Allocator) !Id {
@@ -379,15 +432,16 @@ pub const EffectSummary = struct {
             const result = try self.interned.getOrPut(allocator, node);
             if (!result.found_existing) {
                 const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
+                if (index >= std.math.maxInt(u32) / 2) return error.GraphTooLarge;
                 try self.effect.nodes.append(allocator, node);
                 result.value_ptr.* = @enumFromInt(index);
                 const previous_len = self.uses.items.len;
                 try self.uses.resize(allocator, self.effect.nodes.items.len);
-                @memset(self.uses.items[previous_len..], 0);
+                @memset(self.uses.items[previous_len..], .{});
                 self.unreferenced += 1;
                 if (node == .select) {
-                    self.addUse(node.select.value);
-                    self.addUse(node.select.fallback);
+                    self.connect(node.select.value, Edge.of(result.value_ptr.*, 0));
+                    self.connect(node.select.fallback, Edge.of(result.value_ptr.*, 1));
                 }
             }
             return result.value_ptr.*;
@@ -420,8 +474,8 @@ pub const EffectSummary = struct {
                     // There is no normal path, and every failure has
                     // the same observable diagnostic.
                     for (checks) |check| {
-                        self.removeUse(check.operand);
-                        if (check.other) |other| self.removeUse(other);
+                        self.removeRoot(check.operand);
+                        if (check.other) |other| self.removeRoot(other);
                     }
                     checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
                     self.effect.checks.shrinkAndFree(allocator, 1);
@@ -438,18 +492,21 @@ pub const EffectSummary = struct {
             // Nodes follow their producers. Removing an unused tail node
             // can release its producers without consulting the other roots.
             while (self.unreferenced != 0 and live_len > 2 and
-                self.uses.items[live_len - 1] == 0)
+                self.uses.items[live_len - 1].empty())
             {
                 live_len -= 1;
                 self.unreferenced -= 1;
                 const node = self.effect.nodes.items[live_len];
                 if (node == .select) {
-                    self.removeUse(node.select.value);
-                    self.removeUse(node.select.fallback);
+                    const consumer: Id = @enumFromInt(live_len);
+                    self.disconnect(node.select.value, Edge.of(consumer, 0));
+                    self.disconnect(node.select.fallback, Edge.of(consumer, 1));
                 }
             }
-            if (live_len != original_len)
+            if (live_len != original_len) {
                 try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
+                self.uses.shrinkRetainingCapacity(live_len);
+            }
         }
 
         const Packing = struct {
@@ -4802,12 +4859,18 @@ test "sparse compositional graph trims a dead consumer chain without renumbering
             .fallback = output,
         } });
     }
+    const indexed = @intFromEnum(output);
+    const head = builder.uses.items[indexed].first;
+    try std.testing.expectEqual(tail, head.consumer());
+    const previous_consumer = builder.link(head).next;
+    try std.testing.expectEqual(head, builder.link(previous_consumer).previous);
     const term_count = builder.effect.nodes.items.len;
     try std.testing.expect(term_count > 4096);
     try builder.trimDeadSuffix(allocator);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
     try std.testing.expectEqual(@as(usize, 0), builder.unreferenced);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
+    try std.testing.expectEqual(EffectSummary.Builder.Edge.none, builder.uses.items[indexed].first);
     try std.testing.expectEqual(output, builder.effect.outputs.items[0]);
 }
 
