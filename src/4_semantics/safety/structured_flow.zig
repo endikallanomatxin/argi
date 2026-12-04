@@ -58,7 +58,17 @@ pub const Flow = struct {
     return_exit: ?usize = null,
 
     pub fn lower(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
-        var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
+        return lowerBody(allocator, semantic, body, false);
+    }
+
+    /// Expose statement-position value sequences to clients that only need
+    /// their effects. Expression clients still evaluate the result as a value.
+    pub fn lowerEffects(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
+        return lowerBody(allocator, semantic, body, true);
+    }
+
+    fn lowerBody(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, expand_sequences: bool) !Flow {
+        var builder: Builder = .{ .allocator = allocator, .semantic = semantic, .expand_sequences = expand_sequences };
         defer builder.blocks.deinit(allocator);
         const terminal: Block = .{ .action = .none, .successors = .{ null, null } };
         const exit = try builder.append(terminal);
@@ -145,6 +155,7 @@ const Builder = struct {
     semantic: *const graph.GlobalSemanticGraph,
     blocks: std.ArrayList(Flow.Block) = .empty,
     abort_exit: ?usize = null,
+    expand_sequences: bool = false,
 
     const LoopTargets = struct { on_break: usize, on_continue: usize };
 
@@ -167,6 +178,10 @@ const Builder = struct {
             .on_break = try self.leaveScope(id, targets.on_break),
             .on_continue = try self.leaveScope(id, targets.on_continue),
         } else null;
+        if (self.expand_sequences) if (block.ret_val) |result| {
+            if (std.mem.indexOfScalar(graph.GlobalNodeId, nodes, result) == null)
+                return error.UnsupportedBody;
+        };
         var index = nodes.len;
         while (index != 0) {
             index -= 1;
@@ -193,6 +208,11 @@ const Builder = struct {
                 return self.lowerCondition(branch.condition, id, take, skip);
             },
             .code_block => |block| return self.lowerBlock(block, next, on_return, parent),
+            .value_sequence => |block| {
+                if (self.expand_sequences)
+                    return self.lowerBlock(block, next, on_return, parent);
+                return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+            },
             .break_statement => return (parent orelse return error.InvalidLoopControl).on_break,
             .continue_statement => return (parent orelse return error.InvalidLoopControl).on_continue,
             // Execute the return value and explicit cleanup before retiring
@@ -487,4 +507,28 @@ test "safety structured flow solves only feasible branch edges" {
     var headers: [3]?Domain.State = @splat(null);
     _ = try flow.solve(Domain, std.testing.allocator, &headers, 1, .{}, .{});
     try std.testing.expectEqual([3]?Domain.State{ 3, 3, null }, headers);
+}
+
+test "safety structured effects execute sequence results once before leaving scope" {
+    const allocator = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(allocator);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    try semantic.nodes.appendSlice(allocator, &.{
+        .{ .source = source, .ty = null, .content = .{ .value_sequence = @enumFromInt(1) } },
+        .{ .source = source, .ty = null, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = null, .content = .{ .bool_literal = false } },
+    });
+    try semantic.node_refs.appendSlice(allocator, &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) });
+    try semantic.blocks.appendSlice(allocator, &.{
+        .{ .nodes = .{ .start = 0, .len = 1 } },
+        .{ .nodes = .{ .start = 1, .len = 2 }, .ret_val = @enumFromInt(1) },
+    });
+    const flow = try Flow.lowerEffects(allocator, &semantic, @enumFromInt(0));
+    defer flow.deinit(allocator);
+    const result = flow.blocks[flow.entry];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(1)), result.action.statement);
+    const tail = flow.blocks[result.successors[0].?];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(2)), tail.action.statement);
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), flow.blocks[tail.successors[0].?].action.leave_scope);
 }

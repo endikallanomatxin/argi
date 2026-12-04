@@ -128,7 +128,7 @@ fn inferRelocationBody(
     var aliases: InputAliases = .empty;
     defer aliases.deinit(allocator);
     const Flow = @import("structured_flow.zig").Flow;
-    const flow = try Flow.lower(allocator, graph, body);
+    const flow = try Flow.lowerEffects(allocator, graph, body);
     defer allocator.free(flow.blocks);
     const visited = try allocator.alloc(?usize, flow.blocks.len);
     defer allocator.free(visited);
@@ -148,14 +148,7 @@ fn inferRelocationBody(
                 _ = try lowerRelocation(summaries, &result, statement, result.formals, &aliases);
                 if (!result.has_normal_exit) break;
             },
-            .leave_scope => |scope| {
-                const lexical = graph.blocks.items[@intFromEnum(scope)];
-                const nodes = graph.node_refs.items[lexical.nodes.start..][0..lexical.nodes.len];
-                if (lexical.ret_val) |value| {
-                    if (std.mem.indexOfScalar(Graph.GlobalNodeId, nodes, value) == null)
-                        return error.UnsupportedBody;
-                }
-            },
+            .leave_scope => {},
             .condition, .switch_value, .switch_case => return error.UnsupportedBody,
         }
         current = block.successors[0] orelse return error.UnsupportedBody;
@@ -213,29 +206,6 @@ const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.
 
 const StatementFlow = enum { next, leave_function };
 
-fn lowerRelocationBlock(
-    summaries: *RelocationSummaries,
-    effect: *RelocationSummary,
-    block_id: Graph.GlobalBlockId,
-    formals: []const Graph.GlobalBindingId,
-    aliases: *InputAliases,
-) anyerror!StatementFlow {
-    const incoming_aliases = aliases.count();
-    defer aliases.shrinkRetainingCapacity(incoming_aliases);
-    const graph = summaries.graph;
-    const block = graph.blocks.items[@intFromEnum(block_id)];
-    const statements = graph.node_refs.items[block.nodes.start..][0..block.nodes.len];
-    for (statements) |statement| {
-        const flow = try lowerRelocation(summaries, effect, statement, formals, aliases);
-        if (flow != .next) return flow;
-    }
-    if (block.ret_val) |result_node| {
-        if (std.mem.indexOfScalar(Graph.GlobalNodeId, statements, result_node) == null)
-            return lowerRelocation(summaries, effect, result_node, formals, aliases);
-    }
-    return .next;
-}
-
 fn lowerRelocation(
     summaries: *RelocationSummaries,
     effect: *RelocationSummary,
@@ -247,7 +217,6 @@ fn lowerRelocation(
     const graph = summaries.graph;
     const node = graph.node(statement).content;
     switch (node) {
-        .value_sequence => |block| return lowerRelocationBlock(summaries, effect, block, formals, aliases),
         .abort_statement => {
             effect.has_normal_exit = false;
             try effect.operations.append(allocator, .stop);
