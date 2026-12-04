@@ -2104,13 +2104,14 @@ test "embedded symbolic fields keep backing across parent replacement" {
     // The effect reads the current generation at the storage boundary and
     // compares it with an independently bound observation snapshot.
     const Effect = @import("effect_summary.zig").EffectSummary;
-    const block_mod = @import("effect_block.zig");
-    const storage: block_mod.Property = .{ .region = 0, .kind = .generation };
-    const snapshot: block_mod.Property = .{ .region = storage.region, .kind = .generation_snapshot };
-    var checks: block_mod.Block = .{};
-    defer checks.deinit(a);
-    try checks.emitOperands(a, storage, storage, snapshot, .require_same);
-    var effect = try Effect.publish(a, &checks, &.{ storage, snapshot });
+    const elementary = @import("effect_instruction.zig");
+    const storage: elementary.Property = .{ .region = 0, .kind = .generation };
+    const snapshot: elementary.Property = .{ .region = storage.region, .kind = .generation_snapshot };
+    var checks: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = storage, .other = snapshot, .action = .require_same } },
+        .diagnostic = @enumFromInt(0),
+    }} };
+    var effect = try Effect.publishInstructions(a, &.{ storage, snapshot }, &checks);
     defer effect.deinit(a);
 
     const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = @intFromEnum(current.generation) } };

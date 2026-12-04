@@ -1,7 +1,7 @@
 //! Reduced symbolic safety effects with ordered normal and diagnostic outcomes.
 const std = @import("std");
 const elementary = @import("effect_instruction.zig");
-const Block = @import("effect_block.zig").Block;
+
 const Property = elementary.Property;
 const DiagnosticId = elementary.DiagnosticId;
 const StorageRelation = @import("place.zig").StorageRelation;
@@ -629,38 +629,16 @@ pub const EffectSummary = struct {
         return publishInstructions(allocator, ports, &stream);
     }
 
-    pub fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !EffectSummary {
+    fn publish(allocator: std.mem.Allocator, block: *const InstructionList, ports: []const Property) !EffectSummary {
         return publishBlock(allocator, block, ports, null);
     }
 
-    pub fn publishBlock(allocator: std.mem.Allocator, block: *const Block, ports: []const Property, guard_operation: ?usize) !EffectSummary {
+    fn publishBlock(allocator: std.mem.Allocator, block: *const InstructionList, ports: []const Property, guard_operation: ?usize) !EffectSummary {
         if (guard_operation) |index| {
             if (index >= block.operations.items.len or block.operations.items[index].diagnostic == null)
                 return error.InvalidGuard;
         }
-        if (block.separation_footprint != null) return error.UnsupportedProjection;
-        const BlockStream = struct {
-            block: *const Block,
-            guard: ?usize,
-            index: usize = 0,
-
-            fn next(self: *@This(), _: std.mem.Allocator) error{}!?elementary.Instruction {
-                if (self.index == self.block.operations.items.len) return null;
-                const index = self.index;
-                self.index += 1;
-                const operation = self.block.operations.items[index];
-                return .{
-                    .operation = .{ .property = .{
-                        .action = operation.action,
-                        .target = self.block.propertyOf(operation.result),
-                        .source = self.block.propertyOf(operation.input),
-                        .other = if (operation.other) |other| self.block.propertyOf(other) else null,
-                    } },
-                    .diagnostic = if (self.guard == index) null else operation.diagnostic,
-                };
-            }
-        };
-        var stream: BlockStream = .{ .block = block, .guard = guard_operation };
+        var stream: InstructionList.Stream = .{ .instructions = block.operations.items, .guard = guard_operation };
         return publishInstructions(allocator, ports, &stream);
     }
 
@@ -1464,20 +1442,21 @@ pub const EffectSummary = struct {
 
     // Frame a port only if no arm mentions it and no write can
     // change it through aliasing. Coordinates retain interface order.
-    fn projectLoopPorts(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const Block) ![]Property {
+    fn projectLoopPorts(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const InstructionList) ![]Property {
         var mentioned: std.AutoHashMapUnmanaged(Property, void) = .empty;
         defer mentioned.deinit(allocator);
         const Kind = @FieldType(Property, "kind");
         var written: std.EnumSet(Kind) = .initEmpty();
-        for (blocks) |block| {
-            for (block.boundary.keys()) |property| try mentioned.put(allocator, property, {});
-            for (block.operations.items) |operation| {
-                switch (operation.action) {
-                    .require, .require_same => {},
-                    else => written.insert(block.propertyOf(operation.result).kind),
-                }
+        for (blocks) |block| for (block.operations.items) |instruction| {
+            const operation = instruction.operation.property;
+            try mentioned.put(allocator, operation.target, {});
+            try mentioned.put(allocator, operation.operand(), {});
+            if (operation.other) |other| try mentioned.put(allocator, other, {});
+            switch (operation.action) {
+                .require, .require_same => {},
+                else => written.insert(operation.target.kind),
             }
-        }
+        };
         var result: std.ArrayList(Property) = .empty;
         defer result.deinit(allocator);
         for (ports) |port| {
@@ -1487,7 +1466,7 @@ pub const EffectSummary = struct {
         return try result.toOwnedSlice(allocator);
     }
 
-    pub fn closeBlocks(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const Block) !Closure {
+    fn closeBlocks(allocator: std.mem.Allocator, ports: []const Property, blocks: []const *const InstructionList) !Closure {
         const projected = try projectLoopPorts(allocator, ports, blocks);
         defer allocator.free(projected);
         const arms = try allocator.alloc(EffectSummary, blocks.len);
@@ -1931,6 +1910,47 @@ pub const EffectSummary = struct {
     }
 };
 
+/// Test fixtures record elementary instructions without building a second graph.
+const InstructionList = struct {
+    operations: std.ArrayList(elementary.Instruction) = .empty,
+
+    const Stream = struct {
+        instructions: []const elementary.Instruction,
+        guard: ?usize,
+        index: usize = 0,
+
+        fn next(self: *Stream, _: std.mem.Allocator) error{}!?elementary.Instruction {
+            if (self.index == self.instructions.len) return null;
+            defer self.index += 1;
+            var instruction = self.instructions[self.index];
+            if (self.guard == self.index) instruction.diagnostic = null;
+            return instruction;
+        }
+    };
+
+    fn deinit(self: *InstructionList, allocator: std.mem.Allocator) void {
+        self.operations.deinit(allocator);
+    }
+
+    fn emit(self: *InstructionList, allocator: std.mem.Allocator, target: Property, action: elementary.Action) !void {
+        try self.emitOperands(allocator, target, target, null, action);
+    }
+
+    fn emitFrom(self: *InstructionList, allocator: std.mem.Allocator, target: Property, source: Property, action: elementary.Action) !void {
+        try self.emitOperands(allocator, target, source, null, action);
+    }
+
+    fn emitOperands(self: *InstructionList, allocator: std.mem.Allocator, target: Property, source: Property, other: ?Property, action: elementary.Action) !void {
+        try self.operations.append(allocator, .{
+            .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
+            .diagnostic = switch (action) {
+                .require, .require_same => @enumFromInt(self.operations.items.len),
+                else => null,
+            },
+        });
+    }
+};
+
 test "sparse compositional graph checks alias conditions without enumerating partitions" {
     const allocator = std.testing.allocator;
     const ports = [_]Property{
@@ -1939,7 +1959,7 @@ test "sparse compositional graph checks alias conditions without enumerating par
         .{ .region = 2, .kind = .occupancy },
     };
     var effect = effect: {
-        var block: Block = .{};
+        var block: InstructionList = .{};
         defer block.deinit(allocator);
         for (0..4096) |_| try block.emit(allocator, ports[0], .{ .set = true });
         try block.emit(allocator, ports[1], .{ .require = true });
@@ -1975,11 +1995,11 @@ test "sparse compositional graph composes alias DAG roots and releases both oper
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
     var effect = effect: {
-        var prefix: Block = .{};
+        var prefix: InstructionList = .{};
         defer prefix.deinit(allocator);
         try prefix.emit(allocator, a, .{ .require = false });
         try prefix.emit(allocator, a, .{ .set = true });
-        var suffix: Block = .{};
+        var suffix: InstructionList = .{};
         defer suffix.deinit(allocator);
         try suffix.emit(allocator, b, .{ .require = true });
         suffix.operations.items[0].diagnostic = @enumFromInt(7);
@@ -2017,7 +2037,7 @@ test "sparse compositional graph translation does not allocate for overwritten t
     for (&ports, 0..) |*port, index|
         port.* = .{ .region = @intCast(index), .kind = .occupancy };
 
-    var prefix: Block = .{};
+    var prefix: InstructionList = .{};
     defer prefix.deinit(allocator);
     try prefix.emit(allocator, ports[0], .{ .require = true });
     var small = try EffectSummary.publish(allocator, &prefix, &ports);
@@ -2028,7 +2048,7 @@ test "sparse compositional graph translation does not allocate for overwritten t
     defer large.deinit(allocator);
     try std.testing.expect(large.nodes.items.len >= 4096);
 
-    var overwrite: Block = .{};
+    var overwrite: InstructionList = .{};
     defer overwrite.deinit(allocator);
     for (ports) |port| try overwrite.emit(allocator, port, .{ .set = false });
     var suffix = try EffectSummary.publish(allocator, &overwrite, &ports);
@@ -2053,12 +2073,12 @@ test "sparse compositional graph removes repeated alias predicates at the seam" 
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
 
-    var clear_block: Block = .{};
+    var clear_block: InstructionList = .{};
     defer clear_block.deinit(allocator);
     try clear_block.emit(allocator, a, .{ .set = false });
     var clear = try EffectSummary.publish(allocator, &clear_block, &ports);
     defer clear.deinit(allocator);
-    var set_block: Block = .{};
+    var set_block: InstructionList = .{};
     defer set_block.deinit(allocator);
     try set_block.emit(allocator, a, .{ .set = true });
     var set = try EffectSummary.publish(allocator, &set_block, &ports);
@@ -2085,7 +2105,7 @@ test "sparse compositional graph removes repeated alias predicates at the seam" 
 test "sparse compositional graph reduces obligations on paths that passed earlier checks" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, port, .{ .require = true });
     block.operations.items[0].diagnostic = @enumFromInt(17);
@@ -2108,7 +2128,7 @@ test "sparse compositional graph reduces obligations on paths that passed earlie
     try std.testing.expectEqual(null, result.apply(&.{0}, &.{true}, &output));
     try std.testing.expect(output[0]);
 
-    block.operations.items[0].action = .{ .require = false };
+    block.operations.items[0].operation.property.action = .{ .require = false };
     var opposite = try EffectSummary.publish(allocator, &block, &.{port});
     defer opposite.deinit(allocator);
     var terminal = try result.then(allocator, &opposite);
@@ -2124,13 +2144,13 @@ test "sparse compositional graph projects checked values only on normal exits" {
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
 
-    var clear_block: Block = .{};
+    var clear_block: InstructionList = .{};
     defer clear_block.deinit(allocator);
     try clear_block.emit(allocator, a, .{ .set = false });
     var clear = try EffectSummary.publish(allocator, &clear_block, &ports);
     defer clear.deinit(allocator);
 
-    var check_block: Block = .{};
+    var check_block: InstructionList = .{};
     defer check_block.deinit(allocator);
     try check_block.emit(allocator, b, .{ .require = true });
     check_block.operations.items[0].diagnostic = @enumFromInt(17);
@@ -2185,7 +2205,7 @@ test "sparse compositional graph imports a deep alias chain without recursive tr
 
     // The suffix observes the deep term via an entry leaf and returns
     // the prefix outputs unchanged.
-    var empty: Block = .{};
+    var empty: InstructionList = .{};
     defer empty.deinit(allocator);
     var identity = try EffectSummary.publish(allocator, &empty, ports);
     defer identity.deinit(allocator);
@@ -2209,7 +2229,7 @@ test "sparse compositional graph shares a reduced identity composition without a
     var effect_alloc = std.testing.FailingAllocator.init(allocator, .{});
     var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     var result = blk: {
-        var block: Block = .{};
+        var block: InstructionList = .{};
         defer block.deinit(allocator);
         var identity = try EffectSummary.publish(allocator, &block, &.{port});
         defer identity.deinit(allocator);
@@ -2234,7 +2254,7 @@ test "sparse compositional graph shares a reduced identity composition without a
 test "sparse compositional graph releases the suffix after a terminal prefix" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var prefix_block: Block = .{};
+    var prefix_block: InstructionList = .{};
     defer prefix_block.deinit(allocator);
     try prefix_block.emit(allocator, port, .{ .require = true });
     try prefix_block.emit(allocator, port, .{ .require = false });
@@ -2246,7 +2266,7 @@ test "sparse compositional graph releases the suffix after a terminal prefix" {
     var suffix_alloc = std.testing.FailingAllocator.init(allocator, .{});
     var no_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     var result = blk: {
-        var suffix_block: Block = .{};
+        var suffix_block: InstructionList = .{};
         defer suffix_block.deinit(allocator);
         try suffix_block.emit(allocator, port, .{ .set = true });
         var suffix = try EffectSummary.publish(suffix_alloc.allocator(), &suffix_block, &.{port});
@@ -2269,7 +2289,7 @@ test "sparse compositional graph bounds interleaved writes under all alias parti
         .{ .region = 2, .kind = .occupancy },
         .{ .region = 3, .kind = .occupancy },
     };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, ports[0], .{ .set = false });
     try block.emit(allocator, ports[1], .{ .set = true });
@@ -2351,7 +2371,7 @@ test "sparse compositional graph agrees with concrete execution under either gro
     };
     const Instruction = struct {
         port: usize,
-        action: Block.Action,
+        action: elementary.Action,
         source: usize,
 
         fn decode(index: usize) @This() {
@@ -2366,7 +2386,7 @@ test "sparse compositional graph agrees with concrete execution under either gro
         }
 
         fn publish(self: @This(), gpa: std.mem.Allocator, origin: DiagnosticId) !EffectSummary {
-            var block: Block = .{};
+            var block: InstructionList = .{};
             defer block.deinit(gpa);
             try block.emitFrom(gpa, ports[self.port], ports[self.source], self.action);
             if (self.action == .require) block.operations.items[0].diagnostic = origin;
@@ -2432,13 +2452,13 @@ test "sparse compositional graph composes copies of evaluated storage snapshots"
     const c: Property = .{ .region = 3, .kind = .occupancy };
     const ports = [_]Property{ a, b, c };
 
-    var initialize: Block = .{};
+    var initialize: InstructionList = .{};
     defer initialize.deinit(allocator);
     try initialize.emit(allocator, c, .{ .set = true });
     var first = try EffectSummary.publish(allocator, &initialize, &ports);
     defer first.deinit(allocator);
 
-    var copy: Block = .{};
+    var copy: InstructionList = .{};
     defer copy.deinit(allocator);
     try copy.emitFrom(allocator, b, a, .copy);
     try copy.emit(allocator, a, .{ .set = false });
@@ -2467,7 +2487,7 @@ test "sparse compositional graph frees unobserved copy terms at publication" {
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
 
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     for (0..256) |_| {
         try block.emitFrom(allocator, a, b, .copy);
@@ -2510,7 +2530,7 @@ test "sparse compositional graph self copies preserve an existing effect under a
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
 
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .set = true });
     var baseline_alloc = std.testing.FailingAllocator.init(allocator, .{});
@@ -2537,13 +2557,13 @@ test "sparse compositional graph shares a prefix that proves a nonidentity suffi
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
 
-    var write: Block = .{};
+    var write: InstructionList = .{};
     defer write.deinit(allocator);
     try write.emit(allocator, a, .{ .set = true });
     var prefix = try EffectSummary.publish(allocator, &write, &ports);
     defer prefix.deinit(allocator);
 
-    var checks: Block = .{};
+    var checks: InstructionList = .{};
     defer checks.deinit(allocator);
     try checks.emit(allocator, a, .{ .require = true });
     var suffix = try EffectSummary.publish(allocator, &checks, &ports);
@@ -2574,13 +2594,13 @@ test "sparse compositional graph shares live terms with a residual suffix diagno
     const ports = [_]Property{ a, b };
 
     var result = blk: {
-        var write: Block = .{};
+        var write: InstructionList = .{};
         defer write.deinit(allocator);
         try write.emit(allocator, a, .{ .set = true });
         var prefix = try EffectSummary.publish(allocator, &write, &ports);
         defer prefix.deinit(allocator);
 
-        var check: Block = .{};
+        var check: InstructionList = .{};
         defer check.deinit(allocator);
         try check.emit(allocator, b, .{ .require = true });
         check.operations.items[0].diagnostic = @enumFromInt(17);
@@ -2606,7 +2626,7 @@ test "sparse compositional graph shares large term pools without retaining opera
     for (&ports, 0..) |*port, index|
         port.* = .{ .region = @intCast(index), .kind = .occupancy };
 
-    var check: Block = .{};
+    var check: InstructionList = .{};
     defer check.deinit(allocator);
     try check.emit(allocator, ports[127], .{ .require = true });
     var suffix = try EffectSummary.publish(allocator, &check, &ports);
@@ -2620,7 +2640,7 @@ test "sparse compositional graph shares large term pools without retaining opera
         const composition_gpa = composition_alloc.allocator();
         {
             var composed, const retained_bytes = blk: {
-                var block: Block = .{};
+                var block: InstructionList = .{};
                 defer block.deinit(allocator);
                 for (ports[0..writes], 0..) |port, index|
                     try block.emit(allocator, port, .{ .set = index % 2 == 0 });
@@ -2660,14 +2680,14 @@ test "sparse compositional graph shares terms across a write on an independent p
     const authority: Property = .{ .region = 1, .kind = .authority };
     const ports = [_]Property{ a, b, authority };
 
-    var write: Block = .{};
+    var write: InstructionList = .{};
     defer write.deinit(allocator);
     try write.emit(allocator, a, .{ .set = true });
     try write.emit(allocator, authority, .{ .set = true });
     var prefix = try EffectSummary.publish(allocator, &write, &ports);
     defer prefix.deinit(allocator);
 
-    var revoke: Block = .{};
+    var revoke: InstructionList = .{};
     defer revoke.deinit(allocator);
     try revoke.emit(allocator, authority, .{ .set = false });
     var suffix = try EffectSummary.publish(allocator, &revoke, &ports);
@@ -2696,7 +2716,7 @@ test "sparse compositional graph certifies stable powers by their published root
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .require = true });
     try block.emit(allocator, b, .{ .set = true });
@@ -2722,7 +2742,7 @@ test "sparse compositional graph retains failures reached only after another ite
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ a, b };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .require = true });
     try block.emit(allocator, b, .{ .set = false });
@@ -2735,7 +2755,7 @@ test "sparse compositional graph retains failures reached only after another ite
     defer three_times.deinit(allocator);
     try std.testing.expect(try twice.sameEffect(allocator, &three_times));
 
-    var empty: Block = .{};
+    var empty: InstructionList = .{};
     var identity = try EffectSummary.publish(allocator, &empty, &ports);
     defer identity.deinit(allocator);
     try std.testing.expect(!try EffectSummary.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
@@ -2758,7 +2778,7 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
     const b: Property = .{ .region = 2, .kind = .authority };
     const temporary: Property = .{ .region = 3, .kind = .observation };
     const ports = [_]Property{ a, b, temporary };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emitFrom(allocator, temporary, a, .copy);
     try block.emitFrom(allocator, a, b, .copy);
@@ -2771,7 +2791,7 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
     defer three_times.deinit(allocator);
     try std.testing.expect(!try body.sameEffect(allocator, &twice));
     try std.testing.expect(try body.sameEffect(allocator, &three_times));
-    var empty: Block = .{};
+    var empty: InstructionList = .{};
     var identity = try EffectSummary.publish(allocator, &empty, &ports);
     defer identity.deinit(allocator);
     try std.testing.expect(!try EffectSummary.coversIterations(allocator, &.{&body}, &.{ &identity, &body }));
@@ -2793,7 +2813,7 @@ test "sparse compositional graph distinguishes periodic powers from stabilizatio
 test "sparse compositional graph closure covers interactions between loop arms" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     var identity = try EffectSummary.publish(allocator, &block, &.{port});
     defer identity.deinit(allocator);
@@ -2801,7 +2821,7 @@ test "sparse compositional graph closure covers interactions between loop arms" 
     var clear = try EffectSummary.publish(allocator, &block, &.{port});
     defer clear.deinit(allocator);
 
-    var reader: Block = .{};
+    var reader: InstructionList = .{};
     defer reader.deinit(allocator);
     try reader.emit(allocator, port, .{ .require = true });
     reader.operations.items[0].diagnostic = @enumFromInt(17);
@@ -2873,7 +2893,7 @@ fn aliasEffectOracleKey(comptime width: usize, effect: *const EffectSummary) [st
 test "sparse compositional graph infers a finite semantic closure for small interfaces" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     var effects: std.ArrayList(EffectSummary) = .empty;
     defer {
@@ -2887,7 +2907,7 @@ test "sparse compositional graph infers a finite semantic closure for small inte
     var clear = try EffectSummary.publish(allocator, &block, &.{port});
     defer clear.deinit(allocator);
 
-    var reader: Block = .{};
+    var reader: InstructionList = .{};
     defer reader.deinit(allocator);
     try reader.emit(allocator, port, .{ .require = true });
     reader.operations.items[0].diagnostic = @enumFromInt(17);
@@ -2934,13 +2954,13 @@ test "sparse compositional graph retains only root fingerprints after hashing" {
     for (ports[2..], 3..) |*port, region| port.* = .{ .region = @intCast(region), .kind = .occupancy };
     var tracked = std.testing.FailingAllocator.init(allocator, .{});
     const gpa = tracked.allocator();
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .set = true });
     {
         var prefix = try EffectSummary.publish(gpa, &block, &ports);
         defer prefix.deinit(gpa);
-        var check: Block = .{};
+        var check: InstructionList = .{};
         defer check.deinit(allocator);
         try check.emit(allocator, b, .{ .require = true });
         var suffix = try EffectSummary.publish(allocator, &check, &ports);
@@ -2969,14 +2989,14 @@ test "sparse compositional graph closure measures the cost of framed ports" {
     for (ports[1..], 1..) |*port, index|
         port.* = .{ .region = @intCast(index), .kind = .occupancy };
 
-    var clear_block: Block = .{};
+    var clear_block: InstructionList = .{};
     defer clear_block.deinit(allocator);
     try clear_block.emit(allocator, ports[0], .{ .set = false });
-    var read_block: Block = .{};
+    var read_block: InstructionList = .{};
     defer read_block.deinit(allocator);
     try read_block.emit(allocator, ports[0], .{ .require = true });
 
-    const blocks = [_]*const Block{ &clear_block, &read_block };
+    const blocks = [_]*const InstructionList{ &clear_block, &read_block };
     const projected = try EffectSummary.projectLoopPorts(allocator, &ports, &blocks);
     defer allocator.free(projected);
     try std.testing.expectEqualSlices(Property, ports[0..1], projected);
@@ -3029,7 +3049,7 @@ test "sparse compositional graph projected block closure agrees with the full in
     const framed: Property = .{ .region = 3, .kind = .authority };
     const ports = [_]Property{ a, framed, b };
 
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .require = true });
     try block.emit(allocator, b, .{ .set = false });
@@ -3068,10 +3088,10 @@ test "sparse compositional graph scopes fresh leaves by composition operand" {
     const generation: Property = .{ .region = 1, .kind = .generation };
     const snapshot: Property = .{ .region = 2, .kind = .generation };
     const ports = [_]Property{ generation, snapshot };
-    var renew: Block = .{};
+    var renew: InstructionList = .{};
     defer renew.deinit(allocator);
     try renew.emit(allocator, generation, .fresh);
-    var save: Block = .{};
+    var save: InstructionList = .{};
     defer save.deinit(allocator);
     try save.emitFrom(allocator, snapshot, generation, .copy);
     var fresh = try EffectSummary.publish(allocator, &renew, &ports);
@@ -3102,7 +3122,7 @@ test "sparse compositional graph reduces definite generation comparisons" {
     const generation: Property = .{ .region = 1, .kind = .generation };
     const snapshot: Property = .{ .region = 2, .kind = .generation };
     const ports = [_]Property{ generation, snapshot };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
     var check = try EffectSummary.publish(allocator, &block, &ports);
@@ -3119,7 +3139,7 @@ test "sparse compositional graph reduces definite generation comparisons" {
 
     // Independent fresh writes cannot be simplified before aliasing
     // is resolved: the second write may also replace the first.
-    var renew: Block = .{};
+    var renew: InstructionList = .{};
     defer renew.deinit(allocator);
     try renew.emit(allocator, generation, .fresh);
     var fresh = try EffectSummary.publish(allocator, &renew, &ports);
@@ -3158,7 +3178,7 @@ test "sparse compositional graph evaluates mixed diagnostics in temporal order" 
     const generation: Property = .{ .region = 1, .kind = .generation };
     const snapshot: Property = .{ .region = 2, .kind = .generation };
     const ports = [_]Property{ occupancy, generation, snapshot };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, occupancy, .{ .require = true });
     try block.emit(allocator, generation, .fresh);
@@ -3183,7 +3203,7 @@ test "sparse compositional graph evaluates mixed diagnostics in temporal order" 
 test "sparse compositional graph compares fresh names by a single bijection" {
     const allocator = std.testing.allocator;
     const generation: Property = .{ .region = 1, .kind = .generation };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, generation, .fresh);
     var first = try EffectSummary.publish(allocator, &block, &.{generation});
@@ -3222,7 +3242,7 @@ test "sparse compositional graph closes mixed effects with bounded fresh names" 
     const generation: Property = .{ .region = 1, .kind = .generation };
     const snapshot: Property = .{ .region = 2, .kind = .generation };
     const ports = [_]Property{ occupancy, generation, snapshot };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, occupancy, .{ .require = true });
     try block.emit(allocator, generation, .fresh);
@@ -3252,7 +3272,7 @@ test "sparse compositional graph closes mixed effects with bounded fresh names" 
         }
     }
 
-    var unchecked: Block = .{};
+    var unchecked: InstructionList = .{};
     defer unchecked.deinit(allocator);
     try unchecked.emitOperands(allocator, generation, generation, snapshot, .require_same);
     var entry_closure = try EffectSummary.closeBlocks(allocator, &ports, &.{&unchecked});
@@ -3283,7 +3303,7 @@ test "sparse compositional graph reduces nested generation comparisons with cons
     const other: Property = .{ .region = 3, .kind = .generation };
     const ports = [_]Property{ generation, snapshot, other };
     for ([_]usize{ 0, 2 }) |compared| {
-        var block: Block = .{};
+        var block: InstructionList = .{};
         defer block.deinit(allocator);
         try block.emit(allocator, other, .fresh);
         try block.emit(allocator, generation, .fresh);
@@ -3317,7 +3337,7 @@ test "sparse compositional graph closes residual checks modulo local fresh names
     const b: Property = .{ .region = 2, .kind = .generation };
     const renewed: Property = .{ .region = 3, .kind = .generation };
     const ports = [_]Property{ a, b, renewed };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, renewed, .fresh);
     try block.emitOperands(allocator, a, a, b, .require_same);
@@ -3406,7 +3426,7 @@ test "sparse compositional graph composes guarded control with ordered diagnosti
     const resource: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ decision, resource };
 
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, decision, .{ .require = true });
     try block.emit(allocator, resource, .{ .require = true });
@@ -3432,7 +3452,7 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
     const resource: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ condition, resource };
 
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, condition, .{ .require = true });
     try block.emit(allocator, resource, .{ .require = true });
@@ -3440,7 +3460,7 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
     var body = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
     defer body.deinit(allocator);
 
-    var exit_block: Block = .{};
+    var exit_block: InstructionList = .{};
     defer exit_block.deinit(allocator);
     try exit_block.emit(allocator, condition, .{ .require = false });
     var exit = try EffectSummary.publishBlock(allocator, &exit_block, &ports, 0);
@@ -3494,14 +3514,14 @@ test "sparse compositional graph composes correlated control alternatives" {
     var initialized_successors: usize = 0;
     defer for (successors[0..initialized_successors]) |*successor| successor.deinit(allocator);
     for ([_]bool{ false, true }, &branches, &successors) |value, *branch, *successor| {
-        var write: Block = .{};
+        var write: InstructionList = .{};
         defer write.deinit(allocator);
         try write.emit(allocator, condition, .{ .require = value });
         try write.emit(allocator, stored, .{ .set = value });
         branch.* = try EffectSummary.publishBlock(allocator, &write, &ports, 0);
         initialized += 1;
 
-        var check: Block = .{};
+        var check: InstructionList = .{};
         defer check.deinit(allocator);
         try check.emit(allocator, stored, .{ .require = value });
         try check.emit(allocator, condition, .{ .require = value });
@@ -3533,12 +3553,12 @@ test "sparse compositional graph composes correlated control alternatives" {
 test "sparse compositional graph skips contradicted successor guards without losing failures" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var write: Block = .{};
+    var write: InstructionList = .{};
     defer write.deinit(allocator);
     try write.emit(allocator, port, .{ .set = false });
     var clear = try EffectSummary.publish(allocator, &write, &.{port});
     defer clear.deinit(allocator);
-    var test_guard: Block = .{};
+    var test_guard: InstructionList = .{};
     defer test_guard.deinit(allocator);
     try test_guard.emit(allocator, port, .{ .require = true });
     var guard = try EffectSummary.publishBlock(allocator, &test_guard, &.{port}, 0);
@@ -3551,7 +3571,7 @@ test "sparse compositional graph skips contradicted successor guards without los
     defer excluded.deinit(no_alloc.allocator());
     try std.testing.expectEqual(@as(usize, 0), excluded.effects.items.len);
 
-    var checked: Block = .{};
+    var checked: InstructionList = .{};
     defer checked.deinit(allocator);
     try checked.emit(allocator, port, .{ .require = true });
     try checked.emit(allocator, port, .{ .set = false });
@@ -3583,7 +3603,7 @@ test "sparse compositional graph skips contradicted successor guards without los
 test "sparse compositional graph closes guarded iterations without retaining disabled paths" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, port, .{ .require = true });
     try block.emit(allocator, port, .{ .set = false });
@@ -3628,14 +3648,14 @@ test "sparse compositional graph propagates generation equality across a call bo
     const b: Property = .{ .region = 2, .kind = .generation };
     const c: Property = .{ .region = 3, .kind = .generation };
     const ports = [_]Property{ a, b, c };
-    var prefix: Block = .{};
+    var prefix: InstructionList = .{};
     defer prefix.deinit(allocator);
     try prefix.emitOperands(allocator, a, a, b, .require_same);
     try prefix.emitOperands(allocator, b, b, c, .require_same);
     var first = try EffectSummary.publish(allocator, &prefix, &ports);
     defer first.deinit(allocator);
 
-    var suffix: Block = .{};
+    var suffix: InstructionList = .{};
     defer suffix.deinit(allocator);
     try suffix.emitOperands(allocator, a, a, c, .require_same);
     suffix.operations.items[0].diagnostic = @enumFromInt(17);
@@ -3760,7 +3780,7 @@ test "sparse compositional graph rebinds a callee and preserves extra caller ali
     const source: Property = .{ .region = 1, .kind = .occupancy };
     const destination: Property = .{ .region = 2, .kind = .occupancy };
     const extra: Property = .{ .region = 3, .kind = .occupancy };
-    var body: Block = .{};
+    var body: InstructionList = .{};
     defer body.deinit(allocator);
     try body.emitFrom(allocator, destination, source, .copy);
     try body.emit(allocator, source, .{ .set = false });
@@ -3772,7 +3792,7 @@ test "sparse compositional graph rebinds a callee and preserves extra caller ali
     defer bound.deinit(allocator);
     var baseline = try EffectSummary.publish(allocator, &body, &caller);
     defer baseline.deinit(allocator);
-    var setup: Block = .{};
+    var setup: InstructionList = .{};
     defer setup.deinit(allocator);
     try setup.emit(allocator, extra, .{ .set = true });
     var prefix = try EffectSummary.publish(allocator, &setup, &caller);
@@ -3850,12 +3870,12 @@ test "sparse compositional graph rebinding skips exits after a definite diagnost
 test "sparse compositional graph binds provenance only for surviving callee checks" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 1, .kind = .occupancy };
-    var write: Block = .{};
+    var write: InstructionList = .{};
     defer write.deinit(allocator);
     try write.emit(allocator, port, .{ .set = true });
     var first = try EffectSummary.publish(allocator, &write, &.{port});
     defer first.deinit(allocator);
-    var check: Block = .{};
+    var check: InstructionList = .{};
     defer check.deinit(allocator);
     try check.emit(allocator, port, .{ .require = true });
     var callee = try EffectSummary.publish(allocator, &check, &.{port});
@@ -3877,7 +3897,7 @@ test "sparse compositional graph binds provenance only for surviving callee chec
 test "sparse compositional graph projects discarded generations after repeated composition" {
     const allocator = std.testing.allocator;
     const generation: Property = .{ .region = 1, .kind = .generation };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, generation, .fresh);
     var renewal = try EffectSummary.publish(allocator, &block, &.{generation});
@@ -3898,7 +3918,7 @@ test "sparse compositional graph validates evaluated region bindings and snapsho
     const occupied: Property = .{ .region = 1, .kind = .occupancy };
     const authority: Property = .{ .region = 1, .kind = .authority };
     const generation: Property = .{ .region = 2, .kind = .generation };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emitFrom(allocator, authority, occupied, .copy);
     try block.emit(allocator, occupied, .{ .set = false });
@@ -3980,7 +4000,7 @@ test "sparse compositional graph reads only entry properties used by obligations
     const allocator = std.testing.allocator;
     const occupancy: Property = .{ .region = 0, .kind = .occupancy };
     const generation: Property = .{ .region = 0, .kind = .generation };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, occupancy, .{ .require = true });
     try block.emit(allocator, generation, .fresh);
@@ -4010,7 +4030,7 @@ test "sparse compositional graph shares terminal effects across non-positional c
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 0, .kind = .occupancy };
     const b: Property = .{ .region = 1, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .require = true });
     try block.emit(allocator, a, .{ .set = false });
@@ -4155,7 +4175,7 @@ test "sparse compositional graph skips a large branch after a prefix separation 
 test "sparse compositional graph keeps diagnostic fingerprints local to published roots" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 0, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, port, .{ .require = true });
     var original = try EffectSummary.publish(allocator, &block, &.{port});
@@ -4240,7 +4260,7 @@ test "sparse compositional graph shares positional rebindings and framed identit
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 0, .kind = .occupancy };
     const b: Property = .{ .region = 1, .kind = .occupancy };
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, a, .{ .set = true });
     var prefix = try EffectSummary.publish(allocator, &block, &.{ a, b });
@@ -4296,7 +4316,7 @@ test "sparse compositional graph composes guarded alternatives through a caller 
     var initialized: usize = 0;
     defer for (arms[0..initialized]) |*arm| arm.deinit(allocator);
     for ([_]bool{ false, true }, &arms) |expected, *arm| {
-        var block: Block = .{};
+        var block: InstructionList = .{};
         defer block.deinit(allocator);
         try block.emit(allocator, formal, .{ .require = expected });
         try block.emit(allocator, formal, .{ .set = !expected });
@@ -4329,7 +4349,7 @@ test "sparse compositional graph closes renewal without updating a snapshot of t
     const ports = [_]Property{ generation, snapshot };
     const mapping = [_]u32{ 0, 0 };
 
-    var save: Block = .{};
+    var save: InstructionList = .{};
     defer save.deinit(allocator);
     try save.emitFrom(allocator, snapshot, generation, .copy);
     const copy: elementary.Instruction = .{ .operation = .{ .property = .{
@@ -4343,7 +4363,7 @@ test "sparse compositional graph closes renewal without updating a snapshot of t
     var capture = try EffectSummary.publish(allocator, &save, &ports);
     defer capture.deinit(allocator);
     try std.testing.expect(try capture.sameEffect(allocator, &lowered));
-    var block: Block = .{};
+    var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
     try block.emit(allocator, generation, .fresh);
@@ -4395,7 +4415,7 @@ test "sparse compositional graph rebinds diagnostics without copying large exits
         defer allocator.free(ports);
         for (ports, 0..) |*port, index|
             port.* = .{ .region = @intCast(index), .kind = .occupancy };
-        var body: Block = .{};
+        var body: InstructionList = .{};
         defer body.deinit(allocator);
         try body.emit(allocator, ports[0], .{ .require = true });
 
@@ -4452,13 +4472,13 @@ test "sparse compositional graph projects a local control slot after loop closur
     const storage: Property = .{ .region = 0, .kind = .occupancy };
     const ports = [_]Property{ local, storage };
 
-    var initialize: Block = .{};
+    var initialize: InstructionList = .{};
     defer initialize.deinit(allocator);
     try initialize.emit(allocator, local, .{ .set = true });
     var entry = try EffectSummary.publish(allocator, &initialize, &ports);
     defer entry.deinit(allocator);
 
-    var update: Block = .{};
+    var update: InstructionList = .{};
     defer update.deinit(allocator);
     try update.emit(allocator, local, .{ .require = true });
     try update.emit(allocator, storage, .{ .set = true });
@@ -4466,7 +4486,7 @@ test "sparse compositional graph projects a local control slot after loop closur
     var backedge = try EffectSummary.publishBlock(allocator, &update, &ports, 0);
     defer backedge.deinit(allocator);
 
-    var condition: Block = .{};
+    var condition: InstructionList = .{};
     defer condition.deinit(allocator);
     try condition.emit(allocator, local, .{ .require = false });
     var exit = try EffectSummary.publishBlock(allocator, &condition, &ports, 0);
@@ -4506,7 +4526,7 @@ test "sparse compositional graph factors complementary control exits" {
     var initialized: usize = 0;
     defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
     for ([_]bool{ false, true }, &branches) |value, *branch| {
-        var block: Block = .{};
+        var block: InstructionList = .{};
         defer block.deinit(allocator);
         try block.emit(allocator, flag, .{ .require = value });
         try block.emit(allocator, storage, .{ .set = value });
@@ -4543,7 +4563,7 @@ test "sparse compositional graph factors returning branches with ordered obligat
     var initialized: usize = 0;
     defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
     for ([_]bool{ false, true }, &branches) |value, *branch| {
-        var block: Block = .{};
+        var block: InstructionList = .{};
         defer block.deinit(allocator);
         try block.emit(allocator, flag, .{ .require = value });
         try block.emit(allocator, storage, .{ .require = value });
