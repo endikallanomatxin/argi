@@ -1823,3 +1823,43 @@ test "sparse compositional graph publishes a boolean result from ordinary assign
         }.check,
     });
 }
+
+test "sparse compositional graph publishes initialized scalar results without their values" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "scalar_effect_result",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\produce := (.initial: Int32) -> (.result: Int32) {
+        \\    result = initial
+        \\}
+        \\relay := () -> (.result: Int32) {
+        \\    number := produce(42)
+        \\    result = number
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    status_code = relay()
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "main"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const publication = try publisher.inferFlow(function);
+                try std.testing.expectEqual(@as(usize, 0), publication.inputs.len);
+                try std.testing.expectEqual(@as(usize, 1), publication.results.len);
+                try std.testing.expectEqual(@as(usize, 1), publication.effects.effects.items.len);
+                var output: [1]bool = undefined;
+                const effect = &publication.effects.effects.items[0];
+                try std.testing.expectEqual(.normal, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
+                try std.testing.expect(output[0]);
+            }
+        }.check,
+    });
+}
