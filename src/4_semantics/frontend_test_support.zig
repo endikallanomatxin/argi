@@ -1979,11 +1979,12 @@ test "sparse compositional graph preserves reference read obligations across cal
                     generation,           .{ .boolean = true },  .{ .boolean = true }, .{ .boolean = false },
                 };
                 const mapping = [_]u32{0} ** valid.len;
-                for ([_]?usize{ null, 4, 5, 0 }, [_]?u32{
+                for ([_]?usize{ null, 4, 5, 0, 6 }, [_]?u32{
                     null,
                     Reduced.DiagnosticSite.read_generation_step,
                     Reduced.DiagnosticSite.read_authority_step,
                     Reduced.DiagnosticSite.read_occupancy_step,
+                    Reduced.DiagnosticSite.read_backing_step,
                 }) |input_index, expected_failure| {
                     var entry = valid;
                     if (input_index) |index| {
@@ -2017,15 +2018,17 @@ test "sparse compositional graph preserves reference read obligations across cal
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingEffectFunction;
                 const updating = try publisher.inferFlow(update);
-                const AccessCase = struct { aliases: bool, writable: bool = true, stale: bool = false, failure: ?u32 = null };
+                const AccessCase = struct { aliases: bool, writable: bool = true, backing: bool = true, stale: bool = false, failure: ?u32 = null };
                 for ([_]AccessCase{
                     .{ .aliases = true },
                     .{ .aliases = false, .failure = Reduced.DiagnosticSite.read_occupancy_step },
                     .{ .aliases = true, .writable = false, .failure = Reduced.DiagnosticSite.write_authority_step },
+                    .{ .aliases = true, .backing = false, .failure = Reduced.DiagnosticSite.write_backing_step },
                     .{ .aliases = true, .stale = true, .failure = Reduced.DiagnosticSite.read_generation_step },
                 }) |scenario| {
                     const vacant: Effect.Value = .{ .boolean = false };
                     const writable: Effect.Value = .{ .boolean = scenario.writable };
+                    const backing: Effect.Value = .{ .boolean = scenario.backing };
                     const readable: Effect.Value = .{ .boolean = true };
                     const empty_custody: Effect.Value = .{ .custody = null };
                     const observed = if (scenario.stale)
@@ -2035,7 +2038,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                     const entry = [_]Effect.Value{
                         vacant,     writable, generation, empty_custody,
                         vacant,     writable, generation, empty_custody,
-                        generation, readable, readable,   observed,
+                        generation, readable, backing,    observed,
                         readable,   readable, vacant,
                     };
                     const source_region: u32 = if (scenario.aliases) 0 else 1;

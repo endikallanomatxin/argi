@@ -23,6 +23,8 @@ pub const ReducedRelocations = struct {
         pub const read_occupancy_step = std.math.maxInt(u32) - 3;
         pub const write_generation_step = std.math.maxInt(u32) - 4;
         pub const write_authority_step = std.math.maxInt(u32) - 5;
+        pub const read_backing_step = std.math.maxInt(u32) - 11;
+        pub const write_backing_step = std.math.maxInt(u32) - 12;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
@@ -316,6 +318,7 @@ pub const ReducedRelocations = struct {
                                 const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage_formals.items, binding));
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, semantics.requireObservedGeneration(region));
                                 try requirePlainValue(allocator, graph, assignment.value, input, storage_formals.items, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
@@ -449,6 +452,7 @@ pub const ReducedRelocations = struct {
                     .dereference => |read| {
                         const binding = try relocation.forwardedBinding(graph, read.pointer);
                         const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage, binding));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, semantics.requireObservedGeneration(region));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
