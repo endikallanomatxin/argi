@@ -1570,7 +1570,13 @@ test "sparse compositional graph publishes divergence after a real relocation ca
     _ = try environment.check(.{
         .name = "relocation_then_abort",
         .files = &.{.{ .path = "main.rg", .code =
-        \\stop := () -> () { while true { continue } }
+        \\stop := (.occupied: $&Int32, .vacant: $&Int32) -> () {
+        \\    while true {
+        \\        relocate(occupied, vacant)
+        \\        relocate(vacant, occupied)
+        \\        continue
+        \\    }
+        \\}
         \\transfer_then_stop := (.source: $&Int32, .destination: $&Int32) -> () {
         \\    while true {
         \\        while true { break }
@@ -1578,7 +1584,7 @@ test "sparse compositional graph publishes divergence after a real relocation ca
         \\        relocate(source, destination)
         \\        break
         \\    }
-        \\    stop()
+        \\    stop(destination, source)
         \\    unsupported_local := 4
         \\}
         \\main := () -> () {
@@ -1592,6 +1598,19 @@ test "sparse compositional graph publishes divergence after a real relocation ca
                 const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 var publisher = Reduced.Publisher.init(allocator, graph);
                 defer publisher.deinit();
+                const loop_id = for (graph.functions.items, 0..) |function, index| {
+                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "stop"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingLoop;
+                const loop = try publisher.infer(loop_id);
+                try std.testing.expect(!loop.effect.has_normal_exit);
+                try std.testing.expectEqual(@as(usize, 0), loop.effect.outputs.items.len);
+                var loop_occupancy = [2]bool{ true, false };
+                var loop_observed = [2]bool{ true, true };
+                try std.testing.expectError(error.NoNormalExit, loop.evaluateDiagnostic(allocator, &loop_occupancy, &.{ true, true }, &loop_observed));
+                const alias_binding = [_]@import("safety/effect_lowering.zig").Region{ @enumFromInt(0), @enumFromInt(0) };
+                const violation = (try loop.evaluateMappedDiagnostic(allocator, &alias_binding, &loop_occupancy, &.{ true, true }, &loop_observed)).?;
+                try std.testing.expectEqual(Reduced.DiagnosticSite.separation_step, loop.diagnostic_sites[violation].step);
                 for (graph.functions.items, 0..) |function, index| {
                     if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_then_stop")) continue;
                     const publication = try publisher.infer(@enumFromInt(index));
