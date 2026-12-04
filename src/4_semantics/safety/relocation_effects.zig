@@ -337,3 +337,37 @@ test "sparse compositional graph publishes only reachable relocation diagnostics
     try std.testing.expectEqual(@as(usize, 2), publication.diagnostic_sites.len);
     for (publication.diagnostic_sites) |site| try std.testing.expectEqual(@as(?ReducedRelocations.Site, @enumFromInt(0)), site.operation);
 }
+
+test "sparse compositional graph retains failures after the first backedge" {
+    const allocator = std.testing.allocator;
+    const source: relocation.Region = @enumFromInt(0);
+    const destination: relocation.Region = @enumFromInt(1);
+    var summary: relocation.RelocationSummary = .{
+        .formals = &.{ @enumFromInt(0), @enumFromInt(1) },
+        .backedge_start = 0,
+        .has_normal_exit = false,
+    };
+    defer summary.operations.deinit(allocator);
+    try summary.operations.append(allocator, .{
+        .move = .{ .regions = .{ source, destination }, .site = @enumFromInt(0) },
+    });
+
+    var one_iteration = summary;
+    one_iteration.backedge_start = null;
+    one_iteration.has_normal_exit = true;
+    var body = try ReducedRelocations.init(allocator, &one_iteration);
+    defer body.deinit(allocator);
+    var loop = try ReducedRelocations.init(allocator, &summary);
+    defer loop.deinit(allocator);
+
+    var occupancy = [2]bool{ true, false };
+    var observations = [2]bool{ true, true };
+    try std.testing.expect(try body.evaluate(allocator, &occupancy, &.{ true, true }, &observations));
+    try std.testing.expectEqual([2]bool{ false, true }, occupancy);
+    occupancy = .{ true, false };
+    observations = .{ true, true };
+    const violation = (try loop.evaluateDiagnostic(allocator, &occupancy, &.{ true, true }, &observations)).?;
+    try std.testing.expectEqual(semantics.source_occupancy_step, loop.diagnostic_sites[violation].step);
+    try std.testing.expectEqual([2]bool{ true, false }, occupancy);
+    try std.testing.expectEqual([2]bool{ true, true }, observations);
+}
