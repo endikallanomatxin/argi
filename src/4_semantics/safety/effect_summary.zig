@@ -1553,6 +1553,26 @@ pub const EffectSummary = struct {
             return result;
         }
 
+        fn commonEntryChecks(first: *const EffectSummary, second: *const EffectSummary) usize {
+            const count = @min(first.checks.items.len, second.checks.items.len);
+            for (first.checks.items[0..count], second.checks.items[0..count], 0..) |left, right, index| {
+                if (left.origin != right.origin or left.expected != right.expected) return index;
+                if (!sameEntryTerm(first, left.operand, second, right.operand)) return index;
+                if (left.other) |other| {
+                    if (!sameEntryTerm(first, other, second, right.other orelse return index)) return index;
+                } else if (right.other != null) return index;
+            }
+            return count;
+        }
+
+        fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
+            const node = first.nodes.items[@intFromEnum(left)];
+            return switch (node) {
+                .input, .constant, .vacant_custody => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .select, .fresh => false,
+            };
+        }
+
         /// Factor complementary returns while keeping each branch's
         /// obligations ordered and conditional on its original decision.
         fn factorComplementaryReturns(self: *Closure, allocator: std.mem.Allocator) !void {
@@ -1568,8 +1588,10 @@ pub const EffectSummary = struct {
             const first = &self.effects.items[returning[0]];
             const second = &self.effects.items[returning[1]];
             if (first.checks.items.len == 0 or second.checks.items.len == 0) return;
-            const a = first.checks.items[0];
-            const b = second.checks.items[0];
+            const common = commonEntryChecks(first, second);
+            if (common == @min(first.checks.items.len, second.checks.items.len)) return;
+            const a = first.checks.items[common];
+            const b = second.checks.items[common];
             if (a.origin != null or b.origin != null or a.other != null or b.other != null or a.expected == b.expected) return;
             const left = first.nodes.items[@intFromEnum(a.operand)];
             const right = second.nodes.items[@intFromEnum(b.operand)];
@@ -1588,8 +1610,14 @@ pub const EffectSummary = struct {
             var no = try builder.copyTerms(allocator, no_effect, null, null);
             defer no.deinit(allocator);
             _ = try no.reduce(&builder, allocator);
+            for (yes_effect.checks.items[0..common]) |check| {
+                var prefix = check;
+                prefix.operand = yes.root(check.operand);
+                if (check.other) |other| prefix.other = yes.root(other);
+                try builder.appendCheck(allocator, prefix);
+            }
             for ([_]*Builder.TermCopy{ &yes, &no }, [_]*const EffectSummary{ yes_effect, no_effect }, [_]bool{ true, false }) |branch, effect, value| {
-                for (effect.checks.items[1..]) |check| {
+                for (effect.checks.items[common + 1 ..]) |check| {
                     var guarded = check;
                     const operand = branch.root(check.operand);
                     if (check.other) |other| {
@@ -4814,16 +4842,19 @@ test "sparse compositional graph factors complementary control exits" {
     const allocator = std.testing.allocator;
     const flag: Property = .{ .region = 0, .kind = .control };
     const storage: Property = .{ .region = 0, .kind = .occupancy };
-    const ports = [_]Property{ flag, storage };
+    const authority: Property = .{ .region = 0, .kind = .authority };
+    const ports = [_]Property{ flag, storage, authority };
     var branches: [2]EffectSummary = undefined;
     var initialized: usize = 0;
     defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
     for ([_]bool{ false, true }, &branches) |value, *branch| {
         var block: InstructionList = .{};
         defer block.deinit(allocator);
+        try block.emit(allocator, authority, .{ .require = true });
+        block.operations.items[0].diagnostic = @enumFromInt(17);
         try block.emit(allocator, flag, .{ .require = value });
         try block.emit(allocator, storage, .{ .set = value });
-        branch.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        branch.* = try EffectSummary.publishBlock(allocator, &block, &ports, 1);
         initialized += 1;
     }
     const Edge = EffectSummary.FlowEdge;
@@ -4836,12 +4867,13 @@ test "sparse compositional graph factors complementary control exits" {
     try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
     const combined = &closure.effects.items[0];
     for ([_]bool{ false, true }) |value| {
-        var output: [2]bool = undefined;
-        try std.testing.expectEqual(null, combined.apply(&.{ 0, 0 }, &.{ value, !value }, &output));
-        try std.testing.expectEqual([2]bool{ value, value }, output);
-        var bound = try combined.rebind(allocator, &.{storage}, &.{ EffectSummary.literalControlBinding(value), 0 });
+        var output: [3]bool = undefined;
+        try std.testing.expectEqual(null, combined.apply(&.{ 0, 0, 0 }, &.{ value, !value, true }, &output));
+        try std.testing.expectEqual([3]bool{ value, value, true }, output);
+        try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), combined.apply(&.{ 0, 0, 0 }, &.{ value, !value, false }, &output));
+        var bound = try combined.rebind(allocator, &.{ storage, authority }, &.{ EffectSummary.literalControlBinding(value), 0, 1 });
         defer bound.deinit(allocator);
-        try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, bound.exitLeaf(0, &.{0}, null).?);
+        try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, bound.exitLeaf(0, &.{ 0, 1 }, null).?);
     }
 }
 
