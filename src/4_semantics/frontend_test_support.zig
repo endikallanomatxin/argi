@@ -2075,12 +2075,15 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
     _ = try environment.check(.{
         .name = "choice_effect_result",
         .files = &.{.{ .path = "main.rg", .code =
-        \\Outcome: Type = (..ok, ..failed)
+        \\Outcome: Type = (..ok Int32, ..failed)
         \\select := (.flag: Bool) -> (.result: Outcome) {
-        \\    if flag { result = ..ok } else { result = ..failed }
+        \\    if flag { result = ..ok 42 } else { result = ..failed }
         \\}
         \\is_ok := (.outcome: Outcome) -> (.result: Bool) {
-        \\    if outcome == ..ok { result = true } else { result = false }
+        \\    if outcome == ..ok {
+        \\        payload := outcome ..ok
+        \\        result = true
+        \\    } else { result = false }
         \\}
         \\check := (.flag: Bool) -> (.result: Bool) {
         \\    outcome := select(flag)

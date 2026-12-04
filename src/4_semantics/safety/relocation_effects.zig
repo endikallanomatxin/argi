@@ -25,6 +25,7 @@ pub const ReducedRelocations = struct {
         pub const write_authority_step = std.math.maxInt(u32) - 5;
         pub const read_backing_step = std.math.maxInt(u32) - 11;
         pub const write_backing_step = std.math.maxInt(u32) - 12;
+        pub const choice_payload_step = std.math.maxInt(u32) - 13;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
@@ -512,6 +513,23 @@ pub const ReducedRelocations = struct {
                         if (record.assumed_fields.len != 0 or record.fields.len != fields.len) return error.UnsupportedBody;
                         const values = graph.value_fields.items[record.fields.start..][0..record.fields.len];
                         for (values) |value| try pending.append(allocator, value.value);
+                    },
+                    .choice_payload_access => |access| {
+                        const envelope = graph.node(access.value);
+                        const ty_id = envelope.ty orelse return error.UnsupportedBody;
+                        if (envelope.content != .binding_use or valueFact(graph, ty_id) != .choice_tag)
+                            return error.UnsupportedBody;
+                        const binding = envelope.content.binding_use;
+                        const property: Property = if (locals.get(binding)) |coordinate|
+                            ports[coordinate]
+                        else if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding)) |ordinal|
+                            .{ .region = @intCast(ordinal), .kind = .control }
+                        else
+                            return error.UnsupportedBody;
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.choice_payload_step, .{
+                            .target = property,
+                            .action = .{ .require = try choiceTag(graph, ty_id, access.variant) },
+                        });
                     },
                     .choice_literal => |choice| if (choice.payload) |payload| try pending.append(allocator, payload),
                     else => return error.UnsupportedBody,
