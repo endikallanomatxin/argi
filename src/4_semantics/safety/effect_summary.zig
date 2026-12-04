@@ -153,6 +153,7 @@ pub const EffectSummary = struct {
             first: Edge = .none,
             roots: u32 = 0,
             predicates: u32 = 0,
+            pending_binding: bool = false,
             dead_previous: Id = .no,
             dead_next: Id = .no,
             operands: [2]Link = @splat(.{}),
@@ -512,11 +513,7 @@ pub const EffectSummary = struct {
             offset: u32,
             redirects: std.AutoHashMapUnmanaged(Id, Id) = .empty,
             inputs: std.ArrayList(Id) = .empty,
-            dirty: std.PriorityQueue(Id, void, compare) = .empty,
-
-            fn compare(_: void, left: Id, right: Id) std.math.Order {
-                return std.math.order(@intFromEnum(left), @intFromEnum(right));
-            }
+            dirty: std.ArrayList(Id) = .empty,
 
             fn deinit(self: *TermCopy, allocator: std.mem.Allocator) void {
                 self.redirects.deinit(allocator);
@@ -539,7 +536,7 @@ pub const EffectSummary = struct {
                 try self.redirects.put(allocator, local, producer);
                 while (builder.uses.items[@intFromEnum(local)].first != .none) {
                     const edge = builder.uses.items[@intFromEnum(local)].first;
-                    try self.dirty.push(allocator, edge.consumer());
+                    std.debug.assert(builder.uses.items[@intFromEnum(edge.consumer())].pending_binding);
                     builder.replaceOperand(edge, producer);
                 }
             }
@@ -573,12 +570,31 @@ pub const EffectSummary = struct {
                 return true;
             }
 
+            fn indexTerm(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, id: Id, normalize: bool) !void {
+                var node = builder.effect.nodes.items[@intFromEnum(id)];
+                if (node == .select) {
+                    const key = predicateKey(builder.effect.ports, node.select);
+                    if (normalize) {
+                        node.select.value = builder.followDecision(node.select.value, key, true);
+                        node.select.fallback = builder.followDecision(node.select.fallback, key, false);
+                    }
+                    if (node.select.value == node.select.fallback)
+                        return self.redirect(builder, allocator, id, node.select.value);
+                    builder.replaceOperand(Edge.of(id, 0), node.select.value);
+                    builder.replaceOperand(Edge.of(id, 1), node.select.fallback);
+                    _ = builder.refreshPredicates(id, key);
+                }
+                const entry = try builder.interned.getOrPut(allocator, node);
+                // An unchanged term may have entered the index during
+                // copying. Reuse it only if it precedes this producer.
+                if (entry.found_existing and @intFromEnum(entry.value_ptr.*) < @intFromEnum(id))
+                    return self.redirect(builder, allocator, id, entry.value_ptr.*);
+                entry.value_ptr.* = id;
+            }
+
             fn reduce(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator) !usize {
                 var visited: usize = 0;
-                while (self.dirty.pop()) |id| {
-                    // Every replacement points earlier in the DAG. Process
-                    // producers before consumers and skip parallel notifications.
-                    while (self.dirty.peek() == id) _ = self.dirty.pop();
+                for (self.dirty.items) |id| {
                     visited += 1;
                     const select = builder.effect.nodes.items[@intFromEnum(id)].select;
                     const known = if (select.control)
@@ -587,25 +603,12 @@ pub const EffectSummary = struct {
                         builder.known_alias.relation(aliasRegion(builder.effect.ports, select.read), aliasRegion(builder.effect.ports, select.write), select.relation);
                     if (known) |holds| {
                         try self.redirect(builder, allocator, id, if (holds) select.value else select.fallback);
-                        continue;
-                    }
-                    const key = predicateKey(builder.effect.ports, select);
-                    const value = builder.followDecision(select.value, key, true);
-                    const fallback = builder.followDecision(select.fallback, key, false);
-                    if (value == fallback) {
-                        try self.redirect(builder, allocator, id, value);
-                        continue;
-                    }
-                    builder.replaceOperand(Edge.of(id, 0), value);
-                    builder.replaceOperand(Edge.of(id, 1), fallback);
-                    const mask_changed = builder.refreshPredicates(id, key);
-                    var edge = builder.uses.items[@intFromEnum(id)].first;
-                    while (edge != .none) : (edge = builder.link(edge).next) {
-                        const next = builder.effect.nodes.items[@intFromEnum(edge.consumer())].select;
-                        if (mask_changed or predicateKey(builder.effect.ports, next) == key)
-                            try self.dirty.push(allocator, edge.consumer());
+                    } else {
+                        try self.indexTerm(builder, allocator, id, true);
+                        builder.uses.items[@intFromEnum(id)].pending_binding = false;
                     }
                 }
+                self.dirty.clearRetainingCapacity();
                 return visited;
             }
         };
@@ -629,8 +632,8 @@ pub const EffectSummary = struct {
                         port.* = coordinates[port.*];
                     },
                     .select => |*select| {
-                        select.value = copy.translate(select.value);
-                        select.fallback = copy.translate(select.fallback);
+                        select.value = copy.root(select.value);
+                        select.fallback = copy.root(select.fallback);
                         const before = predicateKey(source.ports, select.*);
                         if (binding) |coordinates| {
                             select.read = coordinates[select.read];
@@ -659,9 +662,18 @@ pub const EffectSummary = struct {
                     else => {},
                 }
                 const id = try self.appendTerm(allocator, node);
-                if (changed) try copy.dirty.push(allocator, id);
-                if (node == .input and (prefix != null or boundControl(node.input) != null))
+                const connects = node == .input and (prefix != null or boundControl(node.input) != null);
+                const pending = changed or connects or (node == .select and
+                    (self.uses.items[@intFromEnum(node.select.value)].pending_binding or
+                        self.uses.items[@intFromEnum(node.select.fallback)].pending_binding));
+                self.uses.items[@intFromEnum(id)].pending_binding = pending;
+                if (connects) {
                     try copy.inputs.append(allocator, id);
+                } else if (pending) {
+                    try copy.dirty.append(allocator, id);
+                } else {
+                    try copy.indexTerm(self, allocator, id, source.owner == null);
+                }
             }
             return copy;
         }
@@ -1280,37 +1292,6 @@ pub const EffectSummary = struct {
         return self.composeTerms(allocator, ports, binding, prefix, diagnostics);
     }
 
-    fn coalesceCopiedTerms(builder: *Builder, allocator: std.mem.Allocator, copy: *Builder.TermCopy) !void {
-        const start = copy.offset + 2;
-        for (start..builder.effect.nodes.items.len) |index| {
-            const id: Id = @enumFromInt(index);
-            if (copy.redirects.contains(id)) continue;
-            const node = node: {
-                const original = builder.effect.nodes.items[index];
-                if (original != .select) break :node original;
-                const select = original.select;
-                const key = predicateKey(builder.effect.ports, select);
-                const value = builder.followDecision(select.value, key, true);
-                const fallback = builder.followDecision(select.fallback, key, false);
-                if (value == fallback) {
-                    try copy.redirect(builder, allocator, id, value);
-                    continue;
-                }
-                builder.replaceOperand(Builder.Edge.of(id, 0), value);
-                builder.replaceOperand(Builder.Edge.of(id, 1), fallback);
-                _ = builder.refreshPredicates(id, key);
-                break :node builder.effect.nodes.items[index];
-            };
-            const entry = try builder.interned.getOrPut(allocator, node);
-            if (entry.found_existing) {
-                try copy.redirect(builder, allocator, id, entry.value_ptr.*);
-            } else {
-                entry.value_ptr.* = id;
-            }
-        }
-        copy.dirty.clearRetainingCapacity();
-    }
-
     fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
         var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
         errdefer builder.effect.deinit(allocator);
@@ -1326,7 +1307,7 @@ pub const EffectSummary = struct {
         if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null);
         defer if (prefix != null) prior.deinit(allocator);
         if (prefix) |effect| {
-            try coalesceCopiedTerms(&builder, allocator, &prior);
+            _ = try prior.reduce(&builder, allocator);
             if (!try prior.recordChecks(&builder, allocator, effect))
                 return builder.sealTerminal(allocator);
         }
@@ -1334,7 +1315,6 @@ pub const EffectSummary = struct {
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
-        try coalesceCopiedTerms(&builder, allocator, &imported);
         builder.diagnostic_binding = diagnostics;
         if (!try imported.recordChecks(&builder, allocator, self))
             return builder.sealTerminal(allocator);
@@ -1536,10 +1516,10 @@ pub const EffectSummary = struct {
             const no_effect = if (a.expected) second else first;
             var yes = try builder.copyTerms(allocator, yes_effect, null, null);
             defer yes.deinit(allocator);
-            try coalesceCopiedTerms(&builder, allocator, &yes);
+            _ = try yes.reduce(&builder, allocator);
             var no = try builder.copyTerms(allocator, no_effect, null, null);
             defer no.deinit(allocator);
-            try coalesceCopiedTerms(&builder, allocator, &no);
+            _ = try no.reduce(&builder, allocator);
             for ([_]*Builder.TermCopy{ &yes, &no }, [_]*const EffectSummary{ yes_effect, no_effect }, [_]bool{ true, false }) |branch, effect, value| {
                 for (effect.checks.items[1..]) |check| {
                     var guarded = check;
@@ -4950,7 +4930,7 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    var copy = try target.copyTerms(allocator, &source.effect, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, prior_generation);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -4979,8 +4959,9 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     var target: EffectSummary.Builder = .{};
     defer target.effect.deinit(allocator);
     defer target.uses.deinit(allocator);
+    defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -5006,6 +4987,7 @@ test "sparse compositional graph reduces copied alias and control predicates aft
     var target: EffectSummary.Builder = .{};
     defer target.effect.deinit(allocator);
     defer target.uses.deinit(allocator);
+    defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null);
     defer copy.deinit(allocator);
@@ -5044,6 +5026,7 @@ test "sparse compositional graph checks a copied caller control before publishin
     var target: EffectSummary.Builder = .{};
     defer target.effect.deinit(allocator);
     defer target.uses.deinit(allocator);
+    defer target.interned.deinit(allocator);
     defer target.passed.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, caller.nodes.items);
     var copy = try target.copyTerms(allocator, &callee.effect, null, &caller);
@@ -5074,7 +5057,7 @@ test "sparse compositional graph reduces repeated predicates across intervening 
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
     var first = try target.copyTerms(allocator, &source.effect, null, null);
     defer first.deinit(allocator);
-    var second = try target.copyTerms(allocator, &source.effect, null, null);
+    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect);
     defer second.deinit(allocator);
     try second.connectInput(&target, allocator, input, first.root(output));
     _ = try second.reduce(&target, allocator);
@@ -5104,4 +5087,48 @@ test "sparse compositional graph skips branches without the assumed predicate" {
     } });
     var no_allocations = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     try std.testing.expectEqual(root, try builder.restrictDecision(no_allocations.allocator(), root, requested, false));
+}
+
+test "sparse compositional graph keeps producers before consumers after binding" {
+    const allocator = std.testing.allocator;
+    var source: EffectSummary.Builder = .{};
+    defer source.effect.deinit(allocator);
+    defer source.uses.deinit(allocator);
+    defer source.interned.deinit(allocator);
+    try source.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const input = try source.intern(allocator, .{ .input = 0 });
+    const producer = try source.intern(allocator, .{ .select = .{
+        .read = 0,
+        .write = 1,
+        .value = input,
+        .fallback = .no,
+    } });
+    const consumer = try source.intern(allocator, .{ .select = .{
+        .read = 0,
+        .write = 2,
+        .value = producer,
+        .fallback = .no,
+    } });
+    _ = try source.intern(allocator, .{ .select = .{
+        .read = 0,
+        .write = 1,
+        .value = .yes,
+        .fallback = .no,
+    } });
+
+    var target: EffectSummary.Builder = .{};
+    defer target.effect.deinit(allocator);
+    defer target.uses.deinit(allocator);
+    defer target.interned.deinit(allocator);
+    try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
+    defer copy.deinit(allocator);
+    try copy.connectInput(&target, allocator, input, .yes);
+    try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
+    const output = copy.root(consumer);
+    try std.testing.expectEqual(copy.root(producer), target.effect.nodes.items[@intFromEnum(output)].select.value);
+    try std.testing.expect(@intFromEnum(copy.root(producer)) < @intFromEnum(output));
+    try target.appendOutput(allocator, output);
+    const publication = try target.seal(allocator);
+    try std.testing.expectEqual(@as(usize, 4), publication.nodes.items.len);
 }
