@@ -339,12 +339,16 @@ pub fn resolveInputRegion(graph: *const Graph.GlobalSemanticGraph, formals: []co
     return @enumFromInt(try resolveInputBinding(graph, formals, binding));
 }
 
-pub fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
+pub fn completedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
     const node = graph.node(input).content;
     if (node != .struct_value_literal or node.struct_value_literal.assumed_fields.len != 0)
         return error.UnsupportedBody;
     const fields = node.struct_value_literal.fields;
-    const arguments = graph.value_fields.items[fields.start..][0..fields.len];
+    return graph.value_fields.items[fields.start..][0..fields.len];
+}
+
+pub fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
+    const arguments = try completedArguments(graph, input);
     for (arguments) |argument| {
         switch (graph.node(argument.value).content) {
             .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},

@@ -196,13 +196,23 @@ pub const ReducedRelocations = struct {
                             graph.function(node.function_call.callee).safety_primitive == .none)
                         {
                             const callee = try self.inferFlow(node.function_call.callee);
-                            const arguments = try relocation.forwardedArguments(graph, node.function_call.input);
+                            const arguments = try relocation.completedArguments(graph, node.function_call.input);
+                            var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer reads.deinit(allocator);
                             for (arguments) |argument| {
-                                const operand = graph.node(argument.value).content;
-                                if (operand == .binding_use and locals.contains(operand.binding_use) and
-                                    valueFact(graph, graph.binding(operand.binding_use).ty) == .initialization)
-                                    return error.UnsupportedBody;
+                                const operand = graph.node(argument.value);
+                                if (operand.ty != null and valueFact(graph, operand.ty.?) == .initialization) {
+                                    try requirePlainValue(allocator, graph, argument.value, input, &locals, ports.items, &reads);
+                                } else switch (operand.content) {
+                                    .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
+                                    else => return error.UnsupportedBody,
+                                }
                             }
+                            var read_effect = if (reads.items.len == 0) null else result: {
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
+                                break :result try identity.publishOnInterface(allocator, &instructions);
+                            };
+                            defer if (read_effect) |*effect| effect.deinit(allocator);
                             const mapping = try allocator.alloc(u32, callee.inputs.len + callee.results.len);
                             defer allocator.free(mapping);
                             for (callee.inputs, mapping[0..callee.inputs.len]) |formal, *slot| {
@@ -244,7 +254,7 @@ pub const ReducedRelocations = struct {
                             var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
                             for (callee.effects.effects.items) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                const bound = try alternative.composeBound(allocator, ports.items, mapping, null, .{
+                                const bound = try alternative.composeBound(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
                                 });

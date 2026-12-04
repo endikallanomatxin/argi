@@ -1836,9 +1836,12 @@ test "sparse compositional graph publishes initialized record results without th
         \\produce := (.initial: Int32) -> (.result: Record) {
         \\    result = (.payload = (.count = initial), .flag = true)
         \\}
+        \\forward := (.initial: Int32) -> (.result: Int32) {
+        \\    result = initial
+        \\}
         \\relay := () -> (.result: Int32) {
         \\    record := produce(42)
-        \\    result = record.payload.count
+        \\    result = forward(record.payload.count)
         \\}
         \\main := () -> (.status_code: Int32) {
         \\    status_code = relay()
