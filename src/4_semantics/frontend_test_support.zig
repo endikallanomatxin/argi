@@ -1649,10 +1649,13 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\forward := (.source: $&Int32, .destination: $&Int32, .flag: Bool) -> () {
         \\    transfer(.flag = flag, .destination = destination, .source = source)
         \\}
+        \\fixed := (.source: $&Int32, .destination: $&Int32) -> () {
+        \\    forward(source, destination, false)
+        \\}
         \\main := () -> () {
         \\    source :: Int32 = 1
         \\    destination : Int32
-        \\    forward($&source, $&destination, false)
+        \\    fixed($&source, $&destination)
         \\}
         }},
         .check_graph = struct {
@@ -1668,6 +1671,15 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                 const publication = try publisher.inferFlow(function);
                 try std.testing.expectEqual(publication, try publisher.inferFlow(function));
                 try std.testing.expectEqual(@as(usize, 2), publisher.flows.count());
+                const fixed = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "fixed"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingRelocation;
+                const specialized = try publisher.inferFlow(fixed);
+                try std.testing.expectEqual(@as(usize, 8), specialized.inputs.len);
+                try std.testing.expectEqual(@as(usize, 1), specialized.effects.effects.items.len);
+                try std.testing.expectEqual(@as(usize, 0), specialized.diagnostic_sites.len);
+                try std.testing.expect(specialized.effects.effects.items[0].identity);
                 var live_sites = try std.DynamicBitSetUnmanaged.initEmpty(allocator, publication.diagnostic_sites.len);
                 defer live_sites.deinit(allocator);
                 for (publication.effects.effects.items) |effect| for (effect.checks.items) |obligation| {

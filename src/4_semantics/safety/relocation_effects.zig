@@ -158,10 +158,16 @@ pub const ReducedRelocations = struct {
                                 const name = graph.binding(formal.binding).name;
                                 const argument = for (arguments) |argument| {
                                     if (std.mem.eql(u8, graph.text(name), graph.text(argument.name)))
-                                        break try relocation.forwardedBinding(graph, argument.value);
+                                        break argument.value;
                                 } else return error.UnsupportedBody;
+                                const value = graph.node(argument).content;
+                                if (formal.property.kind == .control and value == .bool_literal) {
+                                    slot.* = EffectSummary.literalControlBinding(value.bool_literal);
+                                    continue;
+                                }
+                                const binding = try relocation.forwardedBinding(graph, argument);
                                 slot.* = for (boundary.items, 0..) |actual, coordinate| {
-                                    if (actual.binding == argument and actual.property.kind == formal.property.kind)
+                                    if (actual.binding == binding and actual.property.kind == formal.property.kind)
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }

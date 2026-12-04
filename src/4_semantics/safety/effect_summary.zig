@@ -750,6 +750,16 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    pub fn literalControlBinding(value: bool) u32 {
+        return std.math.maxInt(u32) - @as(u32, @intFromBool(value));
+    }
+
+    fn boundControl(port: u32) ?Id {
+        if (port == literalControlBinding(false)) return .no;
+        if (port == literalControlBinding(true)) return .yes;
+        return null;
+    }
+
     const Import = struct {
         effect: *const EffectSummary,
         memo: std.AutoHashMapUnmanaged(Id, Id) = .empty,
@@ -774,11 +784,14 @@ pub const EffectSummary = struct {
             id: Id,
 
             fn resolve(self: Term) Term {
+                const node = self.source.effect.nodes.items[@intFromEnum(self.id)];
+                if (node != .input) return self;
+                const port = self.source.coordinate(node.input);
+                if (self.source.binding != null) {
+                    if (boundControl(port)) |literal| return .{ .source = self.source, .id = literal };
+                }
                 const prefix = self.source.inputs orelse return self;
-                return switch (self.source.effect.nodes.items[@intFromEnum(self.id)]) {
-                    .input => |port| .{ .source = prefix, .id = prefix.effect.outputs.items[self.source.coordinate(port)] },
-                    else => self,
-                };
+                return .{ .source = prefix, .id = prefix.effect.outputs.items[port] };
             }
         };
 
@@ -823,7 +836,7 @@ pub const EffectSummary = struct {
                         },
                         .input => |port| {
                             const resolved = current.resolve();
-                            if (resolved.source == current.source)
+                            if (resolved.source == current.source and resolved.id == current.id)
                                 break :descend try builder.intern(allocator, .{ .input = current.source.coordinate(port) });
                             current = resolved;
                         },
@@ -1000,6 +1013,10 @@ pub const EffectSummary = struct {
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
         for (self.ports, binding) |formal, index| {
+            if (boundControl(index) != null) {
+                if (formal.kind != .control) return error.InvalidInterface;
+                continue;
+            }
             if (index >= ports.len or formal.kind != ports[index].kind) return error.InvalidInterface;
             if (formal.kind == .control) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
@@ -1044,10 +1061,13 @@ pub const EffectSummary = struct {
         const Kind = @FieldType(Property, "kind");
         var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
         defer for (&changed.values) |*list| list.deinit(allocator);
-        for (binding, self.outputs.items) |port, output|
+        for (binding, self.outputs.items) |port, output| {
+            if (boundControl(port) != null) continue;
             exits[port] = try imported.term(&builder, allocator, output);
+        }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
+                if (boundControl(port) != null) continue;
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 try changed.getPtr(ports[port].kind).append(allocator, port);
