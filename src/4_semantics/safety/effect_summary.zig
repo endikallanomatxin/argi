@@ -351,7 +351,14 @@ pub const EffectSummary = struct {
             return self.intern(allocator, .{ .fresh = name });
         }
 
-        fn intern(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+        fn intern(self: *Builder, allocator: std.mem.Allocator, original: Node) !Id {
+            var node = original;
+            if (node == .select) {
+                const key = predicateKey(self.effect.ports, node.select);
+                node.select.value = self.followDecision(node.select.value, key, true);
+                node.select.fallback = self.followDecision(node.select.fallback, key, false);
+                if (node.select.value == node.select.fallback) return node.select.value;
+            }
             const result = try self.interned.getOrPut(allocator, node);
             if (!result.found_existing) {
                 const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
@@ -364,6 +371,18 @@ pub const EffectSummary = struct {
                 }
             }
             return result.value_ptr.*;
+        }
+
+        /// A producer reached through a selected arm already knows the
+        /// outcome of that same predicate. Follow only the affected edge.
+        fn followDecision(self: *const Builder, root: Id, key: u66, selected: bool) Id {
+            var current = root;
+            while (true) {
+                const producer = self.effect.nodes.items[@intFromEnum(current)];
+                if (producer != .select or predicateKey(self.effect.ports, producer.select) != key)
+                    return current;
+                current = if (selected) producer.select.value else producer.select.fallback;
+            }
         }
 
         fn sealTerminal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
@@ -4610,4 +4629,19 @@ test "sparse compositional graph factors returning branches with ordered obligat
         defer bound.deinit(allocator);
         try std.testing.expectEqual(branch.checks.items.len - 1, bound.checks.items.len);
     }
+}
+
+test "sparse compositional graph reduces repeated decisions at the producer edge" {
+    const allocator = std.testing.allocator;
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.interned.deinit(allocator);
+    defer builder.unreferenced.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const nested = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .yes, .fallback = .no } });
+    const same = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = nested, .fallback = .no } });
+    try std.testing.expectEqual(nested, same);
+    const eliminated = try builder.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .no, .fallback = nested } });
+    try std.testing.expectEqual(EffectSummary.Id.no, eliminated);
+    try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
 }
