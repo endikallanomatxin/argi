@@ -455,20 +455,80 @@ pub const EffectSummary = struct {
             }
             const result = try self.interned.getOrPut(allocator, node);
             if (!result.found_existing) {
-                const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
-                if (index >= std.math.maxInt(u32) / 2) return error.GraphTooLarge;
-                try self.effect.nodes.append(allocator, node);
-                result.value_ptr.* = @enumFromInt(index);
-                const previous_len = self.uses.items.len;
-                try self.uses.resize(allocator, self.effect.nodes.items.len);
-                @memset(self.uses.items[previous_len..], .{});
-                self.enqueueUnreferenced(result.value_ptr.*);
-                if (node == .select) {
-                    self.connect(node.select.value, Edge.of(result.value_ptr.*, 0));
-                    self.connect(node.select.fallback, Edge.of(result.value_ptr.*, 1));
-                }
+                result.value_ptr.* = try self.appendTerm(allocator, node);
             }
             return result.value_ptr.*;
+        }
+
+        fn appendTerm(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
+            if (index >= std.math.maxInt(u32) / 2) return error.GraphTooLarge;
+            try self.effect.nodes.append(allocator, node);
+            const previous_len = self.uses.items.len;
+            try self.uses.resize(allocator, self.effect.nodes.items.len);
+            @memset(self.uses.items[previous_len..], .{});
+            const id: Id = @enumFromInt(index);
+            self.enqueueUnreferenced(id);
+            if (node == .select) {
+                self.connect(node.select.value, Edge.of(id, 0));
+                self.connect(node.select.fallback, Edge.of(id, 1));
+            }
+            return id;
+        }
+
+        const TermCopy = struct {
+            offset: u32,
+
+            fn translate(self: TermCopy, id: Id) Id {
+                const index = @intFromEnum(id);
+                return if (index < 2) id else @enumFromInt(index + self.offset);
+            }
+
+            // Connect a copied input to an earlier producer before publishing
+            // any roots of the copy. The boundary owner translates direct roots.
+            fn connectInput(self: TermCopy, builder: *Builder, input: Id, producer: Id) void {
+                const local = self.translate(input);
+                const index = @intFromEnum(local);
+                std.debug.assert(builder.effect.nodes.items[index] == .input);
+                std.debug.assert(@intFromEnum(producer) < self.offset + 2);
+                while (builder.uses.items[index].first != .none) {
+                    const edge = builder.uses.items[index].first;
+                    const select = &builder.effect.nodes.items[@intFromEnum(edge.consumer())].select;
+                    const operand = if (@intFromEnum(edge) & 1 == 0) &select.value else &select.fallback;
+                    builder.disconnect(local, edge);
+                    operand.* = producer;
+                    builder.connect(producer, edge);
+                }
+            }
+        };
+
+        // Copy the reduced data dependencies with local identities. Predicate
+        // coordinates are already in the destination interface for this copy.
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary) !TermCopy {
+            const start = self.effect.nodes.items.len;
+            const size = std.math.add(usize, start, source.nodes.items.len - 2) catch return error.GraphTooLarge;
+            if (size > std.math.maxInt(u32) / 2) return error.GraphTooLarge;
+            const copy: TermCopy = .{ .offset = @intCast(start - 2) };
+            const fresh_offset = self.next_fresh;
+            try self.effect.nodes.ensureTotalCapacity(allocator, size);
+            try self.uses.ensureTotalCapacity(allocator, size);
+            for (source.nodes.items[2..]) |original| {
+                var node = original;
+                switch (node) {
+                    .select => |*select| {
+                        select.value = copy.translate(select.value);
+                        select.fallback = copy.translate(select.fallback);
+                    },
+                    .fresh => |*name| {
+                        name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
+                        const next = std.math.add(u32, name.*, 1) catch return error.GraphTooLarge;
+                        self.next_fresh = @max(self.next_fresh, next);
+                    },
+                    else => {},
+                }
+                _ = try self.appendTerm(allocator, node);
+            }
+            return copy;
         }
 
         /// A producer reached through a selected arm already knows the
@@ -4940,4 +5000,34 @@ test "sparse compositional graph indexes the interface once for multiple instruc
         try std.testing.expect(tracker.freed_bytes > freed_before);
     }
     try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
+}
+
+test "sparse compositional graph connects a copied input to every consumer" {
+    const allocator = std.testing.allocator;
+    var source: EffectSummary.Builder = .{};
+    defer source.effect.deinit(allocator);
+    defer source.uses.deinit(allocator);
+    defer source.interned.deinit(allocator);
+    try source.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const input = try source.intern(allocator, .{ .input = 0 });
+    const generation = try source.fresh(allocator);
+    const left = try source.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = input, .fallback = generation } });
+    const right = try source.intern(allocator, .{ .select = .{ .read = 0, .write = 2, .value = generation, .fallback = input } });
+
+    var target: EffectSummary.Builder = .{};
+    defer target.effect.deinit(allocator);
+    defer target.uses.deinit(allocator);
+    defer target.interned.deinit(allocator);
+    try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const prior_generation = try target.fresh(allocator);
+    const copy = try target.copyTerms(allocator, &source.effect);
+    copy.connectInput(&target, input, prior_generation);
+    try std.testing.expectEqual(prior_generation, target.effect.nodes.items[@intFromEnum(copy.translate(left))].select.value);
+    try std.testing.expectEqual(prior_generation, target.effect.nodes.items[@intFromEnum(copy.translate(right))].select.fallback);
+    try std.testing.expectEqual(input, source.effect.nodes.items[@intFromEnum(left)].select.value);
+    try target.appendOutput(allocator, copy.translate(left));
+    try target.appendOutput(allocator, copy.translate(right));
+    const published = try target.seal(allocator);
+    try std.testing.expectEqual(@as(usize, 6), published.nodes.items.len);
+    try std.testing.expect(published.nodes.items[2].fresh != published.nodes.items[3].fresh);
 }
