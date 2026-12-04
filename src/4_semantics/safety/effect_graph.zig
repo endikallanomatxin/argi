@@ -534,7 +534,10 @@ fn inferRelocationBody(
     errdefer result.deinitOwned(allocator);
     var aliases: InputAliases = .empty;
     defer aliases.deinit(allocator);
-    if (try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases) == .break_loop) return error.UnsupportedBody;
+    switch (try lowerRelocationBlock(summaries, &result, body, result.formals, &aliases)) {
+        .next, .leave_function => {},
+        .break_loop, .continue_loop => return error.UnsupportedBody,
+    }
     try compactRelocationBoundary(allocator, &result);
     return result;
 }
@@ -586,7 +589,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
 
 const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
 
-const Flow = enum { next, leave_function, break_loop };
+const Flow = enum { next, leave_function, break_loop, continue_loop };
 
 fn lowerRelocationBlock(
     summaries: *RelocationSummaries,
@@ -642,7 +645,7 @@ fn lowerRelocation(
             switch (try lowerRelocationBlock(summaries, effect, loop.body, formals, aliases)) {
                 .break_loop => return .next,
                 .leave_function => return .leave_function,
-                .next => {},
+                .next, .continue_loop => {},
             }
             if (loop.control.increment) |increment| {
                 if (try lowerRelocation(summaries, effect, increment, formals, aliases) != .next)
@@ -655,6 +658,7 @@ fn lowerRelocation(
             return .leave_function;
         },
         .break_statement => return .break_loop,
+        .continue_statement => return .continue_loop,
         .abort_statement => {
             effect.has_normal_exit = false;
             try effect.operations.append(allocator, .stop);
