@@ -1637,7 +1637,11 @@ test "sparse compositional graph publishes a runtime branch over a real relocati
         .name = "conditional_relocation",
         .files = &.{.{ .path = "main.rg", .code =
         \\transfer := (.source: $&Int32, .destination: $&Int32, .flag: Bool) -> () {
-        \\    if flag { relocate(source, destination) }
+        \\    if false { unused := 4 }
+        \\    while flag {
+        \\        relocate(source, destination)
+        \\        break
+        \\    }
         \\}
         \\main := () -> () {
         \\    source :: Int32 = 1

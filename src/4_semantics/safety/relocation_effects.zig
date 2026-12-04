@@ -93,7 +93,18 @@ pub const ReducedRelocations = struct {
             defer self.lowering.publication = null;
             var identity = try EffectSummary.publish(allocator, &.{}, ports.items);
             defer identity.deinit(allocator);
-            for (flow.blocks, rows, edges, 0..) |block, *row, *out, index| {
+            @memset(edges, &.{});
+            var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.blocks.len);
+            defer seen.deinit(allocator);
+            var pending: std.ArrayList(usize) = .empty;
+            defer pending.deinit(allocator);
+            try pending.append(allocator, flow.entry);
+            while (pending.pop()) |index| {
+                if (seen.isSet(index)) continue;
+                seen.set(index);
+                const block = flow.blocks[index];
+                const row = &rows[index];
+                const out = &edges[index];
                 if (index == flow.return_exit) {
                     row.edges[0] = .{ .target = flow.normal_exit, .effect = &identity };
                     out.* = row.edges[0..1];
@@ -127,6 +138,8 @@ pub const ReducedRelocations = struct {
                         .switch_value, .switch_case => return error.UnsupportedBody,
                     };
                     row.edges[slot] = .{ .target = edge.destination, .effect = &row.effects[slot].? };
+                    if (row.effects[slot].?.has_normal_exit)
+                        try pending.append(allocator, edge.destination);
                 }
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
