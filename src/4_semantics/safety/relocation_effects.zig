@@ -88,7 +88,7 @@ pub const ReducedRelocations = struct {
             const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len);
             defer allocator.free(edges);
             var sites: std.ArrayList(DiagnosticSite) = .empty;
-            errdefer sites.deinit(allocator);
+            defer sites.deinit(allocator);
             self.lowering.publication = .{ .context = self, .publish = publishInferred };
             defer self.lowering.publication = null;
             var identity = try EffectSummary.publish(allocator, &.{}, ports.items);
@@ -144,7 +144,7 @@ pub const ReducedRelocations = struct {
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
-            return .{ .effects = effects, .diagnostic_sites = try sites.toOwnedSlice(allocator) };
+            return .{ .effects = effects, .diagnostic_sites = try compactFlowDiagnostics(allocator, &effects, sites.items) };
         }
 
         fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !bool {
@@ -163,6 +163,33 @@ pub const ReducedRelocations = struct {
             allocator.free(self.diagnostic_sites);
         }
     };
+
+    fn compactFlowDiagnostics(allocator: std.mem.Allocator, effects: *EffectSummary.Closure, sites: []const DiagnosticSite) ![]DiagnosticSite {
+        const Remap = struct {
+            source: []const DiagnosticSite,
+            live: std.ArrayList(DiagnosticSite) = .empty,
+            index: std.AutoHashMapUnmanaged(DiagnosticSite, DiagnosticId) = .empty,
+
+            fn resolve(raw: *anyopaque, gpa: std.mem.Allocator, origin: DiagnosticId) !DiagnosticId {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const site = self.source[@intFromEnum(origin)];
+                if (self.index.get(site)) |id| return id;
+                const id: DiagnosticId = @enumFromInt(std.math.cast(u32, self.live.items.len) orelse return error.GraphTooLarge);
+                try self.live.append(gpa, site);
+                try self.index.put(gpa, site, id);
+                return id;
+            }
+        };
+        var remap: Remap = .{ .source = sites };
+        defer remap.live.deinit(allocator);
+        defer remap.index.deinit(allocator);
+        for (effects.effects.items) |*effect| {
+            const rebound = try effect.bindDiagnostics(allocator, .{ .context = &remap, .resolve = Remap.resolve });
+            effect.deinit(allocator);
+            effect.* = rebound;
+        }
+        return remap.live.toOwnedSlice(allocator);
+    }
 
     effect: EffectSummary,
     diagnostic_sites: []DiagnosticSite,

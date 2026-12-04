@@ -1664,6 +1664,12 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                 } else return error.MissingRelocation;
                 var publication = try publisher.inferFlow(function);
                 defer publication.deinit(allocator);
+                var live_sites = try std.DynamicBitSetUnmanaged.initEmpty(allocator, publication.diagnostic_sites.len);
+                defer live_sites.deinit(allocator);
+                for (publication.effects.effects.items) |effect| for (effect.checks.items) |obligation| {
+                    if (obligation.origin) |origin| live_sites.set(@intFromEnum(origin));
+                };
+                try std.testing.expectEqual(publication.diagnostic_sites.len, live_sites.count());
 
                 for ([_]bool{ false, true }) |flag| {
                     const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
