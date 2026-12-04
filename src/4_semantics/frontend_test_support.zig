@@ -1954,11 +1954,16 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    store(destination, 42)
         \\    result = source&
         \\}
+        \\Pair := (.left: Int32, .right: Int32)
+        \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
+        \\    result = (.left = left&, .right = right&)
+        \\}
         \\main := () -> (.status_code: Int32) {
         \\    source :: Int32 = 42
         \\    status_code = forward(&source)
         \\    other :: Int32 = 0
         \\    status_code = update($&other, &source)
+        \\    record := pair(&source, &other)
         \\}
         }},
         .check_graph = struct {
@@ -2012,6 +2017,38 @@ test "sparse compositional graph preserves reference read obligations across cal
                     }
                     try std.testing.expect(reached != 0);
                 }
+
+                const pair = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "pair"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const pair_effect = try publisher.inferFlow(pair);
+                const occupied: Effect.Value = .{ .boolean = true };
+                const unavailable: Effect.Value = .{ .boolean = false };
+                const empty: Effect.Value = .{ .custody = null };
+                // The first field lacks read authority, while the second
+                // has ended backing. Only the first error is reachable.
+                const pair_entry = [_]Effect.Value{
+                    occupied,   unavailable, generation,  empty,
+                    occupied,   unavailable, generation,  empty,
+                    generation, unavailable, occupied,    generation,
+                    occupied,   unavailable, unavailable,
+                };
+                const pair_mapping = [_]u32{ 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 2 };
+                var pair_failed = false;
+                for (pair_effect.effects.effects.items) |*effect| {
+                    var output: [pair_entry.len]Effect.Value = undefined;
+                    switch (try effect.executeChecked(allocator, &pair_mapping, &pair_entry, &output, 1)) {
+                        .disabled => {},
+                        .normal => return error.ExpectedReadFailure,
+                        .failure => |id| {
+                            const diagnostic = pair_effect.diagnostic_sites[@intFromEnum(id)];
+                            try std.testing.expectEqual(Reduced.DiagnosticSite.read_authority_step, diagnostic.step);
+                            pair_failed = true;
+                        },
+                    }
+                }
+                try std.testing.expect(pair_failed);
 
                 const update = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "update"))
