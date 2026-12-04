@@ -134,6 +134,15 @@ pub const ReducedRelocations = struct {
             }
             const public_count = ports.items.len;
             for (flow.blocks) |block| {
+                if (block.action == .switch_case) {
+                    const arm = graph.switch_cases.items[@intFromEnum(block.action.switch_case.case)];
+                    if (arm.payload_binding) |binding| {
+                        if (arm.payload_mode == .value and valueFact(graph, graph.binding(binding).ty) == .initialization and !locals.contains(binding)) {
+                            try locals.put(allocator, binding, @intCast(ports.items.len));
+                            try ports.append(allocator, .{ .region = @intFromEnum(binding), .kind = .local_control });
+                        }
+                    }
+                }
                 if (block.action != .statement) continue;
                 const node = graph.node(block.action.statement).content;
                 if (node != .binding_declaration) continue;
@@ -367,11 +376,7 @@ pub const ReducedRelocations = struct {
                                     const coordinate = choiceCoordinate(&locals, boundary.items, choice.binding_use) orelse return error.UnsupportedBody;
                                     const tag = try choiceTag(graph, test_info.choice_type, test_info.variant);
                                     const matches = expected == test_info.then_has_variant;
-                                    var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
-                                        .target = ports.items[coordinate],
-                                        .action = .{ .require = matches == tag },
-                                    } } }} };
-                                    break :blk try identity.publishOnInterface(allocator, &guard);
+                                    break :blk try publishGuard(allocator, &identity, ports.items[coordinate], matches == tag);
                                 }
                             }
                             const value = graph.node(condition.expression).content;
@@ -395,13 +400,33 @@ pub const ReducedRelocations = struct {
                                     .input => |ordinal| break :control Property{ .region = @intCast(ordinal), .kind = .control },
                                 }
                             };
-                            var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
-                                .target = property,
-                                .action = .{ .require = expected },
-                            } } }} };
-                            break :blk try identity.publishOnInterface(allocator, &guard);
+                            break :blk try publishGuard(allocator, &identity, property, expected);
                         },
-                        .switch_value, .switch_case => return error.UnsupportedBody,
+                        .switch_value => |selection_id| blk: {
+                            const selection = graph.switches.items[@intFromEnum(selection_id)];
+                            _ = try switchCoordinate(graph, selection.expression, &locals, boundary.items);
+                            break :blk identity.share();
+                        },
+                        .switch_case => |selection_case| blk: {
+                            const selection = graph.switches.items[@intFromEnum(selection_case.selection)];
+                            const arm = graph.switch_cases.items[@intFromEnum(selection_case.case)];
+                            const coordinate = try switchCoordinate(graph, selection.expression, &locals, boundary.items);
+                            const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
+                            const tag = try choiceTag(graph, ty, arm.variant);
+                            const matched = edge.outcome == .matched;
+                            if (matched) {
+                                if (arm.payload_binding) |binding| {
+                                    if (arm.payload_mode != .value) return error.UnsupportedBody;
+                                    const target = locals.get(binding) orelse return error.UnsupportedBody;
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                        guardInstruction(ports.items[coordinate], tag),
+                                        .{ .operation = .{ .property = .{ .target = ports.items[target], .action = .{ .set = true } } } },
+                                    } };
+                                    break :blk try identity.publishOnInterface(allocator, &stream);
+                                }
+                            }
+                            break :blk try publishGuard(allocator, &identity, ports.items[coordinate], tag == matched);
+                        },
                     };
                     row.transitions.appendAssumeCapacity(.{ .effect = effect, .target = edge.destination });
                 }
@@ -443,6 +468,24 @@ pub const ReducedRelocations = struct {
                 if (variants.len == 2) return .choice_tag;
             }
             return .initialization;
+        }
+
+        fn publishGuard(allocator: std.mem.Allocator, identity: *const EffectSummary, property: Property, expected: bool) !EffectSummary {
+            var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(property, expected)} };
+            return identity.publishOnInterface(allocator, &guard);
+        }
+
+        fn guardInstruction(property: Property, expected: bool) effect_instruction.Instruction {
+            return .{ .operation = .{ .property = .{ .target = property, .action = .{ .require = expected } } } };
+        }
+
+        // Reading a lexical tag has no intervening effects between tests
+        // in the unmatched chain. Other scrutinees need a captured value.
+        fn switchCoordinate(graph: *const Graph.GlobalSemanticGraph, expression: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), inputs: []const FlowPublication.InputPort) !u32 {
+            const node = graph.node(expression);
+            const ty = node.ty orelse return error.UnsupportedBody;
+            if (node.content != .binding_use or valueFact(graph, ty) != .choice_tag) return error.UnsupportedBody;
+            return choiceCoordinate(locals, inputs, node.content.binding_use) orelse error.UnsupportedBody;
         }
 
         fn choiceCoordinate(locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), inputs: []const FlowPublication.InputPort, binding: Graph.GlobalBindingId) ?u32 {
