@@ -8,6 +8,7 @@ pub const Property = struct {
     pub const Kind = enum {
         occupancy,
         authority,
+        read_authority,
         observation,
         control,
         local_control,

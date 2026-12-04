@@ -18,6 +18,9 @@ pub const ReducedRelocations = struct {
         call: ?Site,
         step: u32,
 
+        pub const read_generation_step = std.math.maxInt(u32) - 1;
+        pub const read_authority_step = std.math.maxInt(u32) - 2;
+        pub const read_occupancy_step = std.math.maxInt(u32) - 3;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
@@ -92,7 +95,7 @@ pub const ReducedRelocations = struct {
             defer storage_formals.deinit(allocator);
             for (input) |binding| {
                 const ty = graph.semanticType(graph.binding(binding).ty);
-                if (ty != .pointer or ty.pointer.mutability != .read_write) continue;
+                if (ty != .pointer) continue;
                 for (semantics.regionPorts(@intCast(storage_formals.items.len))) |property| {
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });
@@ -103,6 +106,14 @@ pub const ReducedRelocations = struct {
                 const ty = graph.semanticType(graph.binding(binding).ty);
                 if (ty == .builtin and ty.builtin == .Bool) {
                     const property: Property = .{ .region = @intCast(index), .kind = .control };
+                    try ports.append(allocator, property);
+                    try boundary.append(allocator, .{ .binding = binding, .property = property });
+                }
+            }
+
+            for (storage_formals.items, 0..) |binding, region| {
+                for ([_]Property.Kind{ .generation_snapshot, .read_authority }) |kind| {
+                    const property: Property = .{ .region = @intCast(region), .kind = kind };
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });
                 }
@@ -202,7 +213,7 @@ pub const ReducedRelocations = struct {
                             for (arguments) |argument| {
                                 const operand = graph.node(argument.value);
                                 if (operand.ty != null and valueFact(graph, operand.ty.?) == .initialization) {
-                                    try requirePlainValue(allocator, graph, argument.value, input, &locals, ports.items, &reads);
+                                    try requirePlainValue(allocator, graph, argument.value, input, storage_formals.items, &locals, ports.items, &sites, &reads);
                                 } else switch (operand.content) {
                                     .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                                     else => return error.UnsupportedBody,
@@ -273,7 +284,7 @@ pub const ReducedRelocations = struct {
                                 if (update.kind == .initialization) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try requirePlainValue(allocator, graph, update.operand, input, &locals, ports.items, &operations);
+                                    try requirePlainValue(allocator, graph, update.operand, input, storage_formals.items, &locals, ports.items, &sites, &operations);
                                     try operations.append(allocator, .{ .operation = .{ .property = .{
                                         .target = target,
                                         .action = .{ .set = true },
@@ -319,7 +330,7 @@ pub const ReducedRelocations = struct {
                                 // operands, so it has no stable guard token.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try requirePlainValue(allocator, graph, condition.expression, input, &locals, ports.items, &reads);
+                                try requirePlainValue(allocator, graph, condition.expression, input, storage_formals.items, &locals, ports.items, &sites, &reads);
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -386,8 +397,10 @@ pub const ReducedRelocations = struct {
             graph: *const Graph.GlobalSemanticGraph,
             root: Site,
             inputs: []const Graph.GlobalBindingId,
+            storage: []const Graph.GlobalBindingId,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
+            sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             var pending: std.ArrayList(Site) = .empty;
@@ -409,6 +422,30 @@ pub const ReducedRelocations = struct {
                             .target = ports[coordinate],
                             .action = .{ .require = true },
                         } } });
+                    },
+                    .dereference => |read| {
+                        const binding = try relocation.forwardedBinding(graph, read.pointer);
+                        const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage, binding));
+                        const requirements = [_]struct { operation: effect_instruction.Instruction.PropertyOperation, step: u32 }{
+                            .{ .operation = .{
+                                .target = .{ .region = region, .kind = .generation },
+                                .other = .{ .region = region, .kind = .generation_snapshot },
+                                .action = .require_same,
+                            }, .step = DiagnosticSite.read_generation_step },
+                            .{ .operation = .{
+                                .target = .{ .region = region, .kind = .read_authority },
+                                .action = .{ .require = true },
+                            }, .step = DiagnosticSite.read_authority_step },
+                            .{ .operation = .{
+                                .target = .{ .region = region, .kind = .occupancy },
+                                .action = .{ .require = true },
+                            }, .step = DiagnosticSite.read_occupancy_step },
+                        };
+                        for (requirements) |requirement| {
+                            const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
+                            try sites.append(allocator, .{ .operation = site, .call = null, .step = requirement.step });
+                            try operations.append(allocator, .{ .operation = .{ .property = requirement.operation }, .diagnostic = diagnostic });
+                        }
                     },
                     .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
                     .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),

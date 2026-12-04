@@ -1684,7 +1684,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingRelocation;
                 const specialized = try publisher.inferFlow(fixed);
-                try std.testing.expectEqual(@as(usize, 8), specialized.inputs.len);
+                try std.testing.expectEqual(@as(usize, 12), specialized.inputs.len);
                 try std.testing.expectEqual(@as(usize, 1), specialized.effects.effects.items.len);
                 try std.testing.expectEqual(@as(usize, 0), specialized.diagnostic_sites.len);
                 try std.testing.expect(specialized.effects.effects.items[0].identity);
@@ -1697,8 +1697,8 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
 
                 const signature = graph.function(function);
                 const formals = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
-                try std.testing.expectEqual(@as(usize, 9), publication.inputs.len);
-                var binding_map: [9]u32 = undefined;
+                try std.testing.expectEqual(@as(usize, 13), publication.inputs.len);
+                var binding_map: [13]u32 = undefined;
                 for (publication.inputs, &binding_map) |port, *slot| {
                     const ordinal = std.mem.indexOfScalar(@TypeOf(port.binding), formals, port.binding) orelse
                         return error.UnboundEffectInput;
@@ -1708,9 +1708,10 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                 for ([_]bool{ false, true }) |flag| {
                     const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                     const entry = [_]Effect.Value{
-                        .{ .boolean = true },  .{ .boolean = true }, generation, .{ .custody = 0 },
-                        .{ .boolean = false }, .{ .boolean = true }, generation, .{ .custody = null },
-                        .{ .boolean = flag },
+                        .{ .boolean = true },  .{ .boolean = true }, generation,           .{ .custody = 0 },
+                        .{ .boolean = false }, .{ .boolean = true }, generation,           .{ .custody = null },
+                        .{ .boolean = flag },  generation,           .{ .boolean = true }, generation,
+                        .{ .boolean = true },
                     };
                     var normal: usize = 0;
                     for (publication.effects.effects.items) |*effect| {
@@ -1900,6 +1901,79 @@ test "sparse compositional graph closes numeric loops using initialization only"
                 var output: [1]bool = undefined;
                 try std.testing.expectEqual(.normal, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
                 try std.testing.expect(output[0]);
+            }
+        }.check,
+    });
+}
+
+test "sparse compositional graph preserves reference read obligations across calls" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "reference_read_effect",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\read := (.source: &Int32) -> (.result: Int32) {
+        \\    result = source&
+        \\}
+        \\forward := (.source: &Int32) -> (.result: Int32) {
+        \\    result = read(source)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    source := 42
+        \\    status_code = forward(&source)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "forward"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const publication = try publisher.inferFlow(function);
+                try std.testing.expectEqual(@as(usize, 6), publication.inputs.len);
+                const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+                const valid = [_]Effect.Value{
+                    .{ .boolean = true }, .{ .boolean = false }, generation,            .{ .custody = null },
+                    generation,           .{ .boolean = true },  .{ .boolean = false },
+                };
+                const mapping = [_]u32{0} ** valid.len;
+                for ([_]?usize{ null, 4, 5, 0 }, [_]?u32{
+                    null,
+                    Reduced.DiagnosticSite.read_generation_step,
+                    Reduced.DiagnosticSite.read_authority_step,
+                    Reduced.DiagnosticSite.read_occupancy_step,
+                }) |input_index, expected_failure| {
+                    var entry = valid;
+                    if (input_index) |index| {
+                        entry[index] = if (index == 4)
+                            .{ .generation = .{ .invocation = 0, .name = 1 } }
+                        else
+                            .{ .boolean = false };
+                    }
+                    var reached: usize = 0;
+                    for (publication.effects.effects.items) |*effect| {
+                        var output: [valid.len]Effect.Value = undefined;
+                        switch (try effect.executeChecked(allocator, &mapping, &entry, &output, 1)) {
+                            .disabled => continue,
+                            .normal => {
+                                try std.testing.expect(expected_failure == null);
+                                try std.testing.expect(output[6].boolean);
+                            },
+                            .failure => |id| {
+                                const diagnostic = publication.diagnostic_sites[@intFromEnum(id)];
+                                try std.testing.expectEqual(expected_failure, @as(?u32, diagnostic.step));
+                                try std.testing.expect(diagnostic.call != null);
+                            },
+                        }
+                        reached += 1;
+                    }
+                    try std.testing.expect(reached != 0);
+                }
             }
         }.check,
     });
