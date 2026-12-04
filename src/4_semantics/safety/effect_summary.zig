@@ -906,7 +906,6 @@ pub const EffectSummary = struct {
     has_normal_exit: bool = true,
     identity: bool = false,
     checks_only: bool = false,
-    boundary_only: bool = false,
     boolean_interface: bool = true,
 
     fn initWithInterface(allocator: std.mem.Allocator, ports: []const Property, prefix: ?*const EffectSummary) !EffectSummary {
@@ -923,13 +922,6 @@ pub const EffectSummary = struct {
         if (self.graph_owner == null) {
             self.graph_owner = try allocator.create(GraphOwner);
             self.graph_owner.?.* = .{ .owner = .{ .allocator = allocator } };
-            self.boundary_only = true;
-            for (self.nodes.items) |node| {
-                if (node == .select or node == .fresh or node == .vacant_custody) {
-                    self.boundary_only = false;
-                    break;
-                }
-            }
         }
         if (self.interface_owner == null and self.ports.len != 0) {
             self.interface_owner = try allocator.create(InterfaceOwner);
@@ -1380,63 +1372,6 @@ pub const EffectSummary = struct {
         return true;
     }
 
-    fn bindBoundary(first: *const EffectSummary, second: *const EffectSummary, term: Id) ?Id {
-        return switch (second.nodes.items[@intFromEnum(term)]) {
-            .constant => term,
-            .input => |input| first.outputs.items[input],
-            .select, .fresh, .vacant_custody => null,
-        };
-    }
-
-    fn thenAtBoundary(first: *const EffectSummary, allocator: std.mem.Allocator, second: *const EffectSummary) !?EffectSummary {
-        const graph_owner = first.graph_owner orelse return null;
-        if (!second.boundary_only or !second.has_normal_exit) return null;
-        for (first.checks.items) |check| if (check.other != null) return null;
-        for (second.checks.items) |check| if (check.other != null) return null;
-        var builder: Builder = .{};
-        defer builder.passed.deinit(allocator);
-        defer builder.known_alias.deinit(allocator);
-        defer builder.generation_equality.deinit(allocator);
-        defer builder.checked_generations.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
-        var published = false;
-        defer if (!published) builder.effect.deinit(allocator);
-
-        for (first.checks.items) |check| {
-            if (!try builder.recordCheck(allocator, check)) unreachable;
-        }
-        for (second.checks.items) |check| {
-            var bound = check;
-            bound.operand = first.bindBoundary(second, check.operand).?;
-            if (!try builder.recordCheck(allocator, bound)) return null;
-        }
-        var exits: std.AutoHashMapUnmanaged(Id, void) = .empty;
-        defer exits.deinit(allocator);
-        for (second.outputs.items) |output| {
-            try builder.appendOutput(allocator, first.bindBoundary(second, output).?);
-            const root = builder.effect.outputs.items[builder.effect.outputs.items.len - 1];
-            if (root != .no and root != .yes) try exits.put(allocator, root, {});
-        }
-        for (first.outputs.items) |root| {
-            if (root == .no or root == .yes) continue;
-            if (!exits.contains(root) and !builder.passed.contains(root)) return null;
-        }
-
-        // Every old root still has a direct reference. If an old exit
-        // has been cut, the general path discovers the remaining terms.
-        graph_owner.owner.references += 1;
-        builder.effect.graph_owner = graph_owner;
-        builder.effect.nodes = first.nodes;
-        const interface = try initWithInterface(allocator, first.ports, first);
-        builder.effect.ports = interface.ports;
-        builder.effect.interface_owner = interface.interface_owner;
-        builder.effect.boundary_only = first.boundary_only;
-        builder.effect.checks_only = first.checks_only and second.checks_only;
-        const result = try builder.effect.seal(allocator);
-        published = true;
-        return result;
-    }
-
     // Bind a publication in a caller interface without replaying its
     // body. Unbound caller slots may still observe a write via aliasing.
     pub fn rebind(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32) !EffectSummary {
@@ -1654,9 +1589,6 @@ pub const EffectSummary = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = !first.has_normal_exit;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        if (diagnostics == null) {
-            if (try first.thenAtBoundary(allocator, second)) |result| return result;
-        }
         return second.composeTerms(allocator, first.ports, null, first, diagnostics);
     }
 
@@ -3086,7 +3018,7 @@ test "sparse compositional graph shares a prefix that proves a nonidentity suffi
     try std.testing.expectEqual(null, general.apply(&.{ 0, 0 }, &.{ false, false }, &output));
 }
 
-test "sparse compositional graph shares live terms with a residual suffix diagnostic" {
+test "sparse compositional graph preserves a residual suffix diagnostic in an independent graph" {
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
@@ -3107,7 +3039,7 @@ test "sparse compositional graph shares live terms with a residual suffix diagno
         defer suffix.deinit(allocator);
         var composed = try prefix.then(allocator, &suffix);
         errdefer composed.deinit(allocator);
-        try std.testing.expectEqual(prefix.nodes.items.ptr, composed.nodes.items.ptr);
+        try std.testing.expect(prefix.nodes.items.ptr != composed.nodes.items.ptr);
         try std.testing.expect(prefix.outputs.items.ptr != composed.outputs.items.ptr);
         try std.testing.expectEqual(@as(usize, 1), composed.checks.items.len);
         break :blk composed;
@@ -3119,7 +3051,7 @@ test "sparse compositional graph shares live terms with a residual suffix diagno
     try std.testing.expectEqual([2]bool{ true, true }, output);
 }
 
-test "sparse compositional graph shares large term pools without retaining operand boundaries" {
+test "sparse compositional graph copies large term pools without retaining operand graphs" {
     const allocator = std.testing.allocator;
     var ports: [128]Property = undefined;
     for (&ports, 0..) |*port, index|
@@ -3131,8 +3063,7 @@ test "sparse compositional graph shares large term pools without retaining opera
     var suffix = try EffectSummary.publish(allocator, &check, &ports);
     defer suffix.deinit(allocator);
 
-    var composition_bytes: [2]usize = undefined;
-    for ([_]usize{ 1, 127 }, &composition_bytes) |writes, *bytes| {
+    for ([_]usize{ 1, 127 }) |writes| {
         var prefix_alloc = std.testing.FailingAllocator.init(allocator, .{});
         var composition_alloc = std.testing.FailingAllocator.init(allocator, .{});
         const prefix_gpa = prefix_alloc.allocator();
@@ -3148,15 +3079,14 @@ test "sparse compositional graph shares large term pools without retaining opera
                 if (writes > 1) try std.testing.expect(prefix.nodes.items.len > 4096);
                 var result = try prefix.then(composition_gpa, &suffix);
                 errdefer result.deinit(composition_gpa);
-                try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+                try std.testing.expect(prefix.nodes.items.ptr != result.nodes.items.ptr);
+                try std.testing.expect(result.nodes.items.len <= prefix.nodes.items.len);
                 try std.testing.expectEqual(prefix.ports.ptr, result.ports.ptr);
-                const term_bytes = prefix.nodes.capacity * @sizeOf(EffectSummary.Node);
                 const interface_bytes = prefix.ports.len * @sizeOf(Property) + @sizeOf(EffectSummary.InterfaceOwner);
-                break :blk .{ result, term_bytes + interface_bytes + @sizeOf(EffectSummary.GraphOwner) };
+                break :blk .{ result, interface_bytes };
             };
             defer composed.deinit(composition_gpa);
             try std.testing.expectEqual(retained_bytes, prefix_alloc.allocated_bytes - prefix_alloc.freed_bytes);
-            bytes.* = composition_alloc.allocated_bytes;
 
             var mapping: [128]u32 = undefined;
             for (&mapping, 0..) |*port, index| port.* = @intCast(index);
@@ -3169,10 +3099,9 @@ test "sparse compositional graph shares large term pools without retaining opera
         try std.testing.expectEqual(prefix_alloc.allocated_bytes, prefix_alloc.freed_bytes);
         try std.testing.expectEqual(composition_alloc.allocated_bytes, composition_alloc.freed_bytes);
     }
-    try std.testing.expectEqual(composition_bytes[0], composition_bytes[1]);
 }
 
-test "sparse compositional graph shares terms across a write on an independent property" {
+test "sparse compositional graph preserves effects across a write on an independent property" {
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
@@ -3193,7 +3122,7 @@ test "sparse compositional graph shares terms across a write on an independent p
     defer suffix.deinit(allocator);
     var result = try prefix.then(allocator, &suffix);
     defer result.deinit(allocator);
-    try std.testing.expectEqual(prefix.nodes.items.ptr, result.nodes.items.ptr);
+    try std.testing.expect(prefix.nodes.items.ptr != result.nodes.items.ptr);
     try std.testing.expectEqual(EffectSummary.Id.no, result.outputs.items[2]);
     for ([_][3]u32{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }) |mapping| {
         var output: [3]bool = undefined;
