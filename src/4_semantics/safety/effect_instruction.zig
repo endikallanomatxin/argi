@@ -24,6 +24,10 @@ pub const Property = struct {
             return self == .control or self == .local_control;
         }
 
+        pub fn followsStorageAlias(self: Kind) bool {
+            return !self.isControl() and self != .generation_snapshot;
+        }
+
         pub fn isGeneration(self: Kind) bool {
             return self == .generation or self == .generation_snapshot;
         }

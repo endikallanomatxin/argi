@@ -928,7 +928,7 @@ pub const EffectSummary = struct {
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
             const property = ports[port];
-            if (property.kind.isControl())
+            if (!property.kind.followsStorageAlias())
                 return if (self.writes.get(port)) |entry| entry.value else self.intern(allocator, .{ .input = port });
             const order = self.write_order.get(property.kind);
             var direct = self.writes.get(port);
@@ -1201,7 +1201,7 @@ pub const EffectSummary = struct {
                 .require_separation => |separation| {
                     const left = coordinates.get(separation.operands[0]) orelse return error.InvalidInterface;
                     const right = coordinates.get(separation.operands[1]) orelse return error.InvalidInterface;
-                    if (ports[left].kind.isControl() or ports[right].kind.isControl()) return error.InvalidProperty;
+                    if (!ports[left].kind.followsStorageAlias() or !ports[right].kind.followsStorageAlias()) return error.InvalidProperty;
                     const condition = if (ports[left].region == ports[right].region)
                         Id.no
                     else
@@ -1344,7 +1344,7 @@ pub const EffectSummary = struct {
             if (index >= ports.len) return error.InvalidInterface;
             const actual = ports[index].kind;
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
-            if (formal.kind.isControl()) continue;
+            if (!formal.kind.followsStorageAlias()) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -1406,7 +1406,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
-                if (boundControl(port) != null or ports[port].kind.isControl()) continue;
+                if (boundControl(port) != null or !ports[port].kind.followsStorageAlias()) continue;
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 try changed.getPtr(ports[port].kind).append(allocator, port);
@@ -2116,22 +2116,19 @@ pub const EffectSummary = struct {
         var storage: std.AutoHashMapUnmanaged(Property, Value) = .empty;
         defer storage.deinit(allocator);
         for (self.ports, mapping, input) |formal, actual, value| {
-            // Control inputs are values of expressions, independent of the
-            // storage binding selected for the memory properties.
-            if (formal.kind.isControl()) {
-                if (value != .boolean) return error.InvalidInterface;
-                continue;
-            }
-            const binding = try bindings.getOrPut(allocator, formal.region);
-            if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
-            binding.value_ptr.* = actual;
-
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
                 .custody => if (formal.kind != .custody) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
+            // Each observation has its own generation, even if several
+            // observations identify the same physical cell.
+            if (!formal.kind.followsStorageAlias()) continue;
+            const binding = try bindings.getOrPut(allocator, formal.region);
+            if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
+            binding.value_ptr.* = actual;
+
             const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = formal.kind });
             if (cell.found_existing and !std.meta.eql(cell.value_ptr.*, value)) return error.InvalidInterface;
             cell.value_ptr.* = value;
@@ -5210,4 +5207,33 @@ test "sparse compositional graph keeps producers before consumers after binding"
     try target.appendOutput(allocator, copy.root(later_consumer));
     const publication = try target.seal(allocator);
     try std.testing.expectEqual(@as(usize, 4), publication.nodes.items.len);
+}
+
+test "sparse compositional graph renews only the selected observation of aliased storage" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    const selected: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const alias_generation: Property = .{ .region = 1, .kind = .generation };
+    const other: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ generation, selected, alias_generation, other };
+
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(allocator);
+    try instructions.emitFrom(allocator, selected, generation, .copy);
+    var direct = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer direct.deinit(allocator);
+    var narrow = try EffectSummary.publish(allocator, &instructions, ports[0..2]);
+    defer narrow.deinit(allocator);
+    var rebound = try narrow.rebind(allocator, &ports, &.{ 0, 1 });
+    defer rebound.deinit(allocator);
+
+    const now: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    const older: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 3 } };
+    const entry = [_]EffectSummary.Value{ now, stale, now, older };
+    for ([_]*const EffectSummary{ &direct, &rebound }) |effect| {
+        var exit: [entry.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeChecked(allocator, &.{ 0, 0, 0, 0 }, &entry, &exit, 1));
+        try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, now, now, older }, exit);
+    }
 }
