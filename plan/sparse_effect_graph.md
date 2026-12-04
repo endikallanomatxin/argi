@@ -679,7 +679,7 @@ allocation and retained bytes was 144 bytes per stitch, not a peak
 scratch measurement. These are small synthetic measurements with a
 counting test allocator; they do not represent compiler build speed.
 
-Run the comparison with:
+The retired prototype was measured with:
 `zig test -O ReleaseSafe src/4_semantics/safety/compositional_graph.zig --test-filter 'physically drops'`
 
 The publication rule also removes a certified suffix of pure checks.
@@ -1774,15 +1774,12 @@ with a successor guard known to fail on every normal prefix exit.
 
 ## Checker migration
 
-The reduced effect summary is now the shared semantic core in
-`effect_summary.zig`. `effect_block.zig` owns the elementary
-definition-use representation and `relocation_effects.zig` is the
-adapter for inferred direct and Virtual relocations. The old
-stitched interpreter still supplies a differential baseline, using
-the same lowering for elementary relocation effects. The fixed
-two-port conditional publisher was removed. Its aliasing and
-diagnostic cases are covered by the exhaustive concrete oracle and
-the reduced summary composition tests.
+The shared symbolic graph lives in `effect_summary.zig`. Lowering emits
+transient instructions from `effect_instruction.zig` directly into its
+builder. The standalone stitched graph and its definition-use block
+representation have been retired. The relocation differential oracle and
+the canonical graph tests still cover aliasing, diagnostics, fresh
+generations and physical removal of overwritten terms.
 
 The closure worklist treats an unconditionally disabled path as
 the empty relation. It skips those work items and omits them from
