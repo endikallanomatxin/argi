@@ -16,7 +16,7 @@ pub const EffectSummary = struct {
         input: u32,
         fresh: u32,
         vacant_custody,
-        select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity },
+        select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
     };
     fn aliasKey(read: u32, write: u32) u64 {
         const high: u64 = @max(read, write);
@@ -27,12 +27,16 @@ pub const EffectSummary = struct {
         return if (port < ports.len) ports[port].region else port;
     }
 
-    fn predicateKey(ports: []const Property, select: @FieldType(Node, "select")) u65 {
-        return relationKey(aliasRegion(ports, select.read), aliasRegion(ports, select.write), select.relation);
+    fn predicateKey(ports: []const Property, select: @FieldType(Node, "select")) u66 {
+        return if (select.control) controlKey(select.read) else relationKey(aliasRegion(ports, select.read), aliasRegion(ports, select.write), select.relation);
     }
 
-    fn relationKey(left: u32, right: u32, relation: StorageRelation) u65 {
-        return (@as(u65, @intFromEnum(relation)) << 64) | aliasKey(left, right);
+    fn controlKey(port: u32) u66 {
+        return (@as(u66, 1) << 65) | port;
+    }
+
+    fn relationKey(left: u32, right: u32, relation: StorageRelation) u66 {
+        return (@as(u66, @intFromEnum(relation)) << 64) | aliasKey(left, right);
     }
 
     const Equivalence = struct {
@@ -167,6 +171,7 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
+                if (select.control) break;
                 const holds = self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) orelse break;
                 current = if (holds) select.value else select.fallback;
             }
@@ -228,8 +233,8 @@ pub const EffectSummary = struct {
                 }
                 const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
                 const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
-                const left_key: ?u65 = if (lhs == .select) predicateKey(self.effect.ports, lhs.select) else null;
-                const right_key: ?u65 = if (rhs == .select) predicateKey(self.effect.ports, rhs.select) else null;
+                const left_key: ?u66 = if (lhs == .select) predicateKey(self.effect.ports, lhs.select) else null;
+                const right_key: ?u66 = if (rhs == .select) predicateKey(self.effect.ports, rhs.select) else null;
                 const key = if (left_key) |key|
                     @min(key, right_key orelse key)
                 else
@@ -254,6 +259,7 @@ pub const EffectSummary = struct {
                 };
                 const result = if (yes == no) yes else try self.intern(allocator, .{ .select = .{
                     .relation = decision.relation,
+                    .control = decision.control,
                     .read = decision.read,
                     .write = decision.write,
                     .value = yes,
@@ -303,7 +309,7 @@ pub const EffectSummary = struct {
                             const relation_holds = check.expected == selected;
                             // Successful separation also rules out identity.
                             // Successful overlap cannot merge identity classes.
-                            if (selected != fallback and (select.relation == .identity or !relation_holds))
+                            if (!select.control and selected != fallback and (select.relation == .identity or !relation_holds))
                                 try self.known_alias.establish(
                                     allocator,
                                     aliasRegion(self.effect.ports, select.read),
@@ -768,7 +774,7 @@ pub const EffectSummary = struct {
         inputs: ?*Import = null,
         binding: ?[]const u32 = null,
         pending: std.ArrayList(Frame) = .empty,
-        assumptions: std.AutoHashMapUnmanaged(u65, bool) = .empty,
+        assumptions: std.AutoHashMapUnmanaged(u66, bool) = .empty,
         visited: usize = 0,
 
         fn deinit(self: *Import, allocator: std.mem.Allocator) void {
@@ -799,7 +805,8 @@ pub const EffectSummary = struct {
 
         const Frame = struct {
             term: Term,
-            predicate: u65,
+            predicate: u66,
+            control_port: ?u32 = null,
             fallback: ?Id = null,
         };
 
@@ -843,17 +850,45 @@ pub const EffectSummary = struct {
                             current = resolved;
                         },
                         .select => |select| {
-                            const left = aliasRegion(builder.effect.ports, current.source.coordinate(select.read));
-                            const right = aliasRegion(builder.effect.ports, current.source.coordinate(select.write));
-                            if (builder.known_alias.relation(left, right, select.relation)) |holds| {
-                                current.id = if (holds) select.value else select.fallback;
-                                continue;
-                            }
-                            const key = relationKey(left, right, select.relation);
+                            var control_port: ?u32 = null;
+                            const key = if (select.control) guard: {
+                                var port = current.source.coordinate(select.read);
+                                if (boundControl(port)) |literal| {
+                                    current.id = if (literal == .yes) select.value else select.fallback;
+                                    continue;
+                                }
+                                if (current.source.inputs) |prefix| {
+                                    const control_root = prefix.effect.outputs.items[port];
+                                    switch (prefix.effect.nodes.items[@intFromEnum(control_root)]) {
+                                        .constant => |value| {
+                                            current.id = if (value) select.value else select.fallback;
+                                            continue;
+                                        },
+                                        .input => |input| port = input,
+                                        else => unreachable, // Published control ports are immutable.
+                                    }
+                                }
+                                if (builder.interned.get(.{ .input = port })) |input| {
+                                    if (builder.passed.get(input)) |value| {
+                                        current.id = if (value) select.value else select.fallback;
+                                        continue;
+                                    }
+                                }
+                                control_port = port;
+                                break :guard controlKey(port);
+                            } else alias: {
+                                const left = aliasRegion(builder.effect.ports, current.source.coordinate(select.read));
+                                const right = aliasRegion(builder.effect.ports, current.source.coordinate(select.write));
+                                if (builder.known_alias.relation(left, right, select.relation)) |holds| {
+                                    current.id = if (holds) select.value else select.fallback;
+                                    continue;
+                                }
+                                break :alias relationKey(left, right, select.relation);
+                            };
                             const decision = try self.assumptions.getOrPut(allocator, key);
                             if (!decision.found_existing) {
                                 decision.value_ptr.* = false;
-                                try self.pending.append(allocator, .{ .term = current, .predicate = key });
+                                try self.pending.append(allocator, .{ .term = current, .predicate = key, .control_port = control_port });
                             }
                             current.id = if (decision.value_ptr.*) select.value else select.fallback;
                         },
@@ -868,8 +903,8 @@ pub const EffectSummary = struct {
                         current = .{ .source = frame.term.source, .id = select.value };
                         continue :traverse;
                     }
-                    select.read = frame.term.source.coordinate(select.read);
-                    select.write = frame.term.source.coordinate(select.write);
+                    select.read = frame.control_port orelse frame.term.source.coordinate(select.read);
+                    select.write = frame.control_port orelse frame.term.source.coordinate(select.write);
                     select.value = result;
                     select.fallback = frame.fallback.?;
                     _ = self.assumptions.remove(frame.predicate);
@@ -1243,6 +1278,54 @@ pub const EffectSummary = struct {
             return result;
         }
 
+        /// Replace complementary, obligation-free returns with one
+        /// publication. Each exit retains only the decision it depends on.
+        fn factorComplementaryReturns(self: *Closure, allocator: std.mem.Allocator) !void {
+            if (self.effects.items.len != 2) return;
+            const first = &self.effects.items[0];
+            const second = &self.effects.items[1];
+            if (!first.has_normal_exit or !second.has_normal_exit or
+                first.checks.items.len != 1 or second.checks.items.len != 1) return;
+            const a = first.checks.items[0];
+            const b = second.checks.items[0];
+            if (a.origin != null or b.origin != null or a.other != null or b.other != null or a.expected == b.expected) return;
+            const left = first.nodes.items[@intFromEnum(a.operand)];
+            const right = second.nodes.items[@intFromEnum(b.operand)];
+            if (left != .input or right != .input or left.input != right.input or first.ports[left.input].kind != .control) return;
+
+            var builder: Builder = .{ .effect = try initWithInterface(allocator, first.ports, first) };
+            errdefer builder.effect.deinit(allocator);
+            defer builder.interned.deinit(allocator);
+            defer builder.unreferenced.deinit(allocator);
+            try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+            var yes: Import = .{ .effect = if (a.expected) first else second };
+            defer yes.deinit(allocator);
+            var no: Import = .{ .effect = if (a.expected) second else first };
+            defer no.deinit(allocator);
+            for (yes.effect.outputs.items, no.effect.outputs.items, first.ports, 0..) |on_true, on_false, property, ordinal| {
+                const value = if (property.kind == .control)
+                    try builder.intern(allocator, .{ .input = @intCast(ordinal) })
+                else output: {
+                    const selected = try yes.term(&builder, allocator, on_true);
+                    const fallback = try no.term(&builder, allocator, on_false);
+                    if (selected == fallback) break :output selected;
+                    break :output try builder.intern(allocator, .{ .select = .{
+                        .control = true,
+                        .read = left.input,
+                        .write = left.input,
+                        .value = selected,
+                        .fallback = fallback,
+                    } });
+                };
+                try builder.appendOutput(allocator, value);
+            }
+            const combined = try builder.seal(allocator);
+            first.deinit(allocator);
+            second.deinit(allocator);
+            self.effects.items[0] = combined;
+            self.effects.items.len = 1;
+        }
+
         fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
             var owned = effect;
             defer owned.deinit(allocator);
@@ -1482,6 +1565,7 @@ pub const EffectSummary = struct {
                     try work.append(allocator, .{ .block = edge.target, .alternative = index });
             }
         }
+        try result.factorComplementaryReturns(allocator);
         return result;
     }
 
@@ -1612,10 +1696,20 @@ pub const EffectSummary = struct {
     };
 
     fn resolveLeaf(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap) Node {
+        return self.resolveLeafWithInput(id, mapping, overlap, null).?;
+    }
+
+    fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
             .constant, .input, .fresh, .vacant_custody => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
+                if (select.control) {
+                    if (@TypeOf(input) == @TypeOf(null)) return null;
+                    const selected = readEntry(input, select.read, self.ports[select.read]).boolean;
+                    current = if (selected) select.value else select.fallback;
+                    continue;
+                }
                 const left = mapping[select.read];
                 const right = mapping[select.write];
                 const selected = if (overlap) |relation|
@@ -1642,7 +1736,7 @@ pub const EffectSummary = struct {
     }
 
     fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
-        return switch (self.resolveLeaf(id, mapping, overlap)) {
+        return switch (self.resolveLeafWithInput(id, mapping, overlap, input).?) {
             .constant => |value| .{ .boolean = value },
             .vacant_custody => .{ .custody = null },
             .input => |port| readEntry(input, port, self.ports[port]),
@@ -1752,7 +1846,7 @@ pub const EffectSummary = struct {
     /// obligations remain in the summary and must be discharged separately.
     pub fn exitLeaf(self: *const EffectSummary, port: usize, mapping: []const u32, overlap: ?StorageOverlap) ?ExitLeaf {
         if (!self.has_normal_exit) return null;
-        return switch (self.resolveLeaf(self.outputs.items[port], mapping, overlap)) {
+        return switch (self.resolveLeafWithInput(self.outputs.items[port], mapping, overlap, null) orelse return null) {
             .input => |index| .{ .entry = self.ports[index] },
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
@@ -4358,4 +4452,39 @@ test "sparse compositional graph projects a local control slot after loop closur
     var output: [1]bool = undefined;
     try std.testing.expectEqual(null, published.effects.items[0].apply(&.{0}, &.{false}, &output));
     try std.testing.expect(output[0]);
+}
+
+test "sparse compositional graph factors complementary control exits" {
+    const allocator = std.testing.allocator;
+    const flag: Property = .{ .region = 0, .kind = .control };
+    const storage: Property = .{ .region = 0, .kind = .occupancy };
+    const ports = [_]Property{ flag, storage };
+    var branches: [2]EffectSummary = undefined;
+    var initialized: usize = 0;
+    defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
+    for ([_]bool{ false, true }, &branches) |value, *branch| {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, flag, .{ .require = value });
+        try block.emit(allocator, storage, .{ .set = value });
+        branch.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        initialized += 1;
+    }
+    const Edge = EffectSummary.FlowEdge;
+    const edges = [_][]const Edge{
+        &.{ .{ .target = 1, .effect = &branches[0] }, .{ .target = 1, .effect = &branches[1] } },
+        &.{},
+    };
+    var closure = try EffectSummary.closeFlow(allocator, &ports, &edges, 0, 1);
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+    const combined = &closure.effects.items[0];
+    for ([_]bool{ false, true }) |value| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(null, combined.apply(&.{ 0, 0 }, &.{ value, !value }, &output));
+        try std.testing.expectEqual([2]bool{ value, value }, output);
+        var bound = try combined.rebind(allocator, &.{storage}, &.{ EffectSummary.literalControlBinding(value), 0 });
+        defer bound.deinit(allocator);
+        try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, bound.exitLeaf(0, &.{0}, null).?);
+    }
 }
