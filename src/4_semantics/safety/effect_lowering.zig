@@ -152,7 +152,7 @@ fn inferRelocationBody(
                 const lexical = graph.blocks.items[@intFromEnum(scope)];
                 const nodes = graph.node_refs.items[lexical.nodes.start..][0..lexical.nodes.len];
                 if (lexical.ret_val) |value| {
-                    if (nodes.len == 0 or nodes[nodes.len - 1] != value)
+                    if (std.mem.indexOfScalar(Graph.GlobalNodeId, nodes, value) == null)
                         return error.UnsupportedBody;
                 }
             },
@@ -230,7 +230,7 @@ fn lowerRelocationBlock(
         if (flow != .next) return flow;
     }
     if (block.ret_val) |result_node| {
-        if (statements.len == 0 or statements[statements.len - 1] != result_node)
+        if (std.mem.indexOfScalar(Graph.GlobalNodeId, statements, result_node) == null)
             return lowerRelocation(summaries, effect, result_node, formals, aliases);
     }
     return .next;
