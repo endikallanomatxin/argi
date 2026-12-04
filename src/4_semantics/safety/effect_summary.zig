@@ -1116,10 +1116,19 @@ pub const EffectSummary = struct {
         effects: std.ArrayList(EffectSummary) = .empty,
 
         pub fn then(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const EffectSummary) !Closure {
+            return self.compose(allocator, suffixes, null);
+        }
+
+        /// All alternatives of a function share one parameter mapping.
+        pub fn thenBound(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const EffectSummary, binding: []const u32) !Closure {
+            return self.compose(allocator, suffixes, binding);
+        }
+
+        fn compose(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const EffectSummary, binding: ?[]const u32) !Closure {
             if (self.effects.items.len == 0) return .{};
             const interface = &self.effects.items[0];
             for (self.effects.items[1..]) |*effect| try interface.checkInterface(effect);
-            for (suffixes) |suffix| try interface.checkInterface(suffix);
+            if (binding == null) for (suffixes) |suffix| try interface.checkInterface(suffix);
 
             var result: Closure = .{};
             errdefer result.deinit(allocator);
@@ -1128,7 +1137,7 @@ pub const EffectSummary = struct {
             var disabled: ?EffectSummary = null;
             defer if (disabled) |*effect| effect.deinit(allocator);
             for (self.effects.items) |*prefix| {
-                if (!prefix.has_normal_exit) {
+                if (!prefix.has_normal_exit and (binding == null or suffixes.len == 0)) {
                     try result.appendDistinct(allocator, &index, prefix.share());
                     continue;
                 }
@@ -1139,8 +1148,13 @@ pub const EffectSummary = struct {
                     continue;
                 }
                 for (suffixes) |suffix| {
-                    if (prefix.excludesSuccessor(suffix)) continue;
-                    try result.appendDistinct(allocator, &index, try prefix.thenCompatible(allocator, suffix, null));
+                    const effect = if (binding) |mapping|
+                        try prefix.thenBound(allocator, suffix, mapping)
+                    else positional: {
+                        if (prefix.excludesSuccessor(suffix)) continue;
+                        break :positional try prefix.thenCompatible(allocator, suffix, null);
+                    };
+                    try result.appendDistinct(allocator, &index, effect);
                 }
             }
             return result;
@@ -3860,4 +3874,41 @@ test "sparse compositional graph a stop preserves earlier obligations" {
     try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, effect.execute(&.{0}, &[_]bool{true}, &output, 0));
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
     try std.testing.expect(output[0]);
+}
+
+test "sparse compositional graph composes guarded alternatives through a caller binding" {
+    const allocator = std.testing.allocator;
+    const formal: Property = .{ .region = 0, .kind = .occupancy };
+    const caller_ports = [_]Property{ formal, .{ .region = 1, .kind = .occupancy } };
+    var caller = try EffectSummary.publish(allocator, &.{}, &caller_ports);
+    defer caller.deinit(allocator);
+    const prefix: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&caller)[0..1]) };
+    var arms: [2]EffectSummary = undefined;
+    var initialized: usize = 0;
+    defer for (arms[0..initialized]) |*arm| arm.deinit(allocator);
+    for ([_]bool{ false, true }, &arms) |expected, *arm| {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, formal, .{ .require = expected });
+        try block.emit(allocator, formal, .{ .set = !expected });
+        arm.* = try EffectSummary.publishBlock(allocator, &block, &.{formal}, 0);
+        initialized += 1;
+    }
+    var composed = try prefix.thenBound(allocator, &.{ &arms[0], &arms[1] }, &.{1});
+    defer composed.deinit(allocator);
+    for ([_]bool{ false, true }) |input| {
+        var normal: usize = 0;
+        for (composed.effects.items) |*effect| {
+            var output: [2]bool = undefined;
+            switch (effect.execute(&.{ 0, 1 }, &[_]bool{ false, input }, &output, 0)) {
+                .normal => {
+                    normal += 1;
+                    try std.testing.expectEqual([2]bool{ false, !input }, output);
+                },
+                .disabled => {},
+                .failure => return error.UnexpectedDiagnostic,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), normal);
+    }
 }
