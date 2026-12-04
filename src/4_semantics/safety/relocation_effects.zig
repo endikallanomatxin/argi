@@ -11,7 +11,8 @@ const EffectSummary = @import("effect_summary.zig").EffectSummary;
 // Exercise reduced publication on the relocation summaries inferred
 // from the semantic graph, using the same elementary move operations.
 pub const ReducedRelocations = struct {
-    const Site = @import("../global/graph.zig").GlobalNodeId;
+    const Graph = @import("../global/graph.zig");
+    const Site = Graph.GlobalNodeId;
     pub const DiagnosticSite = struct {
         operation: ?Site,
         call: ?Site,
@@ -26,12 +27,21 @@ pub const ReducedRelocations = struct {
     pub const Publisher = struct {
         lowering: relocation.RelocationSummaries,
         cache: Cache = .empty,
+        flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*FlowPublication) = .empty,
 
         pub fn init(allocator: std.mem.Allocator, graph: *const @import("../global/graph.zig").GlobalSemanticGraph) Publisher {
             return .{ .lowering = .{ .allocator = allocator, .graph = graph } };
         }
 
         pub fn deinit(self: *Publisher) void {
+            const allocator = self.lowering.allocator;
+            var flows = self.flows.valueIterator();
+            while (flows.next()) |entry| {
+                const publication = entry.* orelse continue;
+                publication.deinit(allocator);
+                allocator.destroy(publication);
+            }
+            self.flows.deinit(allocator);
             deinitCache(self.lowering.allocator, &self.cache);
             self.lowering.deinit();
         }
@@ -46,7 +56,19 @@ pub const ReducedRelocations = struct {
             return publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
         }
 
-        pub fn inferFlow(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !FlowPublication {
+        pub fn inferFlow(self: *Publisher, function: Graph.GlobalFunctionId) !*const FlowPublication {
+            if (self.flows.get(function)) |entry| return entry orelse error.RecursiveEffect;
+            const allocator = self.lowering.allocator;
+            try self.flows.put(allocator, function, null);
+            errdefer _ = self.flows.remove(function);
+            const publication = try allocator.create(FlowPublication);
+            errdefer allocator.destroy(publication);
+            publication.* = try self.compileFlow(function);
+            self.flows.getPtr(function).?.* = publication;
+            return publication;
+        }
+
+        fn compileFlow(self: *Publisher, function: Graph.GlobalFunctionId) anyerror!FlowPublication {
             const allocator = self.lowering.allocator;
             const graph = self.lowering.graph;
             const signature = graph.function(function);
@@ -81,24 +103,25 @@ pub const ReducedRelocations = struct {
                 }
             }
 
+            const Transition = struct { effect: EffectSummary, target: usize };
             const Row = struct {
-                effects: [2]?EffectSummary = .{ null, null },
-                edges: [2]EffectSummary.FlowEdge = undefined,
+                transitions: std.ArrayList(Transition) = .empty,
             };
             const rows = try allocator.alloc(Row, flow.blocks.len);
             @memset(rows, .{});
             defer {
-                for (rows) |*row| for (&row.effects) |*effect| {
-                    if (effect.*) |*owned| owned.deinit(allocator);
-                };
+                for (rows) |*row| {
+                    for (row.transitions.items) |*transition| transition.effect.deinit(allocator);
+                    row.transitions.deinit(allocator);
+                }
                 allocator.free(rows);
             }
+            var edge_arena = std.heap.ArenaAllocator.init(allocator);
+            defer edge_arena.deinit();
             const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len);
             defer allocator.free(edges);
             var sites: std.ArrayList(DiagnosticSite) = .empty;
             defer sites.deinit(allocator);
-            self.lowering.publication = .{ .context = self, .publish = publishInferred };
-            defer self.lowering.publication = null;
             var identity = try EffectSummary.publish(allocator, &.{}, ports.items);
             defer identity.deinit(allocator);
             @memset(edges, &.{});
@@ -114,15 +137,48 @@ pub const ReducedRelocations = struct {
                 const row = &rows[index];
                 const out = &edges[index];
                 if (index == flow.return_exit) {
-                    row.edges[0] = .{ .target = flow.normal_exit, .effect = &identity };
-                    out.* = row.edges[0..1];
+                    const edge = try edge_arena.allocator().create(EffectSummary.FlowEdge);
+                    edge.* = .{ .target = flow.normal_exit, .effect = &identity };
+                    out.* = (&edge.*)[0..1];
                     continue;
                 }
                 var buffer: [2]Flow.Edge = undefined;
                 const successors = flow.edges(index, &buffer);
-                out.* = row.edges[0..successors.len];
-                for (successors, 0..) |edge, slot| {
-                    row.effects[slot] = switch (block.action) {
+                for (successors) |edge| {
+                    if (block.action == .statement) {
+                        const node = graph.node(block.action.statement).content;
+                        if (node == .function_call and node.function_call.callee_value == null and
+                            graph.function(node.function_call.callee).safety_primitive == .none)
+                        {
+                            const callee = try self.inferFlow(node.function_call.callee);
+                            const arguments = try relocation.forwardedArguments(graph, node.function_call.input);
+                            const mapping = try allocator.alloc(u32, callee.inputs.len);
+                            defer allocator.free(mapping);
+                            for (callee.inputs, mapping) |formal, *slot| {
+                                const name = graph.binding(formal.binding).name;
+                                const argument = for (arguments) |argument| {
+                                    if (std.mem.eql(u8, graph.text(name), graph.text(argument.name)))
+                                        break try relocation.forwardedBinding(graph, argument.value);
+                                } else return error.UnsupportedBody;
+                                slot.* = for (boundary.items, 0..) |actual, coordinate| {
+                                    if (actual.binding == argument and actual.property.kind == formal.property.kind)
+                                        break @intCast(coordinate);
+                                } else return error.UnsupportedBody;
+                            }
+                            var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = block.action.statement };
+                            for (callee.effects.effects.items) |*alternative| {
+                                try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                const bound = try alternative.composeBound(allocator, ports.items, mapping, null, .{
+                                    .context = &context,
+                                    .resolve = CallDiagnostics.resolve,
+                                });
+                                row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
+                            }
+                            continue;
+                        }
+                    }
+                    try row.transitions.ensureUnusedCapacity(allocator, 1);
+                    const effect = switch (block.action) {
                         .none, .leave_scope => identity.share(),
                         .statement => |statement| blk: {
                             var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
@@ -145,9 +201,14 @@ pub const ReducedRelocations = struct {
                         },
                         .switch_value, .switch_case => return error.UnsupportedBody,
                     };
-                    row.edges[slot] = .{ .target = edge.destination, .effect = &row.effects[slot].? };
-                    if (row.effects[slot].?.has_normal_exit)
-                        try pending.append(allocator, edge.destination);
+                    row.transitions.appendAssumeCapacity(.{ .effect = effect, .target = edge.destination });
+                }
+                const lowered_edges = try edge_arena.allocator().alloc(EffectSummary.FlowEdge, row.transitions.items.len);
+                out.* = lowered_edges;
+                for (row.transitions.items, lowered_edges) |*transition, *edge| {
+                    edge.* = .{ .target = transition.target, .effect = &transition.effect };
+                    if (transition.effect.has_normal_exit)
+                        try pending.append(allocator, transition.target);
                 }
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);

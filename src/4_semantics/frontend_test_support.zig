@@ -1646,10 +1646,13 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\        }
         \\    }
         \\}
+        \\forward := (.source: $&Int32, .destination: $&Int32, .flag: Bool) -> () {
+        \\    transfer(.flag = flag, .destination = destination, .source = source)
+        \\}
         \\main := () -> () {
         \\    source :: Int32 = 1
         \\    destination : Int32
-        \\    transfer($&source, $&destination, false)
+        \\    forward($&source, $&destination, false)
         \\}
         }},
         .check_graph = struct {
@@ -1659,11 +1662,12 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                 var publisher = Reduced.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
-                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "transfer"))
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "forward"))
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingRelocation;
-                var publication = try publisher.inferFlow(function);
-                defer publication.deinit(allocator);
+                const publication = try publisher.inferFlow(function);
+                try std.testing.expectEqual(publication, try publisher.inferFlow(function));
+                try std.testing.expectEqual(@as(usize, 2), publisher.flows.count());
                 var live_sites = try std.DynamicBitSetUnmanaged.initEmpty(allocator, publication.diagnostic_sites.len);
                 defer live_sites.deinit(allocator);
                 for (publication.effects.effects.items) |effect| for (effect.checks.items) |obligation| {
@@ -1713,6 +1717,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         if (outcome == .failure) {
                             const site = publication.diagnostic_sites[@intFromEnum(outcome.failure)];
                             try std.testing.expectEqual(Reduced.DiagnosticSite.separation_step, site.step);
+                            try std.testing.expect(site.call != null);
                             separation_failed = true;
                         }
                     }

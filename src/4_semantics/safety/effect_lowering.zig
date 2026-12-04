@@ -316,7 +316,7 @@ fn resolveInputRegion(formals: []const Graph.GlobalBindingId, aliases: *const In
     return @enumFromInt(index);
 }
 
-fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
+pub fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
     const node = graph.node(input).content;
     if (node != .struct_value_literal or node.struct_value_literal.assumed_fields.len != 0)
         return error.UnsupportedBody;
@@ -331,7 +331,7 @@ fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.Glob
     return arguments;
 }
 
-fn forwardedBinding(graph: *const Graph.GlobalSemanticGraph, value: Graph.GlobalNodeId) !Graph.GlobalBindingId {
+pub fn forwardedBinding(graph: *const Graph.GlobalSemanticGraph, value: Graph.GlobalNodeId) !Graph.GlobalBindingId {
     return switch (graph.node(value).content) {
         .binding_use => |binding| binding,
         else => error.UnsupportedBody,
