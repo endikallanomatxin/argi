@@ -166,8 +166,12 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 const binding = try relocation.forwardedBinding(graph, argument);
+                                const root = if (formal.property.kind == .control) binding else blk: {
+                                    const region = try relocation.resolveInputRegion(graph, storage_formals.items, binding);
+                                    break :blk storage_formals.items[@intFromEnum(region)];
+                                };
                                 slot.* = for (boundary.items, 0..) |actual, coordinate| {
-                                    if (actual.binding == binding and actual.property.kind == formal.property.kind)
+                                    if (actual.binding == root and actual.property.kind == formal.property.kind)
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }

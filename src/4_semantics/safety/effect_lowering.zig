@@ -127,8 +127,6 @@ fn inferRelocationBody(
         .formals = try formals.toOwnedSlice(allocator),
     };
     errdefer result.deinitOwned(allocator);
-    var aliases: InputAliases = .empty;
-    defer aliases.deinit(allocator);
     const Flow = @import("structured_flow.zig").Flow;
     const flow = try Flow.lowerEffects(allocator, graph, body);
     defer allocator.free(flow.blocks);
@@ -147,7 +145,7 @@ fn inferRelocationBody(
         switch (block.action) {
             .none => {},
             .statement => |statement| {
-                try lowerRelocation(summaries, &result, statement, result.formals, &aliases);
+                try lowerStatement(summaries, &result, statement);
                 if (!result.has_normal_exit) break;
             },
             .leave_scope => {},
@@ -205,25 +203,10 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
 }
 
 /// Lower a statement whose inputs are already named by the function boundary.
-pub fn lowerStatement(summaries: *RelocationSummaries, effect: *RelocationSummary, statement: Graph.GlobalNodeId) !void {
-    // Declarations require a binding environment shared across CFG edges.
-    if (summaries.graph.node(statement).content == .binding_declaration) return error.UnsupportedBody;
-    var aliases: InputAliases = .empty;
-    defer aliases.deinit(summaries.allocator);
-    try lowerRelocation(summaries, effect, statement, effect.formals, &aliases);
-}
-
-const InputAliases = std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalBindingId);
-
-fn lowerRelocation(
-    summaries: *RelocationSummaries,
-    effect: *RelocationSummary,
-    statement: Graph.GlobalNodeId,
-    formals: []const Graph.GlobalBindingId,
-    aliases: *InputAliases,
-) anyerror!void {
+pub fn lowerStatement(summaries: *RelocationSummaries, effect: *RelocationSummary, statement: Graph.GlobalNodeId) anyerror!void {
     const allocator = summaries.allocator;
     const graph = summaries.graph;
+    const formals = effect.formals;
     const node = graph.node(statement).content;
     switch (node) {
         .abort_statement => {
@@ -232,14 +215,8 @@ fn lowerRelocation(
             return;
         },
         .binding_declaration => |binding| {
-            const local = graph.binding(binding);
-            if (local.mutability != .constant or local.deferred_initialization or graph.semanticType(local.ty) != .pointer)
-                return error.UnsupportedBody;
-            const initializer = graph.node(local.initialization orelse return error.UnsupportedBody).content;
-            if (initializer != .binding_use) return error.UnsupportedBody;
-            const input = aliases.get(initializer.binding_use) orelse initializer.binding_use;
-            if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, input) == null) return error.UnsupportedBody;
-            try aliases.putNoClobber(allocator, binding, input);
+            const initializer = try aliasInitializer(graph, binding);
+            _ = try resolveInputRegion(graph, formals, initializer);
             return;
         },
         else => {},
@@ -262,7 +239,7 @@ fn lowerRelocation(
             for (contract.invalidates) |input| {
                 if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
                 const target = try forwardedBinding(graph, values[input].value);
-                const region = try resolveInputRegion(formals, aliases, target);
+                const region = try resolveInputRegion(graph, formals, target);
                 try effect.operations.append(allocator, .{
                     .invalidate = .{ .region = region, .site = statement },
                 });
@@ -275,7 +252,7 @@ fn lowerRelocation(
             return error.UnsupportedBody;
         const source = try forwardedBinding(graph, values[move.source].value);
         const target = try forwardedBinding(graph, values[move.destination].value);
-        try recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
+        try recordRelocation(allocator, graph, effect, formals, statement, .{ source, target });
         return;
     }
     if (node != .function_call) return error.UnsupportedBody;
@@ -283,12 +260,12 @@ fn lowerRelocation(
     if (call.callee_value != null) return error.UnsupportedBody;
     switch (graph.function(call.callee).safety_primitive) {
         .relocate => {
-            try recordRelocation(allocator, effect, formals, statement, try relocation_semantics.resolveOperands(graph, call), aliases);
+            try recordRelocation(allocator, graph, effect, formals, statement, try relocation_semantics.resolveOperands(graph, call));
             return;
         },
         .none => {
             const callee = try summaries.infer(call.callee);
-            const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals, aliases);
+            const mapping = try resolveCallRegions(allocator, graph, call.input, callee.formals, formals);
             errdefer allocator.free(mapping);
             effect.has_normal_exit = callee.has_normal_exit;
             try effect.operations.append(allocator, .{ .call = .{ .summary = callee, .mapping = mapping, .site = statement } });
@@ -300,20 +277,34 @@ fn lowerRelocation(
 
 fn recordRelocation(
     allocator: std.mem.Allocator,
+    graph: *const Graph.GlobalSemanticGraph,
     effect: *RelocationSummary,
     formals: []const Graph.GlobalBindingId,
     site: Graph.GlobalNodeId,
     operands: [2]Graph.GlobalBindingId,
-    aliases: *const InputAliases,
 ) !void {
-    const source = try resolveInputRegion(formals, aliases, operands[0]);
-    const target = try resolveInputRegion(formals, aliases, operands[1]);
+    const source = try resolveInputRegion(graph, formals, operands[0]);
+    const target = try resolveInputRegion(graph, formals, operands[1]);
     try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site } });
 }
 
-fn resolveInputRegion(formals: []const Graph.GlobalBindingId, aliases: *const InputAliases, binding: Graph.GlobalBindingId) !Region {
-    const index = std.mem.indexOfScalar(Graph.GlobalBindingId, formals, aliases.get(binding) orelse binding) orelse return error.UnsupportedBody;
-    return @enumFromInt(index);
+fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+    const local = graph.binding(id);
+    if (local.mutability != .constant or local.deferred_initialization or graph.semanticType(local.ty) != .pointer)
+        return error.UnsupportedBody;
+    return forwardedBinding(graph, local.initialization orelse return error.UnsupportedBody);
+}
+
+pub fn resolveInputRegion(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.GlobalBindingId, binding: Graph.GlobalBindingId) !Region {
+    // Binding identities encode lexical resolution. A checked constant
+    // declaration contributes the same forwarded handle on every visit.
+    var current = binding;
+    for (0..graph.bindings.items.len) |_| {
+        if (std.mem.indexOfScalar(Graph.GlobalBindingId, formals, current)) |index|
+            return @enumFromInt(index);
+        current = try aliasInitializer(graph, current);
+    }
+    return error.UnsupportedBody;
 }
 
 pub fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.GlobalNodeId) ![]const Graph.ValueField {
@@ -344,7 +335,6 @@ fn resolveCallRegions(
     input: Graph.GlobalNodeId,
     callee: []const Graph.GlobalBindingId,
     caller: []const Graph.GlobalBindingId,
-    aliases: *const InputAliases,
 ) ![]const Region {
     const arguments = try forwardedArguments(graph, input);
     const mapping = try allocator.alloc(Region, callee.len);
@@ -354,7 +344,7 @@ fn resolveCallRegions(
         for (arguments) |argument| {
             if (!std.mem.eql(u8, name, graph.text(argument.name))) continue;
             const value = try forwardedBinding(graph, argument.value);
-            region.* = try resolveInputRegion(caller, aliases, value);
+            region.* = try resolveInputRegion(graph, caller, value);
             break;
         } else return error.UnsupportedBody;
     }
@@ -377,8 +367,7 @@ test "safety effect graph distinguishes moving a slot from relocating its refere
     defer summaries.deinit();
     var effect: RelocationSummary = .{};
     defer effect.operations.deinit(allocator);
-    var aliases: InputAliases = .empty;
-    defer aliases.deinit(allocator);
-    try std.testing.expectError(error.UnsupportedBody, lowerRelocation(&summaries, &effect, @enumFromInt(2), &.{ source, destination }, &aliases));
+    effect.formals = &.{ source, destination };
+    try std.testing.expectError(error.UnsupportedBody, lowerStatement(&summaries, &effect, @enumFromInt(2)));
     try std.testing.expectEqual(@as(usize, 0), effect.operations.items.len);
 }
