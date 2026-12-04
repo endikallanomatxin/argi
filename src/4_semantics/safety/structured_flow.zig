@@ -217,7 +217,20 @@ const Builder = struct {
             .continue_statement => return (parent orelse return error.InvalidLoopControl).on_continue,
             // Execute the return value and explicit cleanup before retiring
             // lexical storage, then publish the normal return state.
-            .return_statement => return self.append(.{ .action = .{ .statement = id }, .successors = .{ on_return, null } }),
+            .return_statement => |ret| {
+                if (!self.expand_sequences)
+                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ on_return, null } });
+                var target = on_return;
+                const cleanup = self.semantic.node_refs.items[ret.cleanup.start..][0..ret.cleanup.len];
+                var remaining = cleanup.len;
+                while (remaining != 0) {
+                    remaining -= 1;
+                    target = try self.lowerNode(cleanup[remaining], target, on_return, parent);
+                }
+                if (ret.expression) |expression|
+                    target = try self.lowerNode(expression, target, on_return, parent);
+                return target;
+            },
             .abort_statement => return self.append(.{ .action = .{ .statement = id }, .successors = .{ self.abort_exit, null } }),
             .switch_statement => |selection| return self.lowerSwitch(selection, next, on_return, parent),
             else => return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } }),
@@ -364,9 +377,11 @@ test "safety structured return retires nested storage before publishing the exit
     const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
     try semantic.nodes.appendSlice(a, &.{
         .{ .ty = null, .source = source, .content = .{ .code_block = @enumFromInt(1) } },
-        .{ .ty = null, .source = source, .content = .{ .return_statement = .{ .expression = null, .cleanup = .{ .start = 0, .len = 0 } } } },
+        .{ .ty = null, .source = source, .content = .{ .return_statement = .{ .expression = @enumFromInt(2), .cleanup = .{ .start = 2, .len = 1 } } } },
+        .{ .ty = null, .source = source, .content = .{ .bool_literal = true } },
+        .{ .ty = null, .source = source, .content = .{ .bool_literal = false } },
     });
-    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(0), @enumFromInt(1) });
+    try semantic.node_refs.appendSlice(a, &.{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(3) });
     try semantic.blocks.appendSlice(a, &.{
         .{ .nodes = .{ .start = 0, .len = 1 } },
         .{ .nodes = .{ .start = 1, .len = 1 } },
@@ -381,6 +396,14 @@ test "safety structured return retires nested storage before publishing the exit
     try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(0)), outer.action.leave_scope);
     try std.testing.expectEqual(flow.return_exit, outer.successors[0]);
     try std.testing.expect(flow.return_exit.? != flow.normal_exit);
+
+    const effects = try Flow.lowerEffects(a, &semantic, @enumFromInt(0));
+    defer effects.deinit(a);
+    const expression = effects.blocks[effects.entry];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(2)), expression.action.statement);
+    const cleanup = effects.blocks[expression.successors[0].?];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(3)), cleanup.action.statement);
+    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), effects.blocks[cleanup.successors[0].?].action.leave_scope);
 }
 
 test "safety structured switch preserves case identity and evaluates its subject once" {
