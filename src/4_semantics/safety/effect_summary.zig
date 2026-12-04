@@ -535,6 +535,16 @@ pub const EffectSummary = struct {
                     while (self.dirty.peek() == id) _ = self.dirty.pop();
                     visited += 1;
                     const select = builder.effect.nodes.items[@intFromEnum(id)].select;
+                    const known = if (select.control)
+                        if (boundControl(select.read)) |literal| literal == .yes else null
+                    else if (aliasRegion(builder.effect.ports, select.read) == aliasRegion(builder.effect.ports, select.write))
+                        true
+                    else
+                        null;
+                    if (known) |holds| {
+                        try self.redirect(builder, allocator, id, if (holds) select.value else select.fallback);
+                        continue;
+                    }
                     const key = predicateKey(builder.effect.ports, select);
                     const value = builder.followDecision(select.value, key, true);
                     const fallback = builder.followDecision(select.fallback, key, false);
@@ -555,22 +565,34 @@ pub const EffectSummary = struct {
             }
         };
 
-        // Copy the reduced data dependencies with local identities. Predicate
-        // coordinates are already in the destination interface for this copy.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary) !TermCopy {
+        // Copy the reduced data dependencies with local identities and
+        // enqueue predicates affected by the new interface.
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32) !TermCopy {
             const start = self.effect.nodes.items.len;
             const size = std.math.add(usize, start, source.nodes.items.len - 2) catch return error.GraphTooLarge;
             if (size > std.math.maxInt(u32) / 2) return error.GraphTooLarge;
-            const copy: TermCopy = .{ .offset = @intCast(start - 2) };
+            var copy: TermCopy = .{ .offset = @intCast(start - 2) };
+            errdefer copy.deinit(allocator);
             const fresh_offset = self.next_fresh;
             try self.effect.nodes.ensureTotalCapacity(allocator, size);
             try self.uses.ensureTotalCapacity(allocator, size);
             for (source.nodes.items[2..]) |original| {
                 var node = original;
+                var changed = false;
                 switch (node) {
+                    .input => |*port| if (binding) |coordinates| {
+                        port.* = coordinates[port.*];
+                    },
                     .select => |*select| {
                         select.value = copy.translate(select.value);
                         select.fallback = copy.translate(select.fallback);
+                        if (binding) |coordinates| {
+                            const before = predicateKey(source.ports, select.*);
+                            select.read = coordinates[select.read];
+                            select.write = coordinates[select.write];
+                            changed = before != predicateKey(self.effect.ports, select.*) or
+                                (select.control and boundControl(select.read) != null);
+                        }
                     },
                     .fresh => |*name| {
                         name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
@@ -579,7 +601,15 @@ pub const EffectSummary = struct {
                     },
                     else => {},
                 }
-                _ = try self.appendTerm(allocator, node);
+                const id = try self.appendTerm(allocator, node);
+                if (changed) try copy.dirty.push(allocator, id);
+            }
+            if (binding != null) {
+                for (self.effect.nodes.items[start..], start..) |node, index| {
+                    if (node != .input) continue;
+                    const literal = boundControl(node.input) orelse continue;
+                    try copy.redirect(self, allocator, @enumFromInt(index), literal);
+                }
             }
             return copy;
         }
@@ -5073,7 +5103,7 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    var copy = try target.copyTerms(allocator, &source.effect);
+    var copy = try target.copyTerms(allocator, &source.effect, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, prior_generation);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -5103,7 +5133,7 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     defer target.effect.deinit(allocator);
     defer target.uses.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect);
+    var copy = try target.copyTerms(allocator, &source.effect, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -5113,4 +5143,29 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     for (3..1027) |index| try target.appendOutput(allocator, copy.root(@enumFromInt(index)));
     const publication = try target.seal(allocator);
     try std.testing.expectEqual(@as(usize, 1026), publication.nodes.items.len);
+}
+
+test "sparse compositional graph reduces copied alias and control predicates after binding" {
+    const allocator = std.testing.allocator;
+    var source: EffectSummary.Builder = .{};
+    defer source.effect.deinit(allocator);
+    defer source.uses.deinit(allocator);
+    defer source.interned.deinit(allocator);
+    try source.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const guard = try source.intern(allocator, .{ .input = 2 });
+    const alias = try source.intern(allocator, .{ .select = .{ .read = 0, .write = 1, .value = .yes, .fallback = .no } });
+    const control = try source.intern(allocator, .{ .select = .{ .read = 2, .write = 2, .control = true, .value = .no, .fallback = alias } });
+
+    var target: EffectSummary.Builder = .{};
+    defer target.effect.deinit(allocator);
+    defer target.uses.deinit(allocator);
+    try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) });
+    defer copy.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
+    try std.testing.expectEqual(EffectSummary.Id.yes, copy.root(control));
+    try std.testing.expectEqual(EffectSummary.Id.no, copy.root(guard));
+    try target.appendOutput(allocator, copy.root(control));
+    const publication = try target.seal(allocator);
+    try std.testing.expectEqual(@as(usize, 2), publication.nodes.items.len);
 }
