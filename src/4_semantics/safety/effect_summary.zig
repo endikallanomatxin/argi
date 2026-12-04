@@ -451,6 +451,8 @@ pub const EffectSummary = struct {
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
             const property = ports[port];
+            if (property.kind.isControl())
+                return if (self.writes.get(port)) |entry| entry.value else self.intern(allocator, .{ .input = port });
             const order = self.write_order.get(property.kind);
             var direct = self.writes.get(port);
             // An established alias can hide the entire earlier write prefix.
@@ -684,7 +686,7 @@ pub const EffectSummary = struct {
                 .require_separation => |separation| {
                     const left = coordinates.get(separation.operands[0]) orelse return error.InvalidInterface;
                     const right = coordinates.get(separation.operands[1]) orelse return error.InvalidInterface;
-                    if (ports[left].kind == .control or ports[right].kind == .control) return error.InvalidProperty;
+                    if (ports[left].kind.isControl() or ports[right].kind.isControl()) return error.InvalidProperty;
                     const condition = if (ports[left].region == ports[right].region)
                         Id.no
                     else
@@ -1014,11 +1016,14 @@ pub const EffectSummary = struct {
         defer regions.deinit(allocator);
         for (self.ports, binding) |formal, index| {
             if (boundControl(index) != null) {
-                if (formal.kind != .control) return error.InvalidInterface;
+                if (!formal.kind.isControl()) return error.InvalidInterface;
                 continue;
             }
             if (index >= ports.len or formal.kind != ports[index].kind) return error.InvalidInterface;
-            if (formal.kind == .control) continue;
+            if (formal.kind.isControl()) {
+                if (formal.kind == .local_control and !std.meta.eql(formal, ports[index])) return error.InvalidInterface;
+                continue;
+            }
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -1067,7 +1072,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
-                if (boundControl(port) != null) continue;
+                if (boundControl(port) != null or ports[port].kind.isControl()) continue;
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 try changed.getPtr(ports[port].kind).append(allocator, port);
@@ -1640,7 +1645,7 @@ pub const EffectSummary = struct {
         for (self.ports, mapping, input) |formal, actual, value| {
             // Control inputs are values of expressions, independent of the
             // storage binding selected for the memory properties.
-            if (formal.kind == .control) {
+            if (formal.kind.isControl()) {
                 if (value != .boolean) return error.InvalidInterface;
                 continue;
             }
@@ -4249,4 +4254,46 @@ test "sparse compositional graph reuses a large published interface when binding
         try std.testing.expectError(error.InvalidInterface, prefix.thenBound(allocator, &suffix, &.{@intCast(count)}));
     }
     try std.testing.expectEqual(allocated[0], allocated[1]);
+}
+
+test "sparse compositional graph projects a local control slot after loop closure" {
+    const allocator = std.testing.allocator;
+    const local: Property = .{ .region = 0, .kind = .local_control };
+    const storage: Property = .{ .region = 0, .kind = .occupancy };
+    const ports = [_]Property{ local, storage };
+
+    var initialize: Block = .{};
+    defer initialize.deinit(allocator);
+    try initialize.emit(allocator, local, .{ .set = true });
+    var entry = try EffectSummary.publish(allocator, &initialize, &ports);
+    defer entry.deinit(allocator);
+
+    var update: Block = .{};
+    defer update.deinit(allocator);
+    try update.emit(allocator, local, .{ .require = true });
+    try update.emit(allocator, storage, .{ .set = true });
+    try update.emit(allocator, local, .{ .set = false });
+    var backedge = try EffectSummary.publishBlock(allocator, &update, &ports, 0);
+    defer backedge.deinit(allocator);
+
+    var condition: Block = .{};
+    defer condition.deinit(allocator);
+    try condition.emit(allocator, local, .{ .require = false });
+    var exit = try EffectSummary.publishBlock(allocator, &condition, &ports, 0);
+    defer exit.deinit(allocator);
+
+    const Edge = EffectSummary.FlowEdge;
+    const flow = [_][]const Edge{
+        &.{.{ .target = 1, .effect = &entry }},
+        &.{ .{ .target = 1, .effect = &backedge }, .{ .target = 2, .effect = &exit } },
+        &.{},
+    };
+    var closure = try EffectSummary.closeFlow(allocator, &ports, &flow, 0, 2);
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+    var published = try closure.effects.items[0].rebind(allocator, &.{storage}, &.{ EffectSummary.literalControlBinding(false), 0 });
+    defer published.deinit(allocator);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(null, published.apply(&.{0}, &.{false}, &output));
+    try std.testing.expect(output[0]);
 }

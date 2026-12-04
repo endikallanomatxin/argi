@@ -10,6 +10,7 @@ pub const Property = struct {
         authority,
         observation,
         control,
+        local_control,
         generation,
         generation_snapshot,
         custody,
@@ -18,12 +19,16 @@ pub const Property = struct {
             return !self.isGeneration() and self != .custody;
         }
 
+        pub fn isControl(self: Kind) bool {
+            return self == .control or self == .local_control;
+        }
+
         pub fn isGeneration(self: Kind) bool {
             return self == .generation or self == .generation_snapshot;
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
-            if (self == .control or source == .control) return false;
+            if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
             return self == source or (self.isBoolean() and source.isBoolean()) or
                 (self.isGeneration() and source.isGeneration());
         }
