@@ -144,7 +144,7 @@ pub const ReducedRelocations = struct {
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
-            return .{ .effects = effects, .diagnostic_sites = try compactFlowDiagnostics(allocator, &effects, sites.items) };
+            return .{ .effects = effects, .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items) };
         }
 
         fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !bool {
@@ -164,7 +164,8 @@ pub const ReducedRelocations = struct {
         }
     };
 
-    fn compactFlowDiagnostics(allocator: std.mem.Allocator, effects: *EffectSummary.Closure, sites: []const DiagnosticSite) ![]DiagnosticSite {
+    fn compactDiagnostics(allocator: std.mem.Allocator, effects: []EffectSummary, sites: []const DiagnosticSite) ![]DiagnosticSite {
+        if (sites.len == 0) return &.{};
         const Remap = struct {
             source: []const DiagnosticSite,
             live: std.ArrayList(DiagnosticSite) = .empty,
@@ -183,7 +184,14 @@ pub const ReducedRelocations = struct {
         var remap: Remap = .{ .source = sites };
         defer remap.live.deinit(allocator);
         defer remap.index.deinit(allocator);
-        for (effects.effects.items) |*effect| {
+        for (effects) |*effect| {
+            if (effect.hasExclusiveRoots()) {
+                for (effect.checks.items, 0..) |check, index| {
+                    const origin = check.origin orelse continue;
+                    effect.setDiagnosticOrigin(index, try Remap.resolve(&remap, allocator, origin));
+                }
+                continue;
+            }
             const rebound = try effect.bindDiagnostics(allocator, .{ .context = &remap, .resolve = Remap.resolve });
             effect.deinit(allocator);
             effect.* = rebound;
@@ -308,18 +316,8 @@ pub const ReducedRelocations = struct {
             break :loop try prefix.then(allocator, &closed);
         } else try compileSequence(allocator, operations, ports, &sites, cache, lowering);
         errdefer result.deinit(allocator);
-        const effect = &result;
-        var diagnostic_count: usize = 0;
-        for (effect.checks.items) |check| diagnostic_count += @intFromBool(check.origin != null);
-        const live_sites = try allocator.alloc(DiagnosticSite, diagnostic_count);
-        var diagnostic_index: usize = 0;
-        for (effect.checks.items, 0..) |check, check_index| {
-            const origin = check.origin orelse continue;
-            live_sites[diagnostic_index] = sites.items[@intFromEnum(origin)];
-            effect.setDiagnosticOrigin(check_index, @enumFromInt(diagnostic_index));
-            diagnostic_index += 1;
-        }
-        return .{ .effect = effect.*, .diagnostic_sites = live_sites };
+        const live_sites = try compactDiagnostics(allocator, (&result)[0..1], sites.items);
+        return .{ .effect = result, .diagnostic_sites = live_sites };
     }
 
     fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
