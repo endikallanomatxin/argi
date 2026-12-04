@@ -684,6 +684,7 @@ pub const EffectSummary = struct {
                 .require_separation => |separation| {
                     const left = coordinates.get(separation.operands[0]) orelse return error.InvalidInterface;
                     const right = coordinates.get(separation.operands[1]) orelse return error.InvalidInterface;
+                    if (ports[left].kind == .control or ports[right].kind == .control) return error.InvalidProperty;
                     const condition = if (ports[left].region == ports[right].region)
                         Id.no
                     else
@@ -1000,6 +1001,7 @@ pub const EffectSummary = struct {
         defer regions.deinit(allocator);
         for (self.ports, binding) |formal, index| {
             if (index >= ports.len or formal.kind != ports[index].kind) return error.InvalidInterface;
+            if (formal.kind == .control) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -1547,6 +1549,12 @@ pub const EffectSummary = struct {
         var storage: std.AutoHashMapUnmanaged(Property, Value) = .empty;
         defer storage.deinit(allocator);
         for (self.ports, mapping, input) |formal, actual, value| {
+            // Control inputs are values of expressions, independent of the
+            // storage binding selected for the memory properties.
+            if (formal.kind == .control) {
+                if (value != .boolean) return error.InvalidInterface;
+                continue;
+            }
             const binding = try bindings.getOrPut(allocator, formal.region);
             if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
             binding.value_ptr.* = actual;
@@ -3183,7 +3191,7 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
 
 test "sparse compositional graph composes correlated control alternatives" {
     const allocator = std.testing.allocator;
-    const condition: Property = .{ .region = 1, .kind = .authority };
+    const condition: Property = .{ .region = 2, .kind = .control };
     const stored: Property = .{ .region = 2, .kind = .occupancy };
     const ports = [_]Property{ condition, stored };
 
@@ -3217,7 +3225,7 @@ test "sparse compositional graph composes correlated control alternatives" {
         var outcomes: usize = 0;
         for (result.effects.items) |*effect| {
             var output: [2]bool = undefined;
-            switch (effect.execute(&.{ 0, 1 }, &input, &output, 0)) {
+            switch (effect.execute(&.{ 0, 0 }, &input, &output, 0)) {
                 .disabled => {},
                 .normal => {
                     outcomes += 1;

@@ -9,6 +9,7 @@ pub const Property = struct {
         occupancy,
         authority,
         observation,
+        control,
         generation,
         generation_snapshot,
         custody,
@@ -22,6 +23,7 @@ pub const Property = struct {
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
+            if (self == .control or source == .control) return false;
             return self == source or (self.isBoolean() and source.isBoolean()) or
                 (self.isGeneration() and source.isGeneration());
         }
@@ -78,7 +80,8 @@ pub const Instruction = struct {
                 .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
                 .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_custody => if (target != .custody or source != .custody) return error.InvalidProperty,
-                .set, .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
+                .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
+                .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
             }
         }
     };
