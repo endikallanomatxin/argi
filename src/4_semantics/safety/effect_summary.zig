@@ -1,9 +1,9 @@
 //! Reduced symbolic safety effects with ordered normal and diagnostic outcomes.
 const std = @import("std");
-const effect_block = @import("effect_block.zig");
-const Block = effect_block.Block;
-const Property = effect_block.Property;
-const DiagnosticId = effect_block.DiagnosticId;
+const elementary = @import("effect_instruction.zig");
+const Block = @import("effect_block.zig").Block;
+const Property = elementary.Property;
+const DiagnosticId = elementary.DiagnosticId;
 const StorageRelation = @import("place.zig").StorageRelation;
 
 // A read retains only writes that can reach it under a later exact
@@ -624,6 +624,11 @@ pub const EffectSummary = struct {
         }
     }
 
+    pub fn publishIdentity(allocator: std.mem.Allocator, ports: []const Property) !EffectSummary {
+        var stream: elementary.Instruction.Cursor = .{ .remaining = &.{} };
+        return publishInstructions(allocator, ports, &stream);
+    }
+
     pub fn publish(allocator: std.mem.Allocator, block: *const Block, ports: []const Property) !EffectSummary {
         return publishBlock(allocator, block, ports, null);
     }
@@ -639,7 +644,7 @@ pub const EffectSummary = struct {
             guard: ?usize,
             index: usize = 0,
 
-            fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+            fn next(self: *@This(), _: std.mem.Allocator) error{}!?elementary.Instruction {
                 if (self.index == self.block.operations.items.len) return null;
                 const index = self.index;
                 self.index += 1;
@@ -1573,7 +1578,7 @@ pub const EffectSummary = struct {
         defer stop.deinit(allocator);
         var work: std.ArrayList(Visit) = .empty;
         defer work.deinit(allocator);
-        try headers[entry].effects.appendDistinct(allocator, &headers[entry].index, try publish(allocator, &.{}, ports));
+        try headers[entry].effects.appendDistinct(allocator, &headers[entry].index, try publishIdentity(allocator, ports));
         try work.append(allocator, .{ .block = entry, .alternative = 0 });
         while (work.pop()) |visit| {
             var prefix = headers[visit.block].effects.effects.items[visit.alternative].share();
@@ -1612,7 +1617,7 @@ pub const EffectSummary = struct {
         errdefer closure.deinit(allocator);
         var index: EffectIndex = .empty;
         defer index.deinit(allocator);
-        try closure.appendDistinct(allocator, &index, try publish(allocator, &.{}, ports));
+        try closure.appendDistinct(allocator, &index, try publishIdentity(allocator, ports));
         for (arms) |arm| try closure.effects.items[0].checkInterface(arm);
         var head: usize = 0;
         while (head < closure.effects.items.len) : (head += 1) {
@@ -3671,15 +3676,15 @@ test "sparse compositional graph shares separation across properties of a region
     const ports = [_]Property{ occupancy_a, occupancy_b, authority_a, authority_b };
 
     const Stream = struct {
-        remaining: []const effect_block.Instruction,
-        fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+        remaining: []const elementary.Instruction,
+        fn next(self: *@This(), _: std.mem.Allocator) error{}!?elementary.Instruction {
             if (self.remaining.len == 0) return null;
             const instruction = self.remaining[0];
             self.remaining = self.remaining[1..];
             return instruction;
         }
     };
-    const instructions = [_]effect_block.Instruction{
+    const instructions = [_]elementary.Instruction{
         .{ .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ occupancy_a, occupancy_b } } }, .diagnostic = @enumFromInt(0) },
         .{ .operation = .{ .property = .{ .target = authority_b, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(1) },
         .{ .operation = .{ .property = .{ .target = authority_a, .action = .{ .set = false } } } },
@@ -3699,10 +3704,10 @@ test "sparse compositional graph shares separation across properties of a region
     defer composed.deinit(allocator);
     try std.testing.expect(try summary.sameEffect(allocator, &composed));
 
-    var write: effect_block.Instruction.Cursor = .{ .remaining = instructions[2..3] };
+    var write: elementary.Instruction.Cursor = .{ .remaining = instructions[2..3] };
     var writer = try EffectSummary.publishInstructions(allocator, &ports, &write);
     defer writer.deinit(allocator);
-    var check: effect_block.Instruction.Cursor = .{ .remaining = instructions[0..1] };
+    var check: elementary.Instruction.Cursor = .{ .remaining = instructions[0..1] };
     var separation = try EffectSummary.publishInstructions(allocator, &ports, &check);
     defer separation.deinit(allocator);
     var written_then_checked = try writer.then(allocator, &separation);
@@ -3727,8 +3732,8 @@ test "sparse compositional graph compares alias predicates by region instead of 
     const ports = [_]Property{ occupancy_a, occupancy_b, authority_a, authority_b };
 
     const Stream = struct {
-        instruction: ?effect_block.Instruction,
-        fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+        instruction: ?elementary.Instruction,
+        fn next(self: *@This(), _: std.mem.Allocator) error{}!?elementary.Instruction {
             const instruction = self.instruction;
             self.instruction = null;
             return instruction;
@@ -3918,9 +3923,9 @@ test "sparse compositional graph separates storage overlap from coordinate equal
     const b: Property = .{ .region = 1, .kind = .occupancy };
     const ports = [_]Property{ a, b };
     const Stream = struct {
-        instruction: ?effect_block.Instruction,
+        instruction: ?elementary.Instruction,
 
-        pub fn next(self: *@This(), _: std.mem.Allocator) !?effect_block.Instruction {
+        pub fn next(self: *@This(), _: std.mem.Allocator) !?elementary.Instruction {
             const instruction = self.instruction;
             self.instruction = null;
             return instruction;
@@ -4083,7 +4088,7 @@ test "sparse compositional graph skips a large branch after a prefix separation 
 
     const Stream = struct {
         emitted: bool = false,
-        fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+        fn next(self: *@This(), _: std.mem.Allocator) error{}!?elementary.Instruction {
             if (self.emitted) return null;
             self.emitted = true;
             return .{
@@ -4257,9 +4262,9 @@ test "sparse compositional graph a stop preserves earlier obligations" {
     const allocator = std.testing.allocator;
     const port: Property = .{ .region = 0, .kind = .occupancy };
     const Stream = struct {
-        remaining: []const effect_block.Instruction,
+        remaining: []const elementary.Instruction,
 
-        pub fn next(self: *@This(), _: std.mem.Allocator) error{}!?effect_block.Instruction {
+        pub fn next(self: *@This(), _: std.mem.Allocator) error{}!?elementary.Instruction {
             if (self.remaining.len == 0) return null;
             defer self.remaining = self.remaining[1..];
             return self.remaining[0];
@@ -4327,12 +4332,12 @@ test "sparse compositional graph closes renewal without updating a snapshot of t
     var save: Block = .{};
     defer save.deinit(allocator);
     try save.emitFrom(allocator, snapshot, generation, .copy);
-    const copy: effect_block.Instruction = .{ .operation = .{ .property = .{
+    const copy: elementary.Instruction = .{ .operation = .{ .property = .{
         .action = .copy,
         .target = snapshot,
         .source = generation,
     } } };
-    var stream: effect_block.Instruction.Cursor = .{ .remaining = &.{copy} };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{copy} };
     var lowered = try EffectSummary.publishInstructions(allocator, &ports, &stream);
     defer lowered.deinit(allocator);
     var capture = try EffectSummary.publish(allocator, &save, &ports);
@@ -4422,7 +4427,7 @@ test "sparse compositional graph reuses a large published interface when binding
         defer allocator.free(ports);
         for (ports, 0..) |*port, index|
             port.* = .{ .region = @intCast(index), .kind = .occupancy };
-        var stop: effect_block.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .stop }} };
+        var stop: elementary.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .stop }} };
         var prefix = try EffectSummary.publishInstructions(allocator, ports, &stop);
         defer prefix.deinit(allocator);
 

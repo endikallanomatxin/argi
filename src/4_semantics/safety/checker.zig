@@ -4162,17 +4162,19 @@ pub const SafetyChecker = struct {
             source_state: value_state.Initializedness,
             destination_state: value_state.Initializedness,
 
-            pub fn load(entry: @This(), property: @import("effect_block.zig").Property) @import("effect_summary.zig").EffectSummary.Value {
-                return .{ .boolean = switch (property.kind) {
-                    // Call access checking precedes the relocation transfer.
-                    .authority => true,
-                    // Unknown occupancy fails the relevant requirement.
-                    .occupancy => if (property.region == 0)
-                        entry.source_state == .initialized
-                    else
-                        entry.destination_state == .initialized or entry.destination_state == .maybe_initialized,
-                    else => unreachable,
-                } };
+            pub fn load(entry: @This(), property: @import("effect_instruction.zig").Property) @import("effect_summary.zig").EffectSummary.Value {
+                return .{
+                    .boolean = switch (property.kind) {
+                        // Call access checking precedes the relocation transfer.
+                        .authority => true,
+                        // Unknown occupancy fails the relevant requirement.
+                        .occupancy => if (property.region == 0)
+                            entry.source_state == .initialized
+                        else
+                            entry.destination_state == .initialized or entry.destination_state == .maybe_initialized,
+                        else => unreachable,
+                    },
+                };
             }
         };
         const BoundStorage = @import("access_bounds.zig").BoundStorage;

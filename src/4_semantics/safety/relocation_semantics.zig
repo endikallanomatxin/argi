@@ -50,13 +50,13 @@ pub const steps = [_]RelocationStep{
     retire_source,
 };
 
-const effect_block = @import("effect_block.zig");
+const elementary = @import("effect_instruction.zig");
 pub const Instructions = struct {
-    storage: [2 * steps.len]effect_block.Instruction = undefined,
+    storage: [2 * steps.len]elementary.Instruction = undefined,
     len: usize = 0,
 };
 
-pub fn retireObservation(region: u32) effect_block.Instruction {
+pub fn retireObservation(region: u32) elementary.Instruction {
     return .{ .operation = .{ .property = .{
         .target = .{ .region = region, .kind = .generation },
         .action = .fresh,
@@ -65,7 +65,7 @@ pub fn retireObservation(region: u32) effect_block.Instruction {
 
 pub fn instructions(operands: [2]u32) Instructions {
     var result: Instructions = .{};
-    var emitted = std.ArrayList(effect_block.Instruction).initBuffer(&result.storage);
+    var emitted = std.ArrayList(elementary.Instruction).initBuffer(&result.storage);
     for (steps) |step| {
         const region = operands[step.port];
         switch (step.action) {
@@ -123,7 +123,7 @@ pub fn invalidationInstructions(region: u32) Instructions {
 pub const source_occupancy_step: u32 = 3;
 pub const destination_occupancy_step: u32 = 4;
 pub const properties_per_region = 4;
-pub fn regionPorts(region: u32) [properties_per_region]effect_block.Property {
+pub fn regionPorts(region: u32) [properties_per_region]elementary.Property {
     return .{
         .{ .region = region, .kind = .occupancy },
         .{ .region = region, .kind = .authority },
@@ -133,7 +133,7 @@ pub fn regionPorts(region: u32) [properties_per_region]effect_block.Property {
 }
 
 pub const ports = regionPorts(0) ++ regionPorts(1);
-fn portIndex(region: u32, kind: effect_block.Property.Kind) usize {
+fn portIndex(region: u32, kind: elementary.Property.Kind) usize {
     for (ports, 0..) |port, index|
         if (port.region == region and port.kind == kind) return index;
     unreachable;
@@ -146,8 +146,8 @@ pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").Effe
     return publishRecipe(allocator, instructions(.{ 0, 1 }), &ports);
 }
 
-fn publishRecipe(allocator: std.mem.Allocator, recipe: Instructions, interface: []const effect_block.Property) !@import("effect_summary.zig").EffectSummary {
-    var stream: effect_block.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
+fn publishRecipe(allocator: std.mem.Allocator, recipe: Instructions, interface: []const elementary.Property) !@import("effect_summary.zig").EffectSummary {
+    var stream: elementary.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
     return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, interface, &stream);
 }
 

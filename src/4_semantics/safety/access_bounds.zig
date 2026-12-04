@@ -313,7 +313,7 @@ test "storage overlap respects union layout without merging field identities" {
         instructions: relocation_model.Instructions,
         index: usize = 0,
 
-        pub fn next(self: *@This(), _: std.mem.Allocator) !?@import("effect_block.zig").Instruction {
+        pub fn next(self: *@This(), _: std.mem.Allocator) !?@import("effect_instruction.zig").Instruction {
             if (self.index == self.instructions.len) return null;
             defer self.index += 1;
             return self.instructions.storage[self.index];

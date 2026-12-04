@@ -1,42 +1,13 @@
 //! Elementary effects and their indexed definitions and uses.
 const std = @import("std");
 
-pub const Property = struct {
-    region: u32,
-    kind: Kind,
+const elementary = @import("effect_instruction.zig");
+pub const Property = elementary.Property;
+pub const DiagnosticId = elementary.DiagnosticId;
+pub const Instruction = elementary.Instruction;
 
-    pub const Kind = enum {
-        occupancy,
-        authority,
-        observation,
-        control,
-        local_control,
-        generation,
-        generation_snapshot,
-        custody,
-
-        pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and self != .custody;
-        }
-
-        pub fn isControl(self: Kind) bool {
-            return self == .control or self == .local_control;
-        }
-
-        pub fn isGeneration(self: Kind) bool {
-            return self == .generation or self == .generation_snapshot;
-        }
-
-        pub fn canCopyFrom(self: Kind, source: Kind) bool {
-            if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
-            return self == source or (self.isBoolean() and source.isBoolean()) or
-                (self.isGeneration() and source.isGeneration());
-        }
-    };
-};
 pub const ValueId = enum(u32) { _ };
 pub const OperationId = enum(u32) { _ };
-pub const DiagnosticId = enum(u32) { _ };
 pub const UseId = enum(u32) { none = std.math.maxInt(u32), _ };
 
 pub const Certificate = enum {
@@ -53,64 +24,8 @@ pub const Certificate = enum {
     }
 };
 
-pub const Instruction = struct {
-    pub const Cursor = struct {
-        remaining: []const Instruction,
-
-        pub fn next(self: *Cursor, _: std.mem.Allocator) error{}!?Instruction {
-            if (self.remaining.len == 0) return null;
-            defer self.remaining = self.remaining[1..];
-            return self.remaining[0];
-        }
-    };
-
-    pub const PropertyOperation = struct {
-        action: Block.Action,
-        target: Property,
-        source: ?Property = null,
-        other: ?Property = null,
-
-        pub fn operand(self: PropertyOperation) Property {
-            return self.source orelse self.target;
-        }
-
-        pub fn validate(self: PropertyOperation) error{InvalidProperty}!void {
-            const target = self.target.kind;
-            const source = self.operand().kind;
-            if ((self.action == .require_same) != (self.other != null))
-                return error.InvalidProperty;
-            switch (self.action) {
-                .require_same => if (!target.isGeneration() or !source.isGeneration() or !self.other.?.kind.isGeneration())
-                    return error.InvalidProperty,
-                .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
-                .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,
-                .clear_custody => if (target != .custody or source != .custody) return error.InvalidProperty,
-                .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
-                .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
-            }
-        }
-    };
-
-    operation: union(enum) {
-        property: PropertyOperation,
-        stop,
-        require_separation: struct {
-            operands: [2]Property,
-            relation: @import("place.zig").StorageRelation,
-        },
-    },
-    diagnostic: ?DiagnosticId = null,
-};
-
 pub const Block = struct {
-    pub const Action = union(enum) {
-        set: bool,
-        require: bool,
-        copy,
-        fresh,
-        clear_custody,
-        require_same,
-    };
+    pub const Action = elementary.Action;
 
     pub fn readsOperand(action: Action) bool {
         return switch (action) {

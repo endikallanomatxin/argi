@@ -1,9 +1,9 @@
 //! Lower inferred relocation contracts into reduced safety summaries.
 const std = @import("std");
 const relocation = @import("effect_lowering.zig");
-const effect_block = @import("effect_block.zig");
-const Property = effect_block.Property;
-const DiagnosticId = effect_block.DiagnosticId;
+const effect_instruction = @import("effect_instruction.zig");
+const Property = effect_instruction.Property;
+const DiagnosticId = effect_instruction.DiagnosticId;
 const semantics = @import("relocation_semantics.zig");
 const region_width = semantics.properties_per_region;
 const EffectSummary = @import("effect_summary.zig").EffectSummary;
@@ -139,7 +139,7 @@ pub const ReducedRelocations = struct {
             defer allocator.free(edges);
             var sites: std.ArrayList(DiagnosticSite) = .empty;
             defer sites.deinit(allocator);
-            var identity = try EffectSummary.publish(allocator, &.{}, ports.items);
+            var identity = try EffectSummary.publishIdentity(allocator, ports.items);
             defer identity.deinit(allocator);
             @memset(edges, &.{});
             var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.blocks.len);
@@ -221,16 +221,16 @@ pub const ReducedRelocations = struct {
                                 else => null,
                             };
                             if (write) |update| {
-                                var instructions: effect_block.Block = .{};
-                                defer instructions.deinit(allocator);
                                 const value = graph.node(update.operand).content;
-                                if (value == .binding_use and locals.contains(value.binding_use)) {
-                                    try instructions.emitFrom(allocator, update.target, locals.get(value.binding_use).?, .copy);
-                                } else switch (try relocation.resolveControl(graph, input, update.operand)) {
-                                    .literal => |boolean| try instructions.emit(allocator, update.target, .{ .set = boolean }),
-                                    .input => |ordinal| try instructions.emitFrom(allocator, update.target, .{ .region = @intCast(ordinal), .kind = .control }, .copy),
-                                }
-                                break :blk try EffectSummary.publish(allocator, &instructions, ports.items);
+                                const operation: effect_instruction.Instruction.PropertyOperation =
+                                    if (value == .binding_use and locals.contains(value.binding_use))
+                                        .{ .target = update.target, .source = locals.get(value.binding_use).?, .action = .copy }
+                                    else switch (try relocation.resolveControl(graph, input, update.operand)) {
+                                        .literal => |boolean| .{ .target = update.target, .action = .{ .set = boolean } },
+                                        .input => |ordinal| .{ .target = update.target, .source = .{ .region = @intCast(ordinal), .kind = .control }, .action = .copy },
+                                    };
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = operation } }} };
+                                break :blk try EffectSummary.publishInstructions(allocator, ports.items, &instructions);
                             }
                             if (node == .binding_declaration) {
                                 const binding = node.binding_declaration;
@@ -258,10 +258,11 @@ pub const ReducedRelocations = struct {
                                     .input => |ordinal| break :control Property{ .region = @intCast(ordinal), .kind = .control },
                                 }
                             };
-                            var guard: effect_block.Block = .{};
-                            defer guard.deinit(allocator);
-                            try guard.emit(allocator, property, .{ .require = expected });
-                            break :blk try EffectSummary.publishBlock(allocator, &guard, ports.items, 0);
+                            var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
+                                .target = property,
+                                .action = .{ .require = expected },
+                            } } }} };
+                            break :blk try EffectSummary.publishInstructions(allocator, ports.items, &guard);
                         },
                         .switch_value, .switch_case => return error.UnsupportedBody,
                     };
@@ -368,7 +369,7 @@ pub const ReducedRelocations = struct {
         instructions: ?semantics.Instructions = null,
         offset: usize = 0,
 
-        pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_block.Instruction {
+        pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_instruction.Instruction {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
                 if (self.index == self.operations.len) return null;
                 const elementary = self.operations[self.index].elementary() orelse return null;
@@ -509,7 +510,7 @@ pub const ReducedRelocations = struct {
                 result = next;
             }
         }
-        return result orelse try EffectSummary.publish(allocator, &.{}, ports);
+        return result orelse try EffectSummary.publishIdentity(allocator, ports);
     }
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {
