@@ -513,7 +513,11 @@ pub const EffectSummary = struct {
             offset: u32,
             redirects: std.AutoHashMapUnmanaged(Id, Id) = .empty,
             inputs: std.ArrayList(Id) = .empty,
-            dirty: std.ArrayList(Id) = .empty,
+            dirty: std.PriorityQueue(Id, void, compare) = .empty,
+
+            fn compare(_: void, left: Id, right: Id) std.math.Order {
+                return std.math.order(@intFromEnum(left), @intFromEnum(right));
+            }
 
             fn deinit(self: *TermCopy, allocator: std.mem.Allocator) void {
                 self.redirects.deinit(allocator);
@@ -536,7 +540,14 @@ pub const EffectSummary = struct {
                 try self.redirects.put(allocator, local, producer);
                 while (builder.uses.items[@intFromEnum(local)].first != .none) {
                     const edge = builder.uses.items[@intFromEnum(local)].first;
-                    std.debug.assert(builder.uses.items[@intFromEnum(edge.consumer())].pending_binding);
+                    const consumer = edge.consumer();
+                    const index = @intFromEnum(consumer);
+                    if (!builder.uses.items[index].pending_binding) {
+                        const node = builder.effect.nodes.items[index];
+                        if (builder.interned.get(node) == consumer) _ = builder.interned.remove(node);
+                        try self.dirty.push(allocator, consumer);
+                        builder.uses.items[index].pending_binding = true;
+                    }
                     builder.replaceOperand(edge, producer);
                 }
             }
@@ -585,16 +596,22 @@ pub const EffectSummary = struct {
                     _ = builder.refreshPredicates(id, key);
                 }
                 const entry = try builder.interned.getOrPut(allocator, node);
-                // An unchanged term may have entered the index during
-                // copying. Reuse it only if it precedes this producer.
-                if (entry.found_existing and @intFromEnum(entry.value_ptr.*) < @intFromEnum(id))
-                    return self.redirect(builder, allocator, id, entry.value_ptr.*);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = id;
+                    return;
+                }
+                const indexed = entry.value_ptr.*;
+                if (@intFromEnum(indexed) < @intFromEnum(id))
+                    return self.redirect(builder, allocator, id, indexed);
+                // Keep edges pointing backwards even when an unchanged
+                // equivalent term was indexed earlier in wall-clock time.
                 entry.value_ptr.* = id;
+                if (indexed != id) try self.redirect(builder, allocator, indexed, id);
             }
 
             fn reduce(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator) !usize {
                 var visited: usize = 0;
-                for (self.dirty.items) |id| {
+                while (self.dirty.pop()) |id| {
                     visited += 1;
                     const select = builder.effect.nodes.items[@intFromEnum(id)].select;
                     const known = if (select.control)
@@ -608,7 +625,6 @@ pub const EffectSummary = struct {
                         builder.uses.items[@intFromEnum(id)].pending_binding = false;
                     }
                 }
-                self.dirty.clearRetainingCapacity();
                 return visited;
             }
         };
@@ -670,7 +686,7 @@ pub const EffectSummary = struct {
                 if (connects) {
                     try copy.inputs.append(allocator, id);
                 } else if (pending) {
-                    try copy.dirty.append(allocator, id);
+                    try copy.dirty.push(allocator, id);
                 } else {
                     try copy.indexTerm(self, allocator, id, source.owner == null);
                 }
@@ -5109,10 +5125,17 @@ test "sparse compositional graph keeps producers before consumers after binding"
         .value = producer,
         .fallback = .no,
     } });
-    _ = try source.intern(allocator, .{ .select = .{
+    const duplicate = try source.intern(allocator, .{ .select = .{
         .read = 0,
         .write = 1,
         .value = .yes,
+        .fallback = .no,
+    } });
+
+    const later_consumer = try source.intern(allocator, .{ .select = .{
+        .read = 0,
+        .write = 2,
+        .value = duplicate,
         .fallback = .no,
     } });
 
@@ -5124,11 +5147,14 @@ test "sparse compositional graph keeps producers before consumers after binding"
     var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
-    try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
+    try std.testing.expectEqual(@as(usize, 3), try copy.reduce(&target, allocator));
     const output = copy.root(consumer);
     try std.testing.expectEqual(copy.root(producer), target.effect.nodes.items[@intFromEnum(output)].select.value);
     try std.testing.expect(@intFromEnum(copy.root(producer)) < @intFromEnum(output));
+    try std.testing.expectEqual(copy.root(producer), copy.root(duplicate));
+    try std.testing.expectEqual(output, copy.root(later_consumer));
     try target.appendOutput(allocator, output);
+    try target.appendOutput(allocator, copy.root(later_consumer));
     const publication = try target.seal(allocator);
     try std.testing.expectEqual(@as(usize, 4), publication.nodes.items.len);
 }
