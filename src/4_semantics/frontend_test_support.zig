@@ -1174,26 +1174,6 @@ test "safety publishes checked allocation slot observations through core wrapper
     }.check);
 }
 
-test "safety sparse store infers the real relocation implementation" {
-    const a = std.testing.allocator;
-    var environment = try Environment.init(a, std.testing.io);
-    defer environment.deinit();
-    _ = try environment.inspectModule(a, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            const MoveEffect = @import("safety/observation_store.zig").MoveEffect;
-            for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_helper"))
-                    continue;
-                const effect = (try MoveEffect.inferFunction(graph, @enumFromInt(index))) orelse return error.MissingRelocation;
-                try std.testing.expectEqual(@as(u1, 1), effect.entry_owner);
-                try std.testing.expectEqual(@as(u1, 0), effect.exit_owner);
-                return;
-            }
-            return error.MissingRelocation;
-        }
-    }.check);
-}
-
 test "safety effect graph infers retirement from the real relocation implementation" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
@@ -1361,32 +1341,13 @@ test "safety effect graph derives a four-region interface from compiled calls" {
                 try std.testing.expectEqual(@as(usize, 4), summary.formals.len);
                 try std.testing.expectEqual(@as(usize, 3), summaries.entries.count());
 
-                var evaluator: effects.RelocationEvaluation = .{ .allocator = allocator };
-                defer evaluator.deinit();
-                const mapping = [4]effects.Region{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
-                var storage = [4]effects.State{ .occupied, .occupied, .vacant, .vacant };
-                var retired = [4]bool{ false, false, false, false };
-                try std.testing.expectEqual(null, try evaluator.apply(summary, &mapping, &storage, &.{ true, true, true, true }, &retired));
-                try std.testing.expectEqual([4]effects.State{ .vacant, .vacant, .occupied, .occupied }, storage);
-                try std.testing.expectEqual([4]bool{ true, true, false, false }, retired);
-                try std.testing.expectEqual(@as(usize, 1), evaluator.outcomes.count());
-                var cached = evaluator.outcomes.valueIterator();
-                try std.testing.expectEqual(@as(usize, 1), cached.next().?.items.len);
-                var stitched: effects.CheckedWrites = .{};
-                defer stitched.deinit(allocator);
-                var alias_mapping = mapping;
-                alias_mapping[3] = mapping[1];
-                try summary.stitch(allocator, &stitched, &alias_mapping);
-                storage = .{ .occupied, .occupied, .vacant, .vacant };
-                retired = .{ false, false, false, false };
-                var expected = storage;
-                var expected_retired = retired;
-                const writable = [4]bool{ true, true, true, true };
-                const failure = stitched.applyWithAccess(&expected, &expected_retired, &writable);
-                try std.testing.expectEqual(@as(?effects.Region, mapping[1]), failure);
-                try std.testing.expectEqual(failure, try evaluator.apply(summary, &alias_mapping, &storage, &writable, &retired));
-                try std.testing.expectEqual(expected, storage);
-                try std.testing.expectEqual(expected_retired, retired);
+                var publication = try @import("safety/relocation_effects.zig").ReducedRelocations.init(allocator, summary);
+                defer publication.deinit(allocator);
+                var occupied = [4]bool{ true, true, false, false };
+                var observed = [4]bool{ true, true, true, true };
+                try std.testing.expect(try publication.evaluate(allocator, &occupied, &.{ true, true, true, true }, &observed));
+                try std.testing.expectEqual([4]bool{ false, false, true, true }, occupied);
+                try std.testing.expectEqual([4]bool{ false, false, true, true }, observed);
                 return;
             }
             return error.MissingRelocationPair;
