@@ -2148,6 +2148,13 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingEffectFunction;
                 const publication = try publisher.inferFlow(function);
+                const main = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "main"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const caller = try publisher.inferFlow(main);
+                try std.testing.expectEqual(@as(usize, 1), caller.effects.effects.items.len);
+                try std.testing.expect(caller.effects.effects.items[0].identity);
                 for ([_]bool{ false, true }) |flag| {
                     var normal: usize = 0;
                     for (publication.effects.effects.items) |*effect| {

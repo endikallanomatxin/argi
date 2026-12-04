@@ -152,22 +152,21 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
             const public_count = ports.items.len;
-            var switch_results: std.AutoHashMapUnmanaged(Graph.GlobalSwitchId, u32) = .empty;
-            defer switch_results.deinit(allocator);
+            var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
+            defer captured_results.deinit(allocator);
             for (flow.blocks) |block| {
-                if (block.action == .switch_value) {
-                    const id = block.action.switch_value;
-                    const expression = graph.switches.items[@intFromEnum(id)].expression;
-                    const node = graph.node(expression);
-                    if (node.ty) |ty| {
-                        if (valueFact(graph, ty) == .choice_tag and !switch_results.contains(id) and
-                            graph.node(callProjection(graph, expression).site).content == .function_call)
-                        {
-                            const region = std.math.cast(u32, graph.bindings.items.len + @as(usize, @intFromEnum(id))) orelse return error.GraphTooLarge;
-                            try switch_results.put(allocator, id, @intCast(ports.items.len));
-                            try ports.append(allocator, .{ .region = region, .kind = .local_control });
-                        }
-                    }
+                const capture: ?struct { site: Site, kind: ValueFact } = switch (block.action) {
+                    .switch_value => |id| .{ .site = graph.switches.items[@intFromEnum(id)].expression, .kind = .choice_tag },
+                    .condition => |condition| .{ .site = condition.expression, .kind = .boolean },
+                    else => null,
+                };
+                if (capture) |target| capture_result: {
+                    const ty = graph.node(target.site).ty orelse break :capture_result;
+                    if (valueFact(graph, ty) != target.kind or captured_results.contains(target.site) or
+                        graph.node(callProjection(graph, target.site).site).content != .function_call) break :capture_result;
+                    const region = std.math.cast(u32, graph.bindings.items.len + @as(usize, @intFromEnum(target.site))) orelse return error.GraphTooLarge;
+                    try captured_results.put(allocator, target.site, @intCast(ports.items.len));
+                    try ports.append(allocator, .{ .region = region, .kind = .local_control });
                 }
                 if (block.action == .switch_case) {
                     const arm = graph.switch_cases.items[@intFromEnum(block.action.switch_case.case)];
@@ -242,10 +241,8 @@ pub const ReducedRelocations = struct {
                     const statement_site = if (block.action == .statement) block.action.statement else null;
                     const write: ?ValueWrite = switch (block.action) {
                         .statement => |site| valueWrite(graph, site, &locals),
-                        .switch_value => |id| if (switch_results.get(id)) |target|
-                            .{ .target = target, .operand = graph.switches.items[@intFromEnum(id)].expression, .kind = .choice_tag }
-                        else
-                            null,
+                        .switch_value => |id| captureWrite(&captured_results, graph.switches.items[@intFromEnum(id)].expression, .choice_tag),
+                        .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
                     };
                     if (if (write) |update| update.operand else statement_site) |site| {
@@ -329,6 +326,15 @@ pub const ReducedRelocations = struct {
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
                                 });
+                                if (block.action == .condition) {
+                                    var call_effect = bound;
+                                    defer call_effect.deinit(allocator);
+                                    var guard = try publishGuard(allocator, &identity, ports.items[write.?.target], edge.outcome == .matched);
+                                    defer guard.deinit(allocator);
+                                    const guarded = try call_effect.then(allocator, &guard);
+                                    row.transitions.appendAssumeCapacity(.{ .effect = guarded, .target = edge.destination });
+                                    continue;
+                                }
                                 row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
                             }
                             continue;
@@ -450,7 +456,7 @@ pub const ReducedRelocations = struct {
                         .switch_case => |selection_case| blk: {
                             const selection = graph.switches.items[@intFromEnum(selection_case.selection)];
                             const arm = graph.switch_cases.items[@intFromEnum(selection_case.case)];
-                            const coordinate = switch_results.get(selection_case.selection) orelse
+                            const coordinate = captured_results.get(selection.expression) orelse
                                 try switchCoordinate(graph, selection.expression, &locals, boundary.items);
                             const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
                             const tag = try choiceTag(graph, ty, arm.variant);
@@ -655,6 +661,10 @@ pub const ReducedRelocations = struct {
         }
 
         const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact };
+
+        fn captureWrite(captures: *const std.AutoHashMapUnmanaged(Site, u32), operand: Site, kind: ValueFact) ?ValueWrite {
+            return .{ .target = captures.get(operand) orelse return null, .operand = operand, .kind = kind };
+        }
 
         fn valueWrite(graph: *const Graph.GlobalSemanticGraph, site: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32)) ?ValueWrite {
             return switch (graph.node(site).content) {
