@@ -1562,14 +1562,14 @@ test "safety relocation rejects overlapping union fields" {
     });
 }
 
-test "sparse compositional graph publishes abort after a real relocation call" {
+test "sparse compositional graph publishes divergence after a real relocation call" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     _ = try environment.check(.{
         .name = "relocation_then_abort",
         .files = &.{.{ .path = "main.rg", .code =
-        \\stop := () -> () { abort }
+        \\stop := () -> () { while true {} }
         \\transfer_then_stop := (.source: $&Int32, .destination: $&Int32) -> () {
         \\    relocate(source, destination)
         \\    stop()

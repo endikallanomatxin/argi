@@ -65,7 +65,7 @@ pub const ReducedRelocations = struct {
                 if (self.index == self.summary.operations.items.len) return null;
                 const operation = self.summary.operations.items[self.index];
                 switch (operation) {
-                    .call => return null,
+                    .call, .repeat_forever => return null,
                     .stop => {
                         self.index += 1;
                         return .{ .operation = .stop };
@@ -159,9 +159,26 @@ pub const ReducedRelocations = struct {
             const id = std.math.cast(u32, region) orelse return error.InvalidInterface;
             ports[region * region_width ..][0..region_width].* = semantics.regionPorts(id);
         }
+        var result = try compileSequence(allocator, summary, ports, &sites, cache, lowering, 0);
+        errdefer result.deinit(allocator);
+        const effect = &result;
+        var diagnostic_count: usize = 0;
+        for (effect.checks.items) |check| diagnostic_count += @intFromBool(check.origin != null);
+        const live_sites = try allocator.alloc(DiagnosticSite, diagnostic_count);
+        var diagnostic_index: usize = 0;
+        for (effect.checks.items, 0..) |check, check_index| {
+            const origin = check.origin orelse continue;
+            live_sites[diagnostic_index] = sites.items[@intFromEnum(origin)];
+            effect.setDiagnosticOrigin(check_index, @enumFromInt(diagnostic_index));
+            diagnostic_index += 1;
+        }
+        return .{ .effect = effect.*, .diagnostic_sites = live_sites };
+    }
+
+    fn compileSequence(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries, start: usize) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
-        var index: usize = 0;
+        var index = start;
         while (index < summary.operations.items.len) {
             if (result) |effect| {
                 if (!effect.has_normal_exit) break;
@@ -170,17 +187,23 @@ pub const ReducedRelocations = struct {
                 .move, .invalidate, .stop => move: {
                     var stream: MoveStream = .{
                         .summary = summary,
-                        .sites = &sites,
+                        .sites = sites,
                         .index = index,
                     };
                     const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
                     index = stream.index;
                     break :move effect;
                 },
+                .repeat_forever => loop: {
+                    var body = try compileSequence(allocator, summary, ports, sites, cache, lowering, index + 1);
+                    defer body.deinit(allocator);
+                    index = summary.operations.items.len;
+                    break :loop try body.repeatForever(allocator);
+                },
                 .call => |call| {
                     index += 1;
                     const callee = try publishCached(allocator, call.summary, cache, lowering);
-                    const bound = try bindCall(allocator, callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, &sites);
+                    const bound = try bindCall(allocator, callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, sites);
                     if (result) |*prefix| prefix.deinit(allocator);
                     result = bound;
                     continue;
@@ -195,19 +218,7 @@ pub const ReducedRelocations = struct {
                 result = next;
             }
         }
-        if (result == null) result = try EffectSummary.publish(allocator, &.{}, ports);
-        const effect = &result.?;
-        var diagnostic_count: usize = 0;
-        for (effect.checks.items) |check| diagnostic_count += @intFromBool(check.origin != null);
-        const live_sites = try allocator.alloc(DiagnosticSite, diagnostic_count);
-        var diagnostic_index: usize = 0;
-        for (effect.checks.items, 0..) |check, check_index| {
-            const origin = check.origin orelse continue;
-            live_sites[diagnostic_index] = sites.items[@intFromEnum(origin)];
-            effect.setDiagnosticOrigin(check_index, @enumFromInt(diagnostic_index));
-            diagnostic_index += 1;
-        }
-        return .{ .effect = effect.*, .diagnostic_sites = live_sites };
+        return result orelse try EffectSummary.publish(allocator, &.{}, ports);
     }
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {

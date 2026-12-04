@@ -1255,6 +1255,17 @@ pub const EffectSummary = struct {
         return closeIterations(allocator, projected, references);
     }
 
+    /// Repeating one deterministic body has no normal exit. The last
+    /// distinct power has accumulated all reachable failures when the
+    /// next power repeats an earlier one or the body cannot continue.
+    pub fn repeatForever(self: *const EffectSummary, allocator: std.mem.Allocator) !EffectSummary {
+        var powers = try closeIterations(allocator, self.ports, &.{self});
+        defer powers.deinit(allocator);
+        var stop = try disabledEffect(allocator, self.ports);
+        defer stop.deinit(allocator);
+        return powers.effects.items[powers.effects.items.len - 1].then(allocator, &stop);
+    }
+
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
         var closure: Closure = .{};
         errdefer closure.deinit(allocator);

@@ -248,3 +248,26 @@ test "sparse compositional graph transfers custody without renewing the resource
     for ([_]usize{ 2, 6 }) |port|
         try std.testing.expect(!std.meta.eql(input[port], output[port]));
 }
+
+test "sparse compositional graph infinite relocation preserves second-iteration failures" {
+    const allocator = std.testing.allocator;
+    const Summary = @import("effect_summary.zig").EffectSummary;
+    var body = try publish(allocator);
+    defer body.deinit(allocator);
+    var loop = try body.repeatForever(allocator);
+    defer loop.deinit(allocator);
+    const input = [_]Summary.Value{
+        .{ .boolean = true },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 1 } },
+        .{ .custody = 42 },
+        .{ .boolean = false },
+        .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 2 } },
+        .{ .custody = null },
+    };
+    var output = input;
+    try std.testing.expectEqualDeep(Summary.Outcome{ .failure = @enumFromInt(source_occupancy_step) }, try loop.executeChecked(allocator, &mapping, &input, &output, 1));
+    try std.testing.expectEqualDeep(input, output);
+    try std.testing.expect(!loop.has_normal_exit);
+}

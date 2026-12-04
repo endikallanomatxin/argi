@@ -414,6 +414,7 @@ pub fn relocationInstructions(operands: [2]Region) RelocationInstructions {
 pub const RelocationSummary = struct {
     const Operation = union(enum) {
         stop,
+        repeat_forever,
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
         invalidate: struct { region: Region, site: Graph.GlobalNodeId },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
@@ -431,7 +432,7 @@ pub const RelocationSummary = struct {
         mapping: []const Region,
     ) (std.mem.Allocator.Error || error{ TooManyRegions, UnsupportedBody })!void {
         for (self.operations.items) |operation| switch (operation) {
-            .stop => return error.UnsupportedBody,
+            .stop, .repeat_forever => return error.UnsupportedBody,
             .move => |regions| try appendRelocation(
                 allocator,
                 target,
@@ -545,7 +546,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     const used: Region = @enumFromInt(0);
     for (summary.operations.items) |operation| {
         const ports = switch (operation) {
-            .stop => &.{},
+            .stop, .repeat_forever => &.{},
             .move => |*move| &move.regions,
             .invalidate => |*effect| (&effect.region)[0..1],
             .call => |call| call.mapping,
@@ -567,7 +568,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
         if (port) |mapped| formals[@intFromEnum(mapped)] = binding;
     }
     for (summary.operations.items) |*operation| switch (operation.*) {
-        .stop => {},
+        .stop, .repeat_forever => {},
         .move => |*move| {
             for (&move.regions) |*port| port.* = remap[@intFromEnum(port.*)].?;
         },
@@ -637,11 +638,21 @@ fn lowerRelocation(
             }
             const enters = loop.literalCondition(graph) orelse return error.UnsupportedBody;
             if (!enters) return .next;
-            return switch (try lowerRelocationBlock(summaries, effect, loop.body, formals, aliases)) {
-                .break_loop => .next,
-                .leave_function => .leave_function,
-                .next => error.UnsupportedBody,
-            };
+            const start = effect.operations.items.len;
+            switch (try lowerRelocationBlock(summaries, effect, loop.body, formals, aliases)) {
+                .break_loop => return .next,
+                .leave_function => return .leave_function,
+                .next => {},
+            }
+            if (loop.control.increment) |increment| {
+                if (try lowerRelocation(summaries, effect, increment, formals, aliases) != .next)
+                    return error.UnsupportedBody;
+            }
+            // The body always reaches the backedge. Nothing in this
+            // function can execute after the loop.
+            try effect.operations.insert(allocator, start, .repeat_forever);
+            effect.has_normal_exit = false;
+            return .leave_function;
         },
         .break_statement => return .break_loop,
         .abort_statement => {
