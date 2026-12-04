@@ -486,6 +486,17 @@ pub const EffectSummary = struct {
             return self.effect.seal(allocator);
         }
 
+        fn detachDeadNode(self: *Builder, index: usize) void {
+            std.debug.assert(self.uses.items[index].empty());
+            self.unreferenced -= 1;
+            const node = self.effect.nodes.items[index];
+            if (node == .select) {
+                const consumer: Id = @enumFromInt(index);
+                self.disconnect(node.select.value, Edge.of(consumer, 0));
+                self.disconnect(node.select.fallback, Edge.of(consumer, 1));
+            }
+        }
+
         fn trimDeadSuffix(self: *Builder, allocator: std.mem.Allocator) !void {
             const original_len = self.effect.nodes.items.len;
             var live_len = original_len;
@@ -495,13 +506,7 @@ pub const EffectSummary = struct {
                 self.uses.items[live_len - 1].empty())
             {
                 live_len -= 1;
-                self.unreferenced -= 1;
-                const node = self.effect.nodes.items[live_len];
-                if (node == .select) {
-                    const consumer: Id = @enumFromInt(live_len);
-                    self.disconnect(node.select.value, Edge.of(consumer, 0));
-                    self.disconnect(node.select.fallback, Edge.of(consumer, 1));
-                }
+                self.detachDeadNode(live_len);
             }
             if (live_len != original_len) {
                 try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
@@ -509,56 +514,43 @@ pub const EffectSummary = struct {
             }
         }
 
-        const Packing = struct {
-            remap: std.AutoHashMapUnmanaged(Id, Id) = .empty,
-            pending: std.ArrayList(Id) = .empty,
-            nodes: std.ArrayList(Node) = .empty,
-
-            fn visit(self: *Packing, allocator: std.mem.Allocator, source: []const Node, root: Id) !void {
-                if (self.remap.contains(root)) return;
-                try self.pending.append(allocator, root);
-                while (self.pending.items.len != 0) {
-                    const id = self.pending.items[self.pending.items.len - 1];
-                    var node = source[@intFromEnum(id)];
-                    if (node == .select) {
-                        node.select.value = self.remap.get(node.select.value) orelse {
-                            try self.pending.append(allocator, node.select.value);
-                            continue;
-                        };
-                        node.select.fallback = self.remap.get(node.select.fallback) orelse {
-                            try self.pending.append(allocator, node.select.fallback);
-                            continue;
-                        };
-                    }
-                    const packed_id: Id = @enumFromInt(self.nodes.items.len);
-                    try self.remap.put(allocator, id, packed_id);
-                    try self.nodes.append(allocator, node);
-                    _ = self.pending.pop();
-                }
-            }
-        };
+        fn packedId(self: *const Builder, id: Id) Id {
+            if (@intFromEnum(id) < 2) return id;
+            return @enumFromInt(self.uses.items[@intFromEnum(id)].roots);
+        }
 
         fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
             const nodes = self.effect.nodes.items;
-            var packing: Packing = .{};
-            defer packing.remap.deinit(allocator);
-            defer packing.pending.deinit(allocator);
-            defer packing.nodes.deinit(allocator);
-            try packing.visit(allocator, nodes, .no);
-            try packing.visit(allocator, nodes, .yes);
-            for (self.effect.checks.items) |check| {
-                try packing.visit(allocator, nodes, check.operand);
-                if (check.other) |other| try packing.visit(allocator, nodes, other);
+            // Each consumer follows its producers. A reverse pass disconnects
+            // dead edges before inspecting the liveness of their producers.
+            var index = nodes.len;
+            while (index > 2 and self.unreferenced != 0) {
+                index -= 1;
+                if (!self.uses.items[index].empty()) continue;
+                self.detachDeadNode(index);
             }
-            for (self.effect.outputs.items) |output| try packing.visit(allocator, nodes, output);
-            const packed_nodes = try packing.nodes.toOwnedSlice(allocator);
+
+            // Publication discards the mutable use index. Reuse its root
+            // counts for the forwarding map once liveness has been decided.
+            var live_len: usize = 2;
+            for (nodes[2..], 2..) |original, old| {
+                const uses = &self.uses.items[old];
+                if (uses.empty()) continue;
+                var node = original;
+                if (node == .select) {
+                    node.select.value = self.packedId(node.select.value);
+                    node.select.fallback = self.packedId(node.select.fallback);
+                }
+                nodes[live_len] = node;
+                uses.roots = @intCast(live_len);
+                live_len += 1;
+            }
             for (self.effect.checks.items) |*check| {
-                check.operand = packing.remap.get(check.operand).?;
-                if (check.other) |other| check.other = packing.remap.get(other).?;
+                check.operand = self.packedId(check.operand);
+                if (check.other) |other| check.other = self.packedId(other);
             }
-            for (self.effect.outputs.items) |*output| output.* = packing.remap.get(output.*).?;
-            self.effect.nodes.deinit(allocator);
-            self.effect.nodes = .fromOwnedSlice(packed_nodes);
+            for (self.effect.outputs.items) |*output| output.* = self.packedId(output.*);
+            try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
         }
 
         fn write(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, value: Id) !void {
@@ -2690,16 +2682,32 @@ test "sparse compositional graph compaction scratch follows live terms" {
         const gpa = tracked.allocator();
         defer builder.effect.deinit(gpa);
         try builder.effect.nodes.appendSlice(gpa, &.{ .{ .constant = false }, .{ .constant = true } });
-        for (0..dead) |index| try builder.effect.nodes.append(gpa, .{ .input = @intCast(index) });
-        const observed: EffectSummary.Id = @enumFromInt(builder.effect.nodes.items.len);
-        try builder.effect.nodes.append(gpa, .{ .input = @intCast(dead) });
-        try builder.effect.checks.append(gpa, .{ .operand = observed, .expected = true, .origin = @enumFromInt(17) });
+        defer builder.uses.deinit(gpa);
+        defer builder.interned.deinit(gpa);
+        const producer = try builder.intern(gpa, .{ .input = 0 });
+        var unused = try builder.intern(gpa, .{ .input = 1 });
+        for (0..dead) |index| {
+            unused = try builder.intern(gpa, .{ .select = .{
+                .read = @intCast(index + 1),
+                .write = 0,
+                .value = unused,
+                .fallback = producer,
+            } });
+        }
+        const observed = try builder.intern(gpa, .{ .select = .{
+            .read = 0,
+            .write = @intCast(dead + 1),
+            .value = producer,
+            .fallback = .no,
+        } });
+        try builder.appendCheck(gpa, .{ .operand = observed, .expected = true, .origin = @enumFromInt(17) });
         const before = tracked.allocated_bytes;
         try builder.compact(gpa);
         bytes.* = tracked.allocated_bytes - before;
-        try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
-        try std.testing.expectEqual(@as(EffectSummary.Id, @enumFromInt(2)), builder.effect.checks.items[0].operand);
-        try std.testing.expectEqual(@as(u32, @intCast(dead)), builder.effect.nodes.items[2].input);
+        try std.testing.expectEqual(@as(usize, 4), builder.effect.nodes.capacity);
+        try std.testing.expectEqual(@as(EffectSummary.Id, @enumFromInt(3)), builder.effect.checks.items[0].operand);
+        try std.testing.expectEqual(@as(u32, @intCast(dead + 1)), builder.effect.nodes.items[3].select.write);
+        try std.testing.expectEqual(producer, builder.effect.nodes.items[3].select.value);
     }
     try std.testing.expectEqual(allocated[0], allocated[1]);
 }
