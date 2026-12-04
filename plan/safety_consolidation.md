@@ -3038,6 +3038,17 @@ companions both hit that limit. The experimental body counts are
 the same for the owning array controls and do not justify using
 the experimental timing as a replacement cost or verdict.
 
+The independent effect DAG publisher was measured again after adding
+Boolean result transport. In Debug with one frontend worker, the
+three bridge fixtures each inferred four of 63 reachable, nonprimitive
+bodies. The refined classification for growth identifies 46 rejected
+result types and 13 unsupported bodies. The production checker still
+reports nonconvergence for growth and reserved capacity. Straight-line
+growth builds and executes successfully. The checked-in
+`29X_dynamic_array_growth_invalidates_old_alias` fixture still reports
+an ended root. These measurements include the unpublished loop
+execution-loan edit in the production checker.
+
 Backing observations can now be keyed by a field of an exact
 borrowed record. Direct calls resolve a passed field address to
 that projection and substitute its observed generation. They

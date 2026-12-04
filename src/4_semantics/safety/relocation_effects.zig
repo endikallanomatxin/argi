@@ -76,6 +76,10 @@ pub const ReducedRelocations = struct {
                 return error.UnsupportedBody;
             const input = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
+            for (results) |result| {
+                const ty = graph.semanticType(graph.binding(result).ty);
+                if (ty != .builtin or ty.builtin != .Bool) return error.UnsupportedResultType;
+            }
             const body = signature.body orelse return error.UnsupportedBody;
             const Flow = @import("structured_flow.zig").Flow;
             const flow = try Flow.lowerEffects(allocator, graph, body);
@@ -108,8 +112,6 @@ pub const ReducedRelocations = struct {
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer locals.deinit(allocator);
             for (results) |result| {
-                const ty = graph.semanticType(graph.binding(result).ty);
-                if (ty != .builtin or ty.builtin != .Bool) return error.UnsupportedBody;
                 const property: Property = .{ .region = @intFromEnum(result), .kind = .local_control };
                 try locals.put(allocator, result, @intCast(ports.items.len));
                 try ports.append(allocator, property);
