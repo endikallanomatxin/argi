@@ -1550,6 +1550,42 @@ pub const EffectSummary = struct {
         return .normal;
     }
 
+    pub const ExitLeaf = union(enum) {
+        entry: Property,
+        boolean: bool,
+        fresh: u32,
+        vacant_custody,
+    };
+
+    /// Inspect a normal exit under a particular storage binding. Entry
+    /// obligations remain in the summary and must be discharged separately.
+    pub fn exitLeaf(self: *const EffectSummary, port: usize, mapping: []const u32, overlap: ?StorageOverlap) ?ExitLeaf {
+        if (!self.has_normal_exit) return null;
+        return switch (self.resolveLeaf(self.outputs.items[port], mapping, overlap)) {
+            .input => |index| .{ .entry = self.ports[index] },
+            .constant => |value| .{ .boolean = value },
+            .fresh => |name| .{ .fresh = name },
+            .vacant_custody => .vacant_custody,
+            .select => unreachable,
+        };
+    }
+
+    pub const EntryRequirement = struct { property: Property, expected: bool };
+
+    /// Compare a legacy boundary's ordered requirements with the publication.
+    /// A guard, derived predicate or generation check requires a richer boundary.
+    pub fn matchesEntryRequirements(self: *const EffectSummary, expected: []const EntryRequirement) bool {
+        if (self.checks.items.len != expected.len) return false;
+        for (self.checks.items, expected) |check, requirement| {
+            if (check.origin == null or check.other != null or check.expected != requirement.expected)
+                return false;
+            const operand = self.nodes.items[@intFromEnum(check.operand)];
+            if (operand != .input or !std.meta.eql(self.ports[operand.input], requirement.property))
+                return false;
+        }
+        return true;
+    }
+
     /// Read one normal exit after checking the same entry and bindings.
     pub fn readExit(self: *const EffectSummary, port: usize, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
         return self.valueAt(self.outputs.items[port], mapping, input, invocation, overlap);

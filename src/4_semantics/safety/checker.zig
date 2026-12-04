@@ -4163,10 +4163,6 @@ pub const SafetyChecker = struct {
             destination_state: value_state.Initializedness,
 
             pub fn load(entry: @This(), property: @import("effect_block.zig").Property) @import("effect_summary.zig").EffectSummary.Value {
-                if (property.kind == .custody) {
-                    const initializedness = if (property.region == 0) entry.source_state else entry.destination_state;
-                    return .{ .custody = if (initializedness == .initialized) property.region else null };
-                }
                 return .{ .boolean = switch (property.kind) {
                     // Call access checking precedes the relocation transfer.
                     .authority => true,
@@ -4198,8 +4194,11 @@ pub const SafetyChecker = struct {
                 return .rejected;
             },
             .normal => {
-                const payload = effect.readExit(semantics.destination_custody_port, &semantics.mapping, input, 1, overlap).custody.?;
-                return .{ .ready = storage.places[payload] };
+                const payload = effect.exitLeaf(semantics.destination_custody_port, &semantics.mapping, overlap) orelse
+                    return error.InvalidRelocationEffect;
+                if (payload != .entry or payload.entry.kind != .custody)
+                    return error.InvalidRelocationEffect;
+                return .{ .ready = storage.places[payload.entry.region] };
             },
             .disabled => unreachable,
         }

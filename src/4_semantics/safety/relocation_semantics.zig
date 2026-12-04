@@ -151,24 +151,28 @@ fn publishRecipe(allocator: std.mem.Allocator, recipe: Instructions, interface: 
     return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, interface, &stream);
 }
 
-pub fn projectInvalidation(allocator: std.mem.Allocator) !PostState {
-    const Summary = @import("effect_summary.zig").EffectSummary;
-    const input = [_]Summary.Value{
-        .{ .boolean = true },
-        .{ .boolean = true },
-        .{ .generation = .{ .invocation = 0, .name = 0 } },
-        .{ .custody = 0 },
-    };
-    var output: [input.len]Summary.Value = undefined;
-    var effect = try publishRecipe(allocator, invalidationInstructions(0), &regionPorts(0));
+pub fn verifyInvalidationProjection(allocator: std.mem.Allocator) !void {
+    const interface = regionPorts(0);
+    const binding = [_]u32{0} ** properties_per_region;
+    var effect = try publishRecipe(allocator, invalidationInstructions(0), &interface);
     defer effect.deinit(allocator);
-    const outcome = effect.execute(&.{ 0, 0, 0, 0 }, &input, &output, 1);
-    // The production post-state preserves occupancy and custody and renews
-    // storage. Reject drift from the shared recipe at the translation boundary.
-    if (outcome != .normal or !output[0].boolean or !output[1].boolean or
-        output[2].generation.invocation != 1 or output[3].custody != input[3].custody)
-        return error.InvalidInvalidationEffect;
-    return .{ .occupied = output[0].boolean, .custody_input = output[3].custody, .renews_generation = true };
+    const Requirement = @import("effect_summary.zig").EffectSummary.EntryRequirement;
+    const requirements = [_]Requirement{
+        .{ .property = interface[1], .expected = true },
+        .{ .property = interface[0], .expected = true },
+    };
+    if (!effect.matchesEntryRequirements(&requirements)) return error.InvalidInvalidationEffect;
+    for (interface, 0..) |property, port| {
+        const exit = effect.exitLeaf(port, &binding, null) orelse return error.InvalidInvalidationEffect;
+        const valid = switch (property.kind) {
+            .generation => exit == .fresh,
+            // A successful entry check can reduce the framed Boolean to true.
+            .occupancy, .authority => (exit == .entry and std.meta.eql(exit.entry, property)) or
+                (exit == .boolean and exit.boolean),
+            else => exit == .entry and std.meta.eql(exit.entry, property),
+        };
+        if (!valid) return error.InvalidInvalidationEffect;
+    }
 }
 
 pub const PostState = struct {
@@ -177,34 +181,30 @@ pub const PostState = struct {
     renews_generation: bool,
 };
 
-/// Project the normal exit for the valid entry of this primitive. The input
-/// tokens name positions, while occupancy and authority satisfy the recipe.
+/// Project the normal exits for separated storage. The production boundary
+/// checks authority, separation and occupancy before using this projection.
 pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
-    const Summary = @import("effect_summary.zig").EffectSummary;
-    const Entry = struct {
-        pub fn load(_: @This(), property: effect_block.Property) Summary.Value {
-            return switch (property.kind) {
-                .occupancy => .{ .boolean = property.region == 0 },
-                .authority => .{ .boolean = true },
-                .custody => .{ .custody = if (property.region == 0) property.region else null },
-                .generation => .{ .generation = .{ .invocation = 0, .name = property.region } },
-                else => unreachable,
-            };
-        }
-    };
     var effect = try publish(allocator);
     defer effect.deinit(allocator);
-    const input: Entry = .{};
-    std.debug.assert(effect.checkEntry(&mapping, input, 1, null) == .normal);
     var result: [2]PostState = undefined;
     for (&result, 0..) |*post, index| {
         const region: u32 = @intCast(index);
-        const generation_port = portIndex(region, .generation);
-        const generation = effect.readExit(generation_port, &mapping, input, 1, null).generation;
+        const occupancy = effect.exitLeaf(portIndex(region, .occupancy), &mapping, null) orelse return error.InvalidRelocationEffect;
+        const custody = effect.exitLeaf(portIndex(region, .custody), &mapping, null) orelse return error.InvalidRelocationEffect;
+        const generation = effect.exitLeaf(portIndex(region, .generation), &mapping, null) orelse return error.InvalidRelocationEffect;
+        if (occupancy != .boolean) return error.InvalidRelocationEffect;
         post.* = .{
-            .occupied = effect.readExit(portIndex(region, .occupancy), &mapping, input, 1, null).boolean,
-            .custody_input = effect.readExit(portIndex(region, .custody), &mapping, input, 1, null).custody,
-            .renews_generation = generation.invocation == 1,
+            .occupied = occupancy.boolean,
+            .custody_input = switch (custody) {
+                .vacant_custody => null,
+                .entry => |property| if (property.kind == .custody) property.region else return error.InvalidRelocationEffect,
+                else => return error.InvalidRelocationEffect,
+            },
+            .renews_generation = switch (generation) {
+                .fresh => true,
+                .entry => |property| if (property.kind == .generation and property.region == region) false else return error.InvalidRelocationEffect,
+                else => return error.InvalidRelocationEffect,
+            },
         };
     }
     return result;

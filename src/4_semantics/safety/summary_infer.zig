@@ -64,7 +64,7 @@ pub const Infer = struct {
     allocator: std.mem.Allocator,
     // Persistent effects and cached descriptors are independent of the
     // current evaluation's disposable fact arena and the engine's tables.
-    invalidation_projection: ?relocation_semantics.PostState = null,
+    invalidation_projection_verified: bool = false,
     relocation_projection: ?[2]relocation_semantics.PostState = null,
     storage_allocator: std.mem.Allocator,
     scratch_allocator: ?std.mem.Allocator = null,
@@ -642,13 +642,14 @@ pub const Infer = struct {
 
     fn appendContractPostStates(self: *Infer, states: *std.array_list.Managed(facts.PlacePostState), contract: contracts.Contract) !void {
         if (contract.invalidates.len != 0) {
-            if (self.invalidation_projection == null)
-                self.invalidation_projection = try relocation_semantics.projectInvalidation(self.storage_allocator);
-            const projection = self.invalidation_projection.?;
+            if (!self.invalidation_projection_verified) {
+                try relocation_semantics.verifyInvalidationProjection(self.storage_allocator);
+                self.invalidation_projection_verified = true;
+            }
             for (contract.invalidates) |path| try states.append(.{
                 .target = path,
-                .initializedness = if (projection.occupied) .initialized else .moved,
-                .refreshes_storage_generation = projection.renews_generation,
+                .initializedness = .initialized,
+                .refreshes_storage_generation = true,
             });
         }
         for (contract.consumed_inputs) |path| try states.append(.{ .target = path, .initializedness = .deinitialized, .ends_previous_roots = true });
