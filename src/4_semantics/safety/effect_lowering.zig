@@ -250,7 +250,7 @@ fn lowerRelocation(
         if (invalidation) {
             for (contract.invalidates) |input| {
                 if (input >= values.len or input == call.self_input_index) return error.UnsupportedBody;
-                const target = graph.node(values[input].value).content.binding_use;
+                const target = try forwardedBinding(graph, values[input].value);
                 const region = try resolveInputRegion(formals, aliases, target);
                 try effect.operations.append(allocator, .{
                     .invalidate = .{ .region = region, .site = statement },
@@ -262,8 +262,8 @@ fn lowerRelocation(
         if (move.source >= values.len or move.destination >= values.len or
             move.source == call.self_input_index or move.destination == call.self_input_index)
             return error.UnsupportedBody;
-        const source = graph.node(values[move.source].value).content.binding_use;
-        const target = graph.node(values[move.destination].value).content.binding_use;
+        const source = try forwardedBinding(graph, values[move.source].value);
+        const target = try forwardedBinding(graph, values[move.destination].value);
         try recordRelocation(allocator, effect, formals, statement, .{ source, target }, aliases);
         return;
     }
@@ -312,9 +312,19 @@ fn forwardedArguments(graph: *const Graph.GlobalSemanticGraph, input: Graph.Glob
     const fields = node.struct_value_literal.fields;
     const arguments = graph.value_fields.items[fields.start..][0..fields.len];
     for (arguments) |argument| {
-        if (graph.node(argument.value).content != .binding_use) return error.UnsupportedBody;
+        switch (graph.node(argument.value).content) {
+            .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
+            else => return error.UnsupportedBody,
+        }
     }
     return arguments;
+}
+
+fn forwardedBinding(graph: *const Graph.GlobalSemanticGraph, value: Graph.GlobalNodeId) !Graph.GlobalBindingId {
+    return switch (graph.node(value).content) {
+        .binding_use => |binding| binding,
+        else => error.UnsupportedBody,
+    };
 }
 
 fn resolveCallRegions(
@@ -332,7 +342,7 @@ fn resolveCallRegions(
         const name = graph.text(graph.binding(binding).name);
         for (arguments) |argument| {
             if (!std.mem.eql(u8, name, graph.text(argument.name))) continue;
-            const value = graph.node(argument.value).content.binding_use;
+            const value = try forwardedBinding(graph, argument.value);
             region.* = try resolveInputRegion(caller, aliases, value);
             break;
         } else return error.UnsupportedBody;
