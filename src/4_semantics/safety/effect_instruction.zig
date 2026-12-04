@@ -9,6 +9,7 @@ pub const Property = struct {
         occupancy,
         authority,
         read_authority,
+        backing_valid,
         observation,
         control,
         local_control,
@@ -25,7 +26,7 @@ pub const Property = struct {
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
-            return !self.isControl() and self != .generation_snapshot;
+            return !self.isControl() and self != .generation_snapshot and self != .backing_valid;
         }
 
         pub fn isGeneration(self: Kind) bool {

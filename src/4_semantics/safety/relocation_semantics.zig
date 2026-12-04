@@ -106,6 +106,7 @@ pub fn instructions(operands: [2]u32) Instructions {
 
 pub const source_generation_step = std.math.maxInt(u32) - 6;
 pub const invalidation_generation_step = std.math.maxInt(u32) - 7;
+pub const destination_backing_step = std.math.maxInt(u32) - 8;
 
 pub fn requireObservedGeneration(region: u32) elementary.Instruction.PropertyOperation {
     return .{
@@ -117,15 +118,22 @@ pub fn requireObservedGeneration(region: u32) elementary.Instruction.PropertyOpe
 
 pub fn observedRelocation(operands: [2]u32) Instructions {
     const base = instructions(operands);
-    var result: Instructions = .{ .len = base.len + 2 };
+    var result: Instructions = .{ .len = base.len + 3 };
     result.storage[0] = .{
         .operation = .{ .property = requireObservedGeneration(operands[0]) },
         .diagnostic = @enumFromInt(source_generation_step),
     };
-    @memcpy(result.storage[1..][0..base.len], base.storage[0..base.len]);
+    result.storage[1] = .{
+        .operation = .{ .property = .{
+            .target = .{ .region = operands[1], .kind = .backing_valid },
+            .action = .{ .require = true },
+        } },
+        .diagnostic = @enumFromInt(destination_backing_step),
+    };
+    @memcpy(result.storage[2..][0..base.len], base.storage[0..base.len]);
     // The destination is vacant and this exact observation is selected
     // for initialization. Other observations retain their old snapshots.
-    result.storage[base.len + 1] = .{ .operation = .{ .property = .{
+    result.storage[base.len + 2] = .{ .operation = .{ .property = .{
         .target = .{ .region = operands[1], .kind = .generation_snapshot },
         .source = .{ .region = operands[1], .kind = .generation },
         .action = .copy,

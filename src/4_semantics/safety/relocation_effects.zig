@@ -114,7 +114,7 @@ pub const ReducedRelocations = struct {
             }
 
             for (storage_formals.items, 0..) |binding, region| {
-                for ([_]Property.Kind{ .generation_snapshot, .read_authority }) |kind| {
+                for ([_]Property.Kind{ .generation_snapshot, .read_authority, .backing_valid }) |kind| {
                     const property: Property = .{ .region = @intCast(region), .kind = kind };
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });

@@ -1684,7 +1684,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingRelocation;
                 const specialized = try publisher.inferFlow(fixed);
-                try std.testing.expectEqual(@as(usize, 12), specialized.inputs.len);
+                try std.testing.expectEqual(@as(usize, 14), specialized.inputs.len);
                 try std.testing.expectEqual(@as(usize, 1), specialized.effects.effects.items.len);
                 try std.testing.expectEqual(@as(usize, 0), specialized.diagnostic_sites.len);
                 try std.testing.expect(specialized.effects.effects.items[0].identity);
@@ -1697,8 +1697,8 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
 
                 const signature = graph.function(function);
                 const formals = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
-                try std.testing.expectEqual(@as(usize, 13), publication.inputs.len);
-                var binding_map: [13]u32 = undefined;
+                try std.testing.expectEqual(@as(usize, 15), publication.inputs.len);
+                var binding_map: [15]u32 = undefined;
                 for (publication.inputs, &binding_map) |port, *slot| {
                     const ordinal = std.mem.indexOfScalar(@TypeOf(port.binding), formals, port.binding) orelse
                         return error.UnboundEffectInput;
@@ -1710,8 +1710,8 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                     const entry = [_]Effect.Value{
                         .{ .boolean = true },  .{ .boolean = true }, generation,           .{ .custody = 0 },
                         .{ .boolean = false }, .{ .boolean = true }, generation,           .{ .custody = null },
-                        .{ .boolean = flag },  generation,           .{ .boolean = true }, generation,
-                        .{ .boolean = true },
+                        .{ .boolean = flag },  generation,           .{ .boolean = true }, .{ .boolean = true },
+                        generation,            .{ .boolean = true }, .{ .boolean = true },
                     };
                     var normal: usize = 0;
                     for (publication.effects.effects.items) |*effect| {
@@ -1757,6 +1757,20 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         }
                     }
                     try std.testing.expectEqual(flag, stale_source_failed);
+
+                    var ended_backing = entry;
+                    ended_backing[14] = .{ .boolean = false };
+                    var backing_failed = false;
+                    for (publication.effects.effects.items) |*effect| {
+                        var output: [entry.len]Effect.Value = undefined;
+                        const outcome = try effect.executeChecked(allocator, &binding_map, &ended_backing, &output, 1);
+                        if (outcome == .failure) {
+                            const site = publication.diagnostic_sites[@intFromEnum(outcome.failure)];
+                            try std.testing.expectEqual(@import("safety/relocation_semantics.zig").destination_backing_step, site.step);
+                            backing_failed = true;
+                        }
+                    }
+                    try std.testing.expectEqual(flag, backing_failed);
                 }
             }
         }.check,
@@ -1958,11 +1972,11 @@ test "sparse compositional graph preserves reference read obligations across cal
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingEffectFunction;
                 const publication = try publisher.inferFlow(function);
-                try std.testing.expectEqual(@as(usize, 6), publication.inputs.len);
+                try std.testing.expectEqual(@as(usize, 7), publication.inputs.len);
                 const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                 const valid = [_]Effect.Value{
-                    .{ .boolean = true }, .{ .boolean = false }, generation,            .{ .custody = null },
-                    generation,           .{ .boolean = true },  .{ .boolean = false },
+                    .{ .boolean = true }, .{ .boolean = false }, generation,           .{ .custody = null },
+                    generation,           .{ .boolean = true },  .{ .boolean = true }, .{ .boolean = false },
                 };
                 const mapping = [_]u32{0} ** valid.len;
                 for ([_]?usize{ null, 4, 5, 0 }, [_]?u32{
@@ -1985,7 +1999,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                             .disabled => continue,
                             .normal => {
                                 try std.testing.expect(expected_failure == null);
-                                try std.testing.expect(output[6].boolean);
+                                try std.testing.expect(output[7].boolean);
                             },
                             .failure => |id| {
                                 const diagnostic = publication.diagnostic_sites[@intFromEnum(id)];
@@ -2021,11 +2035,11 @@ test "sparse compositional graph preserves reference read obligations across cal
                     const entry = [_]Effect.Value{
                         vacant,     writable, generation, empty_custody,
                         vacant,     writable, generation, empty_custody,
-                        generation, readable, observed,   readable,
-                        vacant,
+                        generation, readable, readable,   observed,
+                        readable,   readable, vacant,
                     };
                     const source_region: u32 = if (scenario.aliases) 0 else 1;
-                    const regions = [_]u32{ 0, 0, 0, 0, source_region, source_region, source_region, source_region, 0, 0, source_region, source_region, 2 };
+                    const regions = [_]u32{ 0, 0, 0, 0, source_region, source_region, source_region, source_region, 0, 0, 0, source_region, source_region, source_region, 2 };
                     var reached: usize = 0;
                     for (updating.effects.effects.items) |*effect| {
                         var output: [entry.len]Effect.Value = undefined;
@@ -2035,7 +2049,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                                 try std.testing.expectEqual(@as(?u32, null), scenario.failure);
                                 try std.testing.expect(output[0].boolean);
                                 try std.testing.expect(output[4].boolean);
-                                try std.testing.expect(output[12].boolean);
+                                try std.testing.expect(output[14].boolean);
                             },
                             .failure => |id| {
                                 const diagnostic = updating.diagnostic_sites[@intFromEnum(id)];
