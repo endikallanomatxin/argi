@@ -1072,6 +1072,7 @@ pub const EffectSummary = struct {
             };
             try builder.appendOutput(allocator, output);
         }
+        builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         return builder.seal(allocator);
     }
 
@@ -1133,6 +1134,7 @@ pub const EffectSummary = struct {
         if (!try suffix.checks(&builder, allocator)) return builder.sealTerminal(allocator);
         for (second.outputs.items) |output|
             try builder.appendOutput(allocator, try suffix.term(&builder, allocator, output));
+        builder.effect.checks_only = first.checks_only and second.checks_only;
         return builder.seal(allocator);
     }
 
@@ -3343,6 +3345,7 @@ test "sparse compositional graph propagates generation equality across a call bo
     defer combined.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), combined.checks.items.len);
     try std.testing.expect(try first.sameEffect(allocator, &combined));
+    try std.testing.expect(combined.checks_only);
     for (combined.outputs.items) |output|
         try std.testing.expectEqual(combined.outputs.items[0], output);
 
@@ -3351,6 +3354,9 @@ test "sparse compositional graph propagates generation equality across a call bo
     const extra: Property = .{ .region = 4, .kind = .generation };
     var rebound = try combined.rebind(allocator, &.{ a, b, c, extra }, &.{ 0, 1, 2 });
     defer rebound.deinit(allocator);
+    try std.testing.expect(rebound.checks_only);
+    const extra_output = rebound.nodes.items[@intFromEnum(rebound.outputs.items[3])];
+    try std.testing.expectEqualDeep(EffectSummary.Node{ .input = 3 }, extra_output);
     const first_generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const other_generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     var values = [_]EffectSummary.Value{ first_generation, first_generation, other_generation, other_generation };
