@@ -152,6 +152,7 @@ pub const EffectSummary = struct {
         const Uses = struct {
             first: Edge = .none,
             roots: u32 = 0,
+            predicates: u32 = 0,
             dead_previous: Id = .no,
             dead_next: Id = .no,
             operands: [2]Link = @splat(.{}),
@@ -460,6 +461,27 @@ pub const EffectSummary = struct {
             return result.value_ptr.*;
         }
 
+        fn predicateBit(key: u66) u32 {
+            const padded: u128 = key;
+            const hash = std.hash.Wyhash.hash(0, std.mem.asBytes(&padded));
+            return @as(u32, 1) << @as(u5, @truncate(hash));
+        }
+
+        fn predicateMask(self: *const Builder, id: Id) u32 {
+            const index = @intFromEnum(id);
+            if (index < 2) return 0;
+            return self.uses.items[index].predicates;
+        }
+
+        fn refreshPredicates(self: *Builder, id: Id, key: u66) bool {
+            const index = @intFromEnum(id);
+            const select = self.effect.nodes.items[index].select;
+            const mask = predicateBit(key) | self.predicateMask(select.value) | self.predicateMask(select.fallback);
+            const changed = self.uses.items[index].predicates != mask;
+            self.uses.items[index].predicates = mask;
+            return changed;
+        }
+
         fn appendTerm(self: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
             if (index >= std.math.maxInt(u32) / 2) return error.GraphTooLarge;
@@ -472,6 +494,7 @@ pub const EffectSummary = struct {
             if (node == .select) {
                 self.connect(node.select.value, Edge.of(id, 0));
                 self.connect(node.select.fallback, Edge.of(id, 1));
+                _ = self.refreshPredicates(id, predicateKey(self.effect.ports, node.select));
             }
             return id;
         }
@@ -564,10 +587,11 @@ pub const EffectSummary = struct {
                     }
                     builder.replaceOperand(Edge.of(id, 0), value);
                     builder.replaceOperand(Edge.of(id, 1), fallback);
+                    const mask_changed = builder.refreshPredicates(id, key);
                     var edge = builder.uses.items[@intFromEnum(id)].first;
                     while (edge != .none) : (edge = builder.link(edge).next) {
                         const next = builder.effect.nodes.items[@intFromEnum(edge.consumer())].select;
-                        if (predicateKey(builder.effect.ports, next) == key)
+                        if (mask_changed or predicateKey(builder.effect.ports, next) == key)
                             try self.dirty.push(allocator, edge.consumer());
                     }
                 }
@@ -650,6 +674,10 @@ pub const EffectSummary = struct {
         // Specialize one arm under its incoming decision. Reuse a term
         // verbatim when neither of its children changes under the assumption.
         fn restrictDecision(self: *Builder, allocator: std.mem.Allocator, root: Id, key: u66, selected: bool) !Id {
+            // Collisions can cause extra visits, but a missing bit certifies
+            // that the subtree contains no occurrence of the predicate.
+            const bit = predicateBit(key);
+            if (self.predicateMask(root) & bit == 0) return root;
             const Frame = struct { id: Id, children: u2 = 0 };
             var pending: std.ArrayList(Frame) = .empty;
             defer pending.deinit(allocator);
@@ -664,7 +692,7 @@ pub const EffectSummary = struct {
                     continue;
                 }
                 const node = self.effect.nodes.items[@intFromEnum(id)];
-                if (node != .select) {
+                if (node != .select or self.predicateMask(id) & bit == 0) {
                     try results.put(allocator, id, id);
                     _ = pending.pop();
                     continue;
@@ -5315,4 +5343,26 @@ test "sparse compositional graph reduces repeated predicates across intervening 
     try target.appendOutput(allocator, reduced);
     const publication = try target.seal(allocator);
     try std.testing.expectEqualSlices(EffectSummary.Node, source.effect.nodes.items, publication.nodes.items);
+}
+
+test "sparse compositional graph skips branches without the assumed predicate" {
+    const allocator = std.testing.allocator;
+    var builder: EffectSummary.Builder = .{};
+    defer builder.effect.deinit(allocator);
+    defer builder.uses.deinit(allocator);
+    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const requested = EffectSummary.relationKey(0, 1, .identity);
+    var port: u32 = 2;
+    while (EffectSummary.Builder.predicateBit(EffectSummary.relationKey(0, port, .identity)) ==
+        EffectSummary.Builder.predicateBit(requested)) : (port += 1)
+    {}
+    var root: EffectSummary.Id = .no;
+    for (0..4096) |_| root = try builder.appendTerm(allocator, .{ .select = .{
+        .read = 0,
+        .write = port,
+        .value = .yes,
+        .fallback = root,
+    } });
+    var no_allocations = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try std.testing.expectEqual(root, try builder.restrictDecision(no_allocations.allocator(), root, requested, false));
 }
