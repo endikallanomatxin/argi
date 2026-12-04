@@ -38,8 +38,17 @@ pub const ReducedRelocations = struct {
 
         /// The returned publication is borrowed for the lifetime of the session.
         pub fn infer(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !*const ReducedRelocations {
+            // Publish each callee before its caller resumes lowering. Only
+            // boundaries and reduced effects survive in the session.
+            self.lowering.publication = .{ .context = self, .publish = publishInferred };
+            defer self.lowering.publication = null;
             const summary = try self.lowering.infer(function);
             return publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
+        }
+
+        fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !void {
+            const self: *Publisher = @ptrCast(@alignCast(context));
+            _ = try publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
         }
     };
 

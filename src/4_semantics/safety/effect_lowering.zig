@@ -59,9 +59,15 @@ pub const RelocationSummary = struct {
 // Cache belongs to one immutable Semantic Graph. Each allocated summary
 // keeps its address when the index grows during recursive inference.
 pub const RelocationSummaries = struct {
+    pub const Publication = struct {
+        context: *anyopaque,
+        publish: *const fn (*anyopaque, *const RelocationSummary) anyerror!void,
+    };
+
     allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
     entries: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*RelocationSummary) = .empty,
+    publication: ?Publication = null,
 
     pub fn deinit(self: *RelocationSummaries) void {
         var entries = self.entries.valueIterator();
@@ -86,7 +92,10 @@ pub const RelocationSummaries = struct {
         const summary = try self.allocator.create(RelocationSummary);
         errdefer self.allocator.destroy(summary);
         summary.* = try inferRelocationBody(self, function);
+        errdefer summary.deinitOwned(self.allocator);
         self.entries.getPtr(function).?.* = summary;
+        if (self.publication) |publication|
+            try publication.publish(publication.context, summary);
         return summary;
     }
 };

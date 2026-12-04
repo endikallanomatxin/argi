@@ -1197,9 +1197,11 @@ test "safety effect graph infers retirement from the real relocation implementat
                 var publisher = reduced.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const callee_id = graph.node(call.site.?).content.function_call.callee;
-                const callee = try publisher.infer(callee_id);
                 const caller = try publisher.infer(@enumFromInt(index));
+                // The caller's inference publishes the callee on demand.
+                try std.testing.expectEqual(@as(usize, 2), publisher.cache.count());
                 try std.testing.expectEqual(@as(usize, 0), (try publisher.lowering.infer(callee_id)).operations.capacity);
+                const callee = try publisher.infer(callee_id);
                 try std.testing.expectEqual(@as(usize, 0), (try publisher.lowering.infer(@enumFromInt(index))).operations.capacity);
                 try std.testing.expectEqual(caller, try publisher.infer(@enumFromInt(index)));
                 try std.testing.expectEqual(@as(usize, 2), publisher.cache.count());
