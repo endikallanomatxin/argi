@@ -319,7 +319,18 @@ pub const EffectSummary = struct {
         }
 
         fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
-            const term = self.followKnownAlias(original);
+            const resolved = self.followKnownAlias(original);
+            var term = resolved;
+            // Checked entry values are interchangeable on a normal exit.
+            // Keep conditional updates in their storage coordinates so a
+            // subsequent write can reduce their alias predicates locally.
+            if (@intFromEnum(resolved) < self.effect.nodes.items.len and
+                self.effect.nodes.items[@intFromEnum(resolved)] == .input)
+            {
+                const representative = self.generation_equality.representative(@intFromEnum(resolved));
+                if (self.effect.nodes.items[representative] == .input)
+                    term = @enumFromInt(representative);
+            }
             const output: Id = if (self.passed.get(term)) |value|
                 if (value) .yes else .no
             else
@@ -871,11 +882,12 @@ pub const EffectSummary = struct {
     }
 
     fn provesChecks(self: *const EffectSummary, suffix: *const EffectSummary) bool {
-        if (!suffix.checks_only) return false;
+        if (!suffix.checks_only or !suffix.has_normal_exit) return false;
         for (suffix.checks.items) |check| {
             if (check.other != null) return false;
-            const input = suffix.nodes.items[@intFromEnum(check.operand)].input;
-            if (self.outputs.items[input] != (if (check.expected) Id.yes else Id.no)) return false;
+            const operand = suffix.nodes.items[@intFromEnum(check.operand)];
+            if (operand != .input) return false;
+            if (self.outputs.items[operand.input] != (if (check.expected) Id.yes else Id.no)) return false;
         }
         return true;
     }
@@ -1013,7 +1025,7 @@ pub const EffectSummary = struct {
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items) |port, output|
             exits[port] = try imported.term(&builder, allocator, output);
-        if (std.mem.indexOfScalar(?Id, exits, null) != null) {
+        if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
@@ -3309,6 +3321,22 @@ test "sparse compositional graph propagates generation equality across a call bo
     defer combined.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), combined.checks.items.len);
     try std.testing.expect(try first.sameEffect(allocator, &combined));
+    for (combined.outputs.items) |output|
+        try std.testing.expectEqual(combined.outputs.items[0], output);
+
+    // Rebind after normalization, with a caller slot that aliases a
+    // checked slot but was absent from the callee's interface.
+    const extra: Property = .{ .region = 4, .kind = .generation };
+    var rebound = try combined.rebind(allocator, &.{ a, b, c, extra }, &.{ 0, 1, 2 });
+    defer rebound.deinit(allocator);
+    const first_generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const other_generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    var values = [_]EffectSummary.Value{ first_generation, first_generation, other_generation, other_generation };
+    const mapping = [_]u32{ 0, 1, 2, 2 };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, try rebound.executeChecked(allocator, &mapping, &values, &values, 1));
+    values[2..].* = .{ first_generation, first_generation };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try rebound.executeChecked(allocator, &mapping, &values, &values, 1));
+    try std.testing.expectEqualDeep([_]EffectSummary.Value{first_generation} ** 4, values);
 }
 
 test "sparse compositional graph shares separation across properties of a region" {
@@ -3348,7 +3376,19 @@ test "sparse compositional graph shares separation across properties of a region
     defer composed.deinit(allocator);
     try std.testing.expect(try summary.sameEffect(allocator, &composed));
 
+    var write: effect_block.Instruction.Cursor = .{ .remaining = instructions[2..3] };
+    var writer = try EffectSummary.publishInstructions(allocator, &ports, &write);
+    defer writer.deinit(allocator);
+    var check: effect_block.Instruction.Cursor = .{ .remaining = instructions[0..1] };
+    var separation = try EffectSummary.publishInstructions(allocator, &ports, &check);
+    defer separation.deinit(allocator);
+    var written_then_checked = try writer.then(allocator, &separation);
+    defer written_then_checked.deinit(allocator);
+
     var output: [4]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), written_then_checked.apply(&.{ 0, 0, 0, 0 }, &.{ false, false, true, true }, &output));
+    try std.testing.expectEqual(null, written_then_checked.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, true }, &output));
+    try std.testing.expectEqual([4]bool{ false, false, false, true }, output);
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), summary.apply(&.{ 0, 0, 0, 0 }, &.{ false, false, true, true }, &output));
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(1)), summary.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, false }, &output));
     try std.testing.expectEqual(null, summary.apply(&.{ 0, 1, 0, 1 }, &.{ false, false, true, true }, &output));
