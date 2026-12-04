@@ -1572,12 +1572,6 @@ pub const EffectSummary = struct {
                 try result.appendDistinct(allocator, &results, prefix.share());
                 continue;
             }
-            // A prefix can fail even if its successful path diverges.
-            for (prefix.checks.items) |check| {
-                if (check.origin == null) continue;
-                try result.appendDistinct(allocator, &results, try prefix.thenCompatible(allocator, &stop, null));
-                break;
-            }
             for (edges[visit.block]) |edge| {
                 if (prefix.excludesSuccessor(edge.effect)) continue;
                 var next = try prefix.thenCompatible(allocator, edge.effect, null);
@@ -1586,6 +1580,13 @@ pub const EffectSummary = struct {
                     try result.appendDistinct(allocator, &results, next.share());
                     continue;
                 }
+                // Earlier failures were already published at the edge
+                // that introduced them. A pure successor cannot add one.
+                if (edge.target != exit) for (edge.effect.checks.items) |check| {
+                    if (check.origin == null) continue;
+                    try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
+                    break;
+                };
                 const target = &headers[edge.target];
                 const index = target.effects.effects.items.len;
                 try target.effects.appendDistinct(allocator, &target.index, next.share());
