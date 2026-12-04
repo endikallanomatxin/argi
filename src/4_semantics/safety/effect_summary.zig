@@ -205,6 +205,7 @@ pub const EffectSummary = struct {
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh) return .no;
             if (left_node == .input and right_node == .input and
+                self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
                 self.known_alias.get(aliasRegion(self.effect.ports, left_node.input), aliasRegion(self.effect.ports, right_node.input)) == true) return .yes;
             return null;
         }
@@ -681,7 +682,8 @@ pub const EffectSummary = struct {
                 .fresh => if (!is_generation) return error.InvalidProperty,
                 .clear_custody => if (property.kind != .custody) return error.InvalidProperty,
                 .copy => if (!property.kind.canCopyFrom((operation.source orelse property).kind)) return error.InvalidProperty,
-                .require_same => if (!is_generation or operation.other == null or operation.other.?.kind != .generation)
+                .require_same => if (!property.kind.isGeneration() or !(operation.source orelse property).kind.isGeneration() or
+                    operation.other == null or !operation.other.?.kind.isGeneration())
                     return error.InvalidProperty,
             }
             switch (operation.action) {
@@ -1525,7 +1527,7 @@ pub const EffectSummary = struct {
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
                 .custody => if (formal.kind != .custody) return error.InvalidInterface,
-                .generation => if (formal.kind != .generation) return error.InvalidInterface,
+                .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
             const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = formal.kind });
@@ -3015,6 +3017,10 @@ test "sparse compositional graph indexes distinct generation obligations" {
     defer builder.checked_generations.deinit(allocator);
     defer builder.check_hashes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const ports = try allocator.alloc(Property, 1025);
+    builder.effect.ports = ports;
+    for (ports, 0..) |*property, port|
+        property.* = .{ .region = @intCast(port), .kind = .generation };
     const first = try builder.intern(allocator, .{ .input = 0 });
     for (1..1025) |port| {
         const second = try builder.intern(allocator, .{ .input = @intCast(port) });
@@ -3918,4 +3924,52 @@ test "sparse compositional graph composes guarded alternatives through a caller 
         }
         try std.testing.expectEqual(@as(usize, 1), normal);
     }
+}
+
+test "sparse compositional graph closes renewal without updating a snapshot of the same region" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ generation, snapshot };
+    const mapping = [_]u32{ 0, 0 };
+
+    var save: Block = .{};
+    defer save.deinit(allocator);
+    try save.emitFrom(allocator, snapshot, generation, .copy);
+    var capture = try EffectSummary.publish(allocator, &save, &ports);
+    defer capture.deinit(allocator);
+    var block: Block = .{};
+    defer block.deinit(allocator);
+    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try block.emit(allocator, generation, .fresh);
+    var iteration = try EffectSummary.publish(allocator, &block, &ports);
+    defer iteration.deinit(allocator);
+    var loop = try EffectSummary.closeLoop(allocator, &ports, &.{&iteration}, &.{});
+    defer loop.deinit(allocator);
+    var entered = try capture.thenBound(allocator, &iteration, &.{ 0, 1 });
+    defer entered.deinit(allocator);
+
+    const generation_at_entry: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    const input = [_]EffectSummary.Value{ generation_at_entry, stale };
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try entered.executeChecked(allocator, &mapping, &input, &output, 1));
+    try std.testing.expectEqualDeep(generation_at_entry, output[1]);
+    try std.testing.expect(!std.meta.eql(output[0], output[1]));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try iteration.executeChecked(allocator, &mapping, &output, &output, 2));
+
+    // There is no normal exit, but a second iteration can still fail.
+    const current = [_]EffectSummary.Value{ generation_at_entry, generation_at_entry };
+    var fails = false;
+    for (loop.effects.items) |*effect| {
+        switch (try effect.executeChecked(allocator, &mapping, &current, &output, 1)) {
+            .failure => |origin| {
+                try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(0)), origin);
+                fails = true;
+            },
+            .disabled => {},
+            .normal => return error.UnexpectedLoopExit,
+        }
+    }
+    try std.testing.expect(fails);
 }

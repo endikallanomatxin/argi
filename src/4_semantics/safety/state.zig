@@ -2106,7 +2106,7 @@ test "embedded symbolic fields keep backing across parent replacement" {
     const Effect = @import("effect_summary.zig").EffectSummary;
     const block_mod = @import("effect_block.zig");
     const storage: block_mod.Property = .{ .region = 0, .kind = .generation };
-    const snapshot: block_mod.Property = .{ .region = 1, .kind = .generation };
+    const snapshot: block_mod.Property = .{ .region = storage.region, .kind = .generation_snapshot };
     var checks: block_mod.Block = .{};
     defer checks.deinit(a);
     try checks.emitOperands(a, storage, storage, snapshot, .require_same);
@@ -2115,6 +2115,6 @@ test "embedded symbolic fields keep backing across parent replacement" {
 
     const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = @intFromEnum(current.generation) } };
     const expired: Effect.Value = .{ .generation = .{ .invocation = 0, .name = @intFromEnum(first.generation) } };
-    try std.testing.expectEqualDeep(Effect.Outcome.normal, effect.checkEntry(&.{ 0, 1 }, &[_]Effect.Value{ generation, generation }, 1, null));
-    try std.testing.expectEqualDeep(Effect.Outcome{ .failure = @enumFromInt(0) }, effect.checkEntry(&.{ 0, 1 }, &[_]Effect.Value{ generation, expired }, 1, null));
+    try std.testing.expectEqualDeep(Effect.Outcome.normal, effect.checkEntry(&.{ 0, 0 }, &[_]Effect.Value{ generation, generation }, 1, null));
+    try std.testing.expectEqualDeep(Effect.Outcome{ .failure = @enumFromInt(0) }, effect.checkEntry(&.{ 0, 0 }, &[_]Effect.Value{ generation, expired }, 1, null));
 }

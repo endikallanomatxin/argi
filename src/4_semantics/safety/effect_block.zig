@@ -10,14 +10,20 @@ pub const Property = struct {
         authority,
         observation,
         generation,
+        generation_snapshot,
         custody,
 
         pub fn isBoolean(self: Kind) bool {
-            return self != .generation and self != .custody;
+            return !self.isGeneration() and self != .custody;
+        }
+
+        pub fn isGeneration(self: Kind) bool {
+            return self == .generation or self == .generation_snapshot;
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
-            return self == source or (self.isBoolean() and source.isBoolean());
+            return self == source or (self.isBoolean() and source.isBoolean()) or
+                (self.isGeneration() and source.isGeneration());
         }
     };
 };
@@ -120,7 +126,7 @@ pub const Block = struct {
     pub fn emitOperands(self: *Block, allocator: std.mem.Allocator, property: Property, source: Property, other: ?Property, action: Action) !void {
         const is_generation = property.kind == .generation;
         switch (action) {
-            .require_same => if (!is_generation or source.kind != .generation or other == null or other.?.kind != .generation) return error.InvalidProperty,
+            .require_same => if (!property.kind.isGeneration() or !source.kind.isGeneration() or other == null or !other.?.kind.isGeneration()) return error.InvalidProperty,
             .fresh => if (!is_generation or source.kind != .generation) return error.InvalidProperty,
             .copy => if (!property.kind.canCopyFrom(source.kind)) return error.InvalidProperty,
             .clear_custody => if (property.kind != .custody or source.kind != .custody) return error.InvalidProperty,

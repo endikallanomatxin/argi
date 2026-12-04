@@ -2078,3 +2078,12 @@ storage path and carry the generation snapshot on observations. A
 dereference or opaque selector requires referent or domain evidence because
 it can retarget. Merging observation identities by partition alone would
 discard the distinction needed to reject stale views.
+
+The effect interface now distinguishes a storage generation from a captured
+generation of that same region. Both properties carry the same kind of
+generation token. Copy captures it, fresh updates the storage property,
+and equality checks compare their tokens. Binding both to the same actual
+region does not prove token equality. This lets a reduced loop retain a
+failure from a later iteration without assigning a new storage coordinate
+to each incarnation. The production loop state still needs to supply these
+properties for reachable symbolic values and propagate custody separately.
