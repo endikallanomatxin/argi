@@ -7,7 +7,6 @@ const Graph = @import("../global/graph.zig");
 pub const RelocationSummary = struct {
     pub const Operation = union(enum) {
         stop,
-        repeat_forever,
         move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
         invalidate: struct { region: Region, site: Graph.GlobalNodeId },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
@@ -19,7 +18,7 @@ pub const RelocationSummary = struct {
 
         pub fn elementary(self: Operation) ?Elementary {
             return switch (self) {
-                .call, .repeat_forever => null,
+                .call => null,
                 .stop => stop: {
                     var instructions: relocation_semantics.Instructions = .{ .len = 1 };
                     instructions.storage[0] = .{ .operation = .stop };
@@ -41,6 +40,7 @@ pub const RelocationSummary = struct {
     formals: []const Graph.GlobalBindingId = &.{},
     has_normal_exit: bool = true,
     operations: std.ArrayList(Operation) = .empty,
+    backedge_start: ?usize = null,
 
     fn releaseOperations(self: *RelocationSummary, allocator: std.mem.Allocator) void {
         for (self.operations.items) |operation| {
@@ -136,7 +136,7 @@ fn inferRelocationBody(
     var current = flow.entry;
     while (current != flow.normal_exit and current != flow.return_exit) {
         if (visited[current]) |start| {
-            try result.operations.insert(allocator, start, .repeat_forever);
+            result.backedge_start = start;
             result.has_normal_exit = false;
             break;
         }
@@ -164,7 +164,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
     const used: Region = @enumFromInt(0);
     for (summary.operations.items) |operation| {
         const ports = switch (operation) {
-            .stop, .repeat_forever => &.{},
+            .stop => &.{},
             .move => |*move| &move.regions,
             .invalidate => |*effect| (&effect.region)[0..1],
             .call => |call| call.mapping,
@@ -186,7 +186,7 @@ fn compactRelocationBoundary(allocator: std.mem.Allocator, summary: *RelocationS
         if (port) |mapped| formals[@intFromEnum(mapped)] = binding;
     }
     for (summary.operations.items) |*operation| switch (operation.*) {
-        .stop, .repeat_forever => {},
+        .stop => {},
         .move => |*move| {
             for (&move.regions) |*port| port.* = remap[@intFromEnum(port.*)].?;
         },

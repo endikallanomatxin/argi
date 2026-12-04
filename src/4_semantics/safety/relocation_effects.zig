@@ -62,7 +62,7 @@ pub const ReducedRelocations = struct {
     }
 
     const InstructionStream = struct {
-        summary: *const relocation.RelocationSummary,
+        operations: []const relocation.RelocationSummary.Operation,
         sites: *std.ArrayList(DiagnosticSite),
         index: usize,
         operation_site: ?Site = null,
@@ -71,8 +71,8 @@ pub const ReducedRelocations = struct {
 
         pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_block.Instruction {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
-                if (self.index == self.summary.operations.items.len) return null;
-                const elementary = self.summary.operations.items[self.index].elementary() orelse return null;
+                if (self.index == self.operations.len) return null;
+                const elementary = self.operations[self.index].elementary() orelse return null;
                 self.operation_site = elementary.site;
                 self.instructions = elementary.instructions;
                 self.index += 1;
@@ -157,7 +157,17 @@ pub const ReducedRelocations = struct {
             const id = std.math.cast(u32, region) orelse return error.InvalidInterface;
             ports[region * region_width ..][0..region_width].* = semantics.regionPorts(id);
         }
-        var result = try compileSequence(allocator, summary, ports, &sites, cache, lowering, 0);
+        const operations = summary.operations.items;
+        var result = if (summary.backedge_start) |start| loop: {
+            var prefix = try compileSequence(allocator, operations[0..start], ports, &sites, cache, lowering);
+            defer prefix.deinit(allocator);
+            if (!prefix.has_normal_exit) break :loop prefix.share();
+            var body = try compileSequence(allocator, operations[start..], ports, &sites, cache, lowering);
+            defer body.deinit(allocator);
+            var closed = try body.repeatForever(allocator);
+            defer closed.deinit(allocator);
+            break :loop try prefix.then(allocator, &closed);
+        } else try compileSequence(allocator, operations, ports, &sites, cache, lowering);
         errdefer result.deinit(allocator);
         const effect = &result;
         var diagnostic_count: usize = 0;
@@ -173,30 +183,24 @@ pub const ReducedRelocations = struct {
         return .{ .effect = effect.*, .diagnostic_sites = live_sites };
     }
 
-    fn compileSequence(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, ports: []const Property, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries, start: usize) anyerror!EffectSummary {
+    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
-        var index = start;
-        while (index < summary.operations.items.len) {
+        var index: usize = 0;
+        while (index < operations.len) {
             if (result) |effect| {
                 if (!effect.has_normal_exit) break;
             }
-            var next = switch (summary.operations.items[index]) {
+            var next = switch (operations[index]) {
                 else => elementary: {
                     var stream: InstructionStream = .{
-                        .summary = summary,
+                        .operations = operations,
                         .sites = sites,
                         .index = index,
                     };
                     const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
                     index = stream.index;
                     break :elementary effect;
-                },
-                .repeat_forever => loop: {
-                    var body = try compileSequence(allocator, summary, ports, sites, cache, lowering, index + 1);
-                    defer body.deinit(allocator);
-                    index = summary.operations.items.len;
-                    break :loop try body.repeatForever(allocator);
                 },
                 .call => |call| {
                     index += 1;

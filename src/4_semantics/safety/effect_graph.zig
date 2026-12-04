@@ -411,8 +411,9 @@ pub fn stitchOracle(
     target: *CheckedWrites,
     mapping: []const Region,
 ) (std.mem.Allocator.Error || error{ TooManyRegions, UnsupportedBody })!void {
+    if (self.backedge_start != null) return error.UnsupportedBody;
     for (self.operations.items) |operation| switch (operation) {
-        .stop, .repeat_forever => return error.UnsupportedBody,
+        .stop => return error.UnsupportedBody,
         .move => |regions| try appendRelocation(
             allocator,
             target,
