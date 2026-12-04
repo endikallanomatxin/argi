@@ -1,5 +1,6 @@
 //! Ordered safety requirements and state updates of storage relocation.
 
+pub const Region = enum(u32) { _ };
 pub const State = enum(u1) { vacant, occupied };
 pub const separation_step = std.math.maxInt(u32);
 const std = @import("std");

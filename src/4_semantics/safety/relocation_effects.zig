@@ -1,6 +1,6 @@
 //! Lower inferred relocation contracts into reduced safety summaries.
 const std = @import("std");
-const relocation = @import("effect_graph.zig");
+const relocation = @import("effect_lowering.zig");
 const effect_block = @import("effect_block.zig");
 const Property = effect_block.Property;
 const DiagnosticId = effect_block.DiagnosticId;
@@ -57,7 +57,7 @@ pub const ReducedRelocations = struct {
         sites: *std.ArrayList(DiagnosticSite),
         index: usize,
         operation_site: ?Site = null,
-        instructions: ?relocation.RelocationInstructions = null,
+        instructions: ?semantics.Instructions = null,
         offset: usize = 0,
 
         pub fn next(self: *MoveStream, allocator: std.mem.Allocator) !?effect_block.Instruction {
@@ -72,7 +72,7 @@ pub const ReducedRelocations = struct {
                     },
                     .move => |move| {
                         self.operation_site = move.site;
-                        self.instructions = relocation.relocationInstructions(move.regions);
+                        self.instructions = semantics.instructions(.{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) });
                     },
                     .invalidate => |invalidate| {
                         self.operation_site = invalidate.site;

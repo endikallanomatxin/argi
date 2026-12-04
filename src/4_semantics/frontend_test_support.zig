@@ -1181,7 +1181,7 @@ test "safety effect graph infers retirement from the real relocation implementat
     _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
-            var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+            var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
             defer summaries.deinit();
             for (graph.functions.items, 0..) |function, index| {
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_impl_transfer_Manager"))
@@ -1215,8 +1215,8 @@ test "safety effect graph infers retirement from the real relocation implementat
                 defer round_trip.deinit(allocator);
                 const first: effects.Region = @enumFromInt(0);
                 const second: effects.Region = @enumFromInt(1);
-                try summary.stitch(allocator, &round_trip, &.{ first, second });
-                try summary.stitch(allocator, &round_trip, &.{ second, first });
+                try effects.stitchOracle(summary, allocator, &round_trip, &.{ first, second });
+                try effects.stitchOracle(summary, allocator, &round_trip, &.{ second, first });
                 var retired = [2]bool{ false, false };
                 try std.testing.expectEqual(null, round_trip.applyWithAccess(&input, &retired, &.{ true, true }));
                 try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, input);
@@ -1224,7 +1224,7 @@ test "safety effect graph infers retirement from the real relocation implementat
 
                 var effect: effects.CheckedWrites = .{};
                 defer effect.deinit(allocator);
-                try summary.stitch(allocator, &effect, &.{ first, second });
+                try effects.stitchOracle(summary, allocator, &effect, &.{ first, second });
                 for ([_][2]bool{ .{ false, true }, .{ true, false } }, 0..) |writable, denied| {
                     var untouched = [2]effects.State{ .occupied, .vacant };
                     var no_retirement = [2]bool{ false, false };
@@ -1239,7 +1239,7 @@ test "safety effect graph infers retirement from the real relocation implementat
                 var aliased: effects.CheckedWrites = .{};
                 defer aliased.deinit(allocator);
                 const same: effects.Region = @enumFromInt(0);
-                try summary.stitch(allocator, &aliased, &.{ same, same });
+                try effects.stitchOracle(summary, allocator, &aliased, &.{ same, same });
                 for ([_]effects.State{ .occupied, .vacant }) |state| {
                     var storage = [1]effects.State{state};
                     var no_retirement = [1]bool{false};
@@ -1265,14 +1265,14 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_owned"))
                     continue;
 
-                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
                 try std.testing.expectEqual(@as(usize, 1), summaries.entries.count());
 
                 var effect: effects.CheckedWrites = .{};
                 defer effect.deinit(allocator);
-                try summary.stitch(allocator, &effect, &.{ @enumFromInt(0), @enumFromInt(1) });
+                try effects.stitchOracle(summary, allocator, &effect, &.{ @enumFromInt(0), @enumFromInt(1) });
                 var storage = [2]effects.State{ .occupied, .vacant };
                 var retired = [2]bool{ false, false };
                 try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true }));
@@ -1286,7 +1286,7 @@ test "safety effect graph projects relocation from a Virtual contract" {
                 }) |mapping| {
                     var baseline: effects.CheckedWrites = .{};
                     defer baseline.deinit(allocator);
-                    try summary.stitch(allocator, &baseline, &mapping);
+                    try effects.stitchOracle(summary, allocator, &baseline, &mapping);
                     for (0..64) |entry| {
                         var occupied = [2]bool{ entry & 1 != 0, entry & 2 != 0 };
                         var observed = [2]bool{ entry & 4 != 0, entry & 8 != 0 };
@@ -1329,12 +1329,11 @@ test "safety effect graph derives a four-region interface from compiled calls" {
     defer environment.deinit();
     _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            const effects = @import("safety/effect_graph.zig");
             for (graph.functions.items, 0..) |function, index| {
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
                     continue;
 
-                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
                 try std.testing.expectEqual(@as(usize, 5), function.input.len);
@@ -1374,7 +1373,7 @@ test "sparse compositional graph matches inferred relocation effects against con
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
                     continue;
 
-                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
                 var reduced_memory = std.testing.FailingAllocator.init(allocator, .{});
@@ -1400,7 +1399,7 @@ test "sparse compositional graph matches inferred relocation effects against con
                 for (bindings, 0..) |mapping, binding_index| {
                     var baseline: effects.CheckedWrites = .{};
                     defer baseline.deinit(allocator);
-                    try summary.stitch(allocator, &baseline, &mapping);
+                    try effects.stitchOracle(summary, allocator, &baseline, &mapping);
                     const width: usize = if (binding_index == 0) 4 else 3;
                     for (0..(@as(usize, 1) << @intCast(3 * width))) |bits| {
                         var occupied: [4]bool = undefined;
@@ -1479,7 +1478,7 @@ test "sparse compositional graph publishes temporal invalidation from a Virtual 
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "apply_edit"))
                     continue;
 
-                var summaries: effects.RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
                 defer summaries.deinit();
                 const summary = try summaries.infer(@enumFromInt(index));
                 var publication = try reduced_effects.ReducedRelocations.init(allocator, summary);

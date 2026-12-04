@@ -308,9 +308,9 @@ test "storage overlap respects union layout without merging field identities" {
     // Bind one reduced relocation to both layouts using the production
     // overlap query. The two field coordinates stay distinct in both cases.
     const EffectSummary = @import("effect_summary.zig").EffectSummary;
-    const effects = @import("effect_graph.zig");
+    const relocation_model = @import("relocation_semantics.zig");
     const Stream = struct {
-        instructions: effects.RelocationInstructions,
+        instructions: relocation_model.Instructions,
         index: usize = 0,
 
         pub fn next(self: *@This(), _: std.mem.Allocator) !?@import("effect_block.zig").Instruction {
@@ -319,8 +319,7 @@ test "storage overlap respects union layout without merging field identities" {
             return self.instructions.storage[self.index];
         }
     };
-    var stream: Stream = .{ .instructions = effects.relocationInstructions(.{ @enumFromInt(0), @enumFromInt(1) }) };
-    const relocation_model = @import("relocation_semantics.zig");
+    var stream: Stream = .{ .instructions = relocation_model.instructions(.{ 0, 1 }) };
     const effect = try EffectSummary.publishInstructions(a, &relocation_model.ports, &stream);
     const input = [_]EffectSummary.Value{
         .{ .boolean = true },
