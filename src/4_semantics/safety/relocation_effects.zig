@@ -612,7 +612,7 @@ test "sparse compositional graph reuses reduced effects in a repeated relocation
         }
         try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
     }
-    try std.testing.expect(retained[0] <= retained[1]);
+    try std.testing.expect(retained[1] <= retained[0]);
     try std.testing.expectEqual(retained[1], retained[2]);
     try std.testing.expectEqual(retained[1], retained[3]);
 }

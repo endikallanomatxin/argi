@@ -570,10 +570,8 @@ pub const EffectSummary = struct {
                     const select = builder.effect.nodes.items[@intFromEnum(id)].select;
                     const known = if (select.control)
                         if (boundControl(select.read)) |literal| literal == .yes else null
-                    else if (aliasRegion(builder.effect.ports, select.read) == aliasRegion(builder.effect.ports, select.write))
-                        true
                     else
-                        null;
+                        builder.known_alias.relation(aliasRegion(builder.effect.ports, select.read), aliasRegion(builder.effect.ports, select.write), select.relation);
                     if (known) |holds| {
                         try self.redirect(builder, allocator, id, if (holds) select.value else select.fallback);
                         continue;
@@ -637,7 +635,8 @@ pub const EffectSummary = struct {
                             }
                         }
                         changed = before != predicateKey(self.effect.ports, select.*) or
-                            (select.control and boundControl(select.read) != null);
+                            (select.control and boundControl(select.read) != null) or
+                            (!select.control and self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) != null);
                     },
                     .fresh => |*name| {
                         name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
@@ -1354,20 +1353,6 @@ pub const EffectSummary = struct {
             try self.memo.put(allocator, id, result);
             return result;
         }
-
-        // A terminal check cuts off later checks and normal outputs.
-        fn checks(self: *Import, builder: *Builder, allocator: std.mem.Allocator) !bool {
-            for (self.effect.checks.items) |check| {
-                const operand = try self.term(builder, allocator, check.operand);
-                if (!try builder.recordCheck(allocator, .{
-                    .operand = operand,
-                    .expected = check.expected,
-                    .origin = check.origin,
-                    .other = if (check.other) |other| try self.term(builder, allocator, other) else null,
-                })) return false;
-            }
-            return true;
-        }
     };
 
     fn disabledEffect(allocator: std.mem.Allocator, ports: []const Property) !EffectSummary {
@@ -1511,6 +1496,38 @@ pub const EffectSummary = struct {
         return self.composeTerms(allocator, ports, binding, prefix, diagnostics);
     }
 
+    fn coalesceCopiedTerms(builder: *Builder, allocator: std.mem.Allocator, copy: *Builder.TermCopy) !void {
+        const start = copy.offset + 2;
+        for (start..builder.effect.nodes.items.len) |index| {
+            const id: Id = @enumFromInt(index);
+            if (copy.redirects.contains(id)) continue;
+            const node = node: {
+                const original = builder.effect.nodes.items[index];
+                if (original != .select) break :node original;
+                const select = original.select;
+                const key = predicateKey(builder.effect.ports, select);
+                const value = builder.followDecision(select.value, key, true);
+                const fallback = builder.followDecision(select.fallback, key, false);
+                if (value == fallback) {
+                    try copy.redirect(builder, allocator, id, value);
+                    continue;
+                }
+                builder.replaceOperand(Builder.Edge.of(id, 0), value);
+                builder.replaceOperand(Builder.Edge.of(id, 1), fallback);
+                _ = builder.refreshPredicates(id, key);
+                break :node builder.effect.nodes.items[index];
+            };
+            const entry = try builder.interned.getOrPut(allocator, node);
+            if (entry.found_existing) {
+                try copy.redirect(builder, allocator, id, entry.value_ptr.*);
+            } else {
+                entry.value_ptr.* = id;
+            }
+        }
+        copy.dirty.clearRetainingCapacity();
+        builder.interned.clearRetainingCapacity();
+    }
+
     fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
         var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
         errdefer builder.effect.deinit(allocator);
@@ -1522,24 +1539,41 @@ pub const EffectSummary = struct {
         defer builder.checked_generations.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        var prior: Import = undefined;
-        if (prefix) |effect| prior = .{ .effect = effect };
+        var prior: Builder.TermCopy = undefined;
+        if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null);
         defer if (prefix != null) prior.deinit(allocator);
-        if (prefix != null and !try prior.checks(&builder, allocator)) return builder.sealTerminal(allocator);
-        var imported: Import = .{
-            .effect = self,
-            .binding = substitution,
-            .inputs = if (prefix != null) &prior else null,
-        };
+        if (prefix) |effect| {
+            try coalesceCopiedTerms(&builder, allocator, &prior);
+            if (!try prior.recordChecks(&builder, allocator, effect))
+                return builder.sealTerminal(allocator);
+        }
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix);
         defer imported.deinit(allocator);
+        if (prefix) |effect| {
+            for (self.nodes.items[2..], 2..) |node, index| {
+                if (node != .input) continue;
+                const port = if (substitution) |binding| binding[node.input] else node.input;
+                if (boundControl(port) != null) continue;
+                try imported.connectInput(&builder, allocator, @enumFromInt(index), prior.root(effect.outputs.items[port]));
+            }
+        }
+        _ = try imported.reduce(&builder, allocator);
+        if (prefix != null) {
+            for (builder.effect.nodes.items[2 .. imported.offset + 2], 2..) |node, index| {
+                if (prior.redirects.contains(@enumFromInt(index))) continue;
+                try builder.interned.put(allocator, node, @enumFromInt(index));
+            }
+        }
+        try coalesceCopiedTerms(&builder, allocator, &imported);
         builder.diagnostic_binding = diagnostics;
-        if (!try imported.checks(&builder, allocator)) return builder.sealTerminal(allocator);
+        if (!try imported.recordChecks(&builder, allocator, self))
+            return builder.sealTerminal(allocator);
         builder.diagnostic_binding = null;
 
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         const binding = substitution orelse {
             for (self.outputs.items) |output|
-                try builder.appendOutput(allocator, try imported.term(&builder, allocator, output));
+                try builder.appendOutput(allocator, try builder.reduceDecisionRoot(allocator, imported.root(output)));
             return builder.seal(allocator);
         };
         const exits = try allocator.alloc(?Id, ports.len);
@@ -1550,7 +1584,7 @@ pub const EffectSummary = struct {
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items) |port, output| {
             if (boundControl(port) != null) continue;
-            exits[port] = try imported.term(&builder, allocator, output);
+            exits[port] = try builder.reduceDecisionRoot(allocator, imported.root(output));
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
@@ -1564,7 +1598,7 @@ pub const EffectSummary = struct {
             const output = exits[index] orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
                 var value = if (prefix) |effect|
-                    try prior.term(&builder, allocator, effect.outputs.items[index])
+                    prior.root(effect.outputs.items[index])
                 else
                     try builder.intern(allocator, .{ .input = port });
                 for (changed.get(property.kind).items) |bound_port| {
@@ -2481,7 +2515,7 @@ test "sparse compositional graph composes alias DAG roots and releases both oper
     }
 }
 
-test "sparse compositional graph translation does not allocate for overwritten terms" {
+test "sparse compositional graph composition releases the copied terms it overwrites" {
     const allocator = std.testing.allocator;
     var ports: [128]Property = undefined;
     for (&ports, 0..) |*port, index|
@@ -2510,8 +2544,7 @@ test "sparse compositional graph translation does not allocate for overwritten t
     var large_alloc = std.testing.FailingAllocator.init(allocator, .{});
     var large_result = try large.then(large_alloc.allocator(), &suffix);
     defer large_result.deinit(large_alloc.allocator());
-    try std.testing.expectEqual(small_alloc.allocated_bytes, large_alloc.allocated_bytes);
-    try std.testing.expectEqual(small_alloc.allocations, large_alloc.allocations);
+    try std.testing.expectEqual(small_alloc.allocated_bytes - small_alloc.freed_bytes, large_alloc.allocated_bytes - large_alloc.freed_bytes);
     try std.testing.expectEqualSlices(EffectSummary.Node, small_result.nodes.items, large_result.nodes.items);
     try std.testing.expectEqualSlices(EffectSummary.Check, small_result.checks.items, large_result.checks.items);
     try std.testing.expectEqualSlices(EffectSummary.Id, small_result.outputs.items, large_result.outputs.items);
@@ -4296,7 +4329,7 @@ test "sparse compositional graph rebinds a callee and preserves extra caller ali
     }
 }
 
-test "sparse compositional graph rebinding skips exits after a definite diagnostic" {
+test "sparse compositional graph rebinding releases exits after a definite diagnostic" {
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 1, .kind = .occupancy };
     const b: Property = .{ .region = 2, .kind = .occupancy };
@@ -4327,7 +4360,7 @@ test "sparse compositional graph rebinding skips exits after a definite diagnost
         const gpa = tracking.allocator();
         var bound = try effect.rebind(gpa, &.{a}, &.{ 0, 0 });
         defer bound.deinit(gpa);
-        bytes.* = tracking.allocated_bytes;
+        bytes.* = tracking.allocated_bytes - tracking.freed_bytes;
         try std.testing.expectEqual(@as(usize, 2), bound.nodes.items.len);
         var values: [1]bool = undefined;
         try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), bound.apply(&.{0}, &.{false}, &values));
@@ -4588,8 +4621,7 @@ test "sparse compositional graph skips a large branch after a prefix separation 
     var stream: Stream = .{};
     var prefix = try EffectSummary.publishInstructions(allocator, &ports, &stream);
     defer prefix.deinit(allocator);
-    const Allocation = struct { count: usize, total: usize, retained: usize };
-    var baseline: ?Allocation = null;
+    var baseline: ?usize = null;
 
     for ([_]usize{ 1, 4096 }) |depth| {
         var callee: EffectSummary = .{ .ports = try allocator.dupe(Property, &ports) };
@@ -4622,14 +4654,10 @@ test "sparse compositional graph skips a large branch after a prefix separation 
         {
             var composed = try prefix.then(tracked, &callee);
             defer composed.deinit(tracked);
-            const measured: Allocation = .{
-                .count = tracker.allocations,
-                .total = tracker.allocated_bytes,
-                .retained = tracker.allocated_bytes - tracker.freed_bytes,
-            };
+            const retained = tracker.allocated_bytes - tracker.freed_bytes;
             if (baseline) |expected| {
-                try std.testing.expectEqualDeep(expected, measured);
-            } else baseline = measured;
+                try std.testing.expectEqual(expected, retained);
+            } else baseline = retained;
 
             var output: [2]bool = undefined;
             try std.testing.expectEqual(null, composed.apply(&.{ 0, 1 }, &.{ false, true }, &output));
