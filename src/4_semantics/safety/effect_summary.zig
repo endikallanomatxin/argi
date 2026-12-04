@@ -944,20 +944,26 @@ pub const EffectSummary = struct {
             return if (self.binding) |binding| binding[port] else port;
         }
 
+        const Entry = union(enum) {
+            port: u32,
+            producer: Term,
+            literal: Id,
+        };
+
+        // A boundary connection can feed either a value operand or a
+        // control predicate. Both select the same caller exit snapshot.
+        fn entry(self: *Import, formal: u32) Entry {
+            const port = self.coordinate(formal);
+            if (self.binding != null) {
+                if (boundControl(port)) |literal| return .{ .literal = literal };
+            }
+            const prefix = self.inputs orelse return .{ .port = port };
+            return .{ .producer = .{ .source = prefix, .id = prefix.effect.outputs.items[port] } };
+        }
+
         const Term = struct {
             source: *Import,
             id: Id,
-
-            fn resolve(self: Term) Term {
-                const node = self.source.effect.nodes.items[@intFromEnum(self.id)];
-                if (node != .input) return self;
-                const port = self.source.coordinate(node.input);
-                if (self.source.binding != null) {
-                    if (boundControl(port)) |literal| return .{ .source = self.source, .id = literal };
-                }
-                const prefix = self.source.inputs orelse return self;
-                return .{ .source = prefix, .id = prefix.effect.outputs.items[port] };
-            }
         };
 
         const Frame = struct {
@@ -970,15 +976,19 @@ pub const EffectSummary = struct {
         fn term(self: *Import, builder: *Builder, allocator: std.mem.Allocator, id: Id) (std.mem.Allocator.Error || error{GraphTooLarge})!Id {
             if (id == .no or id == .yes) return id;
             if (self.memo.get(id)) |existing| return existing;
-            const root = (Term{ .source = self, .id = id }).resolve();
-            if (root.source != self) {
-                // A direct boundary binding carries no alias assumptions.
-                // Cache the translation by its producer, even when many
-                // distinct input leaves lead to that same producer.
-                const value = try root.source.term(builder, allocator, root.id);
-                try self.memo.put(allocator, id, value);
-                return value;
-            }
+            const root: Term = .{ .source = self, .id = id };
+            const root_node = self.effect.nodes.items[@intFromEnum(id)];
+            if (root_node == .input) switch (self.entry(root_node.input)) {
+                .producer => |producer| {
+                    // With no branch assumptions, cache the caller producer
+                    // independently of the number of callee ports consuming it.
+                    const value = try producer.source.term(builder, allocator, producer.id);
+                    try self.memo.put(allocator, id, value);
+                    return value;
+                },
+                .literal => |literal| return literal,
+                .port => {},
+            };
             self.pending.clearRetainingCapacity();
             self.assumptions.clearRetainingCapacity();
             var current = root;
@@ -1000,31 +1010,27 @@ pub const EffectSummary = struct {
                             try current.source.memo.put(allocator, current.id, translated);
                             break :descend translated;
                         },
-                        .input => |port| {
-                            const resolved = current.resolve();
-                            if (resolved.source == current.source and resolved.id == current.id)
-                                break :descend try builder.intern(allocator, .{ .input = current.source.coordinate(port) });
-                            current = resolved;
+                        .input => |port| switch (current.source.entry(port)) {
+                            .port => |mapped| break :descend try builder.intern(allocator, .{ .input = mapped }),
+                            .producer => |producer| current = producer,
+                            .literal => |literal| break :descend literal,
                         },
                         .select => |select| {
                             var control_port: ?u32 = null;
                             const key = if (select.control) guard: {
-                                var port = current.source.coordinate(select.read);
-                                if (boundControl(port)) |literal| {
-                                    current.id = if (literal == .yes) select.value else select.fallback;
-                                    continue;
-                                }
-                                if (current.source.inputs) |prefix| {
-                                    const control_root = prefix.effect.outputs.items[port];
-                                    switch (prefix.effect.nodes.items[@intFromEnum(control_root)]) {
-                                        .constant => |value| {
-                                            current.id = if (value) select.value else select.fallback;
-                                            continue;
-                                        },
-                                        .input => |input| port = input,
-                                        else => unreachable, // Published control ports are immutable.
-                                    }
-                                }
+                                const control: Node = switch (current.source.entry(select.read)) {
+                                    .port => |port| .{ .input = port },
+                                    .literal => |literal| .{ .constant = literal == .yes },
+                                    .producer => |producer| producer.source.effect.nodes.items[@intFromEnum(producer.id)],
+                                };
+                                const port = switch (control) {
+                                    .input => |port| port,
+                                    .constant => |value| {
+                                        current.id = if (value) select.value else select.fallback;
+                                        continue;
+                                    },
+                                    else => unreachable, // Published control ports are immutable.
+                                };
                                 if (builder.interned.get(.{ .input = port })) |input| {
                                     if (builder.passed.get(input)) |value| {
                                         current.id = if (value) select.value else select.fallback;
