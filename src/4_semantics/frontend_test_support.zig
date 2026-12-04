@@ -2079,6 +2079,10 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
         \\select := (.flag: Bool) -> (.result: Outcome) {
         \\    if flag { result = ..ok 42 } else { result = ..failed }
         \\}
+        \\forward := (.outcome: Outcome) -> (.result: Outcome) {
+        \\    result = outcome
+        \\    return
+        \\}
         \\is_ok := (.outcome: Outcome) -> (.result: Bool) {
         \\    match outcome {
         \\        ..ok captured {
@@ -2090,7 +2094,8 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
         \\}
         \\check := (.flag: Bool) -> (.result: Bool) {
         \\    outcome := select(flag)
-        \\    result = is_ok(outcome)
+        \\    forwarded := forward(outcome)
+        \\    result = is_ok(forwarded)
         \\}
         \\main := () -> () {
         \\    if check(true) {} else { abort }

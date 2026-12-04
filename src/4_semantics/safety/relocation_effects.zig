@@ -323,7 +323,11 @@ pub const ReducedRelocations = struct {
                                 const operation: effect_instruction.Instruction.PropertyOperation =
                                     if (value == .binding_use and locals.contains(value.binding_use))
                                         .{ .target = target, .source = ports.items[locals.get(value.binding_use).?], .action = .copy }
-                                    else switch (try relocation.resolveControl(graph, input, update.operand)) {
+                                    else if (update.kind == .choice_tag) choice: {
+                                        if (value != .binding_use) return error.UnsupportedBody;
+                                        const coordinate = choiceCoordinate(&locals, boundary.items, value.binding_use) orelse return error.UnsupportedBody;
+                                        break :choice .{ .target = target, .source = ports.items[coordinate], .action = .copy };
+                                    } else switch (try relocation.resolveControl(graph, input, update.operand)) {
                                         .literal => |boolean| .{ .target = target, .action = .{ .set = boolean } },
                                         .input => |ordinal| .{ .target = target, .source = .{ .region = @intCast(ordinal), .kind = .control }, .action = .copy },
                                     };
