@@ -123,7 +123,9 @@ pub const ReducedRelocations = struct {
             for (binding[index * region_width ..][0..region_width], 0..) |*slot, offset|
                 slot.* = try std.math.add(u32, start, @intCast(offset));
         }
-        return callee.effect.composeBound(allocator, ports, binding, prefix, diagnostics);
+        // The prefix already lives in this function's coordinates.
+        const interface = if (prefix) |prior| prior.ports else ports;
+        return callee.effect.composeBound(allocator, interface, binding, prefix, diagnostics);
     }
 
     fn deinitCache(allocator: std.mem.Allocator, cache: *Cache) void {

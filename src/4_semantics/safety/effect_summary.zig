@@ -976,9 +976,7 @@ pub const EffectSummary = struct {
 
     pub fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
         if (prefix) |effect| {
-            if (effect.ports.len != ports.len) return error.InvalidInterface;
-            for (effect.ports, ports) |left, right|
-                if (!std.meta.eql(left, right)) return error.InvalidInterface;
+            if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len) return error.InvalidInterface;
         if (self.owner != null and self.ports.len == ports.len) positional: {
@@ -988,11 +986,15 @@ pub const EffectSummary = struct {
             if (diagnostics) |remap| return self.bindDiagnostics(allocator, remap);
             return self.share();
         }
-        var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
-        defer coordinates.deinit(allocator);
-        for (ports) |port| {
-            const entry = try coordinates.getOrPut(allocator, port);
-            if (entry.found_existing) return error.InvalidInterface;
+        // A published prefix already certifies an identical interface.
+        // Only a new interface needs a uniqueness index.
+        if (prefix == null or prefix.?.owner == null) {
+            var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
+            defer coordinates.deinit(allocator);
+            for (ports) |port| {
+                const entry = try coordinates.getOrPut(allocator, port);
+                if (entry.found_existing) return error.InvalidInterface;
+            }
         }
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
@@ -1073,13 +1075,16 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    fn sameInterface(left: []const Property, right: []const Property) bool {
+        if (left.len != right.len) return false;
+        if (left.ptr == right.ptr) return true;
+        for (left, right) |a, b|
+            if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+
     fn checkInterface(first: *const EffectSummary, second: *const EffectSummary) !void {
-        if (first.ports.len != second.ports.len) return error.InvalidInterface;
-        if (first.ports.ptr != second.ports.ptr) {
-            for (first.ports, second.ports) |left_port, right_port| {
-                if (!std.meta.eql(left_port, right_port)) return error.InvalidInterface;
-            }
-        }
+        if (!sameInterface(first.ports, second.ports)) return error.InvalidInterface;
     }
 
     fn excludesSuccessor(first: *const EffectSummary, second: *const EffectSummary) bool {
@@ -4104,6 +4109,33 @@ test "sparse compositional graph rebinds diagnostics without copying large exits
         }
         try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
         try std.testing.expectEqual(original_allocator.allocated_bytes, original_allocator.freed_bytes);
+    }
+    try std.testing.expectEqual(allocated[0], allocated[1]);
+}
+
+test "sparse compositional graph reuses a large published interface when binding a terminal prefix" {
+    const allocator = std.testing.allocator;
+    var allocated: [2]usize = undefined;
+    for ([_]usize{ 2, 4096 }, &allocated) |count, *bytes| {
+        const ports = try allocator.alloc(Property, count);
+        defer allocator.free(ports);
+        for (ports, 0..) |*port, index|
+            port.* = .{ .region = @intCast(index), .kind = .occupancy };
+        var stop: effect_block.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .stop }} };
+        var prefix = try EffectSummary.publishInstructions(allocator, ports, &stop);
+        defer prefix.deinit(allocator);
+
+        var suffix = try EffectSummary.publish(allocator, &.{}, ports[0..1]);
+        defer suffix.deinit(allocator);
+        var tracker = std.testing.FailingAllocator.init(allocator, .{});
+        {
+            var bound = try prefix.thenBound(tracker.allocator(), &suffix, &.{1});
+            defer bound.deinit(tracker.allocator());
+            try std.testing.expectEqual(prefix.owner, bound.owner);
+            bytes.* = tracker.allocated_bytes;
+        }
+        try std.testing.expectEqual(tracker.allocated_bytes, tracker.freed_bytes);
+        try std.testing.expectError(error.InvalidInterface, prefix.thenBound(allocator, &suffix, &.{@intCast(count)}));
     }
     try std.testing.expectEqual(allocated[0], allocated[1]);
 }
