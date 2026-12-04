@@ -2084,7 +2084,7 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
         \\    return
         \\}
         \\is_ok := (.outcome: Outcome) -> (.result: Bool) {
-        \\    match outcome {
+        \\    match forward(outcome) {
         \\        ..ok captured {
         \\            payload := captured
         \\            result = true

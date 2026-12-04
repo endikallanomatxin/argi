@@ -133,7 +133,23 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
             const public_count = ports.items.len;
+            var switch_results: std.AutoHashMapUnmanaged(Graph.GlobalSwitchId, u32) = .empty;
+            defer switch_results.deinit(allocator);
             for (flow.blocks) |block| {
+                if (block.action == .switch_value) {
+                    const id = block.action.switch_value;
+                    const expression = graph.switches.items[@intFromEnum(id)].expression;
+                    const node = graph.node(expression);
+                    if (node.ty) |ty| {
+                        if (valueFact(graph, ty) == .choice_tag and !switch_results.contains(id) and
+                            graph.node(callProjection(graph, expression).site).content == .function_call)
+                        {
+                            const region = std.math.cast(u32, graph.bindings.items.len + @as(usize, @intFromEnum(id))) orelse return error.GraphTooLarge;
+                            try switch_results.put(allocator, id, @intCast(ports.items.len));
+                            try ports.append(allocator, .{ .region = region, .kind = .local_control });
+                        }
+                    }
+                }
                 if (block.action == .switch_case) {
                     const arm = graph.switch_cases.items[@intFromEnum(block.action.switch_case.case)];
                     if (arm.payload_binding) |binding| {
@@ -205,17 +221,18 @@ pub const ReducedRelocations = struct {
                 const successors = flow.edges(index, &buffer);
                 for (successors) |edge| {
                     const statement_site = if (block.action == .statement) block.action.statement else null;
-                    const write = if (statement_site) |site| valueWrite(graph, site, &locals) else null;
-                    if (statement_site) |site| {
-                        var call_site = if (write) |update| update.operand else site;
-                        var result_index: u32 = 0;
-                        if (write != null) {
-                            const value = graph.node(call_site).content;
-                            if (value == .struct_field_access) {
-                                result_index = value.struct_field_access.field_index;
-                                call_site = value.struct_field_access.value;
-                            }
-                        }
+                    const write: ?ValueWrite = switch (block.action) {
+                        .statement => |site| valueWrite(graph, site, &locals),
+                        .switch_value => |id| if (switch_results.get(id)) |target|
+                            .{ .target = target, .operand = graph.switches.items[@intFromEnum(id)].expression, .kind = .choice_tag }
+                        else
+                            null,
+                        else => null,
+                    };
+                    if (if (write) |update| update.operand else statement_site) |site| {
+                        const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
+                        const call_site = projection.site;
+                        const result_index = projection.index;
                         const node = graph.node(call_site).content;
                         if (node == .function_call and node.function_call.callee_value == null and
                             graph.function(node.function_call.callee).safety_primitive == .none)
@@ -414,7 +431,8 @@ pub const ReducedRelocations = struct {
                         .switch_case => |selection_case| blk: {
                             const selection = graph.switches.items[@intFromEnum(selection_case.selection)];
                             const arm = graph.switch_cases.items[@intFromEnum(selection_case.case)];
-                            const coordinate = try switchCoordinate(graph, selection.expression, &locals, boundary.items);
+                            const coordinate = switch_results.get(selection_case.selection) orelse
+                                try switchCoordinate(graph, selection.expression, &locals, boundary.items);
                             const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
                             const tag = try choiceTag(graph, ty, arm.variant);
                             const matched = edge.outcome == .matched;
@@ -599,6 +617,16 @@ pub const ReducedRelocations = struct {
             const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
             try sites.append(allocator, .{ .operation = site, .call = null, .step = step });
             try operations.append(allocator, .{ .operation = .{ .property = operation }, .diagnostic = diagnostic });
+        }
+
+        const CallProjection = struct { site: Site, index: u32 = 0 };
+
+        fn callProjection(graph: *const Graph.GlobalSemanticGraph, site: Site) CallProjection {
+            const node = graph.node(site).content;
+            return if (node == .struct_field_access)
+                .{ .site = node.struct_field_access.value, .index = node.struct_field_access.field_index }
+            else
+                .{ .site = site };
         }
 
         const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact };
