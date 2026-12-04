@@ -35,7 +35,13 @@ pub const ReducedRelocations = struct {
     pub const Publisher = struct {
         lowering: relocation.RelocationSummaries,
         cache: Cache = .empty,
-        flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*FlowPublication) = .empty,
+        flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
+
+        const FlowEntry = union(enum) {
+            pending,
+            unsupported: error{ UnsupportedBody, UnsupportedResultType },
+            published: *FlowPublication,
+        };
 
         pub fn init(allocator: std.mem.Allocator, graph: *const @import("../global/graph.zig").GlobalSemanticGraph) Publisher {
             return .{ .lowering = .{ .allocator = allocator, .graph = graph } };
@@ -45,7 +51,8 @@ pub const ReducedRelocations = struct {
             const allocator = self.lowering.allocator;
             var flows = self.flows.valueIterator();
             while (flows.next()) |entry| {
-                const publication = entry.* orelse continue;
+                if (entry.* != .published) continue;
+                const publication = entry.published;
                 publication.deinit(allocator);
                 allocator.destroy(publication);
             }
@@ -65,14 +72,26 @@ pub const ReducedRelocations = struct {
         }
 
         pub fn inferFlow(self: *Publisher, function: Graph.GlobalFunctionId) !*const FlowPublication {
-            if (self.flows.get(function)) |entry| return entry orelse error.RecursiveEffect;
+            if (self.flows.get(function)) |entry| return switch (entry) {
+                .pending => error.RecursiveEffect,
+                .unsupported => |reason| reason,
+                .published => |publication| publication,
+            };
             const allocator = self.lowering.allocator;
-            try self.flows.put(allocator, function, null);
-            errdefer _ = self.flows.remove(function);
+            try self.flows.put(allocator, function, .pending);
+            errdefer {
+                if (self.flows.get(function).? == .pending) _ = self.flows.remove(function);
+            }
             const publication = try allocator.create(FlowPublication);
             errdefer allocator.destroy(publication);
-            publication.* = try self.compileFlow(function);
-            self.flows.getPtr(function).?.* = publication;
+            publication.* = self.compileFlow(function) catch |err| {
+                switch (err) {
+                    error.UnsupportedBody, error.UnsupportedResultType => |reason| self.flows.getPtr(function).?.* = .{ .unsupported = reason },
+                    else => {},
+                }
+                return err;
+            };
+            self.flows.getPtr(function).?.* = .{ .published = publication };
             return publication;
         }
 
