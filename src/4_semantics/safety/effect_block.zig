@@ -47,13 +47,44 @@ pub const Certificate = enum {
 };
 
 pub const Instruction = struct {
+    pub const Cursor = struct {
+        remaining: []const Instruction,
+
+        pub fn next(self: *Cursor, _: std.mem.Allocator) error{}!?Instruction {
+            if (self.remaining.len == 0) return null;
+            defer self.remaining = self.remaining[1..];
+            return self.remaining[0];
+        }
+    };
+
+    pub const PropertyOperation = struct {
+        action: Block.Action,
+        target: Property,
+        source: ?Property = null,
+        other: ?Property = null,
+
+        pub fn operand(self: PropertyOperation) Property {
+            return self.source orelse self.target;
+        }
+
+        pub fn validate(self: PropertyOperation) error{InvalidProperty}!void {
+            const target = self.target.kind;
+            const source = self.operand().kind;
+            if ((self.action == .require_same) != (self.other != null))
+                return error.InvalidProperty;
+            switch (self.action) {
+                .require_same => if (!target.isGeneration() or !source.isGeneration() or !self.other.?.kind.isGeneration())
+                    return error.InvalidProperty,
+                .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
+                .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,
+                .clear_custody => if (target != .custody or source != .custody) return error.InvalidProperty,
+                .set, .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
+            }
+        }
+    };
+
     operation: union(enum) {
-        property: struct {
-            action: Block.Action,
-            target: Property,
-            source: ?Property = null,
-            other: ?Property = null,
-        },
+        property: PropertyOperation,
         stop,
         require_separation: struct {
             operands: [2]Property,
@@ -124,14 +155,7 @@ pub const Block = struct {
     }
 
     pub fn emitOperands(self: *Block, allocator: std.mem.Allocator, property: Property, source: Property, other: ?Property, action: Action) !void {
-        const is_generation = property.kind == .generation;
-        switch (action) {
-            .require_same => if (!property.kind.isGeneration() or !source.kind.isGeneration() or other == null or !other.?.kind.isGeneration()) return error.InvalidProperty,
-            .fresh => if (!is_generation or source.kind != .generation) return error.InvalidProperty,
-            .copy => if (!property.kind.canCopyFrom(source.kind)) return error.InvalidProperty,
-            .clear_custody => if (property.kind != .custody or source.kind != .custody) return error.InvalidProperty,
-            .set, .require => if (!property.kind.isBoolean() or !source.kind.isBoolean()) return error.InvalidProperty,
-        }
+        try (Instruction.PropertyOperation{ .action = action, .target = property, .source = source, .other = other }).validate();
 
         if (self.uses.items.len >= @intFromEnum(UseId.none) - 1 or
             self.values.items.len >= @intFromEnum(UseId.none) - 3) return error.GraphTooLarge;

@@ -676,16 +676,7 @@ pub const EffectSummary = struct {
             };
             const property = operation.target;
             const port = coordinates.get(property) orelse return error.InvalidInterface;
-            const is_generation = property.kind == .generation;
-            switch (operation.action) {
-                .set, .require => if (!property.kind.isBoolean()) return error.InvalidProperty,
-                .fresh => if (!is_generation) return error.InvalidProperty,
-                .clear_custody => if (property.kind != .custody) return error.InvalidProperty,
-                .copy => if (!property.kind.canCopyFrom((operation.source orelse property).kind)) return error.InvalidProperty,
-                .require_same => if (!property.kind.isGeneration() or !(operation.source orelse property).kind.isGeneration() or
-                    operation.other == null or !operation.other.?.kind.isGeneration())
-                    return error.InvalidProperty,
-            }
+            try operation.validate();
             switch (operation.action) {
                 .set, .copy, .fresh, .clear_custody => {
                     const value: Id = switch (operation.action) {
@@ -693,7 +684,7 @@ pub const EffectSummary = struct {
                         .fresh => try builder.fresh(allocator),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .copy => capture: {
-                            const source = coordinates.get(operation.source orelse property) orelse
+                            const source = coordinates.get(operation.operand()) orelse
                                 return error.InvalidInterface;
                             // Read and write name the same storage under every substitution.
                             if (source == port) continue;
@@ -704,7 +695,7 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, port, property.kind, value);
                 },
                 .require => |expected| {
-                    if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
+                    if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const operand = try builder.read(allocator, port, ports);
                     if (!try builder.recordCheck(allocator, .{
                         .operand = operand,
@@ -713,8 +704,8 @@ pub const EffectSummary = struct {
                     })) return builder.sealTerminal(allocator);
                 },
                 .require_same => {
-                    if (!std.meta.eql(property, operation.source orelse property)) return error.UnsupportedProjection;
-                    const other = coordinates.get(operation.other orelse return error.UnsupportedProjection) orelse return error.InvalidInterface;
+                    if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
+                    const other = coordinates.get(operation.other.?) orelse return error.InvalidInterface;
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
                         .expected = true,
@@ -3936,8 +3927,17 @@ test "sparse compositional graph closes renewal without updating a snapshot of t
     var save: Block = .{};
     defer save.deinit(allocator);
     try save.emitFrom(allocator, snapshot, generation, .copy);
+    const copy: effect_block.Instruction = .{ .operation = .{ .property = .{
+        .action = .copy,
+        .target = snapshot,
+        .source = generation,
+    } } };
+    var stream: effect_block.Instruction.Cursor = .{ .remaining = &.{copy} };
+    var lowered = try EffectSummary.publishInstructions(allocator, &ports, &stream);
+    defer lowered.deinit(allocator);
     var capture = try EffectSummary.publish(allocator, &save, &ports);
     defer capture.deinit(allocator);
+    try std.testing.expect(try capture.sameEffect(allocator, &lowered));
     var block: Block = .{};
     defer block.deinit(allocator);
     try block.emitOperands(allocator, generation, generation, snapshot, .require_same);

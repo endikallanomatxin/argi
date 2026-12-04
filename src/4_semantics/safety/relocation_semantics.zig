@@ -147,17 +147,7 @@ pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").Effe
 }
 
 fn publishRecipe(allocator: std.mem.Allocator, recipe: Instructions, interface: []const effect_block.Property) !@import("effect_summary.zig").EffectSummary {
-    const Stream = struct {
-        recipe: Instructions,
-        instruction: usize = 0,
-
-        pub fn next(self: *@This(), _: std.mem.Allocator) !?effect_block.Instruction {
-            if (self.instruction == self.recipe.len) return null;
-            defer self.instruction += 1;
-            return self.recipe.storage[self.instruction];
-        }
-    };
-    var stream: Stream = .{ .recipe = recipe };
+    var stream: effect_block.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
     return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, interface, &stream);
 }
 
