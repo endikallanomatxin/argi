@@ -1629,24 +1629,27 @@ test "sparse compositional graph publishes divergence after a real relocation ca
     });
 }
 
-test "sparse compositional graph publishes a runtime branch over a real relocation" {
+test "sparse compositional graph publishes a runtime loop with repeated custody transfer" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     _ = try environment.check(.{
-        .name = "conditional_relocation",
+        .name = "conditional_relocation_loop",
         .files = &.{.{ .path = "main.rg", .code =
         \\transfer := (.source: $&Int32, .destination: $&Int32, .flag: Bool) -> () {
         \\    if false { unused := 4 }
-        \\    while flag {
-        \\        relocate(source, destination)
-        \\        break
+        \\    if flag {
+        \\        while true {
+        \\            relocate(source, destination)
+        \\            relocate(destination, source)
+        \\            continue
+        \\        }
         \\    }
         \\}
         \\main := () -> () {
         \\    source :: Int32 = 1
         \\    destination : Int32
-        \\    transfer($&source, $&destination, true)
+        \\    transfer($&source, $&destination, false)
         \\}
         }},
         .check_graph = struct {
@@ -1677,13 +1680,27 @@ test "sparse compositional graph publishes a runtime branch over a real relocati
                             .failure => return error.UnexpectedDiagnostic,
                             .normal => {
                                 normal += 1;
-                                try std.testing.expectEqual(!flag, output[0].boolean);
-                                try std.testing.expectEqual(flag, output[4].boolean);
-                                try std.testing.expectEqual(if (flag) @as(?u32, 0) else null, output[7].custody);
+                                try std.testing.expect(output[0].boolean);
+                                try std.testing.expect(!output[4].boolean);
+                                try std.testing.expectEqual(@as(?u32, 0), output[3].custody);
                             },
                         }
                     }
-                    try std.testing.expectEqual(@as(usize, 1), normal);
+                    try std.testing.expectEqual(@as(usize, @intFromBool(!flag)), normal);
+
+                    var aliased = entry;
+                    aliased[4..8].* = entry[0..4].*;
+                    var separation_failed = false;
+                    for (publication.effects.effects.items) |*effect| {
+                        var output: [entry.len]Effect.Value = undefined;
+                        const outcome = try effect.executeChecked(allocator, &([_]u32{0} ** entry.len), &aliased, &output, 1);
+                        if (outcome == .failure) {
+                            const site = publication.diagnostic_sites[@intFromEnum(outcome.failure)];
+                            try std.testing.expectEqual(Reduced.DiagnosticSite.separation_step, site.step);
+                            separation_failed = true;
+                        }
+                    }
+                    try std.testing.expectEqual(flag, separation_failed);
                 }
             }
         }.check,
