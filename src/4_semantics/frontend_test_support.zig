@@ -1572,7 +1572,12 @@ test "sparse compositional graph publishes divergence after a real relocation ca
         .files = &.{.{ .path = "main.rg", .code =
         \\stop := () -> () { while true { continue } }
         \\transfer_then_stop := (.source: $&Int32, .destination: $&Int32) -> () {
-        \\    relocate(source, destination)
+        \\    while true {
+        \\        while true { break }
+        \\        if false { continue }
+        \\        relocate(source, destination)
+        \\        break
+        \\    }
         \\    stop()
         \\    unsupported_local := 4
         \\}
