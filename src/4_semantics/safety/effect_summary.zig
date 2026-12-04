@@ -1278,14 +1278,21 @@ pub const EffectSummary = struct {
             return result;
         }
 
-        /// Replace complementary, obligation-free returns with one
-        /// publication. Each exit retains only the decision it depends on.
+        /// Factor complementary returns while keeping each branch's
+        /// obligations ordered and conditional on its original decision.
         fn factorComplementaryReturns(self: *Closure, allocator: std.mem.Allocator) !void {
-            if (self.effects.items.len != 2) return;
-            const first = &self.effects.items[0];
-            const second = &self.effects.items[1];
-            if (!first.has_normal_exit or !second.has_normal_exit or
-                first.checks.items.len != 1 or second.checks.items.len != 1) return;
+            var returning: [2]usize = undefined;
+            var count: usize = 0;
+            for (self.effects.items, 0..) |effect, index| {
+                if (!effect.has_normal_exit) continue;
+                if (count == returning.len) return;
+                returning[count] = index;
+                count += 1;
+            }
+            if (count != returning.len) return;
+            const first = &self.effects.items[returning[0]];
+            const second = &self.effects.items[returning[1]];
+            if (first.checks.items.len == 0 or second.checks.items.len == 0) return;
             const a = first.checks.items[0];
             const b = second.checks.items[0];
             if (a.origin != null or b.origin != null or a.other != null or b.other != null or a.expected == b.expected) return;
@@ -1302,6 +1309,37 @@ pub const EffectSummary = struct {
             defer yes.deinit(allocator);
             var no: Import = .{ .effect = if (a.expected) second else first };
             defer no.deinit(allocator);
+            for ([_]*Import{ &yes, &no }, [_]bool{ true, false }) |branch, value| {
+                for (branch.effect.checks.items[1..]) |check| {
+                    var guarded = check;
+                    const operand = try branch.term(&builder, allocator, check.operand);
+                    if (check.other) |other| {
+                        // On the other branch compare a token with itself.
+                        if (!check.expected) return error.InvalidProperty;
+                        const rhs = try branch.term(&builder, allocator, other);
+                        const left_value = if (value) operand else rhs;
+                        const right_value = if (value) rhs else operand;
+                        guarded.operand = try builder.intern(allocator, .{ .select = .{
+                            .control = true,
+                            .read = left.input,
+                            .write = left.input,
+                            .value = left_value,
+                            .fallback = right_value,
+                        } });
+                        guarded.other = rhs;
+                    } else {
+                        const bypass: Id = if (check.expected) .yes else .no;
+                        guarded.operand = try builder.intern(allocator, .{ .select = .{
+                            .control = true,
+                            .read = left.input,
+                            .write = left.input,
+                            .value = if (value) operand else bypass,
+                            .fallback = if (value) bypass else operand,
+                        } });
+                    }
+                    try builder.appendCheck(allocator, guarded);
+                }
+            }
             for (yes.effect.outputs.items, no.effect.outputs.items, first.ports, 0..) |on_true, on_false, property, ordinal| {
                 const value = if (property.kind == .control)
                     try builder.intern(allocator, .{ .input = @intCast(ordinal) })
@@ -1322,8 +1360,8 @@ pub const EffectSummary = struct {
             const combined = try builder.seal(allocator);
             first.deinit(allocator);
             second.deinit(allocator);
-            self.effects.items[0] = combined;
-            self.effects.items.len = 1;
+            self.effects.items[returning[0]] = combined;
+            _ = self.effects.orderedRemove(returning[1]);
         }
 
         fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
@@ -4486,5 +4524,56 @@ test "sparse compositional graph factors complementary control exits" {
         var bound = try combined.rebind(allocator, &.{storage}, &.{ EffectSummary.literalControlBinding(value), 0 });
         defer bound.deinit(allocator);
         try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, bound.exitLeaf(0, &.{0}, null).?);
+    }
+}
+
+test "sparse compositional graph factors returning branches with ordered obligations" {
+    const allocator = std.testing.allocator;
+    const flag: Property = .{ .region = 0, .kind = .control };
+    const storage: Property = .{ .region = 1, .kind = .occupancy };
+    const generation: Property = .{ .region = 1, .kind = .generation };
+    const snapshot: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ flag, storage, generation, snapshot };
+    var branches: [2]EffectSummary = undefined;
+    var initialized: usize = 0;
+    defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
+    for ([_]bool{ false, true }, &branches) |value, *branch| {
+        var block: Block = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, flag, .{ .require = value });
+        try block.emit(allocator, storage, .{ .require = value });
+        block.operations.items[1].diagnostic = @enumFromInt(@as(u32, if (value) 4 else 3));
+        if (value) try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+        branch.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        initialized += 1;
+    }
+
+    const Edge = EffectSummary.FlowEdge;
+    const edges = [_][]const Edge{ &.{
+        .{ .target = 1, .effect = &branches[0] },
+        .{ .target = 1, .effect = &branches[1] },
+    }, &.{} };
+    var closure = try EffectSummary.closeFlow(allocator, &ports, &edges, 0, 1);
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+    const combined = &closure.effects.items[0];
+    const current: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    const mapping = [_]u32{ 0, 1, 1, 1 };
+    for ([_]bool{ false, true }, &branches) |control, *branch| {
+        for ([_]bool{ false, true }) |occupied| {
+            for ([_]EffectSummary.Value{ current, stale }) |observed| {
+                const input = [_]EffectSummary.Value{ .{ .boolean = control }, .{ .boolean = occupied }, current, observed };
+                var expected: [ports.len]EffectSummary.Value = undefined;
+                var actual: [ports.len]EffectSummary.Value = undefined;
+                const naive = try branch.executeChecked(allocator, &mapping, &input, &expected, 1);
+                const factored = try combined.executeChecked(allocator, &mapping, &input, &actual, 1);
+                try std.testing.expectEqualDeep(naive, factored);
+                if (naive == .normal) try std.testing.expectEqualDeep(expected, actual);
+            }
+        }
+        var bound = try combined.rebind(allocator, ports[1..], &.{ EffectSummary.literalControlBinding(control), 0, 1, 2 });
+        defer bound.deinit(allocator);
+        try std.testing.expectEqual(branch.checks.items.len - 1, bound.checks.items.len);
     }
 }
