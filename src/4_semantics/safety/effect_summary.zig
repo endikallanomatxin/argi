@@ -1333,9 +1333,78 @@ pub const EffectSummary = struct {
     /// start at the header and can describe condition-false or break paths.
     /// Failures reached on a backedge survive even if no exit is enabled.
     pub fn closeLoop(allocator: std.mem.Allocator, ports: []const Property, backedges: []const *const EffectSummary, exits: []const *const EffectSummary) !Closure {
-        var iterations = try closeIterations(allocator, ports, backedges);
-        defer iterations.deinit(allocator);
-        return iterations.then(allocator, exits);
+        const edges = try allocator.alloc(FlowEdge, try std.math.add(usize, backedges.len, exits.len));
+        defer allocator.free(edges);
+        for (edges[0..backedges.len], backedges) |*edge, effect|
+            edge.* = .{ .target = 0, .effect = effect };
+        for (edges[backedges.len..], exits) |*edge, effect|
+            edge.* = .{ .target = 1, .effect = effect };
+        return closeFlow(allocator, ports, &.{ edges, &.{} }, 0, 1);
+    }
+
+    pub const FlowEdge = struct {
+        target: usize,
+        effect: *const EffectSummary,
+    };
+
+    /// Publish all returning effects and reachable failures of a graph.
+    /// Each edge effect includes its own guard and refers to the same interface.
+    pub fn closeFlow(allocator: std.mem.Allocator, ports: []const Property, edges: []const []const FlowEdge, entry: usize, exit: usize) !Closure {
+        if (entry >= edges.len or exit >= edges.len or edges[exit].len != 0)
+            return error.InvalidInterface;
+        const Header = struct {
+            effects: Closure = .{},
+            index: EffectIndex = .empty,
+        };
+        const headers = try allocator.alloc(Header, edges.len);
+        @memset(headers, .{});
+        defer {
+            for (headers) |*header| {
+                header.effects.deinit(allocator);
+                header.index.deinit(allocator);
+            }
+            allocator.free(headers);
+        }
+        var result: Closure = .{};
+        errdefer result.deinit(allocator);
+        var results: EffectIndex = .empty;
+        defer results.deinit(allocator);
+        const Visit = struct { block: usize, alternative: usize };
+        var stop = try disabledEffect(allocator, ports);
+        defer stop.deinit(allocator);
+        var work: std.ArrayList(Visit) = .empty;
+        defer work.deinit(allocator);
+        try headers[entry].effects.appendDistinct(allocator, &headers[entry].index, try publish(allocator, &.{}, ports));
+        try work.append(allocator, .{ .block = entry, .alternative = 0 });
+        while (work.pop()) |visit| {
+            var prefix = headers[visit.block].effects.effects.items[visit.alternative].share();
+            defer prefix.deinit(allocator);
+            if (visit.block == exit) {
+                try result.appendDistinct(allocator, &results, prefix.share());
+                continue;
+            }
+            // A prefix can fail even if its successful path diverges.
+            for (prefix.checks.items) |check| {
+                if (check.origin == null) continue;
+                try result.appendDistinct(allocator, &results, try prefix.then(allocator, &stop));
+                break;
+            }
+            for (edges[visit.block]) |edge| {
+                if (edge.target >= edges.len) return error.InvalidInterface;
+                var next = try prefix.then(allocator, edge.effect);
+                defer next.deinit(allocator);
+                if (!next.has_normal_exit) {
+                    try result.appendDistinct(allocator, &results, next.share());
+                    continue;
+                }
+                const target = &headers[edge.target];
+                const index = target.effects.effects.items.len;
+                try target.effects.appendDistinct(allocator, &target.index, next.share());
+                if (target.effects.effects.items.len != index)
+                    try work.append(allocator, .{ .block = edge.target, .alternative = index });
+            }
+        }
+        return result;
     }
 
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
@@ -3162,7 +3231,15 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
     var exit = try EffectSummary.publishBlock(allocator, &exit_block, &ports, 0);
     defer exit.deinit(allocator);
 
-    var loop = try EffectSummary.closeLoop(allocator, &ports, &.{&body}, &.{&exit});
+    var identity = try EffectSummary.publish(allocator, &.{}, &ports);
+    defer identity.deinit(allocator);
+    const Edge = EffectSummary.FlowEdge;
+    const edges = [_][]const Edge{
+        &.{ .{ .target = 1, .effect = &body }, .{ .target = 2, .effect = &exit } },
+        &.{.{ .target = 0, .effect = &identity }},
+        &.{},
+    };
+    var loop = try EffectSummary.closeFlow(allocator, &ports, &edges, 0, 2);
     defer loop.deinit(allocator);
 
     for (0..4) |bits| {
