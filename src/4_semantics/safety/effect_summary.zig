@@ -530,8 +530,8 @@ pub const EffectSummary = struct {
             fn recordChecks(copy: *const TermCopy, builder: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary) !bool {
                 for (source.checks.items) |check| {
                     var bound = check;
-                    bound.operand = copy.root(check.operand);
-                    if (check.other) |other| bound.other = copy.root(other);
+                    bound.operand = try builder.reduceDecisionRoot(allocator, copy.root(check.operand));
+                    if (check.other) |other| bound.other = try builder.reduceDecisionRoot(allocator, copy.root(other));
                     if (!try builder.recordCheck(allocator, bound)) return false;
                 }
                 return true;
@@ -645,6 +645,66 @@ pub const EffectSummary = struct {
                     return current;
                 current = if (selected) producer.select.value else producer.select.fallback;
             }
+        }
+
+        // Specialize one arm under its incoming decision. Reuse a term
+        // verbatim when neither of its children changes under the assumption.
+        fn restrictDecision(self: *Builder, allocator: std.mem.Allocator, root: Id, key: u66, selected: bool) !Id {
+            const Frame = struct { id: Id, children: u2 = 0 };
+            var pending: std.ArrayList(Frame) = .empty;
+            defer pending.deinit(allocator);
+            var results: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer results.deinit(allocator);
+            try pending.append(allocator, .{ .id = root });
+            while (pending.items.len != 0) {
+                const frame = &pending.items[pending.items.len - 1];
+                const id = frame.id;
+                if (results.contains(id)) {
+                    _ = pending.pop();
+                    continue;
+                }
+                const node = self.effect.nodes.items[@intFromEnum(id)];
+                if (node != .select) {
+                    try results.put(allocator, id, id);
+                    _ = pending.pop();
+                    continue;
+                }
+                const select = node.select;
+                if (predicateKey(self.effect.ports, select) == key) {
+                    const child = if (selected) select.value else select.fallback;
+                    if (results.get(child)) |result| {
+                        try results.put(allocator, id, result);
+                        _ = pending.pop();
+                    } else {
+                        try pending.append(allocator, .{ .id = child });
+                    }
+                    continue;
+                }
+                const children = [_]Id{ select.value, select.fallback };
+                if (frame.children < children.len) {
+                    const child = children[frame.children];
+                    frame.children += 1;
+                    if (!results.contains(child)) try pending.append(allocator, .{ .id = child });
+                    continue;
+                }
+                var reduced = node;
+                reduced.select.value = results.get(select.value).?;
+                reduced.select.fallback = results.get(select.fallback).?;
+                const result = if (std.meta.eql(node, reduced)) id else try self.intern(allocator, reduced);
+                try results.put(allocator, id, result);
+                _ = pending.pop();
+            }
+            return results.get(root).?;
+        }
+
+        fn reduceDecisionRoot(self: *Builder, allocator: std.mem.Allocator, root: Id) !Id {
+            const node = self.effect.nodes.items[@intFromEnum(root)];
+            if (node != .select) return root;
+            var reduced = node;
+            const key = predicateKey(self.effect.ports, node.select);
+            reduced.select.value = try self.restrictDecision(allocator, node.select.value, key, true);
+            reduced.select.fallback = try self.restrictDecision(allocator, node.select.fallback, key, false);
+            return if (std.meta.eql(node, reduced)) root else self.intern(allocator, reduced);
         }
 
         fn sealTerminal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
@@ -5227,4 +5287,32 @@ test "sparse compositional graph checks a copied caller control before publishin
     try std.testing.expectEqual(@as(usize, 1), publication.checks.items.len);
     try std.testing.expectEqual(origin, publication.checks.items[0].origin.?);
     try std.testing.expectEqual(@as(usize, 2), publication.nodes.items.len);
+}
+
+test "sparse compositional graph reduces repeated predicates across intervening decisions" {
+    const allocator = std.testing.allocator;
+    var source: EffectSummary.Builder = .{};
+    defer source.effect.deinit(allocator);
+    defer source.uses.deinit(allocator);
+    defer source.interned.deinit(allocator);
+    try source.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    const input = try source.intern(allocator, .{ .input = 2 });
+    const on_no = try source.intern(allocator, .{ .select = .{ .read = 2, .write = 0, .value = .no, .fallback = input } });
+    const output = try source.intern(allocator, .{ .select = .{ .read = 2, .write = 1, .value = .yes, .fallback = on_no } });
+
+    var target: EffectSummary.Builder = .{};
+    defer target.effect.deinit(allocator);
+    defer target.uses.deinit(allocator);
+    defer target.interned.deinit(allocator);
+    try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
+    var first = try target.copyTerms(allocator, &source.effect, null, null);
+    defer first.deinit(allocator);
+    var second = try target.copyTerms(allocator, &source.effect, null, null);
+    defer second.deinit(allocator);
+    try second.connectInput(&target, allocator, input, first.root(output));
+    _ = try second.reduce(&target, allocator);
+    const reduced = try target.reduceDecisionRoot(allocator, second.root(output));
+    try target.appendOutput(allocator, reduced);
+    const publication = try target.seal(allocator);
+    try std.testing.expectEqualSlices(EffectSummary.Node, source.effect.nodes.items, publication.nodes.items);
 }
