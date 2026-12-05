@@ -182,12 +182,6 @@ pub fn regionPorts(region: u32) [properties_per_region]elementary.Property {
 }
 
 pub const ports = regionPorts(0) ++ regionPorts(1);
-fn portIndex(region: u32, kind: elementary.Property.Kind) usize {
-    for (ports, 0..) |port, index|
-        if (port.region == region and port.kind == kind) return index;
-    unreachable;
-}
-
 pub const mapping = [_]u32{0} ** properties_per_region ++ [_]u32{1} ** properties_per_region;
 
 pub fn publish(allocator: std.mem.Allocator) !@import("effect_summary.zig").EffectSummary {
@@ -199,28 +193,22 @@ fn publishRecipe(allocator: std.mem.Allocator, recipe: Instructions, interface: 
     return @import("effect_summary.zig").EffectSummary.publishInstructions(allocator, interface, &stream);
 }
 
-pub fn verifyInvalidationProjection(allocator: std.mem.Allocator) !void {
+pub fn projectInvalidation(allocator: std.mem.Allocator) !PostState {
     const interface = regionPorts(0);
     const binding = [_]u32{0} ** properties_per_region;
     var effect = try publishRecipe(allocator, invalidationInstructions(0), &interface);
     defer effect.deinit(allocator);
-    const Requirement = @import("effect_summary.zig").EffectSummary.EntryRequirement;
-    const requirements = [_]Requirement{
+    const requirements = [_]EffectSummary.EntryRequirement{
         .{ .property = interface[1], .expected = true },
         .{ .property = interface[0], .expected = true },
     };
     if (!effect.matchesEntryRequirements(&requirements)) return error.InvalidInvalidationEffect;
-    for (interface, 0..) |property, port| {
-        const exit = effect.exitLeaf(port, &binding, null) orelse return error.InvalidInvalidationEffect;
-        const valid = switch (property.kind) {
-            .generation => exit == .fresh,
-            // A successful entry check can reduce the framed Boolean to true.
-            .occupancy, .authority => (exit == .entry and std.meta.eql(exit.entry, property)) or
-                (exit == .boolean and exit.boolean),
-            else => exit == .entry and std.meta.eql(exit.entry, property),
-        };
-        if (!valid) return error.InvalidInvalidationEffect;
-    }
+    const authority = effect.exitLeaf(1, &binding, null) orelse return error.InvalidInvalidationEffect;
+    if (!((authority == .entry and std.meta.eql(authority.entry, interface[1])) or
+        (authority == .boolean and authority.boolean))) return error.InvalidInvalidationEffect;
+    const post = try projectRegionPostState(&effect, 0, &binding, null, true);
+    if (!post.occupied or !post.renews_generation or post.custody_input != 0) return error.InvalidInvalidationEffect;
+    return post;
 }
 
 pub const PostState = struct {
@@ -240,28 +228,43 @@ pub fn projectPostStates(allocator: std.mem.Allocator) ![2]PostState {
 const EffectSummary = @import("effect_summary.zig").EffectSummary;
 
 pub fn projectBoundPostStates(effect: *const EffectSummary, binding: []const u32, overlap: ?EffectSummary.StorageOverlap) ![2]PostState {
-    var result: [2]PostState = undefined;
-    for (&result, 0..) |*post, index| {
-        const region: u32 = @intCast(index);
-        const occupancy = effect.exitLeaf(portIndex(region, .occupancy), binding, overlap) orelse return error.InvalidRelocationEffect;
-        const custody = effect.exitLeaf(portIndex(region, .custody), binding, overlap) orelse return error.InvalidRelocationEffect;
-        const generation = effect.exitLeaf(portIndex(region, .generation), binding, overlap) orelse return error.InvalidRelocationEffect;
-        if (occupancy != .boolean) return error.InvalidRelocationEffect;
-        post.* = .{
-            .occupied = occupancy.boolean,
-            .custody_input = switch (custody) {
-                .vacant_custody => null,
-                .entry => |property| if (property.kind == .custody) property.region else return error.InvalidRelocationEffect,
-                else => return error.InvalidRelocationEffect,
-            },
-            .renews_generation = switch (generation) {
-                .fresh => true,
-                .entry => |property| if (property.kind == .generation and property.region == region) false else return error.InvalidRelocationEffect,
-                else => return error.InvalidRelocationEffect,
-            },
-        };
-    }
-    return result;
+    return .{
+        try projectRegionPostState(effect, 0, binding, overlap, null),
+        try projectRegionPostState(effect, 1, binding, overlap, null),
+    };
+}
+
+fn projectRegionPostState(
+    effect: *const EffectSummary,
+    region: u32,
+    binding: []const u32,
+    overlap: ?EffectSummary.StorageOverlap,
+    entry_occupied: ?bool,
+) !PostState {
+    const offset = region * properties_per_region;
+    const occupancy = effect.exitLeaf(offset, binding, overlap) orelse return error.InvalidRelocationEffect;
+    const generation = effect.exitLeaf(offset + 2, binding, overlap) orelse return error.InvalidRelocationEffect;
+    const custody = effect.exitLeaf(offset + 3, binding, overlap) orelse return error.InvalidRelocationEffect;
+    return .{
+        .occupied = switch (occupancy) {
+            .boolean => |occupied| occupied,
+            .entry => |property| if (property.kind == .occupancy and property.region == region)
+                entry_occupied orelse return error.InvalidRelocationEffect
+            else
+                return error.InvalidRelocationEffect,
+            else => return error.InvalidRelocationEffect,
+        },
+        .custody_input = switch (custody) {
+            .vacant_custody => null,
+            .entry => |property| if (property.kind == .custody) property.region else return error.InvalidRelocationEffect,
+            else => return error.InvalidRelocationEffect,
+        },
+        .renews_generation = switch (generation) {
+            .fresh => true,
+            .entry => |property| if (property.kind == .generation and property.region == region) false else return error.InvalidRelocationEffect,
+            else => return error.InvalidRelocationEffect,
+        },
+    };
 }
 
 test "sparse compositional graph transfers custody without renewing the resource identity" {
