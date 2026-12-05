@@ -1432,7 +1432,8 @@ pub const EffectSummary = struct {
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 if (exits[port]) |previous| {
-                    if (previous != candidate) return error.ConflictingObservationUpdates;
+                    const same = try builder.reduceGenerationCheck(allocator, previous, candidate);
+                    if (same != .yes) return error.ConflictingObservationUpdates;
                 }
             }
             exits[port] = candidate;
@@ -5427,4 +5428,29 @@ test "sparse compositional graph keeps distinct snapshots after proving storage 
         }
     }
     try std.testing.expect(reached);
+}
+
+test "sparse compositional graph merges repeated argument updates proved equal by entry checks" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    const other_generation: Property = .{ .region = 1, .kind = .generation };
+    const selected: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const forwarded: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ generation, other_generation, selected, forwarded };
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(allocator);
+    try instructions.emitOperands(allocator, generation, generation, other_generation, .require_same);
+    try instructions.emitFrom(allocator, selected, generation, .copy);
+    try instructions.emitFrom(allocator, forwarded, other_generation, .copy);
+    var transfer = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer transfer.deinit(allocator);
+    var result = try transfer.rebind(allocator, ports[0..3], &.{ 0, 1, 2, 2 });
+    defer result.deinit(allocator);
+
+    const now: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    var output: [3]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try result.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ now, now, stale }, &output, 1));
+    try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, now, now }, output);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try result.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ now, stale, stale }, &output, 1));
 }
