@@ -306,6 +306,7 @@ pub const EffectSummary = struct {
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh) return .no;
             if (left_node == .input and right_node == .input and
+                self.effect.ports[left_node.input].kind.followsStorageAlias() and
                 self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
                 self.known_alias.get(aliasRegion(self.effect.ports, left_node.input), aliasRegion(self.effect.ports, right_node.input)) == true) return .yes;
             return null;
@@ -5389,4 +5390,41 @@ test "sparse compositional graph joins observation exports bound to the same arg
     var competing = try EffectSummary.publish(allocator, &instructions, &ports);
     defer competing.deinit(allocator);
     try std.testing.expectError(error.ConflictingObservationUpdates, competing.rebind(allocator, ports[0..2], &.{ 0, 1, 1 }));
+}
+
+test "sparse compositional graph keeps distinct snapshots after proving storage identity" {
+    const allocator = std.testing.allocator;
+    const left: Property = .{ .region = 0, .kind = .occupancy };
+    const right: Property = .{ .region = 1, .kind = .occupancy };
+    const first: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const second: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ left, right, first, second };
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(allocator);
+    try instructions.emit(allocator, right, .{ .require = false });
+    try instructions.emit(allocator, left, .{ .set = true });
+    // The second read can succeed only when the two places are identical.
+    try instructions.emit(allocator, right, .{ .require = true });
+    try instructions.emitOperands(allocator, first, first, second, .require_same);
+    var body = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer body.deinit(allocator);
+
+    var loop = try EffectSummary.closeLoop(allocator, &ports, &.{&body}, &.{});
+    defer loop.deinit(allocator);
+    const vacant: EffectSummary.Value = .{ .boolean = false };
+    const now: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    var reached = false;
+    for (loop.effects.items) |*effect| {
+        var output: [4]EffectSummary.Value = undefined;
+        switch (try effect.executeChecked(allocator, &.{ 0, 0, 0, 0 }, &.{ vacant, vacant, now, stale }, &output, 1)) {
+            .failure => |origin| {
+                try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(3)), origin);
+                reached = true;
+            },
+            .disabled => {},
+            .normal => return error.UnexpectedNormalExit,
+        }
+    }
+    try std.testing.expect(reached);
 }
