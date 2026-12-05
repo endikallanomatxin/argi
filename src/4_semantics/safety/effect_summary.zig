@@ -1411,7 +1411,7 @@ pub const EffectSummary = struct {
         }
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         const binding = substitution orelse {
-            for (self.outputs.items) |output|
+            for (self.outputs.items[0..ports.len]) |output|
                 try builder.appendOutput(allocator, try builder.reduceDecisionRoot(allocator, imported.root(output)));
             return builder.seal(allocator);
         };
@@ -1547,8 +1547,8 @@ pub const EffectSummary = struct {
             return result;
         }
 
-        /// Discard local control slots only after proving that the
-        /// published roots do not read them at function entry.
+        /// Discard private value slots after proving the published roots
+        /// are independent of their entry values.
         pub fn projectLocals(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize) !Closure {
             var result: Closure = .{};
             errdefer result.deinit(allocator);
@@ -1557,19 +1557,14 @@ pub const EffectSummary = struct {
             const public_count = ports.len;
             if (input_count > public_count or public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
                 return error.InvalidInterface;
-            const binding = try allocator.alloc(u32, source_ports.len);
-            defer allocator.free(binding);
-            for (binding[0..public_count], 0..) |*slot, index| slot.* = @intCast(index);
-            for (source_ports[public_count..], binding[public_count..]) |property, *slot| {
-                if (property.kind != .local_control) return error.InvalidInterface;
-                slot.* = literalControlBinding(false);
-            }
+            for (source_ports[public_count..]) |property|
+                if (property.kind.followsStorageAlias()) return error.InvalidInterface;
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
                 try effect.checkLocalProjection(allocator, public_count, input_count);
-                try result.appendDistinct(allocator, &index, try effect.rebind(allocator, ports, binding));
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null));
             }
             return result;
         }
@@ -1727,9 +1722,10 @@ pub const EffectSummary = struct {
             if (seen.isSet(index)) continue;
             seen.set(index);
             switch (self.nodes.items[index]) {
-                .input => |port| if (port >= input_count) return error.UninitializedLocalControl,
+                .input => |port| if (port >= input_count) return error.UninitializedLocalValue,
                 .select => |select| {
-                    if (select.control and select.read >= input_count) return error.UninitializedLocalControl;
+                    if (select.read >= input_count or select.write >= input_count)
+                        return error.UninitializedLocalValue;
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
@@ -4848,7 +4844,7 @@ test "sparse compositional graph projects a local control slot after loop closur
     var uninitialized = try backedge.rebind(allocator, &ordered, &.{ 1, 0 });
     defer uninitialized.deinit(allocator);
     const before_entry: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&uninitialized)[0..1]) };
-    try std.testing.expectError(error.UninitializedLocalControl, before_entry.projectLocals(allocator, &.{storage}, 1));
+    try std.testing.expectError(error.UninitializedLocalValue, before_entry.projectLocals(allocator, &.{storage}, 1));
     var initialized = try closure.effects.items[0].rebind(allocator, &ordered, &.{ 1, 0 });
     defer initialized.deinit(allocator);
     const after_entry: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&initialized)[0..1]) };
@@ -5307,4 +5303,38 @@ test "sparse compositional graph preserves diagnostics before explicit divergenc
     try std.testing.expectEqual(@as(usize, 0), bound.outputs.items.len);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(17) }, bound.checkEntry(&.{ 0, 1 }, &[_]bool{ false, false }, 0, null));
     try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, bound.checkEntry(&.{ 0, 1 }, &[_]bool{ true, false }, 0, null));
+}
+
+test "sparse compositional graph projects a local generation snapshot" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    const observed: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const saved: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ generation, observed, saved };
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(allocator);
+    try instructions.emitOperands(allocator, saved, saved, observed, .require_same);
+    var unchecked = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer unchecked.deinit(allocator);
+    const before: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&unchecked)[0..1]) };
+    try std.testing.expectError(error.UninitializedLocalValue, before.projectLocals(allocator, ports[0..2], 2));
+
+    instructions.operations.clearRetainingCapacity();
+    try instructions.emitFrom(allocator, saved, generation, .copy);
+    try instructions.emit(allocator, generation, .fresh);
+    try instructions.emitOperands(allocator, saved, saved, observed, .require_same);
+    var captured = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer captured.deinit(allocator);
+    const after: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&captured)[0..1]) };
+    var result = try after.projectLocals(allocator, ports[0..2], 2);
+    defer result.deinit(allocator);
+    const effect = &result.effects.items[0];
+    try std.testing.expectEqualSlices(Property, ports[0..2], effect.ports);
+    const now: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeChecked(allocator, &.{ 0, 0 }, &.{ now, now }, &output, 1));
+    try std.testing.expectEqual(@as(u64, 1), output[0].generation.invocation);
+    try std.testing.expectEqualDeep(now, output[1]);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(2) }, try effect.executeChecked(allocator, &.{ 0, 0 }, &.{ now, stale }, &output, 1));
 }
