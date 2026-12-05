@@ -1357,7 +1357,7 @@ pub const EffectSummary = struct {
             if (index >= ports.len) return error.InvalidInterface;
             const actual = ports[index].kind;
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
-            if (formal.kind.isControl()) continue;
+            if (formal.kind.isControl() or formal.kind == .generation_snapshot) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -5274,7 +5274,8 @@ test "sparse compositional graph renews only the selected observation of aliased
     defer direct.deinit(allocator);
     var narrow = try EffectSummary.publish(allocator, &instructions, ports[0..2]);
     defer narrow.deinit(allocator);
-    try std.testing.expectError(error.InvalidInterface, narrow.rebind(allocator, &ports, &.{ 0, 3 }));
+    var split = try narrow.rebind(allocator, &ports, &.{ 0, 3 });
+    defer split.deinit(allocator);
     var rebound = try narrow.rebind(allocator, &ports, &.{ 0, 1 });
     defer rebound.deinit(allocator);
 
@@ -5282,6 +5283,9 @@ test "sparse compositional graph renews only the selected observation of aliased
     const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     const older: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 3 } };
     const entry = [_]EffectSummary.Value{ now, stale, now, older };
+    var split_exit: [entry.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try split.executeChecked(allocator, &.{ 0, 0, 0, 0 }, &entry, &split_exit, 1));
+    try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, stale, now, now }, split_exit);
     for ([_]*const EffectSummary{ &direct, &rebound }) |effect| {
         var exit: [entry.len]EffectSummary.Value = undefined;
         try std.testing.expectError(error.InvalidInterface, effect.executeChecked(allocator, &.{ 0, 1, 0, 0 }, &entry, &exit, 1));

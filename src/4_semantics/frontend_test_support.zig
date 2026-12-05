@@ -1656,6 +1656,13 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\    enabled = flag
         \\    transfer(.flag = enabled, .destination = destination, .source = alias, .expected = false)
         \\}
+        \\transfer_once := (.source: $&Int32, .destination: $&Int32) -> () {
+        \\    relocate(source, destination)
+        \\}
+        \\transfer_copy := (.source: $&Int32, .destination: $&Int32) -> () {
+        \\    selected := destination
+        \\    transfer_once(source, selected)
+        \\}
         \\fixed := (.source: $&Int32, .destination: $&Int32) -> () {
         \\    disabled := false
         \\    forward(source, destination, disabled)
@@ -1664,6 +1671,9 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\    source :: Int32 = 1
         \\    destination : Int32
         \\    fixed($&source, $&destination)
+        \\    other :: Int32 = 2
+        \\    vacant : Int32
+        \\    transfer_copy($&other, $&vacant)
         \\}
         }},
         .check_graph = struct {
@@ -1694,6 +1704,39 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                     if (obligation.origin) |origin| live_sites.set(@intFromEnum(origin));
                 };
                 try std.testing.expectEqual(publication.diagnostic_sites.len, live_sites.count());
+
+                {
+                    const transfer_copy = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "transfer_copy"))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingRelocation;
+                    const transferred = try publisher.inferFlow(transfer_copy);
+                    const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+                    const available: Effect.Value = .{ .boolean = true };
+                    const unavailable: Effect.Value = .{ .boolean = false };
+                    const stale: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+                    const inputs = [_]Effect.Value{
+                        available,   available, generation, .{ .custody = 0 },
+                        unavailable, available, generation, .{ .custody = null },
+                        generation,  available, available,  stale,
+                        available,   available,
+                    };
+                    var returned = false;
+                    for (transferred.effects.effects.items) |*effect| {
+                        var output: [inputs.len]Effect.Value = undefined;
+                        switch (try effect.executeChecked(allocator, &.{ 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1 }, &inputs, &output, 1)) {
+                            .disabled => {},
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => {
+                                try std.testing.expect(!output[0].boolean and output[4].boolean);
+                                try std.testing.expectEqual(@as(u64, 1), output[2].generation.invocation);
+                                try std.testing.expectEqualDeep(stale, output[11]);
+                                returned = true;
+                            },
+                        }
+                    }
+                    try std.testing.expect(returned);
+                }
 
                 const signature = graph.function(function);
                 const formals = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];

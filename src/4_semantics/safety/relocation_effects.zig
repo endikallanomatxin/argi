@@ -30,6 +30,16 @@ pub const ReducedRelocations = struct {
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
+    const Snapshots = std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32);
+
+    fn snapshot(snapshots: *const Snapshots, binding: Graph.GlobalBindingId, region: u32) Property {
+        return .{ .region = snapshots.get(binding) orelse region, .kind = .generation_snapshot };
+    }
+
+    fn observedGeneration(snapshots: *const Snapshots, binding: Graph.GlobalBindingId, region: u32) effect_instruction.Instruction.PropertyOperation {
+        return semantics.requireObservedGeneration(region, snapshot(snapshots, binding, region));
+    }
+
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
     /// One publication session per immutable Semantic Graph.
@@ -153,6 +163,8 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
             const public_count = ports.items.len;
+            var snapshots: Snapshots = .empty;
+            defer snapshots.deinit(allocator);
             var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
             defer captured_results.deinit(allocator);
             for (flow.blocks) |block| {
@@ -183,6 +195,16 @@ pub const ReducedRelocations = struct {
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
+                if (value_shape.describe(graph, binding.ty) == .reference and
+                    binding.mutability == .constant and !binding.deferred_initialization and binding.initialization != null)
+                {
+                    const local = node.binding_declaration;
+                    if (!snapshots.contains(local)) {
+                        const region = std.math.cast(u32, storage_formals.items.len + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
+                        try snapshots.put(allocator, local, region);
+                        try ports.append(allocator, snapshot(&snapshots, local, region));
+                    }
+                }
                 const kind = valueFact(graph, binding.ty) orelse continue;
                 if (binding.deferred_initialization or binding.initialization == null) continue;
                 if (kind == .boolean and binding.mutability == .constant) {
@@ -262,7 +284,7 @@ pub const ReducedRelocations = struct {
                                 const operand = graph.node(argument.value);
                                 const fact = if (operand.ty) |ty| valueFact(graph, ty) else null;
                                 if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal)) {
-                                    try requirePlainValue(allocator, graph, argument.value, input, storage_formals.items, &locals, ports.items, &sites, &reads);
+                                    try requirePlainValue(allocator, graph, argument.value, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 } else switch (operand.content) {
                                     .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                                     else => return error.UnsupportedBody,
@@ -298,6 +320,16 @@ pub const ReducedRelocations = struct {
                                         else => return error.UnsupportedBody,
                                     };
                                     continue;
+                                }
+                                if (formal.property.kind == .generation_snapshot) {
+                                    const binding = try relocation.forwardedBinding(graph, argument);
+                                    if (snapshots.get(binding)) |region| {
+                                        const property = snapshot(&snapshots, binding, region);
+                                        slot.* = for (ports.items, 0..) |candidate, coordinate| {
+                                            if (std.meta.eql(property, candidate)) break @intCast(coordinate);
+                                        } else return error.UnsupportedBody;
+                                        continue;
+                                    }
                                 }
                                 const ordinal = if (formal.property.kind == .control) control: {
                                     switch (try relocation.resolveControl(graph, input, argument)) {
@@ -351,7 +383,7 @@ pub const ReducedRelocations = struct {
                                 if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try requirePlainValue(allocator, graph, update.operand, input, storage_formals.items, &locals, ports.items, &sites, &operations);
+                                    try requirePlainValue(allocator, graph, update.operand, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     const bit = if (update.kind == .choice_tag)
                                         try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
                                     else
@@ -390,8 +422,8 @@ pub const ReducedRelocations = struct {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, semantics.requireObservedGeneration(region));
-                                try requirePlainValue(allocator, graph, assignment.value, input, storage_formals.items, &locals, ports.items, &sites, &operations);
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, observedGeneration(&snapshots, binding, region));
+                                try requirePlainValue(allocator, graph, assignment.value, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                 try operations.append(allocator, .{ .operation = .{ .property = .{
                                     .target = .{ .region = region, .kind = .occupancy },
@@ -401,6 +433,18 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             if (node == .binding_declaration) {
+                                const local = node.binding_declaration;
+                                if (snapshots.get(local)) |region| {
+                                    const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
+                                    const source = try relocation.forwardedBinding(graph, initializer);
+                                    const source_region = @intFromEnum(try relocation.resolveInputRegion(graph, storage_formals.items, source));
+                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
+                                        .target = snapshot(&snapshots, local, region),
+                                        .source = snapshot(&snapshots, source, source_region),
+                                        .action = .copy,
+                                    } } }} };
+                                    break :blk try identity.publishOnInterface(allocator, &instructions);
+                                }
                                 const declaration = graph.binding(node.binding_declaration);
                                 const ty = graph.semanticType(declaration.ty);
                                 if (ty == .builtin and ty.builtin == .Bool) {
@@ -413,7 +457,7 @@ pub const ReducedRelocations = struct {
                             var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
                             defer lowered.releaseOperations(allocator);
                             try relocation.lowerStatement(&self.lowering, &lowered, statement);
-                            break :blk try compileSequence(allocator, lowered.operations.items, identity.ports, &identity, &sites, &self.cache, &self.lowering);
+                            break :blk try compileSequence(allocator, lowered.operations.items, identity.ports, &identity, &snapshots, &sites, &self.cache, &self.lowering);
                         },
                         .condition => |condition| blk: {
                             const expected = edge.outcome == .matched;
@@ -436,7 +480,7 @@ pub const ReducedRelocations = struct {
                                 // operands, so it has no stable guard token.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try requirePlainValue(allocator, graph, condition.expression, input, storage_formals.items, &locals, ports.items, &sites, &reads);
+                                try requirePlainValue(allocator, graph, condition.expression, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -560,6 +604,7 @@ pub const ReducedRelocations = struct {
             root: Site,
             inputs: []const Graph.GlobalBindingId,
             storage: []const Graph.GlobalBindingId,
+            snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
             sites: *std.ArrayList(DiagnosticSite),
@@ -589,7 +634,7 @@ pub const ReducedRelocations = struct {
                         const binding = try relocation.forwardedBinding(graph, read.pointer);
                         const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage, binding));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, semantics.requireObservedGeneration(region));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, binding, region));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     },
@@ -772,7 +817,7 @@ pub const ReducedRelocations = struct {
         operation_site: ?Site = null,
         instructions: ?semantics.Instructions = null,
         offset: usize = 0,
-        observe_references: bool = false,
+        snapshots: ?*const Snapshots,
 
         pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_instruction.Instruction {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
@@ -780,11 +825,23 @@ pub const ReducedRelocations = struct {
                 const operation = self.operations[self.index];
                 const elementary = operation.elementary() orelse return null;
                 self.operation_site = elementary.site;
-                self.instructions = if (self.observe_references) switch (operation) {
-                    .move => |move| semantics.observedRelocation(.{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) }),
-                    .invalidate => |effect| semantics.observedInvalidation(@intFromEnum(effect.region)),
-                    else => elementary.instructions,
-                } else elementary.instructions;
+                self.instructions = elementary.instructions;
+                if (self.snapshots) |snapshots| switch (operation) {
+                    .move => |move| {
+                        const regions = [2]u32{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) };
+                        const operands = move.operands orelse return error.UnsupportedBody;
+                        self.instructions = semantics.observedRelocation(regions, .{
+                            snapshot(snapshots, operands[0], regions[0]),
+                            snapshot(snapshots, operands[1], regions[1]),
+                        });
+                    },
+                    .invalidate => |effect| {
+                        const region = @intFromEnum(effect.region);
+                        const operand = effect.operand orelse return error.UnsupportedBody;
+                        self.instructions = semantics.observedInvalidation(region, snapshot(snapshots, operand, region));
+                    },
+                    else => {},
+                };
                 self.index += 1;
                 self.offset = 0;
             }
@@ -869,21 +926,21 @@ pub const ReducedRelocations = struct {
         }
         const operations = summary.operations.items;
         var result = if (summary.backedge_start) |start| loop: {
-            var prefix = try compileSequence(allocator, operations[0..start], ports, null, &sites, cache, lowering);
+            var prefix = try compileSequence(allocator, operations[0..start], ports, null, null, &sites, cache, lowering);
             defer prefix.deinit(allocator);
             if (!prefix.has_normal_exit) break :loop prefix.share();
-            var body = try compileSequence(allocator, operations[start..], ports, null, &sites, cache, lowering);
+            var body = try compileSequence(allocator, operations[start..], ports, null, null, &sites, cache, lowering);
             defer body.deinit(allocator);
             var closed = try body.repeatForever(allocator);
             defer closed.deinit(allocator);
             break :loop try prefix.then(allocator, &closed);
-        } else try compileSequence(allocator, operations, ports, null, &sites, cache, lowering);
+        } else try compileSequence(allocator, operations, ports, null, null, &sites, cache, lowering);
         errdefer result.deinit(allocator);
         const live_sites = try compactDiagnostics(allocator, (&result)[0..1], sites.items);
         return .{ .effect = result, .diagnostic_sites = live_sites };
     }
 
-    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, interface: ?*const EffectSummary, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
+    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, interface: ?*const EffectSummary, snapshots: ?*const Snapshots, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         var index: usize = 0;
@@ -897,7 +954,7 @@ pub const ReducedRelocations = struct {
                         .operations = operations,
                         .sites = sites,
                         .index = index,
-                        .observe_references = interface != null,
+                        .snapshots = snapshots,
                     };
                     const effect = if (interface) |shared|
                         try shared.publishOnInterface(allocator, &stream)

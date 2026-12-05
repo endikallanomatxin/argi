@@ -7,8 +7,8 @@ const Graph = @import("../global/graph.zig");
 pub const RelocationSummary = struct {
     pub const Operation = union(enum) {
         stop,
-        move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
-        invalidate: struct { region: Region, site: Graph.GlobalNodeId },
+        move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null, operands: ?[2]Graph.GlobalBindingId = null },
+        invalidate: struct { region: Region, site: Graph.GlobalNodeId, operand: ?Graph.GlobalBindingId = null },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
 
         pub const Elementary = struct {
@@ -241,7 +241,7 @@ pub fn lowerStatement(summaries: *RelocationSummaries, effect: *RelocationSummar
                 const target = try forwardedBinding(graph, values[input].value);
                 const region = try resolveInputRegion(graph, formals, target);
                 try effect.operations.append(allocator, .{
-                    .invalidate = .{ .region = region, .site = statement },
+                    .invalidate = .{ .region = region, .site = statement, .operand = target },
                 });
             }
             return;
@@ -285,7 +285,7 @@ fn recordRelocation(
 ) !void {
     const source = try resolveInputRegion(graph, formals, operands[0]);
     const target = try resolveInputRegion(graph, formals, operands[1]);
-    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site } });
+    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site, .operands = operands } });
 }
 
 fn constantInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalNodeId {

@@ -115,27 +115,27 @@ pub fn requireLiveBacking(region: u32) elementary.Instruction.PropertyOperation 
     return .{ .target = .{ .region = region, .kind = .backing_valid }, .action = .{ .require = true } };
 }
 
-pub fn requireObservedGeneration(region: u32) elementary.Instruction.PropertyOperation {
+pub fn requireObservedGeneration(region: u32, observation: elementary.Property) elementary.Instruction.PropertyOperation {
     return .{
         .target = .{ .region = region, .kind = .generation },
-        .other = .{ .region = region, .kind = .generation_snapshot },
+        .other = observation,
         .action = .require_same,
     };
 }
 
-pub fn observedRelocation(operands: [2]u32) Instructions {
+pub fn observedRelocation(operands: [2]u32, observations: [2]elementary.Property) Instructions {
     const base = instructions(operands);
     var result: Instructions = .{ .len = base.len + 4 };
     result.storage[0..3].* = .{
         .{ .operation = .{ .property = requireLiveBacking(operands[0]) }, .diagnostic = @enumFromInt(source_backing_step) },
-        .{ .operation = .{ .property = requireObservedGeneration(operands[0]) }, .diagnostic = @enumFromInt(source_generation_step) },
+        .{ .operation = .{ .property = requireObservedGeneration(operands[0], observations[0]) }, .diagnostic = @enumFromInt(source_generation_step) },
         .{ .operation = .{ .property = requireLiveBacking(operands[1]) }, .diagnostic = @enumFromInt(destination_backing_step) },
     };
     @memcpy(result.storage[3..][0..base.len], base.storage[0..base.len]);
     // The destination is vacant and this exact observation is selected
     // for initialization. Other observations retain their old snapshots.
     result.storage[base.len + 3] = .{ .operation = .{ .property = .{
-        .target = .{ .region = operands[1], .kind = .generation_snapshot },
+        .target = observations[1],
         .source = .{ .region = operands[1], .kind = .generation },
         .action = .copy,
     } } };
@@ -158,12 +158,12 @@ pub fn invalidationInstructions(region: u32) Instructions {
     return result;
 }
 
-pub fn observedInvalidation(region: u32) Instructions {
+pub fn observedInvalidation(region: u32, observation: elementary.Property) Instructions {
     const base = invalidationInstructions(region);
     var result: Instructions = .{ .len = base.len + 2 };
     result.storage[0..2].* = .{
         .{ .operation = .{ .property = requireLiveBacking(region) }, .diagnostic = @enumFromInt(invalidation_backing_step) },
-        .{ .operation = .{ .property = requireObservedGeneration(region) }, .diagnostic = @enumFromInt(invalidation_generation_step) },
+        .{ .operation = .{ .property = requireObservedGeneration(region, observation) }, .diagnostic = @enumFromInt(invalidation_generation_step) },
     };
     @memcpy(result.storage[2..][0..base.len], base.storage[0..base.len]);
     return result;
