@@ -1421,9 +1421,20 @@ pub const EffectSummary = struct {
         const Kind = @FieldType(Property, "kind");
         var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
         defer for (&changed.values) |*list| list.deinit(allocator);
-        for (binding, self.outputs.items) |port, output| {
+        for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (boundControl(port) != null) continue;
-            exits[port] = try builder.reduceDecisionRoot(allocator, imported.root(output));
+            const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
+            if (ports[port].kind == .generation_snapshot) {
+                // Two formal observations can be copied from the same
+                // argument. Forwarding an entry observation cannot erase
+                // an update made through another formal.
+                const node = self.nodes.items[@intFromEnum(output)];
+                if (node == .input and node.input == formal) continue;
+                if (exits[port]) |previous| {
+                    if (previous != candidate) return error.ConflictingObservationUpdates;
+                }
+            }
+            exits[port] = candidate;
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
@@ -5341,4 +5352,41 @@ test "sparse compositional graph projects a local generation snapshot" {
     try std.testing.expectEqual(@as(u64, 1), output[0].generation.invocation);
     try std.testing.expectEqualDeep(now, output[1]);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(2) }, try effect.executeChecked(allocator, &.{ 0, 0 }, &.{ now, stale }, &output, 1));
+}
+
+test "sparse compositional graph joins observation exports bound to the same argument" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    const selected: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const forwarded: Property = .{ .region = 1, .kind = .generation_snapshot };
+    const ports = [_]Property{ generation, selected, forwarded };
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(allocator);
+    try instructions.emitFrom(allocator, selected, generation, .copy);
+    var transfer = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer transfer.deinit(allocator);
+    var result = try transfer.rebind(allocator, ports[0..2], &.{ 0, 1, 1 });
+    defer result.deinit(allocator);
+
+    const now: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try result.executeChecked(allocator, &.{ 0, 0 }, &.{ now, stale }, &output, 1));
+    try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, now }, output);
+
+    // Formal snapshots remain separate inside the callee even when
+    // they are initialized from one caller observation.
+    try instructions.emitOperands(allocator, generation, generation, forwarded, .require_same);
+    var checking = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer checking.deinit(allocator);
+    var checked = try checking.rebind(allocator, ports[0..2], &.{ 0, 1, 1 });
+    defer checked.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, try checked.executeChecked(allocator, &.{ 0, 0 }, &.{ now, stale }, &output, 1));
+    _ = instructions.operations.pop();
+
+    try instructions.emit(allocator, generation, .fresh);
+    try instructions.emitFrom(allocator, forwarded, generation, .copy);
+    var competing = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer competing.deinit(allocator);
+    try std.testing.expectError(error.ConflictingObservationUpdates, competing.rebind(allocator, ports[0..2], &.{ 0, 1, 1 }));
 }
