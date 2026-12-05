@@ -142,8 +142,8 @@ pub fn isUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.Gl
     return types.fields(semantic, ty) != null and plain(semantic, ty, .unsigned_record, 0);
 }
 
-/// Execution may transfer plain arrays and native layouts. Payload elision
-/// has its own representation limits and only handles regular records.
+/// Execution may also transfer native layouts. Payload elision is
+/// restricted to regular records, arrays and choices.
 pub fn isPlainExecutionStorage(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return plain(semantic, ty, .execution, 0);
 }
@@ -169,8 +169,11 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
         },
         else => {},
     }
-    if (use == .execution) {
-        if (types.arrayElement(semantic, ty)) |element| return plain(semantic, element, use, depth + 1);
+    if (use != .unsigned_record) {
+        if (types.arrayElement(semantic, ty)) |element| {
+            if (use != .execution and types.hasDestructor(semantic, ty)) return false;
+            return plain(semantic, element, use, depth + 1);
+        }
     }
     const next_depth = if (use == .execution) depth + 1 else 0;
     if (types.fields(semantic, ty)) |fields| {

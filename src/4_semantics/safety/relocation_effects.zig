@@ -596,6 +596,15 @@ pub const ReducedRelocations = struct {
                     .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
                     .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
                     .struct_field_access => |field| try pending.append(allocator, field.value),
+                    .array_literal => |array| {
+                        if (array.elements.len != array.length) return error.UnsupportedBody;
+                        const elements = graph.node_refs.items[array.elements.start..][0..array.elements.len];
+                        var remaining = elements.len;
+                        while (remaining != 0) {
+                            remaining -= 1;
+                            try pending.append(allocator, elements[remaining]);
+                        }
+                    },
                     .struct_value_literal => |record| {
                         const fields = @import("../global/types.zig").fields(graph, ty) orelse return error.UnsupportedBody;
                         if (record.assumed_fields.len != 0 or record.fields.len != fields.len) return error.UnsupportedBody;

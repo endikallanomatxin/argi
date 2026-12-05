@@ -1860,10 +1860,10 @@ test "sparse compositional graph publishes initialized record results without th
     _ = try environment.check(.{
         .name = "record_effect_result",
         .files = &.{.{ .path = "main.rg", .code =
-        \\Payload := (.count: Int32)
+        \\Payload := (.count: Int32, .values: [2]Int32)
         \\Record := (.payload: Payload, .flag: Bool)
         \\produce := (.initial: Int32) -> (.result: Record) {
-        \\    result = (.payload = (.count = initial), .flag = true)
+        \\    result = (.payload = (.count = initial, .values = (initial, 42)), .flag = true)
         \\}
         \\forward := (.initial: Int32) -> (.result: Int32) {
         \\    result = initial
