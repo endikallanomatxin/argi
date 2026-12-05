@@ -829,18 +829,32 @@ pub const EffectSummary = struct {
         }
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            if (!self.effect.has_normal_exit) {
+                if (self.effect.checks.getLastOrNull()) |last| {
+                    if (last.origin == null and last.other == null and
+                        last.operand == (if (last.expected) Id.no else Id.yes))
+                        _ = self.effect.checks.pop();
+                }
+            }
             const checks = self.effect.checks.items;
-            if (!self.effect.has_normal_exit and checks.len != 0) {
+            if (!self.effect.has_normal_exit and checks.len != 0) terminal: {
                 const origin = checks[0].origin;
+                const last = checks[checks.len - 1];
+                if (origin != null and (last.other != null or
+                    last.operand != (if (last.expected) Id.no else Id.yes))) break :terminal;
                 for (checks[1..]) |check| {
-                    if (check.origin != origin) break;
+                    if (check.origin != origin) break :terminal;
+                }
+                // A terminal graph with no diagnostics is always disabled.
+                // With a definite last failure, a single common diagnostic
+                // also makes the intervening checks unobservable.
+                for (checks) |check| {
+                    self.removeRoot(check.operand);
+                    if (check.other) |other| self.removeRoot(other);
+                }
+                if (origin == null) {
+                    self.effect.checks.clearAndFree(allocator);
                 } else {
-                    // There is no normal path, and every failure has
-                    // the same observable diagnostic.
-                    for (checks) |check| {
-                        self.removeRoot(check.operand);
-                        if (check.other) |other| self.removeRoot(other);
-                    }
                     checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
                     self.effect.checks.shrinkAndFree(allocator, 1);
                 }
@@ -1281,14 +1295,13 @@ pub const EffectSummary = struct {
         var effect: EffectSummary = .{ .ports = try allocator.dupe(Property, ports), .has_normal_exit = false };
         errdefer effect.deinit(allocator);
         try effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        try effect.checks.append(allocator, .{ .operand = .no, .expected = true, .origin = null });
         return effect.seal(allocator);
     }
 
     fn alwaysDisabled(self: *const EffectSummary) bool {
-        return !self.has_normal_exit and self.checks.items.len == 1 and
+        return !self.has_normal_exit and (self.checks.items.len == 0 or (self.checks.items.len == 1 and
             self.checks.items[0].origin == null and self.checks.items[0].other == null and
-            self.checks.items[0].operand == (if (self.checks.items[0].expected) Id.no else Id.yes);
+            self.checks.items[0].operand == (if (self.checks.items[0].expected) Id.no else Id.yes)));
     }
 
     fn provesChecks(self: *const EffectSummary, suffix: *const EffectSummary) bool {
@@ -1378,6 +1391,10 @@ pub const EffectSummary = struct {
             _ = try prior.reduce(&builder, allocator);
             if (!try prior.recordChecks(&builder, allocator, effect))
                 return builder.sealTerminal(allocator);
+            if (!effect.has_normal_exit) {
+                builder.effect.has_normal_exit = false;
+                return builder.seal(allocator);
+            }
         }
         var imported = try builder.copyTerms(allocator, self, substitution, prefix);
         defer imported.deinit(allocator);
@@ -1388,6 +1405,10 @@ pub const EffectSummary = struct {
             return builder.sealTerminal(allocator);
         builder.diagnostic_binding = null;
 
+        if (!self.has_normal_exit) {
+            builder.effect.has_normal_exit = false;
+            return builder.seal(allocator);
+        }
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         const binding = substitution orelse {
             for (self.outputs.items) |output|
@@ -2184,7 +2205,7 @@ pub const EffectSummary = struct {
                 operand.boolean == check.expected;
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
         }
-        return .normal;
+        return if (self.has_normal_exit) .normal else .disabled;
     }
 
     pub const ExitLeaf = union(enum) {
@@ -5271,4 +5292,19 @@ test "sparse compositional graph renews only the selected observation of aliased
         try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeChecked(allocator, &.{ 0, 0, 0, 0 }, &entry, &exit, 1));
         try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, now, now, older }, exit);
     }
+}
+
+test "sparse compositional graph preserves diagnostics before explicit divergence" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 0, .kind = .occupancy };
+    var diverging: EffectSummary = .{ .ports = try allocator.dupe(Property, &.{port}), .has_normal_exit = false };
+    defer diverging.deinit(allocator);
+    try diverging.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true }, .{ .input = 0 } });
+    try diverging.checks.append(allocator, .{ .operand = @enumFromInt(2), .expected = true, .origin = @enumFromInt(17) });
+    var bound = try diverging.rebind(allocator, &.{ port, .{ .region = 1, .kind = .occupancy } }, &.{0});
+    defer bound.deinit(allocator);
+    try std.testing.expect(!bound.has_normal_exit);
+    try std.testing.expectEqual(@as(usize, 0), bound.outputs.items.len);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(17) }, bound.checkEntry(&.{ 0, 1 }, &[_]bool{ false, false }, 0, null));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, bound.checkEntry(&.{ 0, 1 }, &[_]bool{ true, false }, 0, null));
 }
