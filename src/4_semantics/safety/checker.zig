@@ -1944,7 +1944,7 @@ pub const SafetyChecker = struct {
     /// from the enclosing record or container.
     fn observeReturnedReferences(self: *SafetyChecker, original: facts.ValueFacts, ty: ?graph_mod.GlobalTypeId, state: *const FunctionState) anyerror!facts.ValueFacts {
         const value_type = ty orelse return original;
-        if (!self.typeContainsPointer(value_type)) return original;
+        if (!value_shape.containsObservation(self.graph, value_type)) return original;
         var result = original;
         if (isPointer(self.graph, value_type)) {
             if (result.lexical_frame == null) result.lexical_frame = state.lexicalFrame();
@@ -3757,7 +3757,7 @@ pub const SafetyChecker = struct {
                             if (targets.len != 0) result.reference_target_incomplete = false;
                         }
                     }
-                    if (!hasReferenceTarget(result) and self.typeContainsPointer(element_type) and
+                    if (!hasReferenceTarget(result) and value_shape.containsObservation(self.graph, element_type) and
                         self.hasTrackedArrayBacking(values[0]))
                     {
                         try self.report(source, "cannot establish reference-bearing element contents for this offset; use checked array indexing", .{});
@@ -3960,7 +3960,7 @@ pub const SafetyChecker = struct {
                         value = fallback;
                         if (self.domainStorageType(place)) |ty| if (types.arrayLength(self.graph, ty)) |length| {
                             // A live array can have facts for only some elements.
-                            if (array.fields.len < length and self.typeContainsPointer(ty)) {
+                            if (array.fields.len < length and value_shape.containsObservation(self.graph, ty)) {
                                 const unknown: facts.ValueFacts = .{
                                     .dependencies = array.dependencies,
                                     .reference_target_incomplete = true,
@@ -3979,7 +3979,7 @@ pub const SafetyChecker = struct {
                         const initial = blk: {
                             if (projection == .static_index and state.getPlace(selected) == null) {
                                 const ty = self.domainStorageType(place);
-                                if (ty != null and types.arrayLength(self.graph, ty.?) != null and self.typeContainsPointer(ty.?)) {
+                                if (ty != null and types.arrayLength(self.graph, ty.?) != null and value_shape.containsObservation(self.graph, ty.?)) {
                                     const field_present = for (value.fields) |field| {
                                         if (field.index == projection.static_index) break true;
                                     } else false;
@@ -7602,7 +7602,7 @@ pub const SafetyChecker = struct {
         defer provenances.deinit();
         try self.collectOpaqueProvenancesCarriedBy(state, pointer, &provenances);
         var stored = value;
-        if (ty) |value_type| if (self.typeContainsPointer(value_type)) {
+        if (ty) |value_type| if (value_shape.containsObservation(self.graph, value_type)) {
             var dependencies = std.array_list.Managed(facts.ValidityDependency).init(self.allocator);
             try dependencies.appendSlice(value.dependencies);
             // Reading a reference from an opaque slot borrows the references
@@ -7627,7 +7627,7 @@ pub const SafetyChecker = struct {
         provenances: []const facts.OpaqueProvenance,
     ) !facts.ValueFacts {
         const value_type = ty orelse return value;
-        if (!self.typeContainsPointer(value_type)) return self.nonPointerOpaqueRead(value, value_type);
+        if (!value_shape.containsObservation(self.graph, value_type)) return self.nonPointerOpaqueRead(value, value_type);
         // A projected pointer borrows its parent's generation. Conservative
         // parent facts must not turn that borrow into ownership of the parent.
         const projected = if (isPointer(self.graph, value_type)) value.referenceCopy() else value;
@@ -7722,50 +7722,6 @@ pub const SafetyChecker = struct {
         index: u32,
     ) ?graph_mod.GlobalTypeId {
         return value_shape.projectedType(self.graph, ty, .{ .variant = index });
-    }
-
-    fn typeContainsPointer(self: *SafetyChecker, ty: graph_mod.GlobalTypeId) bool {
-        const semantic = self.graph.resolvedSemanticType(ty) orelse return false;
-        return switch (semantic) {
-            .pointer, .virtual => true,
-            .array => |array| self.typeContainsPointer(array.element),
-            .nullable => |child| self.typeContainsPointer(child),
-            .inferred_errable => |value| self.typeContainsPointer(value.child),
-            .builtin, .definition => false,
-            .nominal, .structural => blk: {
-                const range = types.fields(self.graph, ty) orelse break :blk self.choiceTypeContainsPointer(ty);
-                for (self.graph.fields.items[range.start..][0..range.len]) |field|
-                    if (self.typeContainsPointer(field.ty)) break :blk true;
-                break :blk false;
-            },
-            .structural_choice, .inferred_choice => self.choiceTypeContainsPointer(ty),
-            .generic => blk: {
-                const instance = types.genericInstance(self.graph, ty) orelse break :blk false;
-                break :blk switch (instance.shape) {
-                    .array => |shape| self.typeContainsPointer(shape.element),
-                    .alias => |target| self.typeContainsPointer(target),
-                    .structure => |shape| fields_blk: {
-                        for (self.graph.fields.items[shape.fields.start..][0..shape.fields.len]) |field|
-                            if (self.typeContainsPointer(field.ty)) break :fields_blk true;
-                        break :fields_blk false;
-                    },
-                    .choice => |shape| variants_blk: {
-                        for (self.graph.variants.items[shape.variants.start..][0..shape.variants.len]) |variant|
-                            if (variant.payload_type) |payload|
-                                if (self.typeContainsPointer(payload)) break :variants_blk true;
-                        break :variants_blk false;
-                    },
-                };
-            },
-        };
-    }
-
-    fn choiceTypeContainsPointer(self: *SafetyChecker, ty: graph_mod.GlobalTypeId) bool {
-        const range = types.variants(self.graph, ty) orelse return false;
-        for (self.graph.variants.items[range.start..][0..range.len]) |variant|
-            if (variant.payload_type) |payload|
-                if (self.typeContainsPointer(payload)) return true;
-        return false;
     }
 
     fn mergeOpaqueStorage(
@@ -9110,7 +9066,7 @@ pub const SafetyChecker = struct {
 
     fn hasReferenceStorageInput(self: *SafetyChecker, ty: graph_mod.GlobalTypeId, depth: usize) bool {
         if (depth > 32) return false;
-        if (isPointer(self.graph, ty)) return self.typeContainsPointer(self.graph.semanticType(ty).pointer.child);
+        if (isPointer(self.graph, ty)) return value_shape.containsObservation(self.graph, self.graph.semanticType(ty).pointer.child);
         if (types.fields(self.graph, ty)) |fields| {
             for (self.graph.fields.items[fields.start..][0..fields.len]) |field|
                 if (self.hasReferenceStorageInput(field.ty, depth + 1)) return true;
@@ -9246,7 +9202,7 @@ pub const SafetyChecker = struct {
             const retain_empty = if (facts.isEmptyValue(next.value) and state.exactSymbolicValue(identity) == null) blk: {
                 const entry = state.symbolicPointee(identity) orelse break :blk false;
                 const ty = entry.ty orelse break :blk false;
-                break :blk self.typeContainsPointer(ty);
+                break :blk value_shape.containsObservation(self.graph, ty);
             } else false;
             try state.setSymbolicValue(next, strong, retain_empty);
             if (self.symbolicCellType(state, identity)) |ty| if (isPointer(self.graph, ty)) {

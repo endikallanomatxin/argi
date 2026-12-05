@@ -5,6 +5,7 @@ const effect_instruction = @import("effect_instruction.zig");
 const Property = effect_instruction.Property;
 const DiagnosticId = effect_instruction.DiagnosticId;
 const semantics = @import("relocation_semantics.zig");
+const value_shape = @import("value_shape.zig");
 const region_width = semantics.properties_per_region;
 const EffectSummary = @import("effect_summary.zig").EffectSummary;
 
@@ -118,8 +119,8 @@ pub const ReducedRelocations = struct {
             var storage_formals: std.ArrayList(@import("../global/graph.zig").GlobalBindingId) = .empty;
             defer storage_formals.deinit(allocator);
             for (input) |binding| {
-                const ty = graph.semanticType(graph.binding(binding).ty);
-                if (ty != .pointer) continue;
+                const shape = value_shape.describe(graph, graph.binding(binding).ty);
+                if (shape != .reference) continue;
                 for (semantics.regionPorts(@intCast(storage_formals.items.len))) |property| {
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });
@@ -506,14 +507,11 @@ pub const ReducedRelocations = struct {
 
         fn valueFact(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) ?ValueFact {
             if (@intFromEnum(ty) >= graph.types.items.len) return null;
-            const types = @import("../global/types.zig");
-            if (types.hasDestructor(graph, ty)) return null;
-            const value = graph.semanticType(ty);
-            if (value == .builtin and value.builtin == .Bool) return .boolean;
-            if (!@import("value_shape.zig").isPlainValue(graph, ty)) return null;
-            if (types.variants(graph, ty)) |variants| {
-                if (variants.len == 2) return .choice_tag;
-            }
+            const value = value_shape.Value.fromType(graph, ty);
+            if (value.requires_custody or value.observesStorage()) return null;
+            if (@import("../global/types.zig").isBuiltin(graph, ty, .Bool)) return .boolean;
+            if (value_shape.plainBinaryChoice(graph, ty) != null) return .choice_tag;
+            if (!value_shape.isPlainValue(graph, ty)) return null;
             return .initialization;
         }
 

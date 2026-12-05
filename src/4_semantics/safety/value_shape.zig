@@ -50,6 +50,69 @@ pub fn describe(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalType
     return .opaque_value;
 }
 
+/// Facts intrinsic to the value at this projection. A destructor owns
+/// custody at the current projection, independently of any child fields.
+pub const Value = struct {
+    shape: Shape,
+    requires_custody: bool,
+
+    pub fn fromType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) Value {
+        return .{
+            .shape = describe(semantic, ty),
+            .requires_custody = types.hasDestructor(semantic, ty),
+        };
+    }
+
+    /// Does this leaf carry an observation of storage outside the value?
+    pub fn observesStorage(self: Value) bool {
+        return self.shape == .reference or self.shape == .virtual;
+    }
+};
+
+pub fn containsObservation(semantic_graph: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    const semantic = semantic_graph.resolvedSemanticType(ty) orelse return false;
+    return switch (semantic) {
+        .pointer, .virtual => true,
+        .array => |array| containsObservation(semantic_graph, array.element),
+        .nullable => |child| containsObservation(semantic_graph, child),
+        .inferred_errable => |value| containsObservation(semantic_graph, value.child),
+        .builtin, .definition => false,
+        .nominal, .structural => blk: {
+            const range = types.fields(semantic_graph, ty) orelse break :blk choiceContainsObservation(semantic_graph, ty);
+            for (semantic_graph.fields.items[range.start..][0..range.len]) |field|
+                if (containsObservation(semantic_graph, field.ty)) break :blk true;
+            break :blk false;
+        },
+        .structural_choice, .inferred_choice => choiceContainsObservation(semantic_graph, ty),
+        .generic => blk: {
+            const instance = types.genericInstance(semantic_graph, ty) orelse break :blk false;
+            break :blk switch (instance.shape) {
+                .array => |shape| containsObservation(semantic_graph, shape.element),
+                .alias => |target| containsObservation(semantic_graph, target),
+                .structure => |shape| fields_blk: {
+                    for (semantic_graph.fields.items[shape.fields.start..][0..shape.fields.len]) |field|
+                        if (containsObservation(semantic_graph, field.ty)) break :fields_blk true;
+                    break :fields_blk false;
+                },
+                .choice => |shape| variants_blk: {
+                    for (semantic_graph.variants.items[shape.variants.start..][0..shape.variants.len]) |variant|
+                        if (variant.payload_type) |payload|
+                            if (containsObservation(semantic_graph, payload)) break :variants_blk true;
+                    break :variants_blk false;
+                },
+            };
+        },
+    };
+}
+
+fn choiceContainsObservation(semantic_graph: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    const range = types.variants(semantic_graph, ty) orelse return false;
+    for (semantic_graph.variants.items[range.start..][0..range.len]) |variant|
+        if (variant.payload_type) |payload|
+            if (containsObservation(semantic_graph, payload)) return true;
+    return false;
+}
+
 fn isPlainScalar(shape: graph.GlobalType) bool {
     return shape == .builtin and switch (shape.builtin) {
         .Bool,
@@ -150,9 +213,9 @@ pub const ChoicePayload = enum { plain, borrowed, owned, unsupported };
 /// destructor. A reference leaf observes storage but never owns it.
 pub fn choicePayload(semantic: *const graph.GlobalSemanticGraph, ty: ?graph.GlobalTypeId) ChoicePayload {
     const payload = ty orelse return .plain;
-    const shape = describe(semantic, payload);
-    if (shape == .reference or shape == .virtual) return .borrowed;
-    if (types.hasDestructor(semantic, payload)) return .owned;
+    const value = Value.fromType(semantic, payload);
+    if (value.observesStorage()) return .borrowed;
+    if (value.requires_custody) return .owned;
     return if (isPlainValue(semantic, payload)) .plain else .unsupported;
 }
 
