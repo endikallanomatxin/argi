@@ -639,6 +639,11 @@ test "cleanup queries require selected Deinit evidence" {
     try graph.completeOperationBinding(allocator, @enumFromInt(0), @enumFromInt(0));
     try std.testing.expect(hasDestructor(&graph, @enumFromInt(0)));
     try std.testing.expect(!hasDestructor(&graph, @enumFromInt(1)));
+    try graph.fields.append(allocator, .{ .name = name, .ty = @enumFromInt(0), .source = source });
+    try graph.types.append(allocator, .{ .structural = .{ .fields = .{ .start = 1, .len = 1 } } });
+    const shape = @import("../safety/value_shape.zig");
+    try std.testing.expect(!shape.isPlainValue(&graph, @enumFromInt(0)));
+    try std.testing.expect(!shape.isPlainValue(&graph, @enumFromInt(2)));
 }
 
 test "global semantic types expose structural fields and variants" {

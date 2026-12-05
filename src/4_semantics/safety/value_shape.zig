@@ -165,7 +165,7 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
                 .UInt8, .UInt16, .UInt32, .UInt64, .UIntNative => !types.hasDestructor(semantic, ty),
                 else => false,
             };
-            if (builtin == .Void or isPlainScalar(shape)) return true;
+            if (builtin == .Void or isPlainScalar(shape)) return !types.hasDestructor(semantic, ty);
         },
         else => {},
     }
@@ -186,7 +186,6 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
         if (use == .payload and types.hasDestructor(semantic, ty)) return false;
         for (semantic.variants.items[variants.start..][0..variants.len]) |variant| {
             const payload = variant.payload_type orelse continue;
-            if (use == .payload and types.isBuiltin(semantic, payload, .Void)) continue;
             if (!plain(semantic, payload, use, next_depth)) return false;
         }
         return true;
