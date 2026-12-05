@@ -593,6 +593,12 @@ pub const ReducedRelocations = struct {
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     },
+                    .array_index => |access| {
+                        // This summary represents whole-array initialization.
+                        // Bounds are checked by the native array operation.
+                        if (!value_shape.isPlainValue(graph, access.array_type)) return error.UnsupportedBody;
+                        try pending.appendSlice(allocator, &.{ access.index, access.array_ptr });
+                    },
                     .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
                     .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
                     .struct_field_access => |field| try pending.append(allocator, field.value),

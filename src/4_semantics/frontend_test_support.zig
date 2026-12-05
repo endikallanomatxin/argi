@@ -1954,6 +1954,12 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    store(destination, 42)
         \\    result = source&
         \\}
+        \\element := (.source: &[2]Int32, .index: UIntNative) -> (.result: Int32) {
+        \\    result = source&[index]
+        \\}
+        \\forward_element := (.source: &[2]Int32, .index: UIntNative) -> (.result: Int32) {
+        \\    result = element(source, index)
+        \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
         \\    result = (.left = left&, .right = right&)
@@ -1963,6 +1969,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward(&source)
         \\    other :: Int32 = 0
         \\    status_code = update($&other, &source)
+        \\    values: [2]Int32 = (10, 20)
+        \\    status_code = forward_element(&values, 1)
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -1972,50 +1980,52 @@ test "sparse compositional graph preserves reference read obligations across cal
                 const Effect = @import("safety/effect_summary.zig").EffectSummary;
                 var publisher = Reduced.Publisher.init(allocator, graph);
                 defer publisher.deinit();
-                const function = for (graph.functions.items, 0..) |item, index| {
-                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "forward"))
-                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-                } else return error.MissingEffectFunction;
-                const publication = try publisher.inferFlow(function);
-                try std.testing.expectEqual(@as(usize, 7), publication.inputs.len);
                 const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                 const valid = [_]Effect.Value{
                     .{ .boolean = true }, .{ .boolean = false }, generation,           .{ .custody = null },
                     generation,           .{ .boolean = true },  .{ .boolean = true }, .{ .boolean = false },
                 };
                 const mapping = [_]u32{0} ** valid.len;
-                for ([_]?usize{ null, 4, 5, 0, 6 }, [_]?u32{
-                    null,
-                    Reduced.DiagnosticSite.read_generation_step,
-                    Reduced.DiagnosticSite.read_authority_step,
-                    Reduced.DiagnosticSite.read_occupancy_step,
-                    Reduced.DiagnosticSite.read_backing_step,
-                }) |input_index, expected_failure| {
-                    var entry = valid;
-                    if (input_index) |index| {
-                        entry[index] = if (index == 4)
-                            .{ .generation = .{ .invocation = 0, .name = 1 } }
-                        else
-                            .{ .boolean = false };
-                    }
-                    var reached: usize = 0;
-                    for (publication.effects.effects.items) |*effect| {
-                        var output: [valid.len]Effect.Value = undefined;
-                        switch (try effect.executeChecked(allocator, &mapping, &entry, &output, 1)) {
-                            .disabled => continue,
-                            .normal => {
-                                try std.testing.expect(expected_failure == null);
-                                try std.testing.expect(output[7].boolean);
-                            },
-                            .failure => |id| {
-                                const diagnostic = publication.diagnostic_sites[@intFromEnum(id)];
-                                try std.testing.expectEqual(expected_failure, @as(?u32, diagnostic.step));
-                                try std.testing.expect(diagnostic.call != null);
-                            },
+                for ([_][]const u8{ "forward", "forward_element" }) |name| {
+                    const function = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    const publication = try publisher.inferFlow(function);
+                    try std.testing.expectEqual(@as(usize, 7), publication.inputs.len);
+                    for ([_]?usize{ null, 4, 5, 0, 6 }, [_]?u32{
+                        null,
+                        Reduced.DiagnosticSite.read_generation_step,
+                        Reduced.DiagnosticSite.read_authority_step,
+                        Reduced.DiagnosticSite.read_occupancy_step,
+                        Reduced.DiagnosticSite.read_backing_step,
+                    }) |input_index, expected_failure| {
+                        var entry = valid;
+                        if (input_index) |index| {
+                            entry[index] = if (index == 4)
+                                .{ .generation = .{ .invocation = 0, .name = 1 } }
+                            else
+                                .{ .boolean = false };
                         }
-                        reached += 1;
+                        var reached: usize = 0;
+                        for (publication.effects.effects.items) |*effect| {
+                            var output: [valid.len]Effect.Value = undefined;
+                            switch (try effect.executeChecked(allocator, &mapping, &entry, &output, 1)) {
+                                .disabled => continue,
+                                .normal => {
+                                    try std.testing.expect(expected_failure == null);
+                                    try std.testing.expect(output[7].boolean);
+                                },
+                                .failure => |id| {
+                                    const diagnostic = publication.diagnostic_sites[@intFromEnum(id)];
+                                    try std.testing.expectEqual(expected_failure, @as(?u32, diagnostic.step));
+                                    try std.testing.expect(diagnostic.call != null);
+                                },
+                            }
+                            reached += 1;
+                        }
+                        try std.testing.expect(reached != 0);
                     }
-                    try std.testing.expect(reached != 0);
                 }
 
                 const pair = for (graph.functions.items, 0..) |item, index| {
