@@ -1645,7 +1645,7 @@ pub const EffectSummary = struct {
             if (a.origin != null or b.origin != null or a.other != null or b.other != null or a.expected == b.expected) return;
             const left = first.nodes.items[@intFromEnum(a.operand)];
             const right = second.nodes.items[@intFromEnum(b.operand)];
-            if (left != .input or right != .input or left.input != right.input or first.ports[left.input].kind != .control) return;
+            if (left != .input or right != .input or left.input != right.input or !first.ports[left.input].kind.isControl()) return;
 
             var builder: Builder = .{ .effect = try initWithInterface(allocator, first.ports, first) };
             errdefer builder.effect.deinit(allocator);
@@ -5133,6 +5133,55 @@ test "sparse compositional graph factors returning branches with ordered obligat
         var bound = try combined.rebind(allocator, ports[1..], &.{ EffectSummary.literalControlBinding(control), 0, 1, 2 });
         defer bound.deinit(allocator);
         try std.testing.expectEqual(branch.checks.items.len - 1, bound.checks.items.len);
+    }
+}
+
+test "sparse compositional graph factors custody transfer on a captured variant" {
+    const allocator = std.testing.allocator;
+    const tag: Property = .{ .region = 0, .kind = .variant_tag };
+    const source: Property = .{ .region = 1, .kind = .value_custody };
+    const destination: Property = .{ .region = 2, .kind = .value_custody };
+    const ports = [_]Property{ tag, source, destination };
+
+    var failure: InstructionList = .{};
+    defer failure.deinit(allocator);
+    try failure.emit(allocator, tag, .{ .require = false });
+    var preserve = try EffectSummary.publishBlock(allocator, &failure, &ports, 0);
+    defer preserve.deinit(allocator);
+
+    var success: InstructionList = .{};
+    defer success.deinit(allocator);
+    try success.emit(allocator, tag, .{ .require = true });
+    try success.emitFrom(allocator, destination, source, .copy);
+    try success.emit(allocator, source, .clear_custody);
+    var transfer = try EffectSummary.publishBlock(allocator, &success, &ports, 0);
+    defer transfer.deinit(allocator);
+
+    const branches = [_]EffectSummary.FlowEdge{
+        .{ .target = 1, .effect = &preserve },
+        .{ .target = 1, .effect = &transfer },
+    };
+    var closure = try EffectSummary.closeFlow(allocator, &ports, &.{ &branches, &.{} }, 0, 1);
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+    const combined = &closure.effects.items[0];
+    const held: EffectSummary.Value = .{ .custody = 42 };
+    const vacant: EffectSummary.Value = .{ .custody = null };
+    const mapping = [_]u32{ 0, 1, 2 };
+    for ([_]bool{ false, true }) |selected| {
+        var capture: InstructionList = .{};
+        defer capture.deinit(allocator);
+        try capture.emit(allocator, tag, .{ .set = selected });
+        var prefix = try EffectSummary.publish(allocator, &capture, &ports);
+        defer prefix.deinit(allocator);
+        var composed = try prefix.then(allocator, combined);
+        defer composed.deinit(allocator);
+
+        const entry = [_]EffectSummary.Value{ .{ .boolean = !selected }, held, vacant };
+        const expected = [_]EffectSummary.Value{ .{ .boolean = selected }, if (selected) vacant else held, if (selected) held else vacant };
+        var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(EffectSummary.Outcome.normal, try composed.executeChecked(allocator, &mapping, &entry, &output, 1));
+        try std.testing.expectEqualDeep(expected, output);
     }
 }
 
