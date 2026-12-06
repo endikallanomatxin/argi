@@ -2087,6 +2087,16 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    selected := select_envelope(left, right, flag)
         \\    result = selected.nested.reference
         \\}
+        \\Owned := (.value: Int32)
+        \\implement Deinit#(Owned) (
+        \\    .deinit = (.self: $&Owned) -> () {}
+        \\)
+        \\return_owner := (.source: Owned) -> (.result: Owned) {
+        \\    result = ~source
+        \\}
+        \\relay_owner := (.source: Owned) -> (.result: Owned) {
+        \\    result = return_owner(~source)
+        \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
         \\    result = (.left = left&, .right = right&)
@@ -2107,6 +2117,9 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = returned_envelope.nested.reference&
         \\    returned_field := relay_returned_field(&source, &other, true)
         \\    status_code = returned_field&
+        \\    owner: Owned = (.value = 7)
+        \\    moved := relay_owner(~owner)
+        \\    status_code = moved.value
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -2208,6 +2221,36 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                         try std.testing.expect(reached);
                     }
+                }
+
+                {
+                    const relay_owner = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "relay_owner"))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    const owner_effect = try publisher.inferFlow(relay_owner);
+                    try std.testing.expectEqual(@as(usize, 2), owner_effect.inputs.len);
+                    try std.testing.expectEqual(@as(usize, 2), owner_effect.outputs.len);
+                    const custody: Effect.Value = .{ .custody = 42 };
+                    const vacant: Effect.Value = .{ .custody = null };
+                    const occupied: Effect.Value = .{ .boolean = true };
+                    const empty: Effect.Value = .{ .boolean = false };
+                    var normal_owner_exit = false;
+                    for (owner_effect.effects.effects.items) |*effect| {
+                        var output: [4]Effect.Value = undefined;
+                        const regions = [4]u32{ 0, 0, 1, 1 };
+                        switch (try effect.executeChecked(allocator, &regions, &.{ custody, occupied, vacant, empty }, &output, 1)) {
+                            .disabled => continue,
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => normal_owner_exit = true,
+                        }
+                        try std.testing.expectEqualDeep([_]Effect.Value{ vacant, empty, custody, occupied }, output);
+                        switch (try effect.executeChecked(allocator, &regions, &.{ vacant, empty, vacant, empty }, &output, 1)) {
+                            .failure => |id| try std.testing.expectEqual(Reduced.DiagnosticSite.move_occupancy_step, owner_effect.diagnostic_sites[@intFromEnum(id)].step),
+                            else => return error.ExpectedMoveFailure,
+                        }
+                    }
+                    try std.testing.expect(normal_owner_exit);
                 }
 
                 const pair = for (graph.functions.items, 0..) |item, index| {

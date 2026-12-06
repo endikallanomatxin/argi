@@ -2196,7 +2196,7 @@ pub const EffectSummary = struct {
         for (self.ports, mapping, input) |formal, actual, value| {
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
-                .custody => if (formal.kind != .custody) return error.InvalidInterface,
+                .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
             }
@@ -2236,6 +2236,10 @@ pub const EffectSummary = struct {
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
         }
         return if (self.has_normal_exit) .normal else .disabled;
+    }
+
+    pub fn exitIsBooleanConstant(self: *const EffectSummary, port: usize, value: bool) bool {
+        return self.has_normal_exit and self.outputs.items[port] == (if (value) Id.yes else Id.no);
     }
 
     pub const ExitLeaf = union(enum) {

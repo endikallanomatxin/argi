@@ -17,9 +17,11 @@ pub const Property = struct {
         generation_snapshot,
         reference_origin,
         custody,
+        value_custody,
+        value_occupied,
 
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and self != .custody and self != .reference_origin;
+            return !self.isGeneration() and !self.isCustody() and self != .reference_origin;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -27,7 +29,11 @@ pub const Property = struct {
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
-            return !self.isControl() and self != .generation_snapshot and self != .backing_valid and self != .reference_origin;
+            return !self.isControl() and self != .generation_snapshot and self != .backing_valid and self != .reference_origin and self != .value_custody and self != .value_occupied;
+        }
+
+        pub fn isCustody(self: Kind) bool {
+            return self == .custody or self == .value_custody;
         }
 
         pub fn isGeneration(self: Kind) bool {
@@ -88,7 +94,7 @@ pub const Instruction = struct {
                     return error.InvalidProperty,
                 .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
                 .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,
-                .clear_custody => if (target != .custody or source != .custody) return error.InvalidProperty,
+                .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
                 .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
                 .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
             }
