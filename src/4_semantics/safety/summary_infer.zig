@@ -1403,6 +1403,18 @@ pub const Infer = struct {
                     .input_index = @intCast(input_index),
                     .output_index = @intCast(output_index),
                 };
+                if (stable_reference_sources and post_states.items.len == 0 and
+                    types.equal(self.graph, self.graph.binding(binding).ty, output_fields[output_index].ty) and
+                    output_index < function.output_bindings.len)
+                {
+                    if (try self.effectPublication(function_id)) |publication| {
+                        const result = self.graph.binding_refs.items[function.output_bindings.start + output_index];
+                        if (publication.provesExactReference(result, binding)) {
+                            output.reference_relation = .{ .source = .{ .input_index = @intCast(input_index) }, .grade = .identity };
+                            break;
+                        }
+                    }
+                }
                 for (grades, &call_sets) |grade, *calls| {
                     if (grade == .identity and !types.equal(self.graph, self.graph.binding(binding).ty, output_fields[output_index].ty)) continue;
                     if (calls.* == null) calls.* = try self.forwardedCalls(function, .{ .reference = grade });
@@ -1521,15 +1533,19 @@ pub const Infer = struct {
         const function = self.graph.function(function_id);
         if (input_index >= function.input_bindings.len) return false;
         const binding = self.graph.binding_refs.items[function.input_bindings.start + input_index];
+        const publication = (try self.effectPublication(function_id)) orelse return false;
+        return publication.provesExactMovedInput(binding);
+    }
+
+    fn effectPublication(self: *Infer, function_id: graph_mod.GlobalFunctionId) !?*const @import("relocation_effects.zig").ReducedRelocations.FlowPublication {
         if (self.effect_publisher == null)
             self.effect_publisher = @import("relocation_effects.zig").ReducedRelocations.Publisher.init(self.storage_allocator, self.graph);
         const publisher = &self.effect_publisher.?;
-        const publication = publisher.inferFlow(function_id) catch |err| switch (err) {
+        return publisher.inferFlow(function_id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // A graph proof is optional for bodies outside its current domain.
-            else => return false,
+            else => return null,
         };
-        return publication.provesExactMovedInput(binding);
     }
 
     fn preservesOwnerAccess(unknown: bool, inputs: []const facts.InputAccess, globals: []const facts.GlobalAccess) bool {

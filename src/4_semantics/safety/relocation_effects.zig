@@ -1243,11 +1243,24 @@ pub const ReducedRelocations = struct {
         pub fn provesExactMovedInput(self: *const FlowPublication, source: Graph.GlobalBindingId) bool {
             if (self.results.len != 1 or self.outputs.len < 2 or self.outputs[0].property.kind != .value_custody)
                 return false;
+            return self.provesForwardedResult(self.results[0], source);
+        }
+
+        pub fn provesExactReference(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
+            for (self.outputs) |port| {
+                if (port.binding == result and port.property.kind == .reference_origin and port.projections.len == 0)
+                    return self.provesForwardedResult(result, source);
+            }
+            return false;
+        }
+
+        fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
             var returns = false;
             for (self.effects.effects.items) |*effect| {
                 if (!effect.has_normal_exit) continue;
                 returns = true;
                 for (self.outputs, self.inputs.len..) |port, coordinate| {
+                    if (port.binding != result) continue;
                     if (port.property.kind == .value_occupied) {
                         if (!effect.exitIsBooleanConstant(coordinate, true)) return false;
                         continue;

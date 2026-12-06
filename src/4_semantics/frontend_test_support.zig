@@ -2072,6 +2072,9 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    selected := select_ref(left, right, flag)
         \\    result = selected
         \\}
+        \\relay_left := (.left: &Int32, .right: &Int32) -> (.result: &Int32) {
+        \\    result = select_ref(left, right, true)
+        \\}
         \\select_envelope := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Envelope) {
         \\    if flag {
         \\        result = (.nested = (.reference = left))
@@ -2127,6 +2130,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward_nested(envelope)
         \\    returned := relay_ref(&source, &other, true)
         \\    status_code = returned&
+        \\    returned_left := relay_left(&source, &other)
+        \\    status_code = returned_left&
         \\    returned_envelope := relay_envelope(&source, &other, false)
         \\    status_code = returned_envelope.nested.reference&
         \\    returned_field := relay_returned_field(&source, &other, true)
@@ -2195,12 +2200,21 @@ test "sparse compositional graph preserves reference read obligations across cal
                     }
                 }
 
+                const relay_left = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "relay_left"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const left_effect = try publisher.inferFlow(relay_left);
+                try std.testing.expect(left_effect.provesExactReference(left_effect.results[0], left_effect.inputs[0].binding));
+                try std.testing.expect(!left_effect.provesExactReference(left_effect.results[0], left_effect.inputs[4].binding));
+
                 for ([_][]const u8{ "relay_ref", "relay_envelope", "relay_returned_field" }) |name| {
                     const relay = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
                     const returned = try publisher.inferFlow(relay);
+                    try std.testing.expect(!returned.provesExactReference(returned.results[0], returned.inputs[0].binding));
                     try std.testing.expectEqual(@as(usize, 3), returned.outputs.len);
                     const projections: []const @import("safety/place.zig").Projection =
                         if (std.mem.eql(u8, name, "relay_envelope")) &.{ .{ .field = 0 }, .{ .field = 0 } } else &.{};
