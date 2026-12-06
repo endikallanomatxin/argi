@@ -2128,7 +2128,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\return_nested_owner := (.source: NestedOwner) -> (.result: NestedOwner) {
         \\    result = ~source
         \\}
-        \\OwningChoice: Type = (..left(.reference: &Int32), ..right(.reference: &Int32))
+        \\OwningChoice: Type = (..left(.reference: &Int32), ..right(.reference: &Int32), ..third(.reference: &Int32))
         \\implement Deinit#(OwningChoice) (
         \\    .deinit = (.self: $&OwningChoice) -> () {}
         \\)
@@ -2140,6 +2140,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    match held {
         \\        ..left _ { result = ~held }
         \\        ..right _ { result = ~held }
+        \\        ..third _ { result = ~held }
         \\    }
         \\}
         \\selected_owner_reference := (.source: OwningChoice) -> (.result: &Int32) {
@@ -2147,6 +2148,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    match held {
         \\        ..left payload { result = payload.reference }
         \\        ..right payload { result = payload.reference }
+        \\        ..third payload { result = payload.reference }
         \\    }
         \\}
         \\MutatingOwner := (.value: Int32)
@@ -2211,6 +2213,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    match choice_result {
         \\        ..left payload { status_code = payload.reference& }
         \\        ..right payload { status_code = payload.reference& }
+        \\        ..third payload { status_code = payload.reference& }
         \\    }
         \\    selected_reference := selected_owner_reference(~choice_result)
         \\    status_code = selected_reference&
@@ -2459,7 +2462,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
-                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice" }, [_]usize{ 5, 9 }) |name, output_count| {
+                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice" }, [_]usize{ 5, 14 }) |name, output_count| {
                         const function = for (graph.functions.items, 0..) |item, index| {
                             if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                                 break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
@@ -2467,9 +2470,9 @@ test "sparse compositional graph preserves reference read obligations across cal
                         const publication = try publisher.inferFlow(function);
                         try std.testing.expectEqual(output_count, publication.outputs.len);
                         try std.testing.expect(publication.provesExactMovedInput(publication.inputs[0].binding));
-                        if (output_count == 9) {
-                            const left = publication.outputs[3];
-                            const right = publication.outputs[6];
+                        if (output_count == 14) {
+                            const left = publication.outputs[5];
+                            const right = publication.outputs[8];
                             try std.testing.expectEqual(@as(u32, 0), left.projections[0].variant);
                             try std.testing.expectEqual(@as(u32, 1), right.projections[0].variant);
                             try std.testing.expect(left.property.region != right.property.region);
@@ -2481,20 +2484,20 @@ test "sparse compositional graph preserves reference read obligations across cal
                     } else return error.MissingEffectFunction;
                     const selection = try publisher.inferFlow(selected);
                     try std.testing.expectEqual(@as(usize, 3), selection.outputs.len);
-                    for ([_]bool{ false, true }) |tag| {
+                    for (0..3) |variant| {
                         var normal: usize = 0;
                         for (selection.effects.effects.items) |*effect| {
-                            var input_storage: [24]Effect.Value = undefined;
-                            var output_storage: [24]Effect.Value = undefined;
-                            var region_storage: [24]u32 = undefined;
+                            var input_storage: [40]Effect.Value = undefined;
+                            var output_storage: [40]Effect.Value = undefined;
+                            var region_storage: [40]u32 = undefined;
                             try std.testing.expect(effect.ports.len <= input_storage.len);
                             const entry = input_storage[0..effect.ports.len];
                             const output = output_storage[0..effect.ports.len];
                             const regions = region_storage[0..effect.ports.len];
-                            for (effect.ports, entry, regions) |port, *slot, *region| {
+                            for (effect.ports, entry, regions, 0..) |port, *slot, *region, coordinate| {
                                 region.* = port.region;
                                 slot.* = switch (port.kind) {
-                                    .local_control => .{ .boolean = tag },
+                                    .variant_tag => .{ .boolean = selection.inputs[coordinate].projections[0].variant == variant },
                                     .reference_origin => .{ .reference_origin = port.region + 100 },
                                     .generation, .generation_snapshot => observed,
                                     .custody, .value_custody => custody,
@@ -2507,7 +2510,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                                 .normal => normal += 1,
                             }
                             const origin = for (selection.inputs) |port| {
-                                if (port.property.kind == .reference_origin and port.projections[0].variant == @intFromBool(tag))
+                                if (port.property.kind == .reference_origin and port.projections[0].variant == variant)
                                     break port.property.region + 100;
                             } else return error.MissingVariantOrigin;
                             try std.testing.expectEqual(origin, output[selection.inputs.len].reference_origin);

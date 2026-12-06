@@ -13,6 +13,7 @@ pub const Property = struct {
         observation,
         control,
         local_control,
+        variant_tag,
         generation,
         generation_snapshot,
         reference_origin,
@@ -25,7 +26,7 @@ pub const Property = struct {
         }
 
         pub fn isControl(self: Kind) bool {
-            return self == .control or self == .local_control;
+            return self == .control or self == .local_control or self == .variant_tag;
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
@@ -46,6 +47,7 @@ pub const Property = struct {
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
+            if (self == .variant_tag or source == .variant_tag) return self == source;
             if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
             return self == source or (self.isBoolean() and source.isBoolean()) or
                 (self.isGeneration() and source.isGeneration());
