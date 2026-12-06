@@ -2087,7 +2087,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    selected := select_envelope(left, right, flag)
         \\    result = selected.nested.reference
         \\}
-        \\Owned := (.value: Int32)
+        \\Owned := (.value: Int32, .borrow: Borrow)
         \\implement Deinit#(Owned) (
         \\    .deinit = (.self: $&Owned) -> () {}
         \\)
@@ -2117,9 +2117,9 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = returned_envelope.nested.reference&
         \\    returned_field := relay_returned_field(&source, &other, true)
         \\    status_code = returned_field&
-        \\    owner: Owned = (.value = 7)
+        \\    owner: Owned = (.value = 7, .borrow = (.reference = &source))
         \\    moved := relay_owner(~owner)
-        \\    status_code = moved.value
+        \\    status_code = moved.borrow.reference&
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -2229,23 +2229,44 @@ test "sparse compositional graph preserves reference read obligations across cal
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
                     const owner_effect = try publisher.inferFlow(relay_owner);
-                    try std.testing.expectEqual(@as(usize, 2), owner_effect.inputs.len);
-                    try std.testing.expectEqual(@as(usize, 2), owner_effect.outputs.len);
+                    try std.testing.expectEqual(@as(usize, 10), owner_effect.inputs.len);
+                    try std.testing.expectEqual(@as(usize, 5), owner_effect.outputs.len);
                     const custody: Effect.Value = .{ .custody = 42 };
                     const vacant: Effect.Value = .{ .custody = null };
                     const occupied: Effect.Value = .{ .boolean = true };
                     const empty: Effect.Value = .{ .boolean = false };
+                    const current_generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 7 } };
+                    const observed: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 4 } };
+                    const provenance: Effect.Value = .{ .reference_origin = 13 };
                     var normal_owner_exit = false;
                     for (owner_effect.effects.effects.items) |*effect| {
-                        var output: [4]Effect.Value = undefined;
-                        const regions = [4]u32{ 0, 0, 1, 1 };
-                        switch (try effect.executeChecked(allocator, &regions, &.{ custody, occupied, vacant, empty }, &output, 1)) {
+                        var output: [15]Effect.Value = undefined;
+                        var regions: [15]u32 = undefined;
+                        var owner_entry: [15]Effect.Value = undefined;
+                        for (effect.ports, &regions, &owner_entry, 0..) |port, *mapped, *slot, coordinate| {
+                            const is_input = coordinate < owner_effect.inputs.len;
+                            mapped.* = port.region;
+                            slot.* = switch (port.kind) {
+                                .value_custody => if (is_input) custody else vacant,
+                                .custody => vacant,
+                                .value_occupied => if (is_input) occupied else empty,
+                                .reference_origin => if (is_input) provenance else .{ .reference_origin = 0 },
+                                .generation => current_generation,
+                                .generation_snapshot => if (is_input) observed else current_generation,
+                                .backing_valid => empty,
+                                else => occupied,
+                            };
+                        }
+                        switch (try effect.executeChecked(allocator, &regions, &owner_entry, &output, 1)) {
                             .disabled => continue,
                             .failure => return error.UnexpectedDiagnostic,
                             .normal => normal_owner_exit = true,
                         }
-                        try std.testing.expectEqualDeep([_]Effect.Value{ vacant, empty, custody, occupied }, output);
-                        switch (try effect.executeChecked(allocator, &regions, &.{ vacant, empty, vacant, empty }, &output, 1)) {
+                        try std.testing.expectEqualDeep([_]Effect.Value{ vacant, empty }, output[0..2].*);
+                        try std.testing.expectEqualDeep([_]Effect.Value{ custody, occupied, provenance, observed, empty }, output[10..15].*);
+                        owner_entry[0] = vacant;
+                        owner_entry[1] = empty;
+                        switch (try effect.executeChecked(allocator, &regions, &owner_entry, &output, 1)) {
                             .failure => |id| try std.testing.expectEqual(Reduced.DiagnosticSite.move_occupancy_step, owner_effect.diagnostic_sites[@intFromEnum(id)].step),
                             else => return error.ExpectedMoveFailure,
                         }
