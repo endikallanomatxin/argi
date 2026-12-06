@@ -611,6 +611,39 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
+                            if (node == .function_call and node.function_call.callee_value == null) {
+                                const call = node.function_call;
+                                const function_info = graph.function(call.callee);
+                                const registry = @import("../primitives/registry.zig");
+                                const primitive = function_info.safety_primitive;
+                                const transfer = registry.forPrimitive(primitive);
+                                if (transfer.normal_return_fact != null and function_info.output.len == 0 and
+                                    transfer.value == .empty and transfer.input == .none and transfer.opaque_state == .none and
+                                    transfer.requires_storage_input == null and transfer.consumes_storage_input == null and
+                                    transfer.required_live_inputs.len == 0)
+                                {
+                                    const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
+                                    const arguments = try relocation.completedArguments(graph, call.input);
+                                    var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer reads.deinit(allocator);
+                                    for (arguments) |argument|
+                                        try lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
+                                    for (accesses) |access| {
+                                        if (access.mode != .read or access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
+                                            return error.UnsupportedBody;
+                                        const name = graph.text(formals[access.target.input_index].name);
+                                        const argument = for (arguments) |argument| {
+                                            if (std.mem.eql(u8, name, graph.text(argument.name))) break argument.value;
+                                        } else return error.UnsupportedBody;
+                                        try requireStorageRead(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
+                                    }
+                                    // Runtime predicates remain opaque here.
+                                    // Their normal return adds no symbolic fact.
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
+                                    break :blk try identity.publishOnInterface(allocator, &stream);
+                                }
+                            }
                             if (node == .function_call and node.function_call.callee_value == null and
                                 graph.function(node.function_call.callee).safety_primitive == .relocate)
                             {
