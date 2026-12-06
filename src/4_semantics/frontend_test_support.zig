@@ -1108,6 +1108,29 @@ test "safety infers page acquisition outcomes from the installed provider" {
     }.check);
 }
 
+test "safety publishes the address projection of a checked slot handle" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.inspectModule(a, "tests/feature_tests/execution/168_acquired_logical_slot", null, struct {
+        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+            var publisher = @import("safety/relocation_effects.zig").ReducedRelocations.Publisher.init(std.testing.allocator, graph);
+            defer publisher.deinit();
+            const id = for (graph.functions.items, 0..) |function, index| {
+                if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "uninit_slot_address"))
+                    break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+            } else return error.MissingEffectFunction;
+            const publication = try publisher.inferFlow(id);
+            try std.testing.expectEqual(@as(usize, 0), publication.inputs.len);
+            try std.testing.expectEqual(@as(usize, 1), publication.outputs.len);
+            try std.testing.expectEqual(@as(usize, 1), publication.effects.effects.items.len);
+            const effect = &publication.effects.effects.items[0];
+            try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
+            try std.testing.expect(effect.exitIsBooleanConstant(0, true));
+        }
+    }.check);
+}
+
 test "safety publishes checked allocation slot observations through core wrappers" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);

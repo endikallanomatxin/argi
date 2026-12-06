@@ -1303,10 +1303,22 @@ pub const ReducedRelocations = struct {
                         var base = graph.node(field.value).content;
                         while (base == .struct_field_access)
                             base = graph.node(base.struct_field_access.value).content;
-                        if (base == .dereference)
-                            try requireStorageRead(allocator, graph, boundary, snapshots, base.dereference.pointer, site, sites, operations)
-                        else
-                            try pending.append(allocator, field.value);
+                        switch (base) {
+                            .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
+                            .binding_use => |binding| {
+                                // By-value inputs enter fully initialized.
+                                // Moving a tracked owner can revoke that
+                                // fact, so check the owner's current slot.
+                                if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) == null) {
+                                    try pending.append(allocator, field.value);
+                                } else if (ownerRegion(boundary, &.{}, binding)) |region| {
+                                    try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .value_occupied));
+                                } else if (value_shape.Value.fromType(graph, graph.binding(binding).ty).requires_custody) {
+                                    return error.UnsupportedBody;
+                                }
+                            },
+                            else => try pending.append(allocator, field.value),
+                        }
                     },
                     .array_literal => |array| {
                         if (array.elements.len != array.length) return error.UnsupportedBody;
