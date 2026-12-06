@@ -1,4 +1,5 @@
 //! Type-derived classification shared by safety frames and transformers.
+const std = @import("std");
 const graph = @import("../global/graph.zig");
 const types = @import("../global/types.zig");
 const c_abi = @import("../global/c_abi.zig");
@@ -86,23 +87,72 @@ pub const Value = struct {
     }
 };
 
-pub fn containsObservation(semantic_graph: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    return switch (describe(semantic_graph, ty)) {
-        .reference, .virtual => true,
-        .array, .unresolved_payload => |child| containsObservation(semantic_graph, child),
-        .record => |range| blk: {
-            for (semantic_graph.fields.items[range.start..][0..range.len]) |field|
-                if (containsObservation(semantic_graph, field.ty)) break :blk true;
-            break :blk false;
-        },
-        .choice => |range| blk: {
-            for (semantic_graph.variants.items[range.start..][0..range.len]) |variant|
-                if (variant.payload_type) |payload|
-                    if (containsObservation(semantic_graph, payload)) break :blk true;
-            break :blk false;
-        },
-        .scalar, .opaque_value => false,
-    };
+const Child = struct { projection: Projection, ty: graph.GlobalTypeId };
+
+const Children = struct {
+    shape: Shape,
+    index: u32 = 0,
+
+    fn next(self: *Children, semantic: *const graph.GlobalSemanticGraph) ?Child {
+        return switch (self.shape) {
+            .record => |fields| blk: {
+                if (self.index >= fields.len) break :blk null;
+                defer self.index += 1;
+                break :blk .{
+                    .projection = .{ .field = self.index },
+                    .ty = semantic.fields.items[fields.start + self.index].ty,
+                };
+            },
+            .choice => |variants| blk: {
+                while (self.index < variants.len) {
+                    const index = self.index;
+                    self.index += 1;
+                    const payload = semantic.variants.items[variants.start + index].payload_type orelse continue;
+                    break :blk .{ .projection = .{ .variant = index }, .ty = payload };
+                }
+                break :blk null;
+            },
+            .array => |element| if (self.index == 0) blk: {
+                self.index = 1;
+                break :blk .{ .projection = .dynamic_index, .ty = element };
+            } else null,
+            else => null,
+        };
+    }
+};
+
+/// Visit the value and the projections requested by the consumer. A choice
+/// payload route identifies an alternative without proving it is active.
+/// An array has a single element-type route independent of its length.
+pub fn walk(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, allocator: std.mem.Allocator, visitor: anytype) !void {
+    var path: std.ArrayList(Projection) = .empty;
+    defer path.deinit(allocator);
+    try walkAt(semantic, ty, allocator, &path, visitor);
+}
+
+fn walkAt(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, allocator: std.mem.Allocator, path: *std.ArrayList(Projection), visitor: anytype) anyerror!void {
+    const shape = describe(semantic, ty);
+    if (!try visitor.visit(ty, shape, path.items)) return;
+    var children: Children = .{ .shape = shape };
+    while (children.next(semantic)) |child| {
+        try path.append(allocator, child.projection);
+        defer _ = path.pop();
+        try walkAt(semantic, child.ty, allocator, path, visitor);
+    }
+}
+
+pub fn containsObservation(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    const shape = describe(semantic, ty);
+    switch (shape) {
+        .reference, .virtual => return true,
+        .unresolved_payload => |child| return containsObservation(semantic, child),
+        else => {},
+    }
+    var children: Children = .{ .shape = shape };
+    while (children.next(semantic)) |child| {
+        if (containsObservation(semantic, child.ty)) return true;
+    }
+    return false;
 }
 
 fn isPlainScalar(builtin: @FieldType(graph.GlobalType, "builtin")) bool {
@@ -236,7 +286,6 @@ pub fn plainBinaryChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.G
 }
 
 test "safety classifies observations structurally through choice and array projections" {
-    const std = @import("std");
     const allocator = std.testing.allocator;
     var semantic: graph.GlobalSemanticGraph = .{};
     defer semantic.deinit(allocator);
@@ -263,4 +312,20 @@ test "safety classifies observations structurally through choice and array proje
     try std.testing.expectEqual(reference, projectedType(&semantic, array, .dynamic_index).?);
     try std.testing.expectEqual(scalar, projectedType(&semantic, reference, .dereference).?);
     try std.testing.expectEqual(null, projectedType(&semantic, choice, .{ .variant = 1 }));
+
+    const Visitor = struct {
+        observations: usize = 0,
+
+        pub fn visit(self: *@This(), ty: graph.GlobalTypeId, shape: Shape, path: []const Projection) !bool {
+            if (shape == .reference) {
+                try std.testing.expectEqual(reference, ty);
+                try std.testing.expectEqualDeep(&[_]Projection{ .{ .variant = 0 }, .dynamic_index }, path);
+                self.observations += 1;
+            }
+            return true;
+        }
+    };
+    var visitor: Visitor = .{};
+    try walk(&semantic, choice, allocator, &visitor);
+    try std.testing.expectEqual(@as(usize, 1), visitor.observations);
 }
