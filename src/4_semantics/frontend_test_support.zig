@@ -2068,6 +2068,9 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\borrow_nested := (.input: Envelope) -> (.result: &Int32) {
         \\    result = input.nested.reference
         \\}
+        \\readonly_ref := (.source: $&Int32) -> (.result: &Int32) {
+        \\    result = read_reference#(.t: Int32)(.base = source).reference
+        \\}
         \\select_ref := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
         \\    if flag { result = left } else { result = right }
         \\}
@@ -2136,6 +2139,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward_nested(envelope)
         \\    returned := relay_ref(&source, &other, true)
         \\    status_code = returned&
+        \\    readonly_result := readonly_ref($&other)
+        \\    status_code = readonly_result&
         \\    nested_reference := borrow_nested(envelope)
         \\    status_code = nested_reference&
         \\    returned_left := relay_left(&source, &other)
@@ -2209,6 +2214,13 @@ test "sparse compositional graph preserves reference read obligations across cal
                         try std.testing.expect(reached != 0);
                     }
                 }
+
+                const readonly_ref = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "readonly_ref"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const readonly_effect = try publisher.inferFlow(readonly_ref);
+                try std.testing.expect(readonly_effect.provesExactReference(readonly_effect.results[0], readonly_effect.inputs[0].binding));
 
                 const borrow_nested = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "borrow_nested"))

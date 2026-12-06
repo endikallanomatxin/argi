@@ -959,8 +959,24 @@ pub const ReducedRelocations = struct {
             var suffix = fields;
             while (true) switch (graph.node(current).content) {
                 .struct_field_access => |field| {
-                    try reverse.append(allocator, .{ .field = field.field_index });
+                    const base = graph.node(field.value).content;
+                    const direct_result = base == .function_call and field.field_index == 0 and
+                        graph.function(base.function_call.callee).output.len == 1;
+                    if (!direct_result) try reverse.append(allocator, .{ .field = field.field_index });
                     current = field.value;
+                },
+                .function_call => |call| {
+                    if (reverse.items.len != 0 or suffix.len != 0 or call.callee_value != null) return error.UnsupportedBody;
+                    const function = graph.function(call.callee);
+                    const registry = @import("../primitives/registry.zig");
+                    const transfer = registry.forPrimitive(function.safety_primitive);
+                    const accesses = registry.memoryAccesses(function.safety_primitive) orelse return error.UnsupportedBody;
+                    if (transfer.value != .reference_copy or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
+                        !registry.preservesReferenceStorage(graph, function))
+                        return error.UnsupportedBody;
+                    const arguments = try relocation.completedArguments(graph, call.input);
+                    if (arguments.len != 1) return error.UnsupportedBody;
+                    current = arguments[0].value;
                 },
                 .struct_value_literal => |record| {
                     if (record.assumed_fields.len != 0) return error.UnsupportedBody;
