@@ -382,7 +382,7 @@ pub const ReducedRelocations = struct {
                                         .action = .{ .require = true },
                                     });
                                 } else {
-                                    try lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 }
                             }
                             var read_effect = if (reads.items.len == 0) null else result: {
@@ -575,7 +575,7 @@ pub const ReducedRelocations = struct {
                                     defer operations.deinit(allocator);
                                     const ty = graph.binding(binding).ty;
                                     if (value_shape.describe(graph, ty) == .record)
-                                        try lowerArgument(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                        try self.lowerArgument(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, update.operand, &.{}, false, &operations);
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -584,7 +584,7 @@ pub const ReducedRelocations = struct {
                                 if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                    try self.requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     const bit = if (update.kind == .choice_tag)
                                         try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
                                     else
@@ -626,7 +626,7 @@ pub const ReducedRelocations = struct {
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
                                     for (arguments) |argument|
-                                        try lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                        try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
@@ -682,8 +682,8 @@ pub const ReducedRelocations = struct {
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, observedGeneration(&snapshots, reference.binding, region));
                                 if (assignment.index) |offset|
-                                    try requirePlainValue(allocator, graph, offset, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                try requirePlainValue(allocator, graph, assignment.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                    try self.requirePlainValue(allocator, graph, offset, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try self.requirePlainValue(allocator, graph, assignment.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                 const occupancy: Property = .{ .region = region, .kind = .occupancy };
                                 if (assignment.projection != null) {
@@ -773,7 +773,7 @@ pub const ReducedRelocations = struct {
                                 // operands, so it has no stable guard token.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                try self.requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -802,7 +802,7 @@ pub const ReducedRelocations = struct {
                                 // and admit either tag on each evaluation.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try requirePlainValue(allocator, graph, selection.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                try self.requirePlainValue(allocator, graph, selection.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
                             }
@@ -1104,6 +1104,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn lowerArgument(
+            self: *Publisher,
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
             expression: Site,
@@ -1119,7 +1120,7 @@ pub const ReducedRelocations = struct {
             const ty = operand.ty orelse return error.UnsupportedBody;
             const fact = valueFact(graph, ty);
             if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal))
-                return requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
+                return self.requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
             switch (operand.content) {
                 .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                 .struct_field_access => {
@@ -1132,7 +1133,7 @@ pub const ReducedRelocations = struct {
                         value_shape.Value.fromType(graph, ty).requires_custody)
                         return error.UnsupportedBody;
                     for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
-                        try lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
+                        try self.lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
                 },
                 else => return error.UnsupportedBody,
             }
@@ -1317,6 +1318,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn requirePlainValue(
+            self: *Publisher,
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
             root: Site,
@@ -1354,6 +1356,33 @@ pub const ReducedRelocations = struct {
                         // Bounds are checked by the native array operation.
                         if (!value_shape.isPlainValue(graph, access.array_type)) return error.UnsupportedBody;
                         try pending.appendSlice(allocator, &.{ access.index, access.array_ptr });
+                    },
+                    .function_call => |call| {
+                        if (call.callee_value != null) return error.UnsupportedBody;
+                        const callee = graph.function(call.callee);
+                        if (callee.safety_primitive != .none or callee.output.len != 1)
+                            return error.UnsupportedBody;
+                        const publication = try self.inferFlow(call.callee);
+                        // No symbolic input or storage effects are needed
+                        // when only the initialization of the result escapes.
+                        if (publication.inputs.len != 0 or publication.outputs.len != 1 or
+                            publication.outputs[0].property.kind != .local_control or
+                            valueFact(graph, graph.binding(publication.results[0]).ty) != .initialization)
+                            return error.UnsupportedBody;
+                        var returns = false;
+                        for (publication.effects.effects.items) |*effect| {
+                            if (effect.checks.items.len != 0) return error.UnsupportedBody;
+                            if (!effect.has_normal_exit) continue;
+                            if (!effect.exitIsBooleanConstant(0, true)) return error.UnsupportedBody;
+                            returns = true;
+                        }
+                        if (!returns) return error.UnsupportedBody;
+                        const arguments = try relocation.completedArguments(graph, call.input);
+                        var remaining = arguments.len;
+                        while (remaining != 0) {
+                            remaining -= 1;
+                            try pending.append(allocator, arguments[remaining].value);
+                        }
                     },
                     .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
                     .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
