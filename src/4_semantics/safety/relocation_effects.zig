@@ -169,6 +169,7 @@ pub const ReducedRelocations = struct {
             for (input) |binding| {
                 const ty = graph.binding(binding).ty;
                 if (wholeOwnerResult(graph, ty)) {
+                    transports_reference = transports_reference or value_shape.containsObservation(graph, ty);
                     try appendOwnerPorts(allocator, binding, &next_region, &ports, &boundary);
                 }
                 if (value_shape.describe(graph, ty) != .record) continue;
@@ -614,6 +615,14 @@ pub const ReducedRelocations = struct {
                                 const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
                                 if (cleanup.storage != .binding) return error.UnsupportedBody;
                                 const region = ownerRegion(boundary.items, value_ports.items, cleanup.storage.binding) orelse return error.UnsupportedBody;
+                                if (try self.cleanupHasIdentityEffect(cleanup)) {
+                                    const owner = ownerPorts(region);
+                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                        .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
+                                        .{ .operation = .{ .property = .{ .target = owner[1], .action = .{ .set = false } } } },
+                                    } };
+                                    break :blk try identity.publishOnInterface(allocator, &instructions);
+                                }
                                 const diagnostic = try recordDiagnostic(allocator, &sites, statement, unsupported_cleanup_step);
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
                                     .operation = .{ .property = .{ .target = ownerPorts(region)[1], .action = .{ .require = false } } },
@@ -742,6 +751,23 @@ pub const ReducedRelocations = struct {
                 .results = results,
                 .outputs = outputs,
             };
+        }
+
+        fn cleanupHasIdentityEffect(self: *Publisher, cleanup: Graph.AutoDeinit) !bool {
+            // Complete lexical owners call the selected destructor. Any
+            // auxiliary inputs or structural cleanup need their own binding.
+            const callee = cleanup.deinit_fn orelse return false;
+            if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or cleanup.input == null) return false;
+            const function = self.lowering.graph.function(callee);
+            if (function.input.len != 1 or function.output.len != 0) return false;
+            const arguments = relocation.completedArguments(self.lowering.graph, cleanup.input.?) catch return false;
+            if (arguments.len != 1) return false;
+            const publication = self.inferFlow(callee) catch |err| switch (err) {
+                error.UnsupportedBody, error.UnsupportedResultType, error.RecursiveEffect => return false,
+                else => return err,
+            };
+            const effects = publication.effects.effects.items;
+            return effects.len == 1 and effects[0].identity;
         }
 
         const ReferenceBoundary = enum { input, result };

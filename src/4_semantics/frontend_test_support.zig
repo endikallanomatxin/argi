@@ -2101,6 +2101,16 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\drop_held := (.source: Owned) -> () {
         \\    held := return_owner(~source)
         \\}
+        \\MutatingOwner := (.value: Int32)
+        \\implement Deinit#(MutatingOwner) (
+        \\    .deinit = (.self: $&MutatingOwner) -> () { self&.value = 0 }
+        \\)
+        \\return_mutating := (.source: MutatingOwner) -> (.result: MutatingOwner) {
+        \\    result = ~source
+        \\}
+        \\drop_mutating := (.source: MutatingOwner) -> () {
+        \\    held := return_mutating(~source)
+        \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
         \\    result = (.left = left&, .right = right&)
@@ -2126,6 +2136,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = moved.borrow.reference&
         \\    another_owner: Owned = (.value = 8, .borrow = (.reference = &source))
         \\    drop_held(~another_owner)
+        \\    mutating: MutatingOwner = (.value = 9)
+        \\    drop_mutating(~mutating)
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -2282,7 +2294,37 @@ test "sparse compositional graph preserves reference read obligations across cal
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "drop_held"))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
-                    try std.testing.expectError(error.UnsupportedBody, publisher.inferFlow(drop_held));
+                    const dropped = try publisher.inferFlow(drop_held);
+                    var saw_drop = false;
+                    for (dropped.effects.effects.items) |*effect| {
+                        var output: [10]Effect.Value = undefined;
+                        var regions: [10]u32 = undefined;
+                        var drop_entry: [10]Effect.Value = undefined;
+                        for (effect.ports, &regions, &drop_entry) |port, *mapped, *slot| {
+                            mapped.* = port.region;
+                            slot.* = switch (port.kind) {
+                                .value_custody => custody,
+                                .custody => vacant,
+                                .reference_origin => provenance,
+                                .generation, .generation_snapshot => observed,
+                                else => occupied,
+                            };
+                        }
+                        switch (try effect.executeChecked(allocator, &regions, &drop_entry, &output, 1)) {
+                            .disabled => {},
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => {
+                                try std.testing.expectEqualDeep([_]Effect.Value{ vacant, empty }, output[0..2].*);
+                                saw_drop = true;
+                            },
+                        }
+                    }
+                    try std.testing.expect(saw_drop);
+                    const drop_mutating = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "drop_mutating"))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    try std.testing.expectError(error.UnsupportedBody, publisher.inferFlow(drop_mutating));
                 }
 
                 const pair = for (graph.functions.items, 0..) |item, index| {
