@@ -1201,6 +1201,13 @@ test "safety publishes checked allocation slot observations through core wrapper
                     const summary = engine.summaries.get(@enumFromInt(index)) orelse return error.MissingSlotSummary;
                     try std.testing.expectEqualDeep(registry.AllocationSlotTransfer.effect, summary.outputs[0]);
                     try std.testing.expectEqualDeep(registry.AllocationSlotTransfer.required_live_inputs, summary.required_live_inputs);
+                    try std.testing.expect(!summary.unknown_access);
+                    try std.testing.expectEqual(@as(usize, 1), summary.input_accesses.len);
+                    const access = summary.input_accesses[0];
+                    try std.testing.expectEqual(registry.AllocationSlotTransfer.backing_input, access.target.input_index);
+                    try std.testing.expectEqual(.read, access.mode);
+                    try std.testing.expectEqual(@as(usize, 0), access.target.projections.len);
+                    try std.testing.expect(!access.backing);
                     primitive_seen = true;
                 } else if (std.mem.eql(u8, name, "_trusted_dynamic_array_element_reference") and function.body != null and function.output_bindings.len == 1) {
                     const summary = engine.summaries.get(@enumFromInt(index)) orelse return error.MissingSlotWrapperSummary;

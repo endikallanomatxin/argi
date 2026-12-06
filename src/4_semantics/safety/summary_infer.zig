@@ -322,19 +322,7 @@ pub const Infer = struct {
                     }
                 }
                 if (primitive_transfer.memoryAccesses(function.safety_primitive)) |accesses| {
-                    const inputs = try self.allocator.alloc(facts.InputAccess, accesses.len);
-                    for (accesses, inputs) |access, *target| target.* = .{
-                        .target = .{
-                            .input_index = access.input,
-                            .projections = switch (access.region) {
-                                .direct => &.{},
-                                .allocation_backing => primitive_transfer.AllocationSlotTransfer.observation.source.projections,
-                            },
-                        },
-                        .mode = if (access.write) .write else .read,
-                        .backing = access.region == .allocation_backing,
-                    };
-                    summary.input_accesses = inputs;
+                    summary.input_accesses = accesses;
                     summary.unknown_access = false;
                 }
             }

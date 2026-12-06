@@ -307,29 +307,23 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
 /// Ordinary memory touched by the primitive itself, independently of ownership
 /// and validity transitions. Null preserves unknown/latent accesses. Empty means
 /// no access through arguments; argument evaluation still has its own effects.
-pub const MemoryAccess = struct {
-    input: u32,
-    write: bool = false,
-    region: enum { direct, allocation_backing } = .direct,
-};
-
 const relocation_accesses = blk: {
     const steps = @import("../safety/relocation_semantics.zig").steps;
     var count: usize = 0;
     for (steps) |step| {
         if (step.action == .require_write) count += 1;
     }
-    var accesses: [count]MemoryAccess = undefined;
+    var accesses: [count]safety.InputAccess = undefined;
     var index: usize = 0;
     for (steps) |step| {
         if (step.action != .require_write) continue;
-        accesses[index] = .{ .input = step.port, .write = true };
+        accesses[index] = .{ .target = .{ .input_index = step.port }, .mode = .write };
         index += 1;
     }
     break :blk accesses;
 };
 
-pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAccess {
+pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.InputAccess {
     return switch (primitive) {
         .float_math,
         .allocation_metadata_layout,
@@ -364,19 +358,19 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const MemoryAcce
         .native_allocated_storage, .raw_allocated_storage => &.{},
         // Slot establishment checks the receipt's authenticated bounds and
         // logical index. It does not read or initialize the addressed bytes.
-        .establish_allocation_slot => &.{.{ .input = AllocationSlotTransfer.backing_input }},
+        .establish_allocation_slot => &.{.{ .target = .{ .input_index = AllocationSlotTransfer.backing_input }, .mode = .read }},
         .prepare_allocation_metadata => &.{
-            .{ .input = 0 },
-            .{ .input = 0, .write = true, .region = .allocation_backing },
+            .{ .target = .{ .input_index = 0 }, .mode = .read },
+            .{ .target = .{ .input_index = 0, .projections = AllocationSlotTransfer.observation.source.projections }, .mode = .write, .backing = true },
         },
-        .execution_complete => &.{.{ .input = 0, .write = true }},
-        .trusted_opaque_move => &.{.{ .input = exact_opaque_move.destination, .write = true }},
-        .trusted_opaque_move_in => &.{.{ .input = domain_opaque_move.destination, .write = true }},
-        .trusted_opaque_move_out => &.{.{ .input = 1, .write = true }},
+        .execution_complete => &.{.{ .target = .{ .input_index = 0 }, .mode = .write }},
+        .trusted_opaque_move => &.{.{ .target = .{ .input_index = exact_opaque_move.destination }, .mode = .write }},
+        .trusted_opaque_move_in => &.{.{ .target = .{ .input_index = domain_opaque_move.destination }, .mode = .write }},
+        .trusted_opaque_move_out => &.{.{ .target = .{ .input_index = 1 }, .mode = .write }},
         .relocate => &relocation_accesses,
         .trusted_opaque_relocate => &.{
-            .{ .input = 0, .write = true },
-            .{ .input = 1, .write = true },
+            .{ .target = .{ .input_index = 0 }, .mode = .write },
+            .{ .target = .{ .input_index = 1 }, .mode = .write },
         },
         // Selected cleanup may touch captured or opaque resources beyond
         // its direct input slots. Raw storage ABI
