@@ -4436,3 +4436,18 @@ discarding potentially live custody. In particular, retirement of the
 parent is insufficient evidence to delete all effects under its
 projection. The trace identifies the repeated coordinates but does not
 establish which references or stored facts retain each row.
+
+The same comparison also shows three new non-definite symbolic stores.
+The first store in partition 1 contains twelve field effects and eight
+owned roots, all maybe alive. Their IDs are 16, 27, 37, 47, 57, 67, 77
+and 87. The parent and observation generation for that store are both
+dead. The stores in partitions 3 and 4 carry no owned root. There are no
+reference-write definitions at this comparison. The stored owner
+alternatives therefore explain why treating a dead observation as an
+empty storage slot would lose safety information.
+
+A replacement summary needs a transfer for custody on the stable
+coordinate. It must preserve the owner on a failing allocation path and
+account for consumption or transfer on a successful path. Retiring a
+reference generation changes which snapshots can access the coordinate.
+It does not discharge either of those custody obligations.
