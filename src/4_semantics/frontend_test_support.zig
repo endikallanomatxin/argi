@@ -1663,6 +1663,13 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\    selected := destination
         \\    transfer_once(source, selected)
         \\}
+        \\Destination := (.slot: $&Int32)
+        \\transfer_projected := (.source: $&Int32, .destination: Destination) -> () {
+        \\    relocate(source, destination.slot)
+        \\}
+        \\forward_projected := (.source: $&Int32, .destination: $&Int32) -> () {
+        \\    transfer_projected(source, (.slot = destination))
+        \\}
         \\fixed := (.source: $&Int32, .destination: $&Int32) -> () {
         \\    disabled := false
         \\    forward(source, destination, disabled)
@@ -1674,6 +1681,9 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\    other :: Int32 = 2
         \\    vacant : Int32
         \\    transfer_copy($&other, $&vacant)
+        \\    projected_source :: Int32 = 3
+        \\    projected_vacant : Int32
+        \\    forward_projected($&projected_source, $&projected_vacant)
         \\}
         }},
         .check_graph = struct {
@@ -1736,6 +1746,47 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         }
                     }
                     try std.testing.expect(returned);
+                }
+
+                {
+                    const projected = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "forward_projected"))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingRelocation;
+                    const effects = try publisher.inferFlow(projected);
+                    try std.testing.expectEqual(@as(usize, 14), effects.inputs.len);
+                    const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+                    const old: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+                    var input_values: [14]Effect.Value = undefined;
+                    var regions: [14]u32 = undefined;
+                    for (effects.inputs, &input_values, &regions) |port, *slot, *region| {
+                        region.* = port.property.region;
+                        slot.* = switch (port.property.kind) {
+                            .custody => .{ .custody = if (region.* == 0) 7 else null },
+                            .generation => generation,
+                            .generation_snapshot => if (region.* == 0) generation else old,
+                            .occupancy => .{ .boolean = region.* == 0 },
+                            else => .{ .boolean = true },
+                        };
+                    }
+                    var reached = false;
+                    for (effects.effects.effects.items) |*effect| {
+                        var output: [14]Effect.Value = undefined;
+                        switch (try effect.executeChecked(allocator, &regions, &input_values, &output, 1)) {
+                            .disabled => {},
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => {
+                                for (effects.inputs, output) |port, value| {
+                                    if (port.property.kind == .custody)
+                                        try std.testing.expectEqual(@as(?u32, if (port.property.region == 0) null else 7), value.custody);
+                                    if (port.property.region != 0 and port.property.kind == .generation_snapshot)
+                                        try std.testing.expectEqualDeep(old, value);
+                                }
+                                reached = true;
+                            },
+                        }
+                    }
+                    try std.testing.expect(reached);
                 }
 
                 const signature = graph.function(function);

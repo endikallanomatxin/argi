@@ -10,17 +10,23 @@ pub const separation: StorageRelation = .overlap;
 
 const Graph = @import("../global/graph.zig");
 
-/// Resolve the two operands of the primitive in signature order.
-pub fn resolveOperands(graph: *const Graph.GlobalSemanticGraph, call: @FieldType(@FieldType(Graph.Node, "content"), "function_call")) ![2]Graph.GlobalBindingId {
+const Call = @FieldType(@FieldType(Graph.Node, "content"), "function_call");
+
+/// The global graph stores primitive arguments in signature order.
+pub fn operandExpressions(graph: *const Graph.GlobalSemanticGraph, call: Call) ![2]Graph.GlobalNodeId {
     if (call.callee_value != null or graph.function(call.callee).safety_primitive != .relocate)
         return error.UnsupportedBody;
     const input = graph.node(call.input).content;
     if (input != .struct_value_literal or input.struct_value_literal.fields.len != 2 or input.struct_value_literal.assumed_fields.len != 0)
         return error.UnsupportedBody;
-    const start_index = input.struct_value_literal.fields.start;
+    const fields = graph.value_fields.items[input.struct_value_literal.fields.start..][0..2];
+    return .{ fields[0].value, fields[1].value };
+}
+
+pub fn resolveOperands(graph: *const Graph.GlobalSemanticGraph, call: Call) ![2]Graph.GlobalBindingId {
     var bindings: [2]Graph.GlobalBindingId = undefined;
-    for (graph.value_fields.items[start_index..][0..2], &bindings) |field, *binding| {
-        const argument = graph.node(field.value).content;
+    for (try operandExpressions(graph, call), &bindings) |site, *binding| {
+        const argument = graph.node(site).content;
         if (argument != .binding_use) return error.UnsupportedBody;
         binding.* = argument.binding_use;
     }

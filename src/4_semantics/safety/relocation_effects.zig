@@ -494,6 +494,24 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
+                            if (node == .function_call and node.function_call.callee_value == null and
+                                graph.function(node.function_call.callee).safety_primitive == .relocate)
+                            {
+                                const operands = try semantics.operandExpressions(graph, node.function_call);
+                                const from = try resolveReference(graph, allocator, boundary.items, operands[0], &.{});
+                                const to = try resolveReference(graph, allocator, boundary.items, operands[1], &.{});
+                                var recipe = semantics.observedRelocation(.{ from.region, to.region }, .{
+                                    snapshot(&snapshots, from.binding, from.region),
+                                    snapshot(&snapshots, to.binding, to.region),
+                                });
+                                for (recipe.storage[0..recipe.len]) |*instruction| {
+                                    if (instruction.diagnostic) |diagnostic| {
+                                        instruction.diagnostic = try recordDiagnostic(allocator, &sites, statement, @intFromEnum(diagnostic));
+                                    }
+                                }
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
+                                break :blk try identity.publishOnInterface(allocator, &instructions);
+                            }
                             if (node == .pointer_assignment) {
                                 const assignment = node.pointer_assignment;
                                 const pointer_type = graph.node(assignment.pointer).ty orelse return error.UnsupportedBody;
@@ -973,8 +991,7 @@ pub const ReducedRelocations = struct {
             step: u32,
             operation: effect_instruction.Instruction.PropertyOperation,
         ) !void {
-            const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
-            try sites.append(allocator, .{ .operation = site, .call = null, .step = step });
+            const diagnostic = try recordDiagnostic(allocator, sites, site, step);
             try operations.append(allocator, .{ .operation = .{ .property = operation }, .diagnostic = diagnostic });
         }
 
@@ -1128,16 +1145,17 @@ pub const ReducedRelocations = struct {
             var instruction = self.instructions.?.storage[self.offset];
             self.offset += 1;
             if (instruction.diagnostic) |diagnostic| {
-                instruction.diagnostic = try self.recordSite(allocator, @intFromEnum(diagnostic));
+                instruction.diagnostic = try recordDiagnostic(allocator, self.sites, self.operation_site, @intFromEnum(diagnostic));
             }
             return instruction;
         }
-        fn recordSite(self: *InstructionStream, allocator: std.mem.Allocator, step: u32) !DiagnosticId {
-            const origin = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
-            try self.sites.append(allocator, .{ .operation = self.operation_site, .call = null, .step = step });
-            return @enumFromInt(origin);
-        }
     };
+
+    fn recordDiagnostic(allocator: std.mem.Allocator, sites: *std.ArrayList(DiagnosticSite), site: ?Site, step: u32) !DiagnosticId {
+        const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
+        try sites.append(allocator, .{ .operation = site, .call = null, .step = step });
+        return @enumFromInt(origin);
+    }
 
     const CallDiagnostics = struct {
         sites: *std.ArrayList(DiagnosticSite),
