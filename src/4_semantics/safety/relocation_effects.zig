@@ -1428,7 +1428,21 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            const reference = try resolveReference(graph, allocator, boundary, pointer, &.{});
+            // A reborrow used immediately by this read shares the
+            // enclosing storage obligations. A stored reborrow needs its
+            // own projected identity and observation instead.
+            var base = pointer;
+            while (graph.node(base).content == .address_of) {
+                const ty = graph.node(base).ty orelse return error.UnsupportedBody;
+                const shape = value_shape.describe(graph, ty);
+                if (shape != .reference or shape.reference.mutability != .read_only) return error.UnsupportedBody;
+                var place = graph.node(graph.node(base).content.address_of).content;
+                while (place == .struct_field_access)
+                    place = graph.node(place.struct_field_access.value).content;
+                if (place != .dereference) break;
+                base = place.dereference.pointer;
+            }
+            const reference = try resolveReference(graph, allocator, boundary, base, &.{});
             const region = reference.region;
             try requireLiveObservation(allocator, snapshots, reference, site, sites, operations);
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
