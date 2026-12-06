@@ -2268,7 +2268,12 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    result = input.nested.reference
         \\}
         \\readonly_ref := (.source: $&Int32) -> (.result: &Int32) {
-        \\    result = read_reference#(.t: Int32)(.base = source).reference
+        \\    copied := read_reference#(.t: Int32)(.base = source).reference
+        \\    result = copied
+        \\}
+        \\forward_readonly_copy := (.source: $&Int32) -> (.result: Int32) {
+        \\    copied := read_reference#(.t: Int32)(.base = source).reference
+        \\    result = read(copied)
         \\}
         \\observe_and_return := (.source: &Int32) -> (.result: &Int32) {
         \\    observed := source&
@@ -2385,6 +2390,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward(&source)
         \\    other :: Int32 = 0
         \\    status_code = update($&other, &source)
+        \\    status_code = forward_readonly_copy($&other)
         \\    values :: [2]Int32 = (10, 20)
         \\    store_element($&values, 1, 21)
         \\    writable_pair :: Pair = (.left = 0, .right = 0)
@@ -2444,7 +2450,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                     generation,           .{ .boolean = true },  .{ .boolean = true }, .{ .boolean = false },
                 };
                 const mapping = [_]u32{0} ** valid.len;
-                for ([_][]const u8{ "forward", "forward_element", "forward_field", "forward_nested", "forward_owner_field" }) |name| {
+                for ([_][]const u8{ "forward", "forward_element", "forward_field", "forward_nested", "forward_owner_field", "forward_readonly_copy" }) |name| {
                     const function = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));

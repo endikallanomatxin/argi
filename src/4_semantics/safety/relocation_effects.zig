@@ -273,10 +273,12 @@ pub const ReducedRelocations = struct {
                     if (checkedObservationCall(graph, callProjection(graph, value).site) != null)
                         continue;
                 }
+                const captures_copy = binding.mutability == .constant and
+                    (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = wholeOwnerResult(graph, binding.ty);
                 if (!binding.deferred_initialization and initializer != null and
                     ((owner and graph.node(initializer.?).content == .move_value) or
-                        ((referenceResult(graph, binding.ty) or owner) and
+                        ((referenceResult(graph, binding.ty) or owner) and !captures_copy and
                             graph.node(callProjection(graph, initializer.?).site).content == .function_call)))
                 {
                     if (!locals.contains(node.binding_declaration)) {
@@ -1198,16 +1200,7 @@ pub const ReducedRelocations = struct {
                 },
                 .function_call => |call| {
                     if (reverse.items.len != 0 or suffix.len != 0 or call.callee_value != null) return error.UnsupportedBody;
-                    const function = graph.function(call.callee);
-                    const registry = @import("../primitives/registry.zig");
-                    const transfer = registry.forPrimitive(function.safety_primitive);
-                    const accesses = registry.memoryAccesses(function.safety_primitive) orelse return error.UnsupportedBody;
-                    if (transfer.value != .reference_copy or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
-                        !registry.preservesReferenceStorage(graph, function))
-                        return error.UnsupportedBody;
-                    const arguments = try relocation.completedArguments(graph, call.input);
-                    if (arguments.len != 1) return error.UnsupportedBody;
-                    current = arguments[0].value;
+                    current = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
                 },
                 .struct_value_literal => |record| {
                     if (record.assumed_fields.len != 0) return error.UnsupportedBody;
@@ -1243,18 +1236,49 @@ pub const ReducedRelocations = struct {
                         }
                     }
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
-                    var origin = try relocation.aliasInitializer(graph, binding);
+                    var origin = try referenceAliasBinding(graph, binding);
                     for (0..graph.bindings.items.len) |_| {
                         for (boundary) |port| {
                             if (port.binding == origin and port.projections.len == 0 and port.property.kind == .generation)
                                 return .{ .binding = binding, .region = port.property.region };
                         }
-                        origin = try relocation.aliasInitializer(graph, origin);
+                        origin = try referenceAliasBinding(graph, origin);
                     }
                     return error.UnsupportedBody;
                 },
                 else => return error.UnsupportedBody,
             };
+        }
+
+        fn referenceCopyOperand(graph: *const Graph.GlobalSemanticGraph, call: @FieldType(Graph.Node.Content, "function_call")) ?Site {
+            if (call.callee_value != null) return null;
+            const function = graph.function(call.callee);
+            const registry = @import("../primitives/registry.zig");
+            const transfer = registry.forPrimitive(function.safety_primitive);
+            const accesses = registry.memoryAccesses(function.safety_primitive) orelse return null;
+            if (transfer.value != .reference_copy or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
+                !registry.preservesReferenceStorage(graph, function)) return null;
+            const arguments = relocation.completedArguments(graph, call.input) catch return null;
+            return if (arguments.len == 1) arguments[0].value else null;
+        }
+
+        fn referenceCopyBinding(graph: *const Graph.GlobalSemanticGraph, value: Site) ?Graph.GlobalBindingId {
+            const projection = callProjection(graph, value);
+            if (projection.index != 0) return null;
+            const node = graph.node(projection.site).content;
+            if (node != .function_call) return null;
+            const operand = referenceCopyOperand(graph, node.function_call) orelse return null;
+            return relocation.forwardedBinding(graph, operand) catch null;
+        }
+
+        fn referenceAliasBinding(graph: *const Graph.GlobalSemanticGraph, binding: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+            const declaration = graph.binding(binding);
+            if (declaration.mutability == .constant and !declaration.deferred_initialization) {
+                if (declaration.initialization) |value| {
+                    if (referenceCopyBinding(graph, value)) |source| return source;
+                }
+            }
+            return relocation.aliasInitializer(graph, binding);
         }
 
         fn referencePorts(region: u32) [3]Property {
