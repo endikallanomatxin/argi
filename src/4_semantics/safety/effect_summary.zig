@@ -2179,11 +2179,39 @@ pub const EffectSummary = struct {
         return self.executeCheckedWithOverlap(allocator, mapping, input, output, invocation, null);
     }
 
-    /// The caller resolves and interns places before application. Place
-    /// identity controls state substitution; layout controls separation.
+    /// Bind exact places before application. Equal places share a cell
+    /// even when the caller supplied distinct coordinates for them.
     pub fn executeAtPlaces(self: *const EffectSummary, allocator: std.mem.Allocator, mapping: []const u32, input: []const Value, output: []Value, invocation: u64, storage: *const @import("access_bounds.zig").BoundStorage) !Outcome {
-        for (mapping) |region| if (region >= storage.places.len) return error.InvalidInterface;
-        return self.executeCheckedWithOverlap(allocator, mapping, input, output, invocation, .{
+        if (mapping.len != self.ports.len) return error.InvalidInterface;
+        const Place = @import("place.zig").PlaceFor(@import("../global/graph.zig").GlobalBindingId);
+        const Context = struct {
+            pub fn hash(_: @This(), place: Place) u64 {
+                var state = std.hash.Wyhash.init(0);
+                std.hash.autoHash(&state, place.root);
+                for (place.projections) |projection| std.hash.autoHash(&state, projection);
+                return state.final();
+            }
+            pub fn eql(_: @This(), left: Place, right: Place) bool {
+                return left.eql(right);
+            }
+        };
+        var coordinates: std.HashMapUnmanaged(Place, u32, Context, std.hash_map.default_max_load_percentage) = .empty;
+        defer coordinates.deinit(allocator);
+        const canonical = try allocator.alloc(u32, mapping.len);
+        defer allocator.free(canonical);
+        for (self.ports, mapping, canonical) |property, region, *slot| {
+            if (region >= storage.places.len) return error.InvalidInterface;
+            slot.* = region;
+            if (property.kind.isControl()) continue;
+            const place = storage.places[region];
+            for (place.projections) |projection| {
+                if (projection == .dynamic_index or projection == .dereference) return error.InvalidInterface;
+            }
+            const entry = try coordinates.getOrPut(allocator, place);
+            if (!entry.found_existing) entry.value_ptr.* = region;
+            slot.* = entry.value_ptr.*;
+        }
+        return self.executeCheckedWithOverlap(allocator, canonical, input, output, invocation, .{
             .context = storage,
             .mayOverlap = @import("access_bounds.zig").BoundStorage.mayOverlap,
         });

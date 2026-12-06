@@ -333,3 +333,34 @@ test "storage overlap respects union layout without merging field identities" {
     try std.testing.expectEqual(@as(?u32, null), output[3].custody);
     try std.testing.expectEqual(@as(?u32, 42), output[7].custody);
 }
+
+test "safety effect execution interns identical projected elements at the storage boundary" {
+    const allocator = std.testing.allocator;
+    const graph: g.GlobalSemanticGraph = .{};
+    const Place = @import("place.zig").PlaceFor(g.GlobalBindingId);
+    const instruction = @import("effect_instruction.zig");
+    const Effect = @import("effect_summary.zig").EffectSummary;
+    const ports = [_]instruction.Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+    };
+    var stream: instruction.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .{ .set = true } } } },
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .require = true } } }, .diagnostic = @enumFromInt(0) },
+    } };
+    var effect = try Effect.publishInstructions(allocator, &ports, &stream);
+    defer effect.deinit(allocator);
+    const element: Place = .{ .root = @enumFromInt(0), .projections = &.{.{ .static_index = 1 }} };
+    const vacant: Effect.Value = .{ .boolean = false };
+    const occupied: Effect.Value = .{ .boolean = true };
+    var output: [2]Effect.Value = undefined;
+    var bound: BoundStorage = .{ .graph = &graph, .places = &.{ element, element } };
+    try std.testing.expectEqualDeep(Effect.Outcome.normal, try effect.executeAtPlaces(allocator, &.{ 0, 1 }, &.{ vacant, vacant }, &output, 1, &bound));
+    try std.testing.expectEqualDeep([_]Effect.Value{ occupied, occupied }, output);
+    try std.testing.expectError(error.InvalidInterface, effect.executeAtPlaces(allocator, &.{ 0, 1 }, &.{ vacant, occupied }, &output, 1, &bound));
+
+    bound.places = &.{ element, .{ .root = element.root, .projections = &.{.{ .static_index = 2 }} } };
+    try std.testing.expectEqualDeep(Effect.Outcome{ .failure = @enumFromInt(0) }, try effect.executeAtPlaces(allocator, &.{ 0, 1 }, &.{ vacant, vacant }, &output, 1, &bound));
+    bound.places = &.{ element, .{ .root = element.root, .projections = &.{.dynamic_index} } };
+    try std.testing.expectError(error.InvalidInterface, effect.executeAtPlaces(allocator, &.{ 0, 1 }, &.{ vacant, vacant }, &output, 1, &bound));
+}
