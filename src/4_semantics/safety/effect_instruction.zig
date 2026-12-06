@@ -34,6 +34,11 @@ pub const Property = struct {
             return self == .generation or self == .generation_snapshot;
         }
 
+        fn canCompareIdentity(self: Kind, other: Kind) bool {
+            return (self.isGeneration() and other.isGeneration()) or
+                (self == .reference_origin and other == .reference_origin);
+        }
+
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
             if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
             return self == source or (self.isBoolean() and source.isBoolean()) or
@@ -79,7 +84,7 @@ pub const Instruction = struct {
             if ((self.action == .require_same) != (self.other != null))
                 return error.InvalidProperty;
             switch (self.action) {
-                .require_same => if (!target.isGeneration() or !source.isGeneration() or !self.other.?.kind.isGeneration())
+                .require_same => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
                 .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
                 .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,

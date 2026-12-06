@@ -125,10 +125,10 @@ pub const EffectSummary = struct {
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: AliasFacts = .{},
-        generation_equality: Equivalence = .{},
-        checked_generations: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
+        identity_equality: Equivalence = .{},
+        checked_identities: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
         check_hashes: std.ArrayList(u64) = .empty,
-        generation_comparisons: usize = 0,
+        identity_comparisons: usize = 0,
 
         uses: std.ArrayList(Uses) = .empty,
         unreferenced: Id = .no,
@@ -230,7 +230,7 @@ pub const EffectSummary = struct {
 
         const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
 
-        fn seenGenerationCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
+        fn seenIdentityCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
             const start = self.check_hashes.items.len;
             try self.check_hashes.resize(allocator, self.effect.nodes.items.len);
             for (self.effect.nodes.items[start..], start..) |node, index|
@@ -238,16 +238,16 @@ pub const EffectSummary = struct {
             const left = self.check_hashes.items[@intFromEnum(check.operand)];
             const right = self.check_hashes.items[@intFromEnum(check.other.?)];
             var key: CheckKey = .{ .left = @min(left, right), .right = @max(left, right) };
-            while (self.checked_generations.get(key)) |index| : (key.collision += 1) {
-                if (@import("builtin").is_test) self.generation_comparisons += 1;
+            while (self.checked_identities.get(key)) |index| : (key.collision += 1) {
+                if (@import("builtin").is_test) self.identity_comparisons += 1;
                 const previous = self.effect.checks.items[index];
-                if (try self.effect.sameGenerationCheck(allocator, previous, check)) return true;
+                if (try self.effect.sameIdentityCheck(allocator, previous, check)) return true;
                 var reversed = check;
                 reversed.operand = check.other.?;
                 reversed.other = check.operand;
-                if (try self.effect.sameGenerationCheck(allocator, previous, reversed)) return true;
+                if (try self.effect.sameIdentityCheck(allocator, previous, reversed)) return true;
             }
-            try self.checked_generations.put(allocator, key, self.effect.checks.items.len);
+            try self.checked_identities.put(allocator, key, self.effect.checks.items.len);
             return false;
         }
 
@@ -298,9 +298,9 @@ pub const EffectSummary = struct {
             }
         }
 
-        fn compareGenerationLeaves(self: *const Builder, left: Id, right: Id) ?Id {
-            if (left == right or self.generation_equality.representative(@intFromEnum(left)) ==
-                self.generation_equality.representative(@intFromEnum(right))) return .yes;
+        fn compareIdentityLeaves(self: *const Builder, left: Id, right: Id) ?Id {
+            if (left == right or self.identity_equality.representative(@intFromEnum(left)) ==
+                self.identity_equality.representative(@intFromEnum(right))) return .yes;
             const left_node = self.effect.nodes.items[@intFromEnum(left)];
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
             if (left_node == .select or right_node == .select) return null;
@@ -312,8 +312,8 @@ pub const EffectSummary = struct {
             return null;
         }
 
-        fn reduceGenerationCheck(self: *Builder, allocator: std.mem.Allocator, left: Id, right: Id) !?Id {
-            if (self.compareGenerationLeaves(left, right)) |result| return result;
+        fn reduceIdentityCheck(self: *Builder, allocator: std.mem.Allocator, left: Id, right: Id) !?Id {
+            if (self.compareIdentityLeaves(left, right)) |result| return result;
             const Pair = struct { left: Id, right: Id };
             const root: Pair = .{ .left = left, .right = right };
             var pending: std.ArrayList(Pair) = .empty;
@@ -323,7 +323,7 @@ pub const EffectSummary = struct {
             try pending.append(allocator, root);
             while (pending.items.len != 0) {
                 const pair = pending.items[pending.items.len - 1];
-                if (self.compareGenerationLeaves(pair.left, pair.right)) |result| {
+                if (self.compareIdentityLeaves(pair.left, pair.right)) |result| {
                     try results.put(allocator, pair, result);
                     _ = pending.pop();
                     continue;
@@ -374,14 +374,14 @@ pub const EffectSummary = struct {
             check.operand = self.followKnownAlias(check.operand);
             if (check.other) |raw_other| {
                 const other = self.followKnownAlias(raw_other);
-                if (try self.reduceGenerationCheck(allocator, check.operand, other)) |condition| {
+                if (try self.reduceIdentityCheck(allocator, check.operand, other)) |condition| {
                     check.operand = condition;
                     check.other = null;
                 } else {
                     check.other = other;
-                    if (!try self.seenGenerationCheck(allocator, check))
+                    if (!try self.seenIdentityCheck(allocator, check))
                         try self.appendCheck(allocator, check);
-                    _ = try self.generation_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
+                    _ = try self.identity_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
                     return true;
                 }
             }
@@ -430,7 +430,7 @@ pub const EffectSummary = struct {
             if (@intFromEnum(resolved) < self.effect.nodes.items.len and
                 self.effect.nodes.items[@intFromEnum(resolved)] == .input)
             {
-                const representative = self.generation_equality.representative(@intFromEnum(resolved));
+                const representative = self.identity_equality.representative(@intFromEnum(resolved));
                 if (self.effect.nodes.items[representative] == .input)
                     term = @enumFromInt(representative);
             }
@@ -1187,8 +1187,8 @@ pub const EffectSummary = struct {
         defer builder.uses.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
-        defer builder.generation_equality.deinit(allocator);
-        defer builder.checked_generations.deinit(allocator);
+        defer builder.identity_equality.deinit(allocator);
+        defer builder.checked_identities.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -1381,8 +1381,8 @@ pub const EffectSummary = struct {
         defer builder.uses.deinit(allocator);
         defer builder.passed.deinit(allocator);
         defer builder.known_alias.deinit(allocator);
-        defer builder.generation_equality.deinit(allocator);
-        defer builder.checked_generations.deinit(allocator);
+        defer builder.identity_equality.deinit(allocator);
+        defer builder.checked_identities.deinit(allocator);
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prior: Builder.TermCopy = undefined;
@@ -1437,7 +1437,7 @@ pub const EffectSummary = struct {
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 if (exits[port]) |previous| {
-                    const same = try builder.reduceGenerationCheck(allocator, previous, candidate);
+                    const same = try builder.reduceIdentityCheck(allocator, previous, candidate);
                     if (same != .yes) return error.ConflictingObservationUpdates;
                 }
             }
@@ -2010,7 +2010,7 @@ pub const EffectSummary = struct {
         return true;
     }
 
-    fn sameGenerationCheck(self: *const EffectSummary, allocator: std.mem.Allocator, previous: Check, current: Check) !bool {
+    fn sameIdentityCheck(self: *const EffectSummary, allocator: std.mem.Allocator, previous: Check, current: Check) !bool {
         var left_check = [_]Check{previous};
         var right_check = [_]Check{current};
         // The earlier diagnostic wins whenever both checks would
@@ -2230,7 +2230,7 @@ pub const EffectSummary = struct {
         for (self.checks.items) |check| {
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
             const passed = if (check.other) |other|
-                std.meta.eql(operand.generation, self.valueAt(other, mapping, input, invocation, overlap).generation)
+                std.meta.eql(operand, self.valueAt(other, mapping, input, invocation, overlap))
             else
                 operand.boolean == check.expected;
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
@@ -3739,8 +3739,8 @@ test "sparse compositional graph indexes distinct generation obligations" {
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
     defer builder.uses.deinit(allocator);
-    defer builder.generation_equality.deinit(allocator);
-    defer builder.checked_generations.deinit(allocator);
+    defer builder.identity_equality.deinit(allocator);
+    defer builder.checked_identities.deinit(allocator);
     defer builder.check_hashes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const ports = try allocator.alloc(Property, 1025);
@@ -3758,7 +3758,7 @@ test "sparse compositional graph indexes distinct generation obligations" {
         }));
     }
     try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
-    try std.testing.expectEqual(@as(usize, 0), builder.generation_comparisons);
+    try std.testing.expectEqual(@as(usize, 0), builder.identity_comparisons);
 
     const other = builder.effect.checks.items[0].other.?;
     try std.testing.expect(try builder.recordCheck(allocator, .{
@@ -3768,7 +3768,7 @@ test "sparse compositional graph indexes distinct generation obligations" {
         .origin = @enumFromInt(0),
     }));
     try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
-    try std.testing.expectEqual(@as(usize, 0), builder.generation_comparisons);
+    try std.testing.expectEqual(@as(usize, 0), builder.identity_comparisons);
 }
 
 test "sparse compositional graph composes guarded control with ordered diagnostics" {
@@ -5480,4 +5480,35 @@ test "sparse compositional graph merges repeated argument updates proved equal b
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try result.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ now, now, stale }, &output, 1));
     try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, now, now }, output);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try result.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ now, stale, stale }, &output, 1));
+}
+
+test "sparse compositional graph composes identity obligations on returned reference origins" {
+    const allocator = std.testing.allocator;
+    const source: Property = .{ .region = 0, .kind = .reference_origin };
+    const other: Property = .{ .region = 1, .kind = .reference_origin };
+    const result: Property = .{ .region = 2, .kind = .reference_origin };
+    const ports = [_]Property{ source, other, result };
+
+    var copy: InstructionList = .{};
+    defer copy.deinit(allocator);
+    try copy.emitFrom(allocator, result, source, .copy);
+    var producer = try EffectSummary.publish(allocator, &copy, &ports);
+    defer producer.deinit(allocator);
+
+    var checks: InstructionList = .{};
+    defer checks.deinit(allocator);
+    try checks.emitOperands(allocator, result, result, source, .require_same);
+    try checks.emitOperands(allocator, result, result, other, .require_same);
+    var consumer = try EffectSummary.publish(allocator, &checks, &ports);
+    defer consumer.deinit(allocator);
+    var composed = try producer.then(allocator, &consumer);
+    defer composed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), composed.checks.items.len);
+
+    const origin: EffectSummary.Value = .{ .reference_origin = 7 };
+    const distinct: EffectSummary.Value = .{ .reference_origin = 8 };
+    var output: [3]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, origin, distinct }, &output, 1));
+    try std.testing.expectEqualDeep(origin, output[2]);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, distinct, distinct }, &output, 1));
 }
