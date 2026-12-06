@@ -1108,7 +1108,7 @@ test "safety infers page acquisition outcomes from the installed provider" {
     }.check);
 }
 
-test "safety publishes the address projection of a checked slot handle" {
+test "safety publishes checked slot range and address effects" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);
     defer environment.deinit();
@@ -1127,6 +1127,40 @@ test "safety publishes the address projection of a checked slot handle" {
             const effect = &publication.effects.effects.items[0];
             try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
             try std.testing.expect(effect.exitIsBooleanConstant(0, true));
+            const range_check = for (graph.functions.items, 0..) |function, index| {
+                if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_require_allocation_slot_range"))
+                    break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+            } else return error.MissingEffectFunction;
+            const checked = try publisher.inferFlow(range_check);
+            try std.testing.expectEqual(@as(usize, 7), checked.inputs.len);
+            try std.testing.expectEqual(@as(usize, 0), checked.outputs.len);
+            const Effect = @import("safety/effect_summary.zig").EffectSummary;
+            const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+            const valid: [7]Effect.Value = .{ .{ .boolean = true }, .{ .boolean = false }, generation, .{ .custody = null }, generation, .{ .boolean = true }, .{ .boolean = true } };
+            const binding = [_]u32{0} ** valid.len;
+            var returns = false;
+            var rejects = false;
+            for (checked.effects.effects.items) |*alternative| {
+                var out: [7]Effect.Value = undefined;
+                if (try alternative.executeChecked(std.testing.allocator, &binding, &valid, &out, 1) == .normal) {
+                    returns = true;
+                    try std.testing.expectEqualDeep(valid, out);
+                }
+                var expired = valid;
+                expired[6] = .{ .boolean = false };
+                switch (try alternative.executeChecked(std.testing.allocator, &binding, &expired, &out, 1)) {
+                    .normal => return error.AcceptedExpiredAllocation,
+                    .failure => |diagnostic| {
+                        rejects = true;
+                        try std.testing.expectEqual(
+                            @import("safety/relocation_effects.zig").ReducedRelocations.DiagnosticSite.read_backing_step,
+                            checked.diagnostic_sites[@intFromEnum(diagnostic)].step,
+                        );
+                    },
+                    .disabled => {},
+                }
+            }
+            try std.testing.expect(returns and rejects);
         }
     }.check);
 }
