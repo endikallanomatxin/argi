@@ -2247,6 +2247,9 @@ test "sparse compositional graph preserves reference read obligations across cal
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
                     const owner_effect = try publisher.inferFlow(relay_owner);
+                    const owner_binding = owner_effect.inputs[0].binding;
+                    try std.testing.expect(owner_effect.provesExactMovedInput(owner_binding));
+                    try std.testing.expect(!owner_effect.provesExactMovedInput(owner_effect.results[0]));
                     try std.testing.expectEqual(@as(usize, 10), owner_effect.inputs.len);
                     try std.testing.expectEqual(@as(usize, 5), owner_effect.outputs.len);
                     const custody: Effect.Value = .{ .custody = 42 };

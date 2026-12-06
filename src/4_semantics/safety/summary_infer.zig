@@ -64,6 +64,7 @@ pub const Infer = struct {
     allocator: std.mem.Allocator,
     // Persistent effects and cached descriptors are independent of the
     // current evaluation's disposable fact arena and the engine's tables.
+    effect_publisher: ?@import("relocation_effects.zig").ReducedRelocations.Publisher = null,
     invalidation_projection: ?relocation_semantics.PostState = null,
     relocation_projection: ?[2]relocation_semantics.PostState = null,
     storage_allocator: std.mem.Allocator,
@@ -216,6 +217,7 @@ pub const Infer = struct {
     }
 
     pub fn deinit(self: *Infer) void {
+        if (self.effect_publisher) |*publisher| publisher.deinit();
         var activations = self.cleanup_activations.valueIterator();
         while (activations.next()) |activation| activation.deinit();
         self.cleanup_activations.deinit();
@@ -1372,6 +1374,10 @@ pub const Infer = struct {
                     path.storage_domain != null or path.input_index >= function.input.len or output_index >= output_fields.len) continue;
                 const input_type = self.graph.fields.items[function.input.start + path.input_index].ty;
                 if (!types.equal(self.graph, input_type, output_fields[output_index].ty)) continue;
+                if (try self.effectProvesExactMove(function_id, path.input_index)) {
+                    exact_moved_input = path.input_index;
+                    break;
+                }
                 if (owning_calls == null) owning_calls = try self.forwardedCalls(function, .owning);
                 const source: primitives.MethodSafetyContract.Dependency = .{
                     .input_index = path.input_index,
@@ -1509,6 +1515,21 @@ pub const Infer = struct {
             },
             else => false,
         };
+    }
+
+    fn effectProvesExactMove(self: *Infer, function_id: graph_mod.GlobalFunctionId, input_index: u32) !bool {
+        const function = self.graph.function(function_id);
+        if (input_index >= function.input_bindings.len) return false;
+        const binding = self.graph.binding_refs.items[function.input_bindings.start + input_index];
+        if (self.effect_publisher == null)
+            self.effect_publisher = @import("relocation_effects.zig").ReducedRelocations.Publisher.init(self.storage_allocator, self.graph);
+        const publisher = &self.effect_publisher.?;
+        const publication = publisher.inferFlow(function_id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // A graph proof is optional for bodies outside its current domain.
+            else => return false,
+        };
+        return publication.provesExactMovedInput(binding);
     }
 
     fn preservesOwnerAccess(unknown: bool, inputs: []const facts.InputAccess, globals: []const facts.GlobalAccess) bool {

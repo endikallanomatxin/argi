@@ -2238,10 +2238,14 @@ pub const EffectSummary = struct {
         return if (self.has_normal_exit) .normal else .disabled;
     }
 
-    pub fn exitForwardsEntry(self: *const EffectSummary, port: usize) bool {
-        if (!self.has_normal_exit) return false;
+    pub fn exitEntryCoordinate(self: *const EffectSummary, port: usize) ?u32 {
+        if (!self.has_normal_exit) return null;
         const node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
-        return node == .input and node.input == port;
+        return if (node == .input) node.input else null;
+    }
+
+    pub fn exitForwardsEntry(self: *const EffectSummary, port: usize) bool {
+        return (self.exitEntryCoordinate(port) orelse return false) == port;
     }
 
     pub fn exitIsBooleanConstant(self: *const EffectSummary, port: usize, value: bool) bool {

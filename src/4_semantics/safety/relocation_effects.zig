@@ -1238,6 +1238,32 @@ pub const ReducedRelocations = struct {
         effects: EffectSummary.Closure,
         diagnostic_sites: []DiagnosticSite,
 
+        /// Certify that every normal return forwards the same complete
+        /// owner, including the observations of each represented field.
+        pub fn provesExactMovedInput(self: *const FlowPublication, source: Graph.GlobalBindingId) bool {
+            if (self.results.len != 1 or self.outputs.len < 2 or self.outputs[0].property.kind != .value_custody)
+                return false;
+            var returns = false;
+            for (self.effects.effects.items) |*effect| {
+                if (!effect.has_normal_exit) continue;
+                returns = true;
+                for (self.outputs, self.inputs.len..) |port, coordinate| {
+                    if (port.property.kind == .value_occupied) {
+                        if (!effect.exitIsBooleanConstant(coordinate, true)) return false;
+                        continue;
+                    }
+                    const entry = effect.exitEntryCoordinate(coordinate) orelse return false;
+                    if (entry >= self.inputs.len) return false;
+                    const incoming = self.inputs[entry];
+                    if (incoming.binding != source or incoming.property.kind != port.property.kind or
+                        incoming.projections.len != port.projections.len) return false;
+                    for (incoming.projections, port.projections) |left, right|
+                        if (!left.eql(right)) return false;
+                }
+            }
+            return returns;
+        }
+
         pub fn deinit(self: *FlowPublication, allocator: std.mem.Allocator) void {
             self.effects.deinit(allocator);
             allocator.free(self.inputs);
