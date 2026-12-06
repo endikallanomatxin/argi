@@ -4367,3 +4367,30 @@ Then add a Virtual contract that admits the same transfer. Require equal
 verdicts and record the facts retained and work performed before deleting the
 corresponding observation and custody paths in the old interpreter. Keep
 DynamicArray growth and allocator failure as subsequent external gates.
+
+### Bridge validation after structural forwarding
+
+A serial Debug rerun at `7fd1065bf` still reports loop nonconvergence
+in both the growing and reserved-capacity bridge helpers. The straight
+helper builds and exits successfully. The checked-in
+`29X_dynamic_array_growth_invalidates_old_alias` control still rejects the
+read through an ended root. These runs include the local execution-loan
+edit in the production checker.
+
+The effect DAG publishes 14 of 63 reachable nonprimitive bodies in the
+growth case. Ten fail result classification and 39 fail body lowering.
+A per-function audit places `_observe_allocation_storage` and the
+allocation factories in the first group. `_trusted_uninit_write`,
+`_trusted_uninit_relocate`, `_require_allocation_slot_index`, and
+`_invalidate_dynamic_array_shape` are in the second. Compared with
+the earlier audit of this fixture, result classification has improved,
+while the effects needed to close the growth loop still cannot be composed
+end to end.
+
+The next external validation boundary is a checked typed slot. Its normal
+return must carry the allocation identity, a conservative slot selection,
+and the observation and authority needed for subsequent access. Occupancy
+and custody belong to the selected storage, independently of the reference
+used to reach it. This boundary serves both the write used by reserved
+capacity and the relocate used by growth. The failure path must publish no
+successful write or new custody.
