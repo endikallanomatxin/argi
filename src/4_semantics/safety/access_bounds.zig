@@ -5,6 +5,7 @@ const types = @import("../global/types.zig");
 const schema = @import("../primitives/schema.zig");
 const facts = @import("safety_facts.zig");
 const contracts = @import("contracts.zig");
+const value_shape = @import("value_shape.zig");
 const Projection = @import("place.zig").Projection;
 
 /// Internal domain for the erased receiver itself, distinct from its handle.
@@ -24,16 +25,15 @@ pub fn mappingProjections(a: std.mem.Allocator, graph: *const g.GlobalSemanticGr
     errdefer projections.deinit(a);
     for (fields) |index| {
         var depth: usize = 0;
-        while (graph.semanticType(ty) == .pointer) {
+        while (value_shape.projectedType(graph, ty, .dereference)) |child| {
             if (depth == 128) return error.InvalidAccessRegion;
             depth += 1;
             try projections.append(a, .dereference);
-            ty = graph.semanticType(ty).pointer.child;
+            ty = child;
         }
-        const layout = types.fields(graph, ty) orelse return error.InvalidAccessRegion;
-        if (index >= layout.len) return error.InvalidAccessRegion;
-        try projections.append(a, .{ .field = index });
-        ty = graph.fields.items[layout.start + index].ty;
+        const projection: Projection = .{ .field = index };
+        ty = value_shape.projectedType(graph, ty, projection) orelse return error.InvalidAccessRegion;
+        try projections.append(a, projection);
     }
     return projections.toOwnedSlice(a);
 }
@@ -41,25 +41,18 @@ pub fn mappingProjections(a: std.mem.Allocator, graph: *const g.GlobalSemanticGr
 pub fn storageType(graph: *const g.GlobalSemanticGraph, storage: @import("place.zig").PlaceFor(g.GlobalBindingId)) ?g.GlobalTypeId {
     if (@intFromEnum(storage.root) >= graph.bindings.items.len or graph.isBindingTypeUnresolved(storage.root)) return null;
     var ty = graph.binding(storage.root).ty;
-    for (storage.projections) |projection| switch (projection) {
-        .field => |index| {
-            if (graph.semanticType(ty) == .pointer) ty = graph.semanticType(ty).pointer.child;
-            if (types.arrayElement(graph, ty)) |element| {
+    for (storage.projections) |projection| {
+        if (projection == .field) {
+            // Legacy place paths also use a field coordinate for a native
+            // array element and omit the first dereference of an input.
+            if (value_shape.projectedType(graph, ty, .dereference)) |child| ty = child;
+            if (value_shape.projectedType(graph, ty, .dynamic_index)) |element| {
                 ty = element;
                 continue;
             }
-            const fields = types.fields(graph, ty) orelse return null;
-            if (index >= fields.len) return null;
-            ty = graph.fields.items[fields.start + index].ty;
-        },
-        .variant => |index| {
-            const variants = types.variants(graph, ty) orelse return null;
-            if (index >= variants.len) return null;
-            ty = graph.variants.items[variants.start + index].payload_type orelse return null;
-        },
-        .static_index, .dynamic_index => ty = types.arrayElement(graph, ty) orelse return null,
-        .dereference => ty = if (graph.semanticType(ty) == .pointer) graph.semanticType(ty).pointer.child else return null,
-    };
+        }
+        ty = value_shape.projectedType(graph, ty, projection) orelse return null;
+    }
     return ty;
 }
 
@@ -91,7 +84,8 @@ pub const BoundStorage = struct {
 };
 
 pub fn fieldsMayOverlap(graph: *const g.GlobalSemanticGraph, container: ?g.GlobalTypeId) bool {
-    return if (container) |ty| types.isCUnion(graph, ty) else true;
+    const ty = container orelse return true;
+    return types.isCUnion(graph, types.representationType(graph, ty) orelse return true);
 }
 
 pub fn selectedType(graph: *const g.GlobalSemanticGraph, function: g.Function, path: facts.InputPath) !struct { ty: g.GlobalTypeId, external: bool, mutable: bool } {
@@ -99,32 +93,25 @@ pub fn selectedType(graph: *const g.GlobalSemanticGraph, function: g.Function, p
     var ty = graph.fields.items[function.input.start + path.input_index].ty;
     var external = false;
     var mutable = false;
-    if (graph.semanticType(ty) == .pointer) {
-        const pointer = graph.semanticType(ty).pointer;
-        ty = pointer.child;
+    const input_shape = value_shape.describe(graph, ty);
+    if (input_shape == .reference) {
+        ty = input_shape.reference.child;
         external = true;
-        mutable = pointer.mutability == .read_write;
+        mutable = input_shape.reference.mutability == .read_write;
     }
-    for (path.projections) |projection| switch (projection) {
-        .field => |index| {
-            const fields = types.fields(graph, ty) orelse return error.IndirectAccessDomainMapping;
-            if (index >= fields.len) return error.InvalidAccessRegion;
-            ty = graph.fields.items[fields.start + index].ty;
-        },
-        .dereference => {
-            if (graph.semanticType(ty) != .pointer) return error.InvalidAccessRegion;
-            const pointer = graph.semanticType(ty).pointer;
-            ty = pointer.child;
-            external = true;
-            mutable = pointer.mutability == .read_write;
-        },
-        .static_index, .dynamic_index => ty = types.arrayElement(graph, ty) orelse return error.InvalidAccessRegion,
-        .variant => |index| {
-            const variants = types.variants(graph, ty) orelse return error.InvalidAccessRegion;
-            if (index >= variants.len) return error.InvalidAccessRegion;
-            ty = graph.variants.items[variants.start + index].payload_type orelse return error.InvalidAccessRegion;
-        },
-    };
+    for (path.projections) |projection| {
+        const shape = value_shape.describe(graph, ty);
+        switch (projection) {
+            .field => if (shape != .record) return error.IndirectAccessDomainMapping,
+            .dereference => {
+                if (shape != .reference) return error.InvalidAccessRegion;
+                external = true;
+                mutable = shape.reference.mutability == .read_write;
+            },
+            else => {},
+        }
+        ty = value_shape.projectedType(graph, ty, projection) orelse return error.InvalidAccessRegion;
+    }
     return .{ .ty = ty, .external = external, .mutable = mutable };
 }
 
@@ -133,9 +120,9 @@ pub fn selectedType(graph: *const g.GlobalSemanticGraph, function: g.Function, p
 /// Neither form includes further reachable references or named captured regions.
 pub fn region(a: std.mem.Allocator, graph: *const g.GlobalSemanticGraph, function: g.Function, path: facts.InputPath, mode: facts.AccessMode) ![]const facts.InputAccess {
     const selected = try selectedType(graph, function, path);
-    const ty = graph.semanticType(selected.ty);
-    if (ty == .pointer) {
-        if (mode == .write and ty.pointer.mutability != .read_write) return error.ReadonlyAccessDomain;
+    const shape = value_shape.describe(graph, selected.ty);
+    if (shape == .reference) {
+        if (mode == .write and shape.reference.mutability != .read_write) return error.ReadonlyAccessDomain;
         var accesses: std.ArrayList(facts.InputAccess) = .empty;
         if (selected.external) try accesses.append(a, .{ .target = path, .mode = .read });
         var target = path;
@@ -143,7 +130,7 @@ pub fn region(a: std.mem.Allocator, graph: *const g.GlobalSemanticGraph, functio
         try accesses.append(a, .{ .target = target, .mode = mode });
         return accesses.toOwnedSlice(a);
     }
-    if (ty == .virtual) {
+    if (shape == .virtual) {
         var accesses: std.ArrayList(facts.InputAccess) = .empty;
         // Locating the handle reads its slot. The operation's authority belongs
         // to the erased receiver, which can differ from that slot's storage.
