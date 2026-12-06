@@ -2020,6 +2020,16 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\relay_ref := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
         \\    result = select_ref(left, right, flag)
         \\}
+        \\select_envelope := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Envelope) {
+        \\    if flag {
+        \\        result = (.nested = (.reference = left))
+        \\    } else {
+        \\        result = (.nested = (.reference = right))
+        \\    }
+        \\}
+        \\relay_envelope := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Envelope) {
+        \\    result = select_envelope(left, right, flag)
+        \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
         \\    result = (.left = left&, .right = right&)
@@ -2036,6 +2046,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward_nested(envelope)
         \\    returned := relay_ref(&source, &other, true)
         \\    status_code = returned&
+        \\    returned_envelope := relay_envelope(&source, &other, false)
+        \\    status_code = returned_envelope.nested.reference&
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -2093,45 +2105,47 @@ test "sparse compositional graph preserves reference read obligations across cal
                     }
                 }
 
-                const relay_ref = for (graph.functions.items, 0..) |item, index| {
-                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "relay_ref"))
-                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-                } else return error.MissingEffectFunction;
-                const returned = try publisher.inferFlow(relay_ref);
-                try std.testing.expectEqual(@as(usize, 3), returned.result_port_count);
-                const reference_effect = &returned.effects.effects.items[0];
-                const input_count = returned.inputs.len;
-                try std.testing.expectEqual(@as(usize, 20), reference_effect.ports.len);
-                var reference_mapping: [20]u32 = undefined;
-                var reference_entry: [20]Effect.Value = undefined;
-                var result: [20]Effect.Value = undefined;
-                for ([_]bool{ true, false }) |flag| {
-                    for (reference_effect.ports, &reference_mapping, &reference_entry) |port, *mapped, *slot| {
-                        mapped.* = port.region;
-                        slot.* = switch (port.kind) {
-                            .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = port.region } },
-                            .reference_origin => .{ .reference_origin = port.region },
-                            .custody => .{ .custody = null },
-                            .control => .{ .boolean = flag },
-                            .backing_valid => .{ .boolean = port.region == 0 },
-                            else => .{ .boolean = true },
-                        };
-                    }
-                    var reached = false;
-                    for (returned.effects.effects.items) |*effect| {
-                        switch (try effect.executeChecked(allocator, &reference_mapping, &reference_entry, &result, 1)) {
-                            .disabled => {},
-                            .failure => return error.UnexpectedDiagnostic,
-                            .normal => {
-                                const selected: u32 = if (flag) 0 else 1;
-                                try std.testing.expectEqual(selected, result[input_count].reference_origin);
-                                try std.testing.expectEqual(@as(u64, selected), result[input_count + 1].generation.name);
-                                try std.testing.expectEqual(flag, result[input_count + 2].boolean);
-                                reached = true;
-                            },
+                for ([_][]const u8{ "relay_ref", "relay_envelope" }) |name| {
+                    const relay = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    const returned = try publisher.inferFlow(relay);
+                    try std.testing.expectEqual(@as(usize, 3), returned.result_port_count);
+                    const reference_effect = &returned.effects.effects.items[0];
+                    const input_count = returned.inputs.len;
+                    try std.testing.expectEqual(@as(usize, 20), reference_effect.ports.len);
+                    var reference_mapping: [20]u32 = undefined;
+                    var reference_entry: [20]Effect.Value = undefined;
+                    var result: [20]Effect.Value = undefined;
+                    for ([_]bool{ true, false }) |flag| {
+                        for (reference_effect.ports, &reference_mapping, &reference_entry) |port, *mapped, *slot| {
+                            mapped.* = port.region;
+                            slot.* = switch (port.kind) {
+                                .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = port.region } },
+                                .reference_origin => .{ .reference_origin = port.region },
+                                .custody => .{ .custody = null },
+                                .control => .{ .boolean = flag },
+                                .backing_valid => .{ .boolean = port.region == 0 },
+                                else => .{ .boolean = true },
+                            };
                         }
+                        var reached = false;
+                        for (returned.effects.effects.items) |*effect| {
+                            switch (try effect.executeChecked(allocator, &reference_mapping, &reference_entry, &result, 1)) {
+                                .disabled => {},
+                                .failure => return error.UnexpectedDiagnostic,
+                                .normal => {
+                                    const selected: u32 = if (flag) 0 else 1;
+                                    try std.testing.expectEqual(selected, result[input_count].reference_origin);
+                                    try std.testing.expectEqual(@as(u64, selected), result[input_count + 1].generation.name);
+                                    try std.testing.expectEqual(flag, result[input_count + 2].boolean);
+                                    reached = true;
+                                },
+                            }
+                        }
+                        try std.testing.expect(reached);
                     }
-                    try std.testing.expect(reached);
                 }
 
                 const pair = for (graph.functions.items, 0..) |item, index| {
