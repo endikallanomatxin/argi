@@ -154,6 +154,17 @@ pub const ReducedRelocations = struct {
                 }
             }
 
+            var paths: std.heap.ArenaAllocator = .init(allocator);
+            errdefer paths.deinit();
+            var field_path: std.ArrayList(u32) = .empty;
+            defer field_path.deinit(allocator);
+            var next_region = storage_formals.items.len;
+            for (input) |binding| {
+                const ty = graph.binding(binding).ty;
+                if (value_shape.describe(graph, ty) != .record) continue;
+                try appendReferenceFields(graph, allocator, paths.allocator(), binding, ty, &field_path, &next_region, &ports, &boundary);
+            }
+
             const input_count = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer locals.deinit(allocator);
@@ -200,7 +211,7 @@ pub const ReducedRelocations = struct {
                 {
                     const local = node.binding_declaration;
                     if (!snapshots.contains(local)) {
-                        const region = std.math.cast(u32, storage_formals.items.len + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
+                        const region = std.math.cast(u32, next_region + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
                         try snapshots.put(allocator, local, region);
                         try ports.append(allocator, snapshot(&snapshots, local, region));
                     }
@@ -284,9 +295,14 @@ pub const ReducedRelocations = struct {
                                 const operand = graph.node(argument.value);
                                 const fact = if (operand.ty) |ty| valueFact(graph, ty) else null;
                                 if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal)) {
-                                    try requirePlainValue(allocator, graph, argument.value, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    try requirePlainValue(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 } else switch (operand.content) {
                                     .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
+                                    .struct_field_access => {
+                                        const ty = operand.ty orelse return error.UnsupportedBody;
+                                        if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
+                                        _ = try resolveReference(graph, allocator, boundary.items, argument.value, &.{});
+                                    },
                                     else => return error.UnsupportedBody,
                                 }
                             }
@@ -321,17 +337,18 @@ pub const ReducedRelocations = struct {
                                     };
                                     continue;
                                 }
-                                if (formal.property.kind == .generation_snapshot) {
-                                    const binding = try relocation.forwardedBinding(graph, argument);
-                                    if (snapshots.get(binding)) |region| {
-                                        const property = snapshot(&snapshots, binding, region);
-                                        slot.* = for (ports.items, 0..) |candidate, coordinate| {
-                                            if (std.meta.eql(property, candidate)) break @intCast(coordinate);
-                                        } else return error.UnsupportedBody;
-                                        continue;
-                                    }
+                                if (formal.property.kind != .control) {
+                                    const reference = try resolveReference(graph, allocator, boundary.items, argument, formal.fields);
+                                    const property: Property = if (formal.property.kind == .generation_snapshot)
+                                        snapshot(&snapshots, reference.binding, reference.region)
+                                    else
+                                        .{ .kind = formal.property.kind, .region = reference.region };
+                                    slot.* = for (ports.items, 0..) |candidate, coordinate| {
+                                        if (std.meta.eql(property, candidate)) break @intCast(coordinate);
+                                    } else return error.UnsupportedBody;
+                                    continue;
                                 }
-                                const ordinal = if (formal.property.kind == .control) control: {
+                                const ordinal = control: {
                                     switch (try relocation.resolveControl(graph, input, argument)) {
                                         .literal => |value| {
                                             slot.* = EffectSummary.literalControlBinding(value);
@@ -339,7 +356,7 @@ pub const ReducedRelocations = struct {
                                         },
                                         .input => |formal_index| break :control formal_index,
                                     }
-                                } else try relocation.resolveInputBinding(graph, input, try relocation.forwardedBinding(graph, argument));
+                                };
                                 const root = input[ordinal];
                                 slot.* = for (boundary.items, 0..) |actual, coordinate| {
                                     if (actual.binding == root and actual.property.kind == formal.property.kind)
@@ -383,7 +400,7 @@ pub const ReducedRelocations = struct {
                                 if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try requirePlainValue(allocator, graph, update.operand, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                    try requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     const bit = if (update.kind == .choice_tag)
                                         try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
                                     else
@@ -417,13 +434,13 @@ pub const ReducedRelocations = struct {
                                 if (pointer != .pointer or pointer.pointer.mutability != .read_write or
                                     valueFact(graph, pointer.pointer.child) == null)
                                     return error.UnsupportedBody;
-                                const binding = try relocation.forwardedBinding(graph, assignment.pointer);
-                                const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage_formals.items, binding));
+                                const reference = try resolveReference(graph, allocator, boundary.items, assignment.pointer, &.{});
+                                const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, observedGeneration(&snapshots, binding, region));
-                                try requirePlainValue(allocator, graph, assignment.value, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, observedGeneration(&snapshots, reference.binding, region));
+                                try requirePlainValue(allocator, graph, assignment.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                 try operations.append(allocator, .{ .operation = .{ .property = .{
                                     .target = .{ .region = region, .kind = .occupancy },
@@ -480,7 +497,7 @@ pub const ReducedRelocations = struct {
                                 // operands, so it has no stable guard token.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try requirePlainValue(allocator, graph, condition.expression, input, storage_formals.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                try requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -532,8 +549,12 @@ pub const ReducedRelocations = struct {
             }
             var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.entry, flow.normal_exit);
             errdefer effects.deinit(allocator);
-            if (input_count != ports.items.len) {
-                const projected = try effects.projectLocals(allocator, ports.items[0..public_count], input_count);
+            const framed = try allocator.alloc(bool, boundary.items.len);
+            defer allocator.free(framed);
+            for (boundary.items, framed) |port, *slot|
+                slot.* = port.fields.len != 0 and port.property.kind == .generation_snapshot;
+            if (input_count != ports.items.len or std.mem.indexOfScalar(bool, framed, true) != null) {
+                const projected = try effects.projectBoundary(allocator, ports.items[0..public_count], input_count, framed);
                 effects.deinit(allocator);
                 effects = projected;
             }
@@ -543,7 +564,79 @@ pub const ReducedRelocations = struct {
                 .effects = effects,
                 .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items),
                 .inputs = inputs,
+                .paths = paths,
                 .results = results,
+            };
+        }
+
+        fn appendReferenceFields(
+            graph: *const Graph.GlobalSemanticGraph,
+            allocator: std.mem.Allocator,
+            paths: std.mem.Allocator,
+            binding: Graph.GlobalBindingId,
+            ty: Graph.GlobalTypeId,
+            path: *std.ArrayList(u32),
+            next_region: *usize,
+            ports: *std.ArrayList(Property),
+            boundary: *std.ArrayList(FlowPublication.InputPort),
+        ) !void {
+            switch (value_shape.describe(graph, ty)) {
+                .record => |fields| {
+                    for (graph.fields.items[fields.start..][0..fields.len], 0..) |field, index| {
+                        try path.append(allocator, @intCast(index));
+                        defer _ = path.pop();
+                        try appendReferenceFields(graph, allocator, paths, binding, field.ty, path, next_region, ports, boundary);
+                    }
+                },
+                .reference => {
+                    const region = std.math.cast(u32, next_region.*) orelse return error.GraphTooLarge;
+                    next_region.* += 1;
+                    const fields = try paths.dupe(u32, path.items);
+                    const properties = semantics.regionPorts(region) ++ [3]Property{
+                        .{ .region = region, .kind = .generation_snapshot },
+                        .{ .region = region, .kind = .read_authority },
+                        .{ .region = region, .kind = .backing_valid },
+                    };
+                    for (properties) |property| {
+                        try ports.append(allocator, property);
+                        try boundary.append(allocator, .{ .binding = binding, .property = property, .fields = fields });
+                    }
+                },
+                else => {},
+            }
+        }
+
+        const ReferenceOperand = struct { binding: Graph.GlobalBindingId, region: u32 };
+
+        fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.InputPort, expression: Site, suffix: []const u32) !ReferenceOperand {
+            var reverse: std.ArrayList(u32) = .empty;
+            defer reverse.deinit(allocator);
+            var current = expression;
+            while (true) switch (graph.node(current).content) {
+                .struct_field_access => |field| {
+                    try reverse.append(allocator, field.field_index);
+                    current = field.value;
+                },
+                .binding_use => |binding| {
+                    for (boundary) |port| {
+                        if (port.property.kind != .generation or port.binding != binding or port.fields.len != reverse.items.len + suffix.len) continue;
+                        if (!std.mem.eql(u32, port.fields[reverse.items.len..], suffix)) continue;
+                        for (port.fields[0..reverse.items.len], 0..) |field, index| {
+                            if (field != reverse.items[reverse.items.len - 1 - index]) break;
+                        } else return .{ .binding = binding, .region = port.property.region };
+                    }
+                    if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
+                    var origin = try relocation.aliasInitializer(graph, binding);
+                    for (0..graph.bindings.items.len) |_| {
+                        for (boundary) |port| {
+                            if (port.binding == origin and port.fields.len == 0 and port.property.kind == .generation)
+                                return .{ .binding = binding, .region = port.property.region };
+                        }
+                        origin = try relocation.aliasInitializer(graph, origin);
+                    }
+                    return error.UnsupportedBody;
+                },
+                else => return error.UnsupportedBody,
             };
         }
 
@@ -603,7 +696,7 @@ pub const ReducedRelocations = struct {
             graph: *const Graph.GlobalSemanticGraph,
             root: Site,
             inputs: []const Graph.GlobalBindingId,
-            storage: []const Graph.GlobalBindingId,
+            boundary: []const FlowPublication.InputPort,
             snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
@@ -631,10 +724,10 @@ pub const ReducedRelocations = struct {
                         } } });
                     },
                     .dereference => |read| {
-                        const binding = try relocation.forwardedBinding(graph, read.pointer);
-                        const region = @intFromEnum(try relocation.resolveInputRegion(graph, storage, binding));
+                        const reference = try resolveReference(graph, allocator, boundary, read.pointer, &.{});
+                        const region = reference.region;
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, binding, region));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, reference.binding, region));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     },
@@ -751,10 +844,12 @@ pub const ReducedRelocations = struct {
         pub const InputPort = struct {
             binding: @import("../global/graph.zig").GlobalBindingId,
             property: Property,
+            fields: []const u32 = &.{},
         };
 
         // Indexed in the same order as every alternative's interface.
         inputs: []const InputPort,
+        paths: std.heap.ArenaAllocator,
         results: []const Graph.GlobalBindingId,
         effects: EffectSummary.Closure,
         diagnostic_sites: []DiagnosticSite,
@@ -762,6 +857,7 @@ pub const ReducedRelocations = struct {
         pub fn deinit(self: *FlowPublication, allocator: std.mem.Allocator) void {
             self.effects.deinit(allocator);
             allocator.free(self.inputs);
+            self.paths.deinit();
             allocator.free(self.diagnostic_sites);
         }
     };

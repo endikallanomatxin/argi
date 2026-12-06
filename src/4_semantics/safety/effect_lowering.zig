@@ -297,7 +297,7 @@ fn constantInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.Global
     return local.initialization orelse error.UnsupportedBody;
 }
 
-fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+pub fn aliasInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalBindingId {
     return forwardedBinding(graph, try constantInitializer(graph, id));
 }
 

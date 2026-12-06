@@ -1371,10 +1371,10 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics);
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{});
     }
 
-    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool) !EffectSummary {
         var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -1412,8 +1412,13 @@ pub const EffectSummary = struct {
         }
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         const binding = substitution orelse {
-            for (self.outputs.items[0..ports.len]) |output|
-                try builder.appendOutput(allocator, try builder.reduceDecisionRoot(allocator, imported.root(output)));
+            for (self.outputs.items[0..ports.len], 0..) |output, index| {
+                const value = if (index < framed_outputs.len and framed_outputs[index])
+                    try builder.intern(allocator, .{ .input = @intCast(index) })
+                else
+                    try builder.reduceDecisionRoot(allocator, imported.root(output));
+                try builder.appendOutput(allocator, value);
+            }
             return builder.seal(allocator);
         };
         const exits = try allocator.alloc(?Id, ports.len);
@@ -1506,7 +1511,7 @@ pub const EffectSummary = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = !first.has_normal_exit;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        return second.composeTerms(allocator, first.ports, null, first, diagnostics);
+        return second.composeTerms(allocator, first.ports, null, first, diagnostics, &.{});
     }
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
@@ -1563,6 +1568,16 @@ pub const EffectSummary = struct {
         /// Discard private value slots after proving the published roots
         /// are independent of their entry values.
         pub fn projectLocals(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize) !Closure {
+            return self.projectBoundary(allocator, ports, input_count, &.{});
+        }
+
+        /// Frame entry observations stored in by-value argument fields.
+        /// Checks keep seeing the local updates performed during the call.
+        pub fn projectBoundary(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize, framed_outputs: []const bool) !Closure {
+            for (framed_outputs, 0..) |framed, index| {
+                if (framed and (index >= input_count or index >= ports.len or ports[index].kind != .generation_snapshot))
+                    return error.InvalidInterface;
+            }
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             if (self.effects.items.len == 0) return result;
@@ -1576,8 +1591,8 @@ pub const EffectSummary = struct {
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                try effect.checkLocalProjection(allocator, public_count, input_count);
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null));
+                try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs);
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
             }
             return result;
         }
@@ -1719,11 +1734,15 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize) !void {
+    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool) !void {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
-        if (self.has_normal_exit)
-            try pending.appendSlice(allocator, self.outputs.items[0..public_count]);
+        if (self.has_normal_exit) {
+            for (self.outputs.items[0..public_count], 0..) |output, index| {
+                if (index < framed_outputs.len and framed_outputs[index]) continue;
+                try pending.append(allocator, output);
+            }
+        }
         for (self.checks.items) |check| {
             try pending.append(allocator, check.operand);
             if (check.other) |other| try pending.append(allocator, other);
@@ -5299,6 +5318,12 @@ test "sparse compositional graph renews only the selected observation of aliased
     var split_exit: [entry.len]EffectSummary.Value = undefined;
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try split.executeChecked(allocator, &.{ 0, 0, 0, 0 }, &entry, &split_exit, 1));
     try std.testing.expectEqualDeep([_]EffectSummary.Value{ now, stale, now, now }, split_exit);
+    const closure: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&direct)[0..1]) };
+    var framed = try closure.projectBoundary(allocator, &ports, ports.len, &.{ false, true });
+    defer framed.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try framed.effects.items[0].executeChecked(allocator, &.{ 0, 0, 0, 0 }, &entry, &split_exit, 1));
+    try std.testing.expectEqualDeep(entry, split_exit);
+
     for ([_]*const EffectSummary{ &direct, &rebound }) |effect| {
         var exit: [entry.len]EffectSummary.Value = undefined;
         try std.testing.expectError(error.InvalidInterface, effect.executeChecked(allocator, &.{ 0, 1, 0, 0 }, &entry, &exit, 1));
