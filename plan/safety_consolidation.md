@@ -4418,3 +4418,21 @@ indices, zero-sized allocation slots and stale DynamicArray aliases
 all pass. The mismatched index aborts at runtime and the stale alias is
 rejected during checking. The zero-sized case exercises distinct logical
 positions even when their addresses coincide.
+
+The last growing comparison adds four symbolic pointee rows, all rooted
+at the same symbolic parent. Their projection partitions are 1, 3, 4 and
+1, with backing roots 10, 12, 14 and 10 respectively. The corresponding
+parent generations are 83, 83, 83 and 91. Parent 83 is dead, while parent
+91 is maybe alive. The child generations are 84, 85, 86 and 92, of which
+84 and 85 are dead and 86 and 92 are maybe alive. The rows from partition
+1 therefore reuse a backing identity across distinct observation
+generations. This trace was obtained from the same Debug build as the
+cardinality trace.
+
+A bounded representation can use the existing projection partition as
+the coordinate for embedded storage effects. It still needs separate
+observation classes with a transfer that invalidates older views without
+discarding potentially live custody. In particular, retirement of the
+parent is insufficient evidence to delete all effects under its
+projection. The trace identifies the repeated coordinates but does not
+establish which references or stored facts retain each row.
