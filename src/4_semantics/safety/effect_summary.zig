@@ -5185,6 +5185,61 @@ test "sparse compositional graph factors custody transfer on a captured variant"
     }
 }
 
+test "sparse compositional graph closes retries with custody and stale observations" {
+    const allocator = std.testing.allocator;
+    const occupied: Property = .{ .region = 0, .kind = .value_occupied };
+    const source: Property = .{ .region = 0, .kind = .value_custody };
+    const destination: Property = .{ .region = 1, .kind = .value_custody };
+    const generation: Property = .{ .region = 2, .kind = .generation };
+    const snapshot: Property = .{ .region = 2, .kind = .generation_snapshot };
+    const ports = [_]Property{ occupied, source, destination, generation, snapshot };
+
+    var commit: InstructionList = .{};
+    defer commit.deinit(allocator);
+    try commit.emit(allocator, occupied, .{ .require = true });
+    try commit.emitFrom(allocator, destination, source, .copy);
+    try commit.emit(allocator, source, .clear_custody);
+    try commit.emit(allocator, occupied, .{ .set = false });
+    try commit.emit(allocator, generation, .fresh);
+    var success = try EffectSummary.publishBlock(allocator, &commit, &ports, 0);
+    defer success.deinit(allocator);
+    var retry = try EffectSummary.publishIdentity(allocator, &ports);
+    defer retry.deinit(allocator);
+
+    const arms = [_]*const EffectSummary{ &success, &retry };
+    var closure = try EffectSummary.closeIterations(allocator, &ports, &arms);
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &arms, &.{ &closure.effects.items[0], &closure.effects.items[1] }));
+
+    var read: InstructionList = .{};
+    defer read.deinit(allocator);
+    try read.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    var observation = try EffectSummary.publish(allocator, &read, &ports);
+    defer observation.deinit(allocator);
+    const held: EffectSummary.Value = .{ .custody = 42 };
+    const vacant: EffectSummary.Value = .{ .custody = null };
+    const observed: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    const entry = [_]EffectSummary.Value{ .{ .boolean = true }, held, vacant, observed, observed };
+    const mapping = [_]u32{ 0, 0, 1, 2, 2 };
+    for (closure.effects.items) |*alternative| {
+        var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(EffectSummary.Outcome.normal, try alternative.executeChecked(allocator, &mapping, &entry, &output, 1));
+        var after_read = try alternative.then(allocator, &observation);
+        defer after_read.deinit(allocator);
+        const outcome = after_read.checkEntry(&mapping, &entry, 1, null);
+        if (alternative.identity) {
+            try std.testing.expectEqualDeep(entry, output);
+            try std.testing.expectEqual(EffectSummary.Outcome.normal, outcome);
+        } else {
+            try std.testing.expectEqualDeep(vacant, output[1]);
+            try std.testing.expectEqualDeep(held, output[2]);
+            try std.testing.expectEqualDeep(observed, output[4]);
+            try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, outcome);
+        }
+    }
+}
+
 test "sparse compositional graph reduces repeated decisions at the producer edge" {
     const allocator = std.testing.allocator;
     var builder: EffectSummary.Builder = .{};
