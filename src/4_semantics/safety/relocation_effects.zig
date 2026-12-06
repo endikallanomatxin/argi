@@ -479,20 +479,26 @@ pub const ReducedRelocations = struct {
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
                             } else null;
-                            var result_offset: u32 = 0;
                             for (outputs, mapping[callee.inputs.len..]) |formal, *slot| {
                                 const selected = if (formal.binding == selected_result) write else null;
                                 slot.* = if (selected) |update| blk: {
-                                    const coordinate = update.target + result_offset;
-                                    if (coordinate >= ports.items.len) return error.UnsupportedBody;
-                                    if (ports.items[coordinate].kind != formal.property.kind) return error.UnsupportedBody;
-                                    if (result_offset == 0 and (update.kind == .reference or update.kind == .owner)) {
-                                        const ty = graph.node(update.operand).ty orelse return error.UnsupportedBody;
-                                        if (!@import("../global/types.zig").equal(graph, ty, graph.binding(formal.binding).ty))
+                                    if (update.kind == .reference or update.kind == .owner) {
+                                        const destination = update.binding orelse return error.UnsupportedBody;
+                                        if (!@import("../global/types.zig").equal(graph, graph.binding(destination).ty, graph.binding(formal.binding).ty))
                                             return error.UnsupportedBody;
+                                        const property = for (value_ports.items) |actual| {
+                                            if (actual.binding == destination and actual.property.kind == formal.property.kind and
+                                                FlowPublication.sameProjectionPath(actual.projections, formal.projections))
+                                                break actual.property;
+                                        } else return error.UnsupportedBody;
+                                        for (ports.items, 0..) |candidate, coordinate| {
+                                            if (std.meta.eql(property, candidate)) break :blk @intCast(coordinate);
+                                        }
+                                        return error.UnsupportedBody;
                                     }
-                                    result_offset += 1;
-                                    break :blk coordinate;
+                                    if (ports.items[update.target].kind != formal.property.kind or formal.projections.len != 0)
+                                        return error.UnsupportedBody;
+                                    break :blk update.target;
                                 } else if (formal.property.kind.isControl())
                                     EffectSummary.literalControlBinding(false)
                                 else
@@ -1418,7 +1424,7 @@ pub const ReducedRelocations = struct {
                 .{ .site = site };
         }
 
-        const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact };
+        const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact, binding: ?Graph.GlobalBindingId = null };
 
         fn captureWrite(captures: *const std.AutoHashMapUnmanaged(Site, u32), operand: Site, kind: ValueFact) ?ValueWrite {
             return .{ .target = captures.get(operand) orelse return null, .operand = operand, .kind = kind };
@@ -1434,11 +1440,13 @@ pub const ReducedRelocations = struct {
             return switch (graph.node(site).content) {
                 .binding_declaration => |binding| .{
                     .target = locals.get(binding) orelse return null,
+                    .binding = binding,
                     .operand = graph.binding(binding).initialization orelse return null,
                     .kind = writableFact(graph, graph.binding(binding).ty),
                 },
                 .assignment => |assignment| .{
                     .target = locals.get(assignment.binding) orelse return null,
+                    .binding = assignment.binding,
                     .operand = assignment.value,
                     .kind = writableFact(graph, graph.binding(assignment.binding).ty),
                 },
