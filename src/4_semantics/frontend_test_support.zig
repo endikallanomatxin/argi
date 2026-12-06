@@ -2119,7 +2119,10 @@ test "sparse compositional graph preserves reference read obligations across cal
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
                     const returned = try publisher.inferFlow(relay);
-                    try std.testing.expectEqual(@as(usize, 3), returned.result_port_count);
+                    try std.testing.expectEqual(@as(usize, 3), returned.outputs.len);
+                    const projections: []const @import("safety/place.zig").Projection =
+                        if (std.mem.eql(u8, name, "relay_envelope")) &.{ .{ .field = 0 }, .{ .field = 0 } } else &.{};
+                    for (returned.outputs) |port| try std.testing.expectEqualDeep(projections, port.projections);
                     const reference_effect = &returned.effects.effects.items[0];
                     const input_count = returned.inputs.len;
                     try std.testing.expectEqual(@as(usize, 20), reference_effect.ports.len);
