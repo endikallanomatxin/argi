@@ -1566,6 +1566,7 @@ pub const EffectSummary = struct {
                     try result.appendDistinct(allocator, &index, effect);
                 }
             }
+            try result.discardCoveredFailures(allocator);
             return result;
         }
 
@@ -1598,6 +1599,7 @@ pub const EffectSummary = struct {
                 try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs);
                 try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
             }
+            try result.discardCoveredFailures(allocator);
             return result;
         }
 
@@ -1723,15 +1725,23 @@ pub const EffectSummary = struct {
         // surviving return that executes the same ordered check prefix
         // already publishes every one of those failures.
         fn discardCoveredFailures(self: *Closure, allocator: std.mem.Allocator) !void {
-            for (self.effects.items) |effect| {
-                if (!effect.has_normal_exit) break;
-            } else return;
-            const Prefix = struct { effect: usize, count: usize };
-            var prefixes: std.AutoHashMapUnmanaged(EffectKey, Prefix) = .empty;
-            defer prefixes.deinit(allocator);
+            var terminals: EffectIndex = .empty;
+            defer terminals.deinit(allocator);
             var hashes: std.ArrayList(u64) = .empty;
             defer hashes.deinit(allocator);
             for (self.effects.items, 0..) |*effect, index| {
+                if (effect.has_normal_exit) continue;
+                try effect.hashNodes(allocator, &hashes);
+                var hash = std.hash.Wyhash.init(0);
+                for (effect.checks.items) |check| hashCheck(&hash, check, hashes.items);
+                var key: EffectKey = .{ .hash = hash.final() };
+                while (terminals.contains(key)) : (key.collision += 1) {}
+                try terminals.put(allocator, key, index);
+            }
+            if (terminals.count() == 0) return;
+            var removed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.effects.items.len);
+            defer removed.deinit(allocator);
+            for (self.effects.items) |*effect| {
                 if (!effect.has_normal_exit or effect.checks.items.len == 0) continue;
                 try effect.hashNodes(allocator, &hashes);
                 var hash = std.hash.Wyhash.init(0);
@@ -1739,25 +1749,11 @@ pub const EffectSummary = struct {
                     hashCheck(&hash, check, hashes.items);
                     var snapshot = hash;
                     var key: EffectKey = .{ .hash = snapshot.final() };
-                    while (prefixes.get(key)) |previous| : (key.collision += 1) {
-                        if (try self.effects.items[previous.effect].sameCheckPrefix(allocator, previous.count, effect, count)) break;
-                    } else try prefixes.put(allocator, key, .{ .effect = index, .count = count });
-                }
-            }
-            if (prefixes.count() == 0) return;
-            // Keep the index valid until all comparisons are finished.
-            var removed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.effects.items.len);
-            defer removed.deinit(allocator);
-            for (self.effects.items, 0..) |*effect, index| {
-                if (effect.has_normal_exit) continue;
-                try effect.hashNodes(allocator, &hashes);
-                var hash = std.hash.Wyhash.init(0);
-                for (effect.checks.items) |check| hashCheck(&hash, check, hashes.items);
-                var key: EffectKey = .{ .hash = hash.final() };
-                while (prefixes.get(key)) |previous| : (key.collision += 1) {
-                    if (try self.effects.items[previous.effect].sameCheckPrefix(allocator, previous.count, effect, effect.checks.items.len)) {
-                        removed.set(index);
-                        break;
+                    while (terminals.get(key)) |index| : (key.collision += 1) {
+                        if (removed.isSet(index)) continue;
+                        const terminal = &self.effects.items[index];
+                        if (try effect.sameCheckPrefix(allocator, count, terminal, terminal.checks.items.len))
+                            removed.set(index);
                     }
                 }
             }
