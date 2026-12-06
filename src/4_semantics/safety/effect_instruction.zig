@@ -15,10 +15,11 @@ pub const Property = struct {
         local_control,
         generation,
         generation_snapshot,
+        reference_origin,
         custody,
 
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and self != .custody;
+            return !self.isGeneration() and self != .custody and self != .reference_origin;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -26,7 +27,7 @@ pub const Property = struct {
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
-            return !self.isControl() and self != .generation_snapshot and self != .backing_valid;
+            return !self.isControl() and self != .generation_snapshot and self != .backing_valid and self != .reference_origin;
         }
 
         pub fn isGeneration(self: Kind) bool {

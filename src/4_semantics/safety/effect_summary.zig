@@ -2130,6 +2130,7 @@ pub const EffectSummary = struct {
     pub const Value = union(enum) {
         boolean: bool,
         custody: ?u32,
+        reference_origin: u32,
         generation: struct { invocation: u64, name: u64 },
     };
 
@@ -2196,6 +2197,7 @@ pub const EffectSummary = struct {
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
                 .custody => if (formal.kind != .custody) return error.InvalidInterface,
+                .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
