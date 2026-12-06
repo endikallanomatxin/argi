@@ -63,7 +63,7 @@ pub const EffectSummary = struct {
 
     const AliasFacts = struct {
         classes: Equivalence = .{},
-        separated: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        separated: std.AutoHashMapUnmanaged(u64, StorageRelation) = .empty,
 
         fn deinit(self: *AliasFacts, allocator: std.mem.Allocator) void {
             self.classes.deinit(allocator);
@@ -71,36 +71,39 @@ pub const EffectSummary = struct {
         }
 
         fn get(self: *const AliasFacts, left: u32, right: u32) ?bool {
-            const a = self.classes.representative(left);
-            const b = self.classes.representative(right);
-            if (a == b) return true;
-            if (self.separated.contains(aliasKey(a, b))) return false;
-            return null;
+            return self.relation(left, right, .identity);
         }
 
         fn relation(self: *const AliasFacts, left: u32, right: u32, kind: StorageRelation) ?bool {
-            if (left == right) return true;
-            const identical = self.get(left, right) orelse return null;
-            // Distinct identities can still overlap.
-            return if (kind == .overlap and !identical) null else identical;
-        }
-
-        fn establish(self: *AliasFacts, allocator: std.mem.Allocator, left: u32, right: u32, aliases: bool) !void {
             const a = self.classes.representative(left);
             const b = self.classes.representative(right);
-            if (!aliases) return self.separated.put(allocator, aliasKey(a, b), {});
-            if (!try self.classes.merge(allocator, a, b)) return;
+            if (a == b) return true;
+            const known = self.separated.get(aliasKey(a, b)) orelse return null;
+            if (kind == .overlap and known != .overlap) return null;
+            return false;
+        }
+
+        fn establish(self: *AliasFacts, allocator: std.mem.Allocator, left: u32, right: u32, kind: StorageRelation, holds: bool) !void {
+            const a = self.classes.representative(left);
+            const b = self.classes.representative(right);
+            if (!holds) {
+                const entry = try self.separated.getOrPut(allocator, aliasKey(a, b));
+                if (!entry.found_existing or kind == .overlap) entry.value_ptr.* = kind;
+                return;
+            }
+            if (kind != .identity or !try self.classes.merge(allocator, a, b)) return;
             if (self.separated.count() == 0) return;
 
-            var merged: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            var merged: std.AutoHashMapUnmanaged(u64, StorageRelation) = .empty;
             errdefer merged.deinit(allocator);
             try merged.ensureTotalCapacity(allocator, self.separated.count());
-            var pairs = self.separated.keyIterator();
+            var pairs = self.separated.iterator();
             while (pairs.next()) |pair| {
-                const low = self.classes.representative(@truncate(pair.*));
-                const high = self.classes.representative(@intCast(pair.* >> 32));
+                const low = self.classes.representative(@truncate(pair.key_ptr.*));
+                const high = self.classes.representative(@intCast(pair.key_ptr.* >> 32));
                 std.debug.assert(low != high);
-                merged.putAssumeCapacity(aliasKey(low, high), {});
+                const entry = merged.getOrPutAssumeCapacity(aliasKey(low, high));
+                if (!entry.found_existing or pair.value_ptr.* == .overlap) entry.value_ptr.* = pair.value_ptr.*;
             }
             self.separated.deinit(allocator);
             self.separated = merged;
@@ -411,6 +414,7 @@ pub const EffectSummary = struct {
                                     allocator,
                                     aliasRegion(self.effect.ports, select.read),
                                     aliasRegion(self.effect.ports, select.write),
+                                    select.relation,
                                     relation_holds,
                                 );
                         }
@@ -4451,7 +4455,7 @@ test "sparse compositional graph reduces separated writes before building read t
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     try builder.write(allocator, 0, .occupancy, .yes);
 
-    try builder.known_alias.establish(allocator, a.region, b.region, false);
+    try builder.known_alias.establish(allocator, a.region, b.region, .identity, false);
     const separated = try builder.read(allocator, 1, builder.effect.ports);
     try std.testing.expectEqualDeep(EffectSummary.Node{ .input = 1 }, builder.effect.nodes.items[@intFromEnum(separated)]);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
@@ -4597,7 +4601,7 @@ test "sparse compositional graph a proven alias hides earlier writes before term
     for (1..ports.len - 1) |port| try builder.write(allocator, @intCast(port), .occupancy, if (port % 2 == 0) .no else .yes);
     const last = ports.len - 1;
     try builder.write(allocator, last, .occupancy, .yes);
-    try builder.known_alias.establish(allocator, 0, last, true);
+    try builder.known_alias.establish(allocator, 0, last, .identity, true);
     try std.testing.expectEqual(EffectSummary.Id.yes, try builder.read(allocator, 0, &ports));
     try std.testing.expectEqual(@as(usize, 2), builder.effect.nodes.items.len);
 }
@@ -5525,4 +5529,21 @@ test "sparse compositional graph composes identity obligations on returned refer
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, origin, distinct }, &output, 1));
     try std.testing.expectEqualDeep(origin, output[2]);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, distinct, distinct }, &output, 1));
+}
+
+test "sparse compositional graph preserves checked disjointness through identity unification" {
+    const allocator = std.testing.allocator;
+    var facts: EffectSummary.AliasFacts = .{};
+    defer facts.deinit(allocator);
+    try facts.establish(allocator, 0, 3, .identity, false);
+    try facts.establish(allocator, 1, 3, .overlap, false);
+    try facts.establish(allocator, 2, 3, .identity, false);
+    try std.testing.expectEqual(@as(?bool, null), facts.relation(0, 3, .overlap));
+    try facts.establish(allocator, 0, 1, .identity, true);
+    try std.testing.expectEqual(@as(?bool, false), facts.relation(0, 3, .overlap));
+    try std.testing.expectEqual(@as(?bool, false), facts.relation(1, 3, .identity));
+    try std.testing.expectEqual(@as(?bool, null), facts.relation(2, 3, .overlap));
+
+    try facts.establish(allocator, 0, 3, .identity, false);
+    try std.testing.expectEqual(@as(?bool, false), facts.relation(1, 3, .overlap));
 }
