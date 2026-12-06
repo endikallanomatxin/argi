@@ -1287,14 +1287,7 @@ pub const ReducedRelocations = struct {
                             .action = .{ .require = true },
                         } } });
                     },
-                    .dereference => |read| {
-                        const reference = try resolveReference(graph, allocator, boundary, read.pointer, &.{});
-                        const region = reference.region;
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, reference.binding, region));
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
-                    },
+                    .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
                     .array_index => |access| {
                         // This summary represents whole-array initialization.
                         // Bounds are checked by the native array operation.
@@ -1303,7 +1296,18 @@ pub const ReducedRelocations = struct {
                     },
                     .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
                     .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
-                    .struct_field_access => |field| try pending.append(allocator, field.value),
+                    .struct_field_access => |field| {
+                        // Field selection reads storage without loading or
+                        // copying the enclosing value. Whole-storage
+                        // occupancy is sufficient to read its plain field.
+                        var base = graph.node(field.value).content;
+                        while (base == .struct_field_access)
+                            base = graph.node(base.struct_field_access.value).content;
+                        if (base == .dereference)
+                            try requireStorageRead(allocator, graph, boundary, snapshots, base.dereference.pointer, site, sites, operations)
+                        else
+                            try pending.append(allocator, field.value);
+                    },
                     .array_literal => |array| {
                         if (array.elements.len != array.length) return error.UnsupportedBody;
                         const elements = graph.node_refs.items[array.elements.start..][0..array.elements.len];
@@ -1346,6 +1350,24 @@ pub const ReducedRelocations = struct {
                     else => return error.UnsupportedBody,
                 }
             }
+        }
+
+        fn requireStorageRead(
+            allocator: std.mem.Allocator,
+            graph: *const Graph.GlobalSemanticGraph,
+            boundary: []const FlowPublication.Port,
+            snapshots: *const Snapshots,
+            pointer: Site,
+            site: Site,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
+            const reference = try resolveReference(graph, allocator, boundary, pointer, &.{});
+            const region = reference.region;
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, reference.binding, region));
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
         }
 
         fn booleanCheck(region: u32, kind: Property.Kind) effect_instruction.Instruction.PropertyOperation {

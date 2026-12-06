@@ -2110,6 +2110,12 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\implement Deinit#(Owned) (
         \\    .deinit = (.self: $&Owned) -> () {}
         \\)
+        \\read_owner_field := (.source: &Owned) -> (.result: Int32) {
+        \\    result = source&.value
+        \\}
+        \\forward_owner_field := (.source: &Owned) -> (.result: Int32) {
+        \\    result = read_owner_field(source)
+        \\}
         \\return_owner := (.source: Owned) -> (.result: Owned) {
         \\    result = ~source
         \\}
@@ -2200,6 +2206,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    returned_field := relay_returned_field(&source, &other, true)
         \\    status_code = returned_field&
         \\    owner: Owned = (.value = 7, .borrow = (.reference = &source))
+        \\    status_code = forward_owner_field(&owner)
         \\    moved := relay_owner(~owner)
         \\    status_code = moved.borrow.reference&
         \\    another_owner: Owned = (.value = 8, .borrow = (.reference = &source))
@@ -2234,7 +2241,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                     generation,           .{ .boolean = true },  .{ .boolean = true }, .{ .boolean = false },
                 };
                 const mapping = [_]u32{0} ** valid.len;
-                for ([_][]const u8{ "forward", "forward_element", "forward_field", "forward_nested" }) |name| {
+                for ([_][]const u8{ "forward", "forward_element", "forward_field", "forward_nested", "forward_owner_field" }) |name| {
                     const function = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
