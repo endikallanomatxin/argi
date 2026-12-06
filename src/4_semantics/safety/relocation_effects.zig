@@ -412,11 +412,7 @@ pub const ReducedRelocations = struct {
                             const mapping = try allocator.alloc(u32, callee.inputs.len + outputs.len);
                             defer allocator.free(mapping);
                             for (callee.inputs, mapping[0..callee.inputs.len], 0..) |formal, *slot, port_index| {
-                                const name = graph.binding(formal.binding).name;
-                                const argument = for (arguments) |argument| {
-                                    if (std.mem.eql(u8, graph.text(name), graph.text(argument.name)))
-                                        break argument.value;
-                                } else return error.UnsupportedBody;
+                                const argument = try namedArgument(graph, arguments, graph.binding(formal.binding).name);
                                 if (formal.property.kind == .control) {
                                     const operand = graph.node(argument).content;
                                     if (operand == .binding_use) {
@@ -1525,7 +1521,11 @@ pub const ReducedRelocations = struct {
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {
             if (ordinal >= formals.len) return error.UnsupportedBody;
-            const name = graph.text(formals[ordinal].name);
+            return namedArgument(graph, arguments, formals[ordinal].name);
+        }
+
+        fn namedArgument(graph: *const Graph.GlobalSemanticGraph, arguments: []const Graph.ValueField, formal_name: Graph.StringRange) !Site {
+            const name = graph.text(formal_name);
             for (arguments) |argument| {
                 if (std.mem.eql(u8, name, graph.text(argument.name))) return argument.value;
             }
