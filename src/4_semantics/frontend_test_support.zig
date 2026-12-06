@@ -2071,6 +2071,13 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\readonly_ref := (.source: $&Int32) -> (.result: &Int32) {
         \\    result = read_reference#(.t: Int32)(.base = source).reference
         \\}
+        \\observe_and_return := (.source: &Int32) -> (.result: &Int32) {
+        \\    observed := source&
+        \\    result = source
+        \\}
+        \\discard_reference := (.source: &Int32) -> () {
+        \\    observe_and_return(source)
+        \\}
         \\select_ref := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
         \\    if flag { result = left } else { result = right }
         \\}
@@ -2108,7 +2115,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\}
         \\relay_owner := (.source: Owned) -> (.result: Owned) {
         \\    held := return_owner(~source)
-        \\    result = ~held
+        \\    forwarded := ~held
+        \\    result = ~forwarded
         \\}
         \\drop_held := (.source: Owned) -> () {
         \\    held := return_owner(~source)
@@ -2150,6 +2158,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = returned&
         \\    readonly_result := readonly_ref($&other)
         \\    status_code = readonly_result&
+        \\    discard_reference(&source)
         \\    nested_reference := borrow_nested(envelope)
         \\    status_code = nested_reference&
         \\    returned_left := relay_left(&source, &other)
@@ -2253,6 +2262,30 @@ test "sparse compositional graph preserves reference read obligations across cal
                         try std.testing.expect(reached);
                     }
                 }
+
+                const discard_reference = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "discard_reference"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const discard_effect = try publisher.inferFlow(discard_reference);
+                try std.testing.expectEqual(@as(usize, 0), discard_effect.outputs.len);
+                var discard_entry = valid;
+                discard_entry[7] = .{ .reference_origin = 0 };
+                // The input remains observed even when its returned copy is discarded.
+                discard_entry[6] = .{ .boolean = false };
+                var rejected_discard = false;
+                for (discard_effect.effects.effects.items) |*effect| {
+                    var output: [8]Effect.Value = undefined;
+                    switch (try effect.executeChecked(allocator, &([_]u32{0} ** output.len), &discard_entry, &output, 1)) {
+                        .disabled => {},
+                        .normal => return error.ExpectedReadFailure,
+                        .failure => |id| {
+                            try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, discard_effect.diagnostic_sites[@intFromEnum(id)].step);
+                            rejected_discard = true;
+                        },
+                    }
+                }
+                try std.testing.expect(rejected_discard);
 
                 const readonly_ref = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "readonly_ref"))

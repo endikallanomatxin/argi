@@ -177,6 +177,23 @@ pub const ReducedRelocations = struct {
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
             }
 
+            if (!transports_reference) {
+                for (flow.blocks) |block| {
+                    if (block.action != .statement) continue;
+                    const node = graph.node(block.action.statement).content;
+                    if (node != .function_call or node.function_call.callee_value != null) continue;
+                    const callee = graph.function(node.function_call.callee);
+                    if (callee.safety_primitive != .none) continue;
+                    for (graph.fields.items[callee.output.start..][0..callee.output.len]) |field| {
+                        if (referenceResult(graph, field.ty)) {
+                            transports_reference = true;
+                            break;
+                        }
+                    }
+                    if (transports_reference) break;
+                }
+            }
+
             if (transports_reference) {
                 const existing = boundary.items.len;
                 for (0..existing) |index| {
@@ -245,13 +262,15 @@ pub const ReducedRelocations = struct {
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
                 const initializer = binding.initialization;
+                const owner = wholeOwnerResult(graph, binding.ty);
                 if (!binding.deferred_initialization and initializer != null and
-                    (referenceResult(graph, binding.ty) or wholeOwnerResult(graph, binding.ty)) and
-                    graph.node(callProjection(graph, initializer.?).site).content == .function_call)
+                    ((owner and graph.node(initializer.?).content == .move_value) or
+                        ((referenceResult(graph, binding.ty) or owner) and
+                            graph.node(callProjection(graph, initializer.?).site).content == .function_call)))
                 {
                     if (!locals.contains(node.binding_declaration)) {
                         try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
-                        if (wholeOwnerResult(graph, binding.ty))
+                        if (owner)
                             try appendOwnerPorts(allocator, node.binding_declaration, &next_region, &ports, &value_ports);
                         try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .result);
                     }
@@ -364,7 +383,22 @@ pub const ReducedRelocations = struct {
                                 break :result try identity.publishOnInterface(allocator, &instructions);
                             };
                             defer if (read_effect) |*effect| effect.deinit(allocator);
-                            const mapping = try allocator.alloc(u32, callee.inputs.len + callee.outputs.len);
+                            var discarded: ?EffectSummary.Closure = null;
+                            defer if (discarded) |*closure| closure.deinit(allocator);
+                            if (write == null and callee.effects.effects.items.len != 0) {
+                                var needs_projection = false;
+                                for (callee.outputs) |port| {
+                                    if (port.property.kind.isCustody()) return error.UnsupportedBody;
+                                    needs_projection = needs_projection or !port.property.kind.isControl();
+                                }
+                                if (needs_projection) {
+                                    const entry_ports = callee.effects.effects.items[0].ports[0..callee.inputs.len];
+                                    discarded = try callee.effects.projectLocals(allocator, entry_ports, entry_ports.len);
+                                }
+                            }
+                            const alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
+                            const outputs = if (discarded != null) callee.outputs[0..0] else callee.outputs;
+                            const mapping = try allocator.alloc(u32, callee.inputs.len + outputs.len);
                             defer allocator.free(mapping);
                             for (callee.inputs, mapping[0..callee.inputs.len], 0..) |formal, *slot, port_index| {
                                 const name = graph.binding(formal.binding).name;
@@ -435,7 +469,7 @@ pub const ReducedRelocations = struct {
                                 break :blk callee.results[result_index];
                             } else null;
                             var result_offset: u32 = 0;
-                            for (callee.outputs, mapping[callee.inputs.len..]) |formal, *slot| {
+                            for (outputs, mapping[callee.inputs.len..]) |formal, *slot| {
                                 const selected = if (formal.binding == selected_result) write else null;
                                 slot.* = if (selected) |update| blk: {
                                     const coordinate = update.target + result_offset;
@@ -454,7 +488,7 @@ pub const ReducedRelocations = struct {
                                     return error.UnsupportedBody;
                             }
                             var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
-                            for (callee.effects.effects.items) |*alternative| {
+                            for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 const bound = try alternative.composeBound(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
@@ -491,9 +525,12 @@ pub const ReducedRelocations = struct {
                                         .operation = .{ .property = .{ .target = source[1], .action = .{ .require = true } } },
                                         .diagnostic = diagnostic,
                                     });
-                                    const assignment = graph.node(statement).content;
-                                    if (assignment != .assignment) return error.UnsupportedBody;
-                                    try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, assignment.assignment.binding, graph.node(update.operand).content.move_value, true, &operations);
+                                    const binding = switch (graph.node(statement).content) {
+                                        .assignment => |assignment| assignment.binding,
+                                        .binding_declaration => |binding| binding,
+                                        else => return error.UnsupportedBody,
+                                    };
+                                    try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, graph.node(update.operand).content.move_value, true, &operations);
                                     try operations.appendSlice(allocator, &.{
                                         .{ .operation = .{ .property = .{ .target = destination[0], .source = source[0], .action = .copy } } },
                                         .{ .operation = .{ .property = .{ .target = destination[1], .action = .{ .set = true } } } },
