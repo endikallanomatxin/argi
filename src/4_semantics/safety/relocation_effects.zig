@@ -29,6 +29,7 @@ pub const ReducedRelocations = struct {
         pub const write_backing_step = std.math.maxInt(u32) - 12;
         pub const choice_payload_step = std.math.maxInt(u32) - 13;
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
+        pub const write_occupancy_step = std.math.maxInt(u32) - 16;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
@@ -567,25 +568,38 @@ pub const ReducedRelocations = struct {
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
-                            if (node == .pointer_assignment) {
-                                const assignment = node.pointer_assignment;
+                            if (storeOperand(graph, statement)) |assignment| {
                                 const pointer_type = graph.node(assignment.pointer).ty orelse return error.UnsupportedBody;
                                 const pointer = graph.semanticType(pointer_type);
                                 if (pointer != .pointer or pointer.pointer.mutability != .read_write or
                                     valueFact(graph, pointer.pointer.child) == null)
                                     return error.UnsupportedBody;
+                                if (assignment.projection) |projection| {
+                                    if (!value_shape.isPlainValue(graph, pointer.pointer.child) or
+                                        value_shape.projectedType(graph, pointer.pointer.child, projection) == null)
+                                        return error.UnsupportedBody;
+                                }
                                 const reference = try resolveReference(graph, allocator, boundary.items, assignment.pointer, &.{});
                                 const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, observedGeneration(&snapshots, reference.binding, region));
+                                if (assignment.index) |offset|
+                                    try requirePlainValue(allocator, graph, offset, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try requirePlainValue(allocator, graph, assignment.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
-                                try operations.append(allocator, .{ .operation = .{ .property = .{
-                                    .target = .{ .region = region, .kind = .occupancy },
-                                    .action = .{ .set = true },
-                                } } });
+                                const occupancy: Property = .{ .region = region, .kind = .occupancy };
+                                if (assignment.projection != null) {
+                                    // A projected write cannot certify complete
+                                    // initialization of an otherwise vacant aggregate.
+                                    try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .occupancy));
+                                } else {
+                                    try operations.append(allocator, .{ .operation = .{ .property = .{
+                                        .target = occupancy,
+                                        .action = .{ .set = true },
+                                    } } });
+                                }
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -1195,6 +1209,56 @@ pub const ReducedRelocations = struct {
         }
 
         const CallProjection = struct { site: Site, index: u32 = 0 };
+
+        fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?struct {
+            pointer: Site,
+            value: Site,
+            projection: ?Projection = null,
+            index: ?Site = null,
+        } {
+            return switch (graph.node(site).content) {
+                .pointer_assignment => |write| blk: {
+                    const address = graph.node(write.pointer).content;
+                    if (address != .address_of) break :blk .{ .pointer = write.pointer, .value = write.value };
+                    break :blk switch (graph.node(address.address_of).content) {
+                        .struct_field_access => |field| field: {
+                            const base = graph.node(field.value).content;
+                            if (base != .dereference) break :field null;
+                            break :field .{
+                                .pointer = base.dereference.pointer,
+                                .value = write.value,
+                                .projection = .{ .field = field.field_index },
+                            };
+                        },
+                        .array_index => |element| .{
+                            .pointer = switch (graph.node(element.array_ptr).content) {
+                                .dereference => |base| base.pointer,
+                                else => element.array_ptr,
+                            },
+                            .value = write.value,
+                            .projection = .dynamic_index,
+                            .index = element.index,
+                        },
+                        else => null,
+                    };
+                },
+                .struct_field_store => |write| .{
+                    .pointer = write.struct_ptr,
+                    .value = write.value,
+                    .projection = .{ .field = write.field_index },
+                },
+                .array_store => |write| .{
+                    .pointer = switch (graph.node(write.array_ptr).content) {
+                        .dereference => |base| base.pointer,
+                        else => write.array_ptr,
+                    },
+                    .value = write.value,
+                    .projection = .dynamic_index,
+                    .index = write.index,
+                },
+                else => null,
+            };
+        }
 
         fn callProjection(graph: *const Graph.GlobalSemanticGraph, site: Site) CallProjection {
             const node = graph.node(site).content;

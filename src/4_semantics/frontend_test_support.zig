@@ -2124,6 +2124,12 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    held := return_mutating(~source)
         \\}
         \\Pair := (.left: Int32, .right: Int32)
+        \\store_field := (.destination: $&Pair, .value: Int32) -> () {
+        \\    destination&.left = value
+        \\}
+        \\store_element := (.destination: $&[2]Int32, .index: UIntNative, .value: Int32) -> () {
+        \\    destination&[index] = value
+        \\}
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
         \\    result = (.left = left&, .right = right&)
         \\}
@@ -2132,7 +2138,10 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward(&source)
         \\    other :: Int32 = 0
         \\    status_code = update($&other, &source)
-        \\    values: [2]Int32 = (10, 20)
+        \\    values :: [2]Int32 = (10, 20)
+        \\    store_element($&values, 1, 21)
+        \\    writable_pair :: Pair = (.left = 0, .right = 0)
+        \\    store_field($&writable_pair, 1)
         \\    status_code = forward_element(&values, 1)
         \\    envelope: Envelope = (.nested = (.reference = &source))
         \\    status_code = forward_field(envelope)
@@ -2212,6 +2221,36 @@ test "sparse compositional graph preserves reference read obligations across cal
                             reached += 1;
                         }
                         try std.testing.expect(reached != 0);
+                    }
+                }
+
+                for ([_][]const u8{ "store_field", "store_element" }) |name| {
+                    const store = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    const store_effect = try publisher.inferFlow(store);
+                    for ([_]bool{ true, false }) |initialized| {
+                        var store_entry = valid[0..7].*;
+                        store_entry[0] = .{ .boolean = initialized };
+                        store_entry[1] = .{ .boolean = true };
+                        var reached = false;
+                        for (store_effect.effects.effects.items) |*effect| {
+                            var output: [7]Effect.Value = undefined;
+                            switch (try effect.executeChecked(allocator, &([_]u32{0} ** output.len), &store_entry, &output, 1)) {
+                                .disabled => continue,
+                                .normal => {
+                                    try std.testing.expect(initialized);
+                                    try std.testing.expectEqualDeep(store_entry, output);
+                                },
+                                .failure => |id| {
+                                    try std.testing.expect(!initialized);
+                                    try std.testing.expectEqual(Reduced.DiagnosticSite.write_occupancy_step, store_effect.diagnostic_sites[@intFromEnum(id)].step);
+                                },
+                            }
+                            reached = true;
+                        }
+                        try std.testing.expect(reached);
                     }
                 }
 
