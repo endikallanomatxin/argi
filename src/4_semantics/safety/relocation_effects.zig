@@ -269,6 +269,10 @@ pub const ReducedRelocations = struct {
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
                 const initializer = binding.initialization;
+                if (initializer) |value| {
+                    if (checkedObservationCall(graph, callProjection(graph, value).site) != null)
+                        continue;
+                }
                 const owner = wholeOwnerResult(graph, binding.ty);
                 if (!binding.deferred_initialization and initializer != null and
                     ((owner and graph.node(initializer.?).content == .move_value) or
@@ -611,8 +615,11 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
-                            if (node == .function_call and node.function_call.callee_value == null) {
-                                const call = node.function_call;
+                            const primitive_call = if (node == .binding_declaration) result: {
+                                const initializer = graph.binding(node.binding_declaration).initialization orelse break :result null;
+                                break :result checkedObservationCall(graph, callProjection(graph, initializer).site);
+                            } else if (node == .function_call and node.function_call.callee_value == null) node.function_call else null;
+                            if (primitive_call) |call| {
                                 const function_info = graph.function(call.callee);
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
@@ -1542,6 +1549,15 @@ pub const ReducedRelocations = struct {
         }
 
         const CallProjection = struct { site: Site, index: u32 = 0 };
+
+        fn checkedObservationCall(graph: *const Graph.GlobalSemanticGraph, site: Site) ?@FieldType(Graph.Node.Content, "function_call") {
+            const node = graph.node(site).content;
+            if (node != .function_call or node.function_call.callee_value != null) return null;
+            const callee = graph.function(node.function_call.callee);
+            const registry = @import("../primitives/registry.zig");
+            if (callee.output.len != 1 or registry.forPrimitive(callee.safety_primitive).value != .allocation_slot) return null;
+            return node.function_call;
+        }
 
         fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?struct {
             pointer: Site,

@@ -1131,6 +1131,10 @@ test "safety preserves argument reads at registered range checks" {
         \\    trusted_establish_allocation_slot#(.t: UIntNative)(.allocation = allocation, .slot = raw, .anchor = anchor, .index = ..none)
         \\}
         \\
+        \\effect_test_unused_slot := (.allocation: &Allocation, .raw: RawPointer#(.t: UIntNative), .anchor: &Any) -> () {
+        \\    unused := trusted_establish_allocation_slot#(.t: UIntNative)(.allocation = allocation, .slot = raw, .anchor = anchor, .index = ..none).reference
+        \\}
+        \\
         ,
     });
     defer a.free(source);
@@ -1151,6 +1155,7 @@ test "safety preserves argument reads at registered range checks" {
         \\            handle := allocation_slot#(.t: UIntNative)(.allocation = &left, .index = 0).slot
         \\            raw := raw_pointer#(.t: UIntNative)(.address = uninit_slot_address(.slot = handle)).raw
         \\            effect_test_discard_slot(&left, raw, left.anchor)
+        \\            effect_test_unused_slot(&left, raw, left.anchor)
         \\            second ::= allocate_bytes(.self = $&allocator, .size = 8, .alignment = 8)
         \\            match second {
         \\                ..error _ { abort }
@@ -1198,36 +1203,38 @@ test "safety preserves argument reads at registered range checks" {
                         else => return error.UnexpectedDiagnostic,
                     }
                 }
-                const discard_slot = for (graph.functions.items, 0..) |function, index| {
-                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "effect_test_discard_slot"))
-                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-                } else return error.MissingEffectFunction;
-                const discarded = try publisher.inferFlow(discard_slot);
-                try std.testing.expectEqual(@as(usize, 0), discarded.outputs.len);
-                try std.testing.expectEqual(@as(usize, 1), discarded.effects.effects.items.len);
-                const slot_effect = &discarded.effects.effects.items[0];
-                try std.testing.expectEqual(@as(usize, 6), slot_effect.checks.items.len);
-                var slot_entry: [14]Effect.Value = undefined;
-                var slot_output: [14]Effect.Value = undefined;
-                var slot_regions: [14]u32 = undefined;
-                try std.testing.expectEqual(slot_entry.len, discarded.inputs.len);
-                var anchor_backing: ?usize = null;
-                for (discarded.inputs, &slot_entry, &slot_regions, 0..) |port, *value, *region, coordinate| {
-                    region.* = port.property.region;
-                    value.* = switch (port.property.kind) {
-                        .generation, .generation_snapshot => generation,
-                        .custody => .{ .custody = null },
-                        .backing_valid, .read_authority, .occupancy => .{ .boolean = true },
-                        else => .{ .boolean = false },
-                    };
-                    if (port.property.kind == .backing_valid and port.property.region == 1) anchor_backing = coordinate;
-                }
-                try std.testing.expectEqual(Effect.Outcome.normal, try slot_effect.executeChecked(std.testing.allocator, &slot_regions, &slot_entry, &slot_output, 1));
-                try std.testing.expectEqualDeep(slot_entry, slot_output);
-                slot_entry[anchor_backing orelse return error.MissingSlotObservation] = .{ .boolean = false };
-                switch (try slot_effect.executeChecked(std.testing.allocator, &slot_regions, &slot_entry, &slot_output, 1)) {
-                    .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, discarded.diagnostic_sites[@intFromEnum(diagnostic)].step),
-                    else => return error.AcceptedExpiredArgument,
+                for ([_][]const u8{ "effect_test_discard_slot", "effect_test_unused_slot" }) |name| {
+                    const discard_slot = for (graph.functions.items, 0..) |function, index| {
+                        if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), name))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    const discarded = try publisher.inferFlow(discard_slot);
+                    try std.testing.expectEqual(@as(usize, 0), discarded.outputs.len);
+                    try std.testing.expectEqual(@as(usize, 1), discarded.effects.effects.items.len);
+                    const slot_effect = &discarded.effects.effects.items[0];
+                    try std.testing.expectEqual(@as(usize, 6), slot_effect.checks.items.len);
+                    var slot_entry: [14]Effect.Value = undefined;
+                    var slot_output: [14]Effect.Value = undefined;
+                    var slot_regions: [14]u32 = undefined;
+                    try std.testing.expectEqual(slot_entry.len, discarded.inputs.len);
+                    var anchor_backing: ?usize = null;
+                    for (discarded.inputs, &slot_entry, &slot_regions, 0..) |port, *value, *region, coordinate| {
+                        region.* = port.property.region;
+                        value.* = switch (port.property.kind) {
+                            .generation, .generation_snapshot => generation,
+                            .custody => .{ .custody = null },
+                            .backing_valid, .read_authority, .occupancy => .{ .boolean = true },
+                            else => .{ .boolean = false },
+                        };
+                        if (port.property.kind == .backing_valid and port.property.region == 1) anchor_backing = coordinate;
+                    }
+                    try std.testing.expectEqual(Effect.Outcome.normal, try slot_effect.executeChecked(std.testing.allocator, &slot_regions, &slot_entry, &slot_output, 1));
+                    try std.testing.expectEqualDeep(slot_entry, slot_output);
+                    slot_entry[anchor_backing orelse return error.MissingSlotObservation] = .{ .boolean = false };
+                    switch (try slot_effect.executeChecked(std.testing.allocator, &slot_regions, &slot_entry, &slot_output, 1)) {
+                        .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, discarded.diagnostic_sites[@intFromEnum(diagnostic)].step),
+                        else => return error.AcceptedExpiredArgument,
+                    }
                 }
             }
         }.check,
