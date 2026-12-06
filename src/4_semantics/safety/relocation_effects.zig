@@ -291,21 +291,8 @@ pub const ReducedRelocations = struct {
                             const arguments = try relocation.completedArguments(graph, node.function_call.input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
-                            for (arguments) |argument| {
-                                const operand = graph.node(argument.value);
-                                const fact = if (operand.ty) |ty| valueFact(graph, ty) else null;
-                                if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal)) {
-                                    try requirePlainValue(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
-                                } else switch (operand.content) {
-                                    .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
-                                    .struct_field_access => {
-                                        const ty = operand.ty orelse return error.UnsupportedBody;
-                                        if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
-                                        _ = try resolveReference(graph, allocator, boundary.items, argument.value, &.{});
-                                    },
-                                    else => return error.UnsupportedBody,
-                                }
-                            }
+                            for (arguments) |argument|
+                                try lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                             var read_effect = if (reads.items.len == 0) null else result: {
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :result try identity.publishOnInterface(allocator, &instructions);
@@ -606,16 +593,68 @@ pub const ReducedRelocations = struct {
             }
         }
 
+        fn lowerArgument(
+            allocator: std.mem.Allocator,
+            graph: *const Graph.GlobalSemanticGraph,
+            expression: Site,
+            inputs: []const Graph.GlobalBindingId,
+            boundary: []const FlowPublication.InputPort,
+            snapshots: *const Snapshots,
+            locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
+            ports: []const Property,
+            sites: *std.ArrayList(DiagnosticSite),
+            reads: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
+            const operand = graph.node(expression);
+            const ty = operand.ty orelse return error.UnsupportedBody;
+            const fact = valueFact(graph, ty);
+            if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal))
+                return requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
+            switch (operand.content) {
+                .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
+                .struct_field_access => {
+                    if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
+                    _ = try resolveReference(graph, allocator, boundary, expression, &.{});
+                },
+                .struct_value_literal => |record| {
+                    const shape = value_shape.describe(graph, ty);
+                    if (shape != .record or record.assumed_fields.len != 0 or shape.record.len != record.fields.len or
+                        value_shape.Value.fromType(graph, ty).requires_custody)
+                        return error.UnsupportedBody;
+                    for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
+                        try lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
+                },
+                else => return error.UnsupportedBody,
+            }
+        }
+
         const ReferenceOperand = struct { binding: Graph.GlobalBindingId, region: u32 };
 
-        fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.InputPort, expression: Site, suffix: []const u32) !ReferenceOperand {
+        fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.InputPort, expression: Site, fields: []const u32) !ReferenceOperand {
             var reverse: std.ArrayList(u32) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
+            var suffix = fields;
             while (true) switch (graph.node(current).content) {
                 .struct_field_access => |field| {
                     try reverse.append(allocator, field.field_index);
                     current = field.value;
+                },
+                .struct_value_literal => |record| {
+                    if (record.assumed_fields.len != 0) return error.UnsupportedBody;
+                    const index = reverse.pop() orelse index: {
+                        if (suffix.len == 0) return error.UnsupportedBody;
+                        const first = suffix[0];
+                        suffix = suffix[1..];
+                        break :index first;
+                    };
+                    const ty = graph.node(current).ty orelse return error.UnsupportedBody;
+                    const shape = value_shape.describe(graph, ty);
+                    if (shape != .record or index >= shape.record.len) return error.UnsupportedBody;
+                    const name = graph.text(graph.fields.items[shape.record.start + index].name);
+                    current = for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
+                        if (std.mem.eql(u8, name, graph.text(field.name))) break field.value;
+                    } else return error.UnsupportedBody;
                 },
                 .binding_use => |binding| {
                     for (boundary) |port| {

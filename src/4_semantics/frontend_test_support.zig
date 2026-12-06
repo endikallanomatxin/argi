@@ -2008,9 +2008,11 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\read_nested := (.input: Envelope) -> (.result: Int32) {
         \\    result = input.nested.reference&
         \\}
-        \\forward_nested := (.input: Envelope) -> (.result: Int32) {
+        \\forward_field := (.input: Envelope) -> (.result: Int32) {
         \\    result = read(input.nested.reference)
-        \\    result = read_nested(input)
+        \\}
+        \\forward_nested := (.input: Envelope) -> (.result: Int32) {
+        \\    result = read_nested(.input = (.nested = (.reference = input.nested.reference)))
         \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
@@ -2024,6 +2026,7 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    values: [2]Int32 = (10, 20)
         \\    status_code = forward_element(&values, 1)
         \\    envelope: Envelope = (.nested = (.reference = &source))
+        \\    status_code = forward_field(envelope)
         \\    status_code = forward_nested(envelope)
         \\    record := pair(&source, &other)
         \\}
@@ -2040,7 +2043,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                     generation,           .{ .boolean = true },  .{ .boolean = true }, .{ .boolean = false },
                 };
                 const mapping = [_]u32{0} ** valid.len;
-                for ([_][]const u8{ "forward", "forward_element", "forward_nested" }) |name| {
+                for ([_][]const u8{ "forward", "forward_element", "forward_field", "forward_nested" }) |name| {
                     const function = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
