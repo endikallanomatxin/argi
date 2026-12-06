@@ -617,8 +617,9 @@ pub const ReducedRelocations = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
-                                if (transfer.normal_return_fact != null and function_info.output.len == 0 and
-                                    transfer.value == .empty and transfer.input == .none and transfer.opaque_state == .none and
+                                const discarded_observation = transfer.value == .allocation_slot and function_info.output.len == 1;
+                                const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.normal_return_fact != null;
+                                if ((discarded_observation or guard) and transfer.input == .none and transfer.opaque_state == .none and
                                     transfer.requires_storage_input == null and transfer.consumes_storage_input == null)
                                 {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
@@ -640,8 +641,8 @@ pub const ReducedRelocations = struct {
                                         const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
                                         try requireStorageRead(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
                                     }
-                                    // The assertion does not publish an alias
-                                    // relation through this summary.
+                                    // Keep entry obligations independently of
+                                    // the discarded value or assertion fact.
                                     var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                     break :blk try identity.publishOnInterface(allocator, &stream);
                                 }
