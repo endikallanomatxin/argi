@@ -1252,18 +1252,36 @@ pub const ReducedRelocations = struct {
         }
 
         pub fn exactReferenceSource(self: *const FlowPublication, result: Graph.GlobalBindingId) ?Port {
-            for (self.outputs, self.inputs.len..) |port, coordinate| {
-                if (port.binding != result or port.property.kind != .reference_origin or port.projections.len != 0) continue;
-                for (self.effects.effects.items) |*effect| {
-                    if (!effect.has_normal_exit) continue;
+            return self.exactReferenceSourceAt(result, &.{});
+        }
+
+        fn sameProjectionPath(left: []const Projection, right: []const Projection) bool {
+            if (left.len != right.len) return false;
+            for (left, right) |a, b| if (!a.eql(b)) return false;
+            return true;
+        }
+
+        pub fn exactReferenceSourceAt(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection) ?Port {
+            const start = for (self.outputs, self.inputs.len..) |port, coordinate| {
+                if (port.binding == result and port.property.kind == .reference_origin and sameProjectionPath(port.projections, path))
+                    break coordinate;
+            } else return null;
+            var source: ?Port = null;
+            for (self.effects.effects.items) |*effect| {
+                if (!effect.has_normal_exit) continue;
+                // The three reference properties occupy consecutive ports.
+                for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, start..) |kind, coordinate| {
                     const entry = effect.exitEntryCoordinate(coordinate) orelse return null;
                     if (entry >= self.inputs.len) return null;
-                    const origin = self.inputs[entry];
-                    if (self.provesForwardedResult(result, origin.binding, origin.projections)) return origin;
-                    return null;
+                    const incoming = self.inputs[entry];
+                    if (incoming.property.kind != kind) return null;
+                    if (source) |first| {
+                        if (incoming.binding != first.binding or incoming.property.region != first.property.region or
+                            !sameProjectionPath(incoming.projections, first.projections)) return null;
+                    } else source = incoming;
                 }
             }
-            return null;
+            return source;
         }
 
         fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId, prefix: []const Projection) bool {

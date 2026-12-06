@@ -1396,25 +1396,22 @@ pub const Infer = struct {
                 if (relation.source.projections.len != 0 and self.embeddedInputReference(function_id, relation.source))
                     output.reference_relation = relation;
             };
-            if (output_index >= output_fields.len or self.graph.semanticType(output_fields[output_index].ty) != .pointer) continue;
+            if (output_index >= output_fields.len) continue;
+            const output_type = output_fields[output_index].ty;
             const input_bindings = self.graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
-            if (stable_reference_sources and post_states.items.len == 0 and output_index < function.output_bindings.len) graph_proof: {
-                const publication = (try self.effectPublication(function_id)) orelse break :graph_proof;
-                const result = self.graph.binding_refs.items[function.output_bindings.start + output_index];
-                const origin = publication.exactReferenceSource(result) orelse break :graph_proof;
-                const index = std.mem.indexOfScalar(graph_mod.GlobalBindingId, input_bindings, origin.binding) orelse break :graph_proof;
-                const path: facts.InputPath = .{ .input_index = @intCast(index), .projections = origin.projections };
-                if (path.projections.len != 0 and !self.embeddedInputReference(function_id, path)) break :graph_proof;
-                var source_type = self.graph.binding(origin.binding).ty;
-                for (path.projections) |projection|
-                    source_type = @import("value_shape.zig").projectedType(self.graph, source_type, projection) orelse break :graph_proof;
-                if (!types.equal(self.graph, source_type, output_fields[output_index].ty)) break :graph_proof;
-                output.reference_relation = .{
-                    .source = .{ .input_index = path.input_index, .projections = try self.allocator.dupe(facts.Projection, path.projections) },
-                    .grade = .identity,
-                };
-                continue;
+            if (stable_reference_sources and post_states.items.len == 0 and output_index < function.output_bindings.len and
+                @import("value_shape.zig").containsObservation(self.graph, output_type))
+            {
+                if (try self.effectPublication(function_id)) |publication| {
+                    var path: std.ArrayList(facts.Projection) = .empty;
+                    defer path.deinit(self.allocator);
+                    const binding = output_bindings[output_index];
+                    const projected = try self.overlayGraphReferenceRelations(function_id, publication, binding, input_bindings, output.*, output_type, &path);
+                    output.* = projected;
+                    if (output.reference_relation != null) continue;
+                }
             }
+            if (self.graph.semanticType(output_type) != .pointer) continue;
             for (input_bindings, 0..) |binding, input_index| {
                 if (self.graph.semanticType(self.graph.binding(binding).ty) != .pointer) continue;
                 const relation = primitives.MethodSafetyContract.Dependency{
@@ -1533,6 +1530,53 @@ pub const Infer = struct {
             },
             else => false,
         };
+    }
+
+    fn overlayGraphReferenceRelations(
+        self: *Infer,
+        function: graph_mod.GlobalFunctionId,
+        publication: *const @import("relocation_effects.zig").ReducedRelocations.FlowPublication,
+        result: graph_mod.GlobalBindingId,
+        inputs: []const graph_mod.GlobalBindingId,
+        value: facts.ValueEffect,
+        ty: graph_mod.GlobalTypeId,
+        path: *std.ArrayList(facts.Projection),
+    ) anyerror!facts.ValueEffect {
+        const shape = @import("value_shape.zig");
+        var updated = value;
+        switch (shape.describe(self.graph, ty)) {
+            .reference => {
+                const origin = publication.exactReferenceSourceAt(result, path.items) orelse return value;
+                const index = std.mem.indexOfScalar(graph_mod.GlobalBindingId, inputs, origin.binding) orelse return value;
+                const source: facts.InputPath = .{ .input_index = @intCast(index), .projections = origin.projections };
+                if (source.projections.len != 0 and !self.embeddedInputReference(function, source)) return value;
+                var source_type = self.graph.binding(origin.binding).ty;
+                for (source.projections) |projection|
+                    source_type = shape.projectedType(self.graph, source_type, projection) orelse return value;
+                if (!types.equal(self.graph, source_type, ty)) return value;
+                updated.reference_relation = .{
+                    .source = .{ .input_index = source.input_index, .projections = try self.allocator.dupe(facts.Projection, source.projections) },
+                    .grade = .identity,
+                };
+            },
+            .record => {
+                if (value.fields.len == 0) return value;
+                const fields = try self.allocator.dupe(facts.OutputFieldEffect, value.fields);
+                for (fields) |*field| {
+                    const projection: facts.Projection = .{ .field = field.index };
+                    const child_type = shape.projectedType(self.graph, ty, projection) orelse continue;
+                    if (!shape.containsObservation(self.graph, child_type)) continue;
+                    try path.append(self.allocator, projection);
+                    defer _ = path.pop();
+                    const child = try self.allocator.create(facts.ValueEffect);
+                    child.* = try self.overlayGraphReferenceRelations(function, publication, result, inputs, field.value.*, child_type, path);
+                    field.value = child;
+                }
+                updated.fields = fields;
+            },
+            else => {},
+        }
+        return updated;
     }
 
     fn effectProvesExactMove(self: *Infer, function_id: graph_mod.GlobalFunctionId, input_index: u32) !bool {

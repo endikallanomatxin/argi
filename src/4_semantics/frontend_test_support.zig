@@ -2089,6 +2089,9 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    selected := select_envelope(left, right, flag)
         \\    result = selected
         \\}
+        \\left_envelope := (.left: &Int32, .right: &Int32) -> (.result: Envelope) {
+        \\    result = select_envelope(left, right, true)
+        \\}
         \\relay_returned_field := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
         \\    selected := select_envelope(left, right, flag)
         \\    result = selected.nested.reference
@@ -2139,6 +2142,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = returned_left&
         \\    returned_envelope := relay_envelope(&source, &other, false)
         \\    status_code = returned_envelope.nested.reference&
+        \\    fixed_envelope := left_envelope(&source, &other)
+        \\    status_code = fixed_envelope.nested.reference&
         \\    returned_field := relay_returned_field(&source, &other, true)
         \\    status_code = returned_field&
         \\    owner: Owned = (.value = 7, .borrow = (.reference = &source))
@@ -2213,6 +2218,15 @@ test "sparse compositional graph preserves reference read obligations across cal
                 const nested_source = nested_effect.exactReferenceSource(nested_effect.results[0]) orelse return error.MissingEffectInput;
                 const nested_path: []const @import("safety/place.zig").Projection = &.{ .{ .field = 0 }, .{ .field = 0 } };
                 try std.testing.expectEqualDeep(nested_path, nested_source.projections);
+
+                const left_envelope = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "left_envelope"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const envelope_effect = try publisher.inferFlow(left_envelope);
+                const envelope_source = envelope_effect.exactReferenceSourceAt(envelope_effect.results[0], nested_path) orelse return error.MissingEffectInput;
+                try std.testing.expectEqual(envelope_effect.inputs[0].binding, envelope_source.binding);
+                try std.testing.expectEqual(@as(usize, 0), envelope_source.projections.len);
 
                 const relay_left = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "relay_left"))
