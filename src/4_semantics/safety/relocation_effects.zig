@@ -754,6 +754,16 @@ pub const ReducedRelocations = struct {
                                 }} };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
                             }
+                            if (plainProjectedChoice(graph, selection.expression)) {
+                                // The runtime reads the discriminant from the
+                                // current storage. Retain the read obligations
+                                // and admit either tag on each evaluation.
+                                var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer reads.deinit(allocator);
+                                try requirePlainValue(allocator, graph, selection.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
+                                break :blk try identity.publishOnInterface(allocator, &stream);
+                            }
                             _ = try switchCoordinate(graph, selection.expression, &locals, boundary.items);
                             break :blk identity.share();
                         },
@@ -764,8 +774,10 @@ pub const ReducedRelocations = struct {
                             const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
                             const variants = @import("../global/types.zig").variants(graph, ty) orelse return error.UnsupportedBody;
                             const variant = @intFromEnum(arm.variant) - variants.start;
-                            const property = if (owner) |choice|
+                            const property: ?Property = if (owner) |choice|
                                 ownerTag(boundary.items, value_ports.items, choice.binding, variant) orelse return error.UnsupportedBody
+                            else if (plainProjectedChoice(graph, selection.expression))
+                                null
                             else
                                 ports.items[captured_results.get(selection.expression) orelse try switchCoordinate(graph, selection.expression, &locals, boundary.items)];
                             const tag = if (owner != null) true else try choiceTag(graph, ty, arm.variant);
@@ -779,19 +791,21 @@ pub const ReducedRelocations = struct {
                                         const projection: Projection = .{ .variant = variant };
                                         var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                         defer operations.deinit(allocator);
-                                        try operations.append(allocator, guardInstruction(property, tag));
+                                        try operations.append(allocator, guardInstruction(property orelse return error.UnsupportedBody, tag));
                                         try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, selection.expression, &.{projection}, true, &operations);
                                         var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                         break :blk try identity.publishOnInterface(allocator, &stream);
                                     }
-                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                        guardInstruction(property, tag),
-                                        .{ .operation = .{ .property = .{ .target = ports.items[target], .action = .{ .set = true } } } },
+                                    const initialized: effect_instruction.Instruction = .{ .operation = .{ .property = .{ .target = ports.items[target], .action = .{ .set = true } } } };
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = if (property) |guard| &.{
+                                        guardInstruction(guard, tag), initialized,
+                                    } else &.{
+                                        initialized,
                                     } };
                                     break :blk try identity.publishOnInterface(allocator, &stream);
                                 }
                             }
-                            break :blk try publishGuard(allocator, &identity, property, tag == matched);
+                            break :blk if (property) |guard| try publishGuard(allocator, &identity, guard, tag == matched) else identity.share();
                         },
                     };
                     row.transitions.appendAssumeCapacity(.{ .effect = effect, .target = edge.destination });
@@ -1223,6 +1237,11 @@ pub const ReducedRelocations = struct {
 
         fn guardInstruction(property: Property, expected: bool) effect_instruction.Instruction {
             return .{ .operation = .{ .property = .{ .target = property, .action = .{ .require = expected } } } };
+        }
+
+        fn plainProjectedChoice(graph: *const Graph.GlobalSemanticGraph, expression: Site) bool {
+            const node = graph.node(expression);
+            return node.content == .struct_field_access and valueFact(graph, node.ty orelse return false) == .choice_tag;
         }
 
         // Reading a lexical tag has no intervening effects between tests
