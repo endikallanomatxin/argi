@@ -1108,6 +1108,63 @@ test "safety infers page acquisition outcomes from the installed provider" {
     }.check);
 }
 
+test "safety preserves argument reads at registered range checks" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/heap_allocation/RawPointer.rg")) break candidate;
+    } else return error.MissingCoreRawPointer;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{
+        original,
+        \\
+        \\effect_test_range_guard := (.address: &UIntNative) -> () {
+        \\    _require_disjoint_byte_ranges(.first = address&, .first_size = 1, .second = 2, .second_size = 1)
+        \\}
+        \\
+        ,
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    _ = try environment.check(.{
+        .name = "registered_range_guard_effect",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    address: UIntNative = 0
+        \\    effect_test_range_guard(&address)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                const id = for (graph.functions.items, 0..) |function, index| {
+                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "effect_test_range_guard"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                defer publisher.deinit();
+                const publication = try publisher.inferFlow(id);
+                try std.testing.expectEqual(@as(usize, 1), publication.effects.effects.items.len);
+                const effect = &publication.effects.effects.items[0];
+                const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+                var entry: [7]Effect.Value = .{ .{ .boolean = true }, .{ .boolean = false }, generation, .{ .custody = null }, generation, .{ .boolean = true }, .{ .boolean = true } };
+                var output: [7]Effect.Value = undefined;
+                const regions = [_]u32{0} ** entry.len;
+                try std.testing.expectEqual(Effect.Outcome.normal, try effect.executeChecked(std.testing.allocator, &regions, &entry, &output, 1));
+                try std.testing.expectEqualDeep(entry, output);
+                entry[6] = .{ .boolean = false };
+                switch (try effect.executeChecked(std.testing.allocator, &regions, &entry, &output, 1)) {
+                    .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, publication.diagnostic_sites[@intFromEnum(diagnostic)].step),
+                    else => return error.AcceptedExpiredArgument,
+                }
+            }
+        }.check,
+    });
+}
+
 test "safety publishes checked slot range and address effects" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);
