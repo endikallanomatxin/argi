@@ -619,8 +619,7 @@ pub const ReducedRelocations = struct {
                                 const transfer = registry.forPrimitive(primitive);
                                 if (transfer.normal_return_fact != null and function_info.output.len == 0 and
                                     transfer.value == .empty and transfer.input == .none and transfer.opaque_state == .none and
-                                    transfer.requires_storage_input == null and transfer.consumes_storage_input == null and
-                                    transfer.required_live_inputs.len == 0)
+                                    transfer.requires_storage_input == null and transfer.consumes_storage_input == null)
                                 {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try relocation.completedArguments(graph, call.input);
@@ -629,17 +628,20 @@ pub const ReducedRelocations = struct {
                                     for (arguments) |argument|
                                         try lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
+                                    for (transfer.required_live_inputs) |path| {
+                                        if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
+                                        const argument = try primitiveArgument(graph, formals, arguments, path.input_index);
+                                        const reference = try resolveReference(graph, allocator, boundary.items, argument, &.{});
+                                        try requireLiveObservation(allocator, &snapshots, reference, statement, &sites, &reads);
+                                    }
                                     for (accesses) |access| {
                                         if (access.mode != .read or access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
                                             return error.UnsupportedBody;
-                                        const name = graph.text(formals[access.target.input_index].name);
-                                        const argument = for (arguments) |argument| {
-                                            if (std.mem.eql(u8, name, graph.text(argument.name))) break argument.value;
-                                        } else return error.UnsupportedBody;
+                                        const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
                                         try requireStorageRead(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
                                     }
-                                    // Runtime predicates remain opaque here.
-                                    // Their normal return adds no symbolic fact.
+                                    // The assertion does not publish an alias
+                                    // relation through this summary.
                                     var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                     break :blk try identity.publishOnInterface(allocator, &stream);
                                 }
@@ -1428,10 +1430,31 @@ pub const ReducedRelocations = struct {
         ) !void {
             const reference = try resolveReference(graph, allocator, boundary, pointer, &.{});
             const region = reference.region;
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, reference.binding, region));
+            try requireLiveObservation(allocator, snapshots, reference, site, sites, operations);
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+        }
+
+        fn requireLiveObservation(
+            allocator: std.mem.Allocator,
+            snapshots: *const Snapshots,
+            reference: ReferenceOperand,
+            site: Site,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
+            const region = reference.region;
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, reference.binding, region));
+        }
+
+        fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {
+            if (ordinal >= formals.len) return error.UnsupportedBody;
+            const name = graph.text(formals[ordinal].name);
+            for (arguments) |argument| {
+                if (std.mem.eql(u8, name, graph.text(argument.name))) return argument.value;
+            }
+            return error.UnsupportedBody;
         }
 
         fn booleanCheck(region: u32, kind: Property.Kind) effect_instruction.Instruction.PropertyOperation {

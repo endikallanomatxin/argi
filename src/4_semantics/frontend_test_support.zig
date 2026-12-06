@@ -1123,6 +1123,10 @@ test "safety preserves argument reads at registered range checks" {
         \\    _require_disjoint_byte_ranges(.first = address&, .first_size = 1, .second = 2, .second_size = 1)
         \\}
         \\
+        \\effect_test_allocation_trust := (.first: &Allocation, .second: &Allocation) -> () {
+        \\    _trust_disjoint_allocations(.first = first, .second = second)
+        \\}
+        \\
         ,
     });
     defer a.free(source);
@@ -1134,6 +1138,19 @@ test "safety preserves argument reads at registered range checks" {
         \\main := () -> () {
         \\    address: UIntNative = 0
         \\    effect_test_range_guard(&address)
+        \\    assume ffi ::= $&ForeignFunctionInterface()
+        \\    allocator ::= CAllocator(.ffi = ffi)
+        \\    first ::= allocate_bytes(.self = $&allocator, .size = 8, .alignment = 8)
+        \\    match first {
+        \\        ..error _ { abort }
+        \\        ..ok ~left {
+        \\            second ::= allocate_bytes(.self = $&allocator, .size = 8, .alignment = 8)
+        \\            match second {
+        \\                ..error _ { abort }
+        \\                ..ok ~right { effect_test_allocation_trust(&left, &right) }
+        \\            }
+        \\        }
+        \\    }
         \\}
         }},
         .check_graph = struct {
@@ -1159,6 +1176,20 @@ test "safety preserves argument reads at registered range checks" {
                 switch (try effect.executeChecked(std.testing.allocator, &regions, &entry, &output, 1)) {
                     .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, publication.diagnostic_sites[@intFromEnum(diagnostic)].step),
                     else => return error.AcceptedExpiredArgument,
+                }
+                const trusted = for (graph.functions.items, 0..) |function, index| {
+                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "effect_test_allocation_trust"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const trust = try publisher.inferFlow(trusted);
+                try std.testing.expectEqual(@as(usize, 1), trust.effects.effects.items.len);
+                const trust_effect = &trust.effects.effects.items[0];
+                try std.testing.expectEqual(@as(usize, 4), trust_effect.checks.items.len);
+                for (trust_effect.checks.items) |check_effect| {
+                    switch (trust.diagnostic_sites[@intFromEnum(check_effect.origin.?)].step) {
+                        Reduced.DiagnosticSite.read_backing_step, Reduced.DiagnosticSite.read_generation_step => {},
+                        else => return error.UnexpectedDiagnostic,
+                    }
                 }
             }
         }.check,
