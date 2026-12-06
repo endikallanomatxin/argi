@@ -5025,12 +5025,16 @@ pub const SafetyChecker = struct {
             const selected = try self.domainFacts(value, domain.domain_index, state);
             for (selected.symbolic_pointees) |identity| try appendStorageIdentity(&storages, .{ .symbolic = identity });
         }
-        // An aggregate domain also governs references to its projected fields.
-        // Capture every existing generation below it before any guard is added.
+        // Capture every observation that a deferred retirement can affect
+        // before adding any outcome guards.
         const initial_storages = try self.allocator.dupe(StorageIdentity, storages.items);
-        for (initial_storages) |storage| for (state.storage_generations.items) |generation| {
-            if (storage.isPrefixOf(.{ .place = generation.storage })) try appendStorageIdentity(&storages, .{ .place = generation.storage });
-        };
+        for (initial_storages) |storage| {
+            if (storage != .place) continue;
+            for (state.storage_generations.items) |generation| {
+                if (self.retirementAffectsObservation(storage.place, generation.storage))
+                    try appendStorageIdentity(&storages, .{ .place = generation.storage });
+            }
+        }
         for (storages.items) |storage| {
             const root = try state.domainGeneration(storage);
             const entry = &state.tracker.roots.items[@intFromEnum(root)];
@@ -5247,12 +5251,12 @@ pub const SafetyChecker = struct {
     fn outcomeInvalidatesStorage(self: *SafetyChecker, outcome: facts.OutcomePostStates, argument_ids: []const graph_mod.GlobalValueFieldId, arguments: []const facts.ValueFacts, state: *FunctionState, storage: StorageIdentity) !bool {
         for (outcome.input_post_states) |post| {
             if (!post.refreshes_storage_generation) continue;
-            if (try self.resolveSummaryInputPath(post.target, argument_ids, arguments, state)) |target| if (StorageIdentity.isPrefixOf(.{ .place = target }, storage)) return true;
+            if (try self.resolveSummaryInputPath(post.target, argument_ids, arguments, state)) |target| if (storage == .place and self.retirementAffectsObservation(target, storage.place)) return true;
         }
         for (outcome.invalidated_domains) |domain| {
             if (domain.path.input_index >= arguments.len) continue;
             const value = try self.load_summary_input_value(domain.path, arguments, state);
-            for (try self.domainStorage(value, domain.domain_index, state)) |target| if (StorageIdentity.isPrefixOf(.{ .place = target }, storage)) return true;
+            for (try self.domainStorage(value, domain.domain_index, state)) |target| if (storage == .place and self.retirementAffectsObservation(target, storage.place)) return true;
             const selected = try self.domainFacts(value, domain.domain_index, state);
             for (selected.symbolic_pointees) |identity| if (storage.eql(.{ .symbolic = identity })) return true;
         }
@@ -15645,6 +15649,29 @@ fn mergeDomainFacts(allocator: std.mem.Allocator, left: []const facts.DomainFact
 }
 
 const sameInputPath = facts.InputPath.eql;
+
+test "safety conditional retirement includes wildcard observations of the affected element" {
+    const allocator = std.testing.allocator;
+    var graph: graph_mod.GlobalSemanticGraph = .{};
+    var checker = SafetyChecker.init(allocator, undefined, &graph);
+    defer checker.deinit();
+    var state = SafetyChecker.FunctionState.init(allocator);
+    defer state.deinit();
+    const element: facts.Place = .{ .root = @enumFromInt(0), .projections = &.{.{ .static_index = 1 }} };
+    const wildcard: facts.Place = .{ .root = element.root, .projections = &.{.dynamic_index} };
+    const sibling: facts.Place = .{ .root = element.root, .projections = &.{.{ .static_index = 2 }} };
+    const outcome: facts.OutcomePostStates = .{
+        .variant_index = 0,
+        .input_post_states = &.{.{
+            .target = .{ .input_index = 0 },
+            .initializedness = .initialized,
+            .refreshes_storage_generation = true,
+        }},
+    };
+    const arguments: []const facts.ValueFacts = &.{.{ .referenced_place = element }};
+    try std.testing.expect(try checker.outcomeInvalidatesStorage(outcome, &.{}, arguments, &state, .{ .place = wildcard }));
+    try std.testing.expect(!try checker.outcomeInvalidatesStorage(outcome, &.{}, arguments, &state, .{ .place = sibling }));
+}
 
 test "generation outcome proofs cannot be replayed after another call or invalidation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
