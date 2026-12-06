@@ -233,6 +233,16 @@ pub const ReducedRelocations = struct {
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
+                const initializer = binding.initialization;
+                if (!binding.deferred_initialization and initializer != null and referenceResult(graph, binding.ty) and
+                    graph.node(callProjection(graph, initializer.?).site).content == .function_call)
+                {
+                    if (!locals.contains(node.binding_declaration)) {
+                        try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
+                        try appendReferenceFields(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &field_path, &next_region, &ports, &result_leaves, .result);
+                    }
+                    continue;
+                }
                 if (value_shape.describe(graph, binding.ty) == .reference and
                     binding.mutability == .constant and !binding.deferred_initialization and binding.initialization != null)
                 {
@@ -427,8 +437,11 @@ pub const ReducedRelocations = struct {
                                 const target = ports.items[update.target];
                                 if (update.kind == .reference) {
                                     const assignment = graph.node(statement).content;
-                                    if (assignment != .assignment) return error.UnsupportedBody;
-                                    const binding = assignment.assignment.binding;
+                                    const binding = switch (assignment) {
+                                        .assignment => |value| value.binding,
+                                        .binding_declaration => |value| value,
+                                        else => return error.UnsupportedBody,
+                                    };
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     const ty = graph.binding(binding).ty;
@@ -436,7 +449,7 @@ pub const ReducedRelocations = struct {
                                         try lowerArgument(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     for (result_leaves.items) |leaf| {
                                         if (leaf.binding != binding or leaf.property.kind != .reference_origin) continue;
-                                        const reference = try resolveReference(graph, allocator, boundary.items, update.operand, leaf.fields);
+                                        const reference = try resolveReferenceValue(graph, allocator, boundary.items, result_leaves.items, update.operand, leaf.fields);
                                         const destinations = referencePorts(leaf.property.region);
                                         const sources = [3]Property{
                                             .{ .region = reference.region, .kind = .reference_origin },
@@ -724,6 +737,10 @@ pub const ReducedRelocations = struct {
         const ReferenceOperand = struct { binding: Graph.GlobalBindingId, region: u32 };
 
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.InputPort, expression: Site, fields: []const u32) !ReferenceOperand {
+            return resolveReferenceValue(graph, allocator, boundary, &.{}, expression, fields);
+        }
+
+        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.InputPort, values: []const FlowPublication.InputPort, expression: Site, fields: []const u32) !ReferenceOperand {
             var reverse: std.ArrayList(u32) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
@@ -750,12 +767,14 @@ pub const ReducedRelocations = struct {
                     } else return error.UnsupportedBody;
                 },
                 .binding_use => |binding| {
-                    for (boundary) |port| {
-                        if (port.property.kind != .generation or port.binding != binding or port.fields.len != reverse.items.len + suffix.len) continue;
-                        if (!std.mem.eql(u32, port.fields[reverse.items.len..], suffix)) continue;
-                        for (port.fields[0..reverse.items.len], 0..) |field, index| {
-                            if (field != reverse.items[reverse.items.len - 1 - index]) break;
-                        } else return .{ .binding = binding, .region = port.property.region };
+                    for ([_][]const FlowPublication.InputPort{ boundary, values }, [_]Property.Kind{ .generation, .reference_origin }) |candidates, kind| {
+                        for (candidates) |port| {
+                            if (port.property.kind != kind or port.binding != binding or port.fields.len != reverse.items.len + suffix.len) continue;
+                            if (!std.mem.eql(u32, port.fields[reverse.items.len..], suffix)) continue;
+                            for (port.fields[0..reverse.items.len], 0..) |field, index| {
+                                if (field != reverse.items[reverse.items.len - 1 - index]) break;
+                            } else return .{ .binding = binding, .region = port.property.region };
+                        }
                     }
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
                     var origin = try relocation.aliasInitializer(graph, binding);

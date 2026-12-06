@@ -2018,7 +2018,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    if flag { result = left } else { result = right }
         \\}
         \\relay_ref := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
-        \\    result = select_ref(left, right, flag)
+        \\    selected := select_ref(left, right, flag)
+        \\    result = selected
         \\}
         \\select_envelope := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Envelope) {
         \\    if flag {
@@ -2028,7 +2029,12 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    }
         \\}
         \\relay_envelope := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Envelope) {
-        \\    result = select_envelope(left, right, flag)
+        \\    selected := select_envelope(left, right, flag)
+        \\    result = selected
+        \\}
+        \\relay_returned_field := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
+        \\    selected := select_envelope(left, right, flag)
+        \\    result = selected.nested.reference
         \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
@@ -2048,6 +2054,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = returned&
         \\    returned_envelope := relay_envelope(&source, &other, false)
         \\    status_code = returned_envelope.nested.reference&
+        \\    returned_field := relay_returned_field(&source, &other, true)
+        \\    status_code = returned_field&
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -2105,7 +2113,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                     }
                 }
 
-                for ([_][]const u8{ "relay_ref", "relay_envelope" }) |name| {
+                for ([_][]const u8{ "relay_ref", "relay_envelope", "relay_returned_field" }) |name| {
                     const relay = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
