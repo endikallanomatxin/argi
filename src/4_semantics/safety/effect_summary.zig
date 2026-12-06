@@ -2280,6 +2280,22 @@ pub const EffectSummary = struct {
         return (self.exitEntryCoordinate(port) orelse return false) == port;
     }
 
+    pub fn exitPreservesEntryControl(self: *const EffectSummary, output: usize, input: usize) bool {
+        if (self.exitEntryCoordinate(output)) |entry| return entry == input;
+        if (!self.has_normal_exit or !self.ports[input].kind.isControl()) return false;
+        const value = switch (self.outputs.items[output]) {
+            Id.yes => true,
+            Id.no => false,
+            else => return false,
+        };
+        for (self.checks.items) |check| {
+            if (check.origin != null or check.other != null or check.expected != value) continue;
+            const operand = self.nodes.items[@intFromEnum(check.operand)];
+            if (operand == .input and operand.input == input) return true;
+        }
+        return false;
+    }
+
     pub fn exitIsBooleanConstant(self: *const EffectSummary, port: usize, value: bool) bool {
         return self.has_normal_exit and self.outputs.items[port] == (if (value) Id.yes else Id.no);
     }
