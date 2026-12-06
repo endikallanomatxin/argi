@@ -2065,6 +2065,9 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\forward_nested := (.input: Envelope) -> (.result: Int32) {
         \\    result = read_nested(.input = (.nested = (.reference = input.nested.reference)))
         \\}
+        \\borrow_nested := (.input: Envelope) -> (.result: &Int32) {
+        \\    result = input.nested.reference
+        \\}
         \\select_ref := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
         \\    if flag { result = left } else { result = right }
         \\}
@@ -2130,6 +2133,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = forward_nested(envelope)
         \\    returned := relay_ref(&source, &other, true)
         \\    status_code = returned&
+        \\    nested_reference := borrow_nested(envelope)
+        \\    status_code = nested_reference&
         \\    returned_left := relay_left(&source, &other)
         \\    status_code = returned_left&
         \\    returned_envelope := relay_envelope(&source, &other, false)
@@ -2199,6 +2204,15 @@ test "sparse compositional graph preserves reference read obligations across cal
                         try std.testing.expect(reached != 0);
                     }
                 }
+
+                const borrow_nested = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "borrow_nested"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const nested_effect = try publisher.inferFlow(borrow_nested);
+                const nested_source = nested_effect.exactReferenceSource(nested_effect.results[0]) orelse return error.MissingEffectInput;
+                const nested_path: []const @import("safety/place.zig").Projection = &.{ .{ .field = 0 }, .{ .field = 0 } };
+                try std.testing.expectEqualDeep(nested_path, nested_source.projections);
 
                 const relay_left = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "relay_left"))

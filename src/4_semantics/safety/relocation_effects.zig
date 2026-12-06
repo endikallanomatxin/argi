@@ -1243,18 +1243,30 @@ pub const ReducedRelocations = struct {
         pub fn provesExactMovedInput(self: *const FlowPublication, source: Graph.GlobalBindingId) bool {
             if (self.results.len != 1 or self.outputs.len < 2 or self.outputs[0].property.kind != .value_custody)
                 return false;
-            return self.provesForwardedResult(self.results[0], source);
+            return self.provesForwardedResult(self.results[0], source, &.{});
         }
 
         pub fn provesExactReference(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
-            for (self.outputs) |port| {
-                if (port.binding == result and port.property.kind == .reference_origin and port.projections.len == 0)
-                    return self.provesForwardedResult(result, source);
-            }
-            return false;
+            const origin = self.exactReferenceSource(result) orelse return false;
+            return origin.binding == source and origin.projections.len == 0;
         }
 
-        fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
+        pub fn exactReferenceSource(self: *const FlowPublication, result: Graph.GlobalBindingId) ?Port {
+            for (self.outputs, self.inputs.len..) |port, coordinate| {
+                if (port.binding != result or port.property.kind != .reference_origin or port.projections.len != 0) continue;
+                for (self.effects.effects.items) |*effect| {
+                    if (!effect.has_normal_exit) continue;
+                    const entry = effect.exitEntryCoordinate(coordinate) orelse return null;
+                    if (entry >= self.inputs.len) return null;
+                    const origin = self.inputs[entry];
+                    if (self.provesForwardedResult(result, origin.binding, origin.projections)) return origin;
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId, prefix: []const Projection) bool {
             var returns = false;
             for (self.effects.effects.items) |*effect| {
                 if (!effect.has_normal_exit) continue;
@@ -1269,8 +1281,10 @@ pub const ReducedRelocations = struct {
                     if (entry >= self.inputs.len) return false;
                     const incoming = self.inputs[entry];
                     if (incoming.binding != source or incoming.property.kind != port.property.kind or
-                        incoming.projections.len != port.projections.len) return false;
-                    for (incoming.projections, port.projections) |left, right|
+                        incoming.projections.len != prefix.len + port.projections.len) return false;
+                    for (incoming.projections[0..prefix.len], prefix) |left, right|
+                        if (!left.eql(right)) return false;
+                    for (incoming.projections[prefix.len..], port.projections) |left, right|
                         if (!left.eql(right)) return false;
                 }
             }

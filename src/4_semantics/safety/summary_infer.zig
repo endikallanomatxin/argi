@@ -1397,24 +1397,30 @@ pub const Infer = struct {
                     output.reference_relation = relation;
             };
             if (output_index >= output_fields.len or self.graph.semanticType(output_fields[output_index].ty) != .pointer) continue;
-            for (self.graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len], 0..) |binding, input_index| {
+            const input_bindings = self.graph.binding_refs.items[function.input_bindings.start..][0..function.input_bindings.len];
+            if (stable_reference_sources and post_states.items.len == 0 and output_index < function.output_bindings.len) graph_proof: {
+                const publication = (try self.effectPublication(function_id)) orelse break :graph_proof;
+                const result = self.graph.binding_refs.items[function.output_bindings.start + output_index];
+                const origin = publication.exactReferenceSource(result) orelse break :graph_proof;
+                const index = std.mem.indexOfScalar(graph_mod.GlobalBindingId, input_bindings, origin.binding) orelse break :graph_proof;
+                const path: facts.InputPath = .{ .input_index = @intCast(index), .projections = origin.projections };
+                if (path.projections.len != 0 and !self.embeddedInputReference(function_id, path)) break :graph_proof;
+                var source_type = self.graph.binding(origin.binding).ty;
+                for (path.projections) |projection|
+                    source_type = @import("value_shape.zig").projectedType(self.graph, source_type, projection) orelse break :graph_proof;
+                if (!types.equal(self.graph, source_type, output_fields[output_index].ty)) break :graph_proof;
+                output.reference_relation = .{
+                    .source = .{ .input_index = path.input_index, .projections = try self.allocator.dupe(facts.Projection, path.projections) },
+                    .grade = .identity,
+                };
+                continue;
+            }
+            for (input_bindings, 0..) |binding, input_index| {
                 if (self.graph.semanticType(self.graph.binding(binding).ty) != .pointer) continue;
                 const relation = primitives.MethodSafetyContract.Dependency{
                     .input_index = @intCast(input_index),
                     .output_index = @intCast(output_index),
                 };
-                if (stable_reference_sources and post_states.items.len == 0 and
-                    types.equal(self.graph, self.graph.binding(binding).ty, output_fields[output_index].ty) and
-                    output_index < function.output_bindings.len)
-                {
-                    if (try self.effectPublication(function_id)) |publication| {
-                        const result = self.graph.binding_refs.items[function.output_bindings.start + output_index];
-                        if (publication.provesExactReference(result, binding)) {
-                            output.reference_relation = .{ .source = .{ .input_index = @intCast(input_index) }, .grade = .identity };
-                            break;
-                        }
-                    }
-                }
                 for (grades, &call_sets) |grade, *calls| {
                     if (grade == .identity and !types.equal(self.graph, self.graph.binding(binding).ty, output_fields[output_index].ty)) continue;
                     if (calls.* == null) calls.* = try self.forwardedCalls(function, .{ .reference = grade });
