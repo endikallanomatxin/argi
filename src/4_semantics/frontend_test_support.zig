@@ -2128,12 +2128,16 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\return_nested_owner := (.source: NestedOwner) -> (.result: NestedOwner) {
         \\    result = ~source
         \\}
-        \\OwningChoice: Type = (..empty, ..some(.value: Int32))
+        \\OwningChoice: Type = (..empty, ..left(.reference: &Int32), ..right(.reference: &Int32))
         \\implement Deinit#(OwningChoice) (
         \\    .deinit = (.self: $&OwningChoice) -> () {}
         \\)
         \\return_owning_choice := (.source: OwningChoice) -> (.result: OwningChoice) {
         \\    result = ~source
+        \\}
+        \\relay_owning_choice := (.source: OwningChoice) -> (.result: OwningChoice) {
+        \\    held := return_owning_choice(~source)
+        \\    result = ~held
         \\}
         \\MutatingOwner := (.value: Int32)
         \\implement Deinit#(MutatingOwner) (
@@ -2192,8 +2196,13 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    nested: NestedOwner = (.inner = ~inner)
         \\    nested_result := return_nested_owner(~nested)
         \\    status_code = nested_result.inner.borrow.reference&
-        \\    choice: OwningChoice = ..some(.value = 9)
-        \\    choice_result := return_owning_choice(~choice)
+        \\    choice: OwningChoice = ..left(.reference = &source)
+        \\    choice_result := relay_owning_choice(~choice)
+        \\    match choice_result {
+        \\        ..empty { status_code = 0 }
+        \\        ..left payload { status_code = payload.reference& }
+        \\        ..right payload { status_code = payload.reference& }
+        \\    }
         \\    mutating: MutatingOwner = (.value = 9)
         \\    drop_mutating(~mutating)
         \\    record := pair(&source, &other)
@@ -2439,7 +2448,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
-                    for ([_][]const u8{ "return_nested_owner", "return_owning_choice" }, [_]usize{ 5, 2 }) |name, output_count| {
+                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice" }, [_]usize{ 5, 8 }) |name, output_count| {
                         const function = for (graph.functions.items, 0..) |item, index| {
                             if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                                 break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
@@ -2447,6 +2456,13 @@ test "sparse compositional graph preserves reference read obligations across cal
                         const publication = try publisher.inferFlow(function);
                         try std.testing.expectEqual(output_count, publication.outputs.len);
                         try std.testing.expect(publication.provesExactMovedInput(publication.inputs[0].binding));
+                        if (output_count == 8) {
+                            const left = publication.outputs[2];
+                            const right = publication.outputs[5];
+                            try std.testing.expectEqual(@as(u32, 1), left.projections[0].variant);
+                            try std.testing.expectEqual(@as(u32, 2), right.projections[0].variant);
+                            try std.testing.expect(left.property.region != right.property.region);
+                        }
                     }
                     const drop_held = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "drop_held"))

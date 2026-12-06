@@ -169,11 +169,12 @@ pub const ReducedRelocations = struct {
             var next_region = storage_formals.items.len;
             for (input) |binding| {
                 const ty = graph.binding(binding).ty;
-                if (wholeOwnerResult(graph, ty)) {
+                const owner = wholeOwnerResult(graph, ty);
+                if (owner) {
                     transports_reference = transports_reference or value_shape.containsObservation(graph, ty);
                     try appendOwnerPorts(allocator, binding, &next_region, &ports, &boundary);
                 }
-                if (value_shape.describe(graph, ty) != .record) continue;
+                if (!owner and value_shape.describe(graph, ty) != .record) continue;
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
             }
 
@@ -839,6 +840,13 @@ pub const ReducedRelocations = struct {
                         if (!supportsWholeOwnerObservations(graph, field.ty)) return false;
                     return true;
                 },
+                .choice => |variants| {
+                    for (graph.variants.items[variants.start..][0..variants.len]) |variant| {
+                        const payload = variant.payload_type orelse continue;
+                        if (!supportsWholeOwnerObservations(graph, payload)) return false;
+                    }
+                    return true;
+                },
                 else => return !value_shape.containsObservation(graph, ty),
             }
         }
@@ -921,9 +929,13 @@ pub const ReducedRelocations = struct {
                 next_region: *usize,
                 ports: *std.ArrayList(Property),
                 boundary: *std.ArrayList(FlowPublication.Port),
+                whole_owner: bool,
 
                 pub fn visit(self: @This(), _: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     if (shape == .record) return true;
+                    // A whole move forwards the potential observations for
+                    // each variant. These ports do not establish an active tag.
+                    if (shape == .choice) return self.whole_owner;
                     if (shape != .reference) return false;
                     const region = std.math.cast(u32, self.next_region.*) orelse return error.GraphTooLarge;
                     self.next_region.* += 1;
@@ -951,6 +963,7 @@ pub const ReducedRelocations = struct {
                 .next_region = next_region,
                 .ports = ports,
                 .boundary = boundary,
+                .whole_owner = wholeOwnerResult(graph, ty),
             });
         }
 
