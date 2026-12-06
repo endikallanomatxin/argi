@@ -2265,7 +2265,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    .deinit = (.self: $&Owned) -> () {}
         \\)
         \\read_owner_field := (.source: &Owned) -> (.result: Int32) {
-        \\    result = [&source&.value]&
+        \\    projected := &source&.value
+        \\    result = projected&
         \\}
         \\forward_owner_field := (.source: &Owned) -> (.result: Int32) {
         \\    result = read_owner_field(source)

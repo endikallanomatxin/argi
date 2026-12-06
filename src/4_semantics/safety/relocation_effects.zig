@@ -703,13 +703,20 @@ pub const ReducedRelocations = struct {
                                 const local = node.binding_declaration;
                                 if (snapshots.get(local)) |region| {
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
-                                    const source = try relocation.forwardedBinding(graph, initializer);
-                                    const source_region = @intFromEnum(try relocation.resolveInputRegion(graph, storage_formals.items, source));
-                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{
+                                    const base = try readBorrowBase(graph, initializer);
+                                    const source = try resolveReference(graph, allocator, boundary.items, base, &.{});
+                                    var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer operations.deinit(allocator);
+                                    if (base != initializer) {
+                                        try requireLiveObservation(allocator, &snapshots, source, initializer, &sites, &operations);
+                                        try appendAccessCheck(allocator, &sites, &operations, initializer, DiagnosticSite.read_authority_step, booleanCheck(source.region, .read_authority));
+                                    }
+                                    try operations.append(allocator, .{ .operation = .{ .property = .{
                                         .target = snapshot(&snapshots, local, region),
-                                        .source = snapshot(&snapshots, source, source_region),
+                                        .source = snapshot(&snapshots, source.binding, source.region),
                                         .action = .copy,
-                                    } } }} };
+                                    } } });
+                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
                                 }
                                 const declaration = graph.binding(node.binding_declaration);
@@ -1428,9 +1435,30 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            // A reborrow used immediately by this read shares the
-            // enclosing storage obligations. A stored reborrow needs its
-            // own projected identity and observation instead.
+            const base = try readBorrowBase(graph, pointer);
+            const reference: ReferenceOperand = reference: {
+                if (graph.node(base).content == .binding_use) {
+                    const binding = graph.node(base).content.binding_use;
+                    if (snapshots.contains(binding)) {
+                        const initializer = graph.binding(binding).initialization orelse return error.UnsupportedBody;
+                        const parent = try readBorrowBase(graph, initializer);
+                        if (parent != initializer) {
+                            const source = try resolveReference(graph, allocator, boundary, parent, &.{});
+                            break :reference .{ .binding = binding, .region = source.region };
+                        }
+                    }
+                }
+                break :reference try resolveReference(graph, allocator, boundary, base, &.{});
+            };
+            const region = reference.region;
+            try requireLiveObservation(allocator, snapshots, reference, site, sites, operations);
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+        }
+
+        // This is a conservative read footprint. It conveys no projected
+        // identity for forwarding the borrow or writing through it.
+        fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
                 const ty = graph.node(base).ty orelse return error.UnsupportedBody;
@@ -1442,11 +1470,7 @@ pub const ReducedRelocations = struct {
                 if (place != .dereference) break;
                 base = place.dereference.pointer;
             }
-            const reference = try resolveReference(graph, allocator, boundary, base, &.{});
-            const region = reference.region;
-            try requireLiveObservation(allocator, snapshots, reference, site, sites, operations);
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+            return base;
         }
 
         fn requireLiveObservation(
