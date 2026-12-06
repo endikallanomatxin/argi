@@ -2121,6 +2121,20 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\drop_held := (.source: Owned) -> () {
         \\    held := return_owner(~source)
         \\}
+        \\NestedOwner := (.inner: Owned)
+        \\implement Deinit#(NestedOwner) (
+        \\    .deinit = (.self: $&NestedOwner) -> () {}
+        \\)
+        \\return_nested_owner := (.source: NestedOwner) -> (.result: NestedOwner) {
+        \\    result = ~source
+        \\}
+        \\OwningChoice: Type = (..empty, ..some(.value: Int32))
+        \\implement Deinit#(OwningChoice) (
+        \\    .deinit = (.self: $&OwningChoice) -> () {}
+        \\)
+        \\return_owning_choice := (.source: OwningChoice) -> (.result: OwningChoice) {
+        \\    result = ~source
+        \\}
         \\MutatingOwner := (.value: Int32)
         \\implement Deinit#(MutatingOwner) (
         \\    .deinit = (.self: $&MutatingOwner) -> () { self&.value = 0 }
@@ -2174,6 +2188,12 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    status_code = moved.borrow.reference&
         \\    another_owner: Owned = (.value = 8, .borrow = (.reference = &source))
         \\    drop_held(~another_owner)
+        \\    inner: Owned = (.value = 8, .borrow = (.reference = &source))
+        \\    nested: NestedOwner = (.inner = ~inner)
+        \\    nested_result := return_nested_owner(~nested)
+        \\    status_code = nested_result.inner.borrow.reference&
+        \\    choice: OwningChoice = ..some(.value = 9)
+        \\    choice_result := return_owning_choice(~choice)
         \\    mutating: MutatingOwner = (.value = 9)
         \\    drop_mutating(~mutating)
         \\    record := pair(&source, &other)
@@ -2419,6 +2439,15 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
+                    for ([_][]const u8{ "return_nested_owner", "return_owning_choice" }, [_]usize{ 5, 2 }) |name, output_count| {
+                        const function = for (graph.functions.items, 0..) |item, index| {
+                            if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
+                                break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                        } else return error.MissingEffectFunction;
+                        const publication = try publisher.inferFlow(function);
+                        try std.testing.expectEqual(output_count, publication.outputs.len);
+                        try std.testing.expect(publication.provesExactMovedInput(publication.inputs[0].binding));
+                    }
                     const drop_held = for (graph.functions.items, 0..) |item, index| {
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "drop_held"))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));

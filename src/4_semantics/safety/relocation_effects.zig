@@ -824,10 +824,23 @@ pub const ReducedRelocations = struct {
         const ReferenceBoundary = enum { input, result };
 
         fn wholeOwnerResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
+            // A whole move preserves the value's internal custody and tag.
+            // Only observations that reach outside the value need leaf ports.
             const value = value_shape.Value.fromType(graph, ty);
-            if (!value.requires_custody or value.shape == .choice) return false;
-            if (!value_shape.containsObservation(graph, ty)) return true;
-            return value.shape == .record and recordMembersTransportable(graph, ty, value.shape.record);
+            return value.requires_custody and supportsWholeOwnerObservations(graph, ty);
+        }
+
+        fn supportsWholeOwnerObservations(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
+            switch (value_shape.describe(graph, ty)) {
+                .reference => return true,
+                .record => |fields| {
+                    if (!recordHasIndependentFields(graph, ty)) return !value_shape.containsObservation(graph, ty);
+                    for (graph.fields.items[fields.start..][0..fields.len]) |field|
+                        if (!supportsWholeOwnerObservations(graph, field.ty)) return false;
+                    return true;
+                },
+                else => return !value_shape.containsObservation(graph, ty),
+            }
         }
 
         fn ownerPorts(region: u32) [2]Property {
@@ -879,11 +892,15 @@ pub const ReducedRelocations = struct {
         }
 
         fn recordMembersTransportable(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, fields: Graph.FieldRange) bool {
-            const types = @import("../global/types.zig");
-            if (types.isCUnion(graph, types.representationType(graph, ty) orelse return false)) return false;
+            if (!recordHasIndependentFields(graph, ty)) return false;
             for (graph.fields.items[fields.start..][0..fields.len]) |field|
                 if (!transportableResult(graph, field.ty)) return false;
             return true;
+        }
+
+        fn recordHasIndependentFields(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
+            const types = @import("../global/types.zig");
+            return !types.isCUnion(graph, types.representationType(graph, ty) orelse return false);
         }
 
         fn appendValuePorts(
