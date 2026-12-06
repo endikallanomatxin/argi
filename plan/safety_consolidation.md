@@ -4394,3 +4394,27 @@ and custody belong to the selected storage, independently of the reference
 used to reach it. This boundary serves both the write used by reserved
 capacity and the relocate used by growth. The failure path must publish no
 successful write or new custody.
+
+### Loop-header storage growth in the bridge controls
+
+At `331e70e55`, a Debug debugger trace at `compareLoopStates` shows
+the same increasing sequence in the growth and reserved-capacity controls.
+After the first backedge, each subsequent comparison adds ten root rows,
+four symbolic pointee rows and three symbolic value rows. The last
+comparison has 84 versus 94 root rows, 32 versus 36 pointee rows and 22
+versus 25 value rows. Both inputs to that comparison have five concrete
+storage generation rows and one opaque storage row. These counts include
+the local execution-loan edit in the production checker.
+
+The cardinality check in the legacy header comparison rejects these
+states even before comparing their individual observations. For this
+sequence, bounding only the number of opaque containers or concrete
+generation rows would leave the growth intact. The next trace should
+identify the projection and producer of the retained pointee and value
+rows, so that a finite projection can be tested against them.
+
+The serial program fixtures for acquired logical slots, mismatched
+indices, zero-sized allocation slots and stale DynamicArray aliases
+all pass. The mismatched index aborts at runtime and the stale alias is
+rejected during checking. The zero-sized case exercises distinct logical
+positions even when their addresses coincide.
