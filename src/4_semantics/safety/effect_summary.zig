@@ -1719,6 +1719,60 @@ pub const EffectSummary = struct {
             _ = self.effects.orderedRemove(returning[1]);
         }
 
+        // A terminal path contributes only its reachable failures. A
+        // surviving return that executes the same ordered check prefix
+        // already publishes every one of those failures.
+        fn discardCoveredFailures(self: *Closure, allocator: std.mem.Allocator) !void {
+            for (self.effects.items) |effect| {
+                if (!effect.has_normal_exit) break;
+            } else return;
+            const Prefix = struct { effect: usize, count: usize };
+            var prefixes: std.AutoHashMapUnmanaged(EffectKey, Prefix) = .empty;
+            defer prefixes.deinit(allocator);
+            var hashes: std.ArrayList(u64) = .empty;
+            defer hashes.deinit(allocator);
+            for (self.effects.items, 0..) |*effect, index| {
+                if (!effect.has_normal_exit or effect.checks.items.len == 0) continue;
+                try effect.hashNodes(allocator, &hashes);
+                var hash = std.hash.Wyhash.init(0);
+                for (effect.checks.items, 1..) |check, count| {
+                    hashCheck(&hash, check, hashes.items);
+                    var snapshot = hash;
+                    var key: EffectKey = .{ .hash = snapshot.final() };
+                    while (prefixes.get(key)) |previous| : (key.collision += 1) {
+                        if (try self.effects.items[previous.effect].sameCheckPrefix(allocator, previous.count, effect, count)) break;
+                    } else try prefixes.put(allocator, key, .{ .effect = index, .count = count });
+                }
+            }
+            if (prefixes.count() == 0) return;
+            // Keep the index valid until all comparisons are finished.
+            var removed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.effects.items.len);
+            defer removed.deinit(allocator);
+            for (self.effects.items, 0..) |*effect, index| {
+                if (effect.has_normal_exit) continue;
+                try effect.hashNodes(allocator, &hashes);
+                var hash = std.hash.Wyhash.init(0);
+                for (effect.checks.items) |check| hashCheck(&hash, check, hashes.items);
+                var key: EffectKey = .{ .hash = hash.final() };
+                while (prefixes.get(key)) |previous| : (key.collision += 1) {
+                    if (try self.effects.items[previous.effect].sameCheckPrefix(allocator, previous.count, effect, effect.checks.items.len)) {
+                        removed.set(index);
+                        break;
+                    }
+                }
+            }
+            var kept: usize = 0;
+            for (self.effects.items, 0..) |*effect, index| {
+                if (removed.isSet(index)) {
+                    effect.deinit(allocator);
+                } else {
+                    self.effects.items[kept] = effect.*;
+                    kept += 1;
+                }
+            }
+            self.effects.shrinkRetainingCapacity(kept);
+        }
+
         fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
             var owned = effect;
             defer owned.deinit(allocator);
@@ -1788,6 +1842,20 @@ pub const EffectSummary = struct {
         return hash.final();
     }
 
+    fn hashNodes(self: *const EffectSummary, allocator: std.mem.Allocator, hashes: *std.ArrayList(u64)) !void {
+        try hashes.resize(allocator, self.nodes.items.len);
+        for (self.nodes.items, 0..) |node, index|
+            hashes.items[index] = hashNode(node, hashes.items[0..index], self.ports);
+    }
+
+    fn hashCheck(hash: *std.hash.Wyhash, check: Check, hashes: []const u64) void {
+        std.hash.autoHash(hash, check.expected);
+        std.hash.autoHash(hash, check.origin);
+        std.hash.autoHash(hash, hashes[@intFromEnum(check.operand)]);
+        const other_hash: ?u64 = if (check.other) |other| hashes[@intFromEnum(other)] else null;
+        std.hash.autoHash(hash, other_hash);
+    }
+
     // Numbering and physical sharing do not contribute to this hash.
     // The closure has one fixed interface, validated by composition.
     fn rootHash(self: *const EffectSummary) !u64 {
@@ -1802,13 +1870,7 @@ pub const EffectSummary = struct {
             hashes[index] = hashNode(node, hashes[0..index], self.ports);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, self.checks.items.len);
-        for (self.checks.items) |check| {
-            std.hash.autoHash(&hash, check.expected);
-            std.hash.autoHash(&hash, check.origin);
-            std.hash.autoHash(&hash, hashes[@intFromEnum(check.operand)]);
-            const other_hash: ?u64 = if (check.other) |other| hashes[@intFromEnum(other)] else null;
-            std.hash.autoHash(&hash, other_hash);
-        }
+        for (self.checks.items) |check| hashCheck(&hash, check, hashes);
         std.hash.autoHash(&hash, self.has_normal_exit);
         std.hash.autoHash(&hash, self.outputs.items.len);
         for (self.outputs.items) |output|
@@ -1972,6 +2034,7 @@ pub const EffectSummary = struct {
                     try work.append(allocator, .{ .block = edge.target, .alternative = index });
             }
         }
+        try result.discardCoveredFailures(allocator);
         try result.factorComplementaryReturns(allocator);
         return result;
     }
@@ -2028,6 +2091,12 @@ pub const EffectSummary = struct {
         };
         var right = left;
         right.checks = .fromOwnedSlice(&right_check);
+        return left.sameEffect(allocator, &right);
+    }
+
+    fn sameCheckPrefix(self: *const EffectSummary, allocator: std.mem.Allocator, count: usize, other: *const EffectSummary, other_count: usize) !bool {
+        const left: EffectSummary = .{ .ports = self.ports, .nodes = self.nodes, .checks = .fromOwnedSlice(self.checks.items[0..count]) };
+        const right: EffectSummary = .{ .ports = other.ports, .nodes = other.nodes, .checks = .fromOwnedSlice(other.checks.items[0..other_count]) };
         return left.sameEffect(allocator, &right);
     }
 
@@ -4013,6 +4082,36 @@ test "sparse compositional graph skips contradicted successor guards without los
     defer no_successor.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), no_successor.effects.items.len);
     try std.testing.expect(try reachable.effects.items[0].sameEffect(allocator, &no_successor.effects.items[0]));
+}
+
+test "sparse compositional graph removes covered failures while preserving divergent diagnostics" {
+    const allocator = std.testing.allocator;
+    const port: Property = .{ .region = 1, .kind = .occupancy };
+    const ports = [_]Property{port};
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(allocator);
+    try instructions.emit(allocator, port, .{ .require = true });
+    var check = try EffectSummary.publish(allocator, &instructions, &ports);
+    defer check.deinit(allocator);
+    var identity = try EffectSummary.publishIdentity(allocator, &ports);
+    defer identity.deinit(allocator);
+    var stop = try EffectSummary.disabledEffect(allocator, &ports);
+    defer stop.deinit(allocator);
+    const entry = [_]EffectSummary.FlowEdge{.{ .effect = &check, .target = 1 }};
+    const successors = [_]EffectSummary.FlowEdge{
+        .{ .effect = &stop, .target = 2 },
+        .{ .effect = &identity, .target = 2 },
+    };
+    for ([_]usize{ 1, 2 }) |len| {
+        var closure = try EffectSummary.closeFlow(allocator, &ports, &.{ &entry, successors[0..len], &.{} }, 0, 2);
+        defer closure.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+        const effect = &closure.effects.items[0];
+        var output: [1]bool = undefined;
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
+        const expected: EffectSummary.Outcome = if (len == 1) .disabled else .normal;
+        try std.testing.expectEqualDeep(expected, effect.execute(&.{0}, &[_]bool{true}, &output, 0));
+    }
 }
 
 test "sparse compositional graph closes guarded iterations without retaining disabled paths" {
