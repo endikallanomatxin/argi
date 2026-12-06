@@ -2095,7 +2095,11 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    result = ~source
         \\}
         \\relay_owner := (.source: Owned) -> (.result: Owned) {
-        \\    result = return_owner(~source)
+        \\    held := return_owner(~source)
+        \\    result = ~held
+        \\}
+        \\drop_held := (.source: Owned) -> () {
+        \\    held := return_owner(~source)
         \\}
         \\Pair := (.left: Int32, .right: Int32)
         \\pair := (.left: &Int32, .right: &Int32) -> (.result: Pair) {
@@ -2120,6 +2124,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    owner: Owned = (.value = 7, .borrow = (.reference = &source))
         \\    moved := relay_owner(~owner)
         \\    status_code = moved.borrow.reference&
+        \\    another_owner: Owned = (.value = 8, .borrow = (.reference = &source))
+        \\    drop_held(~another_owner)
         \\    record := pair(&source, &other)
         \\}
         }},
@@ -2272,6 +2278,11 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
+                    const drop_held = for (graph.functions.items, 0..) |item, index| {
+                        if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "drop_held"))
+                            break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                    } else return error.MissingEffectFunction;
+                    try std.testing.expectError(error.UnsupportedBody, publisher.inferFlow(drop_held));
                 }
 
                 const pair = for (graph.functions.items, 0..) |item, index| {
