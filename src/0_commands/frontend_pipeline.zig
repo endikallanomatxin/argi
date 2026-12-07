@@ -16,7 +16,7 @@ const global_sg = @import("../4_semantics/global/graph.zig");
 const global_semantizer = @import("../4_semantics/global/semantizer.zig");
 const global_once_verify = @import("../4_semantics/global/once_verify.zig");
 const module_test_declaration_verify = @import("../4_semantics/module/test_declaration_verify.zig");
-const global_safety_checker = @import("../4_semantics/safety/checker.zig");
+const global_safety_checker = @import("../4_semantics/safety/compositional_checker.zig");
 
 pub const FrontendPipeline = struct {
     pub const SemantizingOptions = struct {
@@ -61,8 +61,8 @@ pub const FrontendPipeline = struct {
     global_graph: ?global_sg.GlobalSemanticGraph = null,
     global_stats: global_semantizer.Stats = .{},
     global_unit: ?@import("../4_semantics/global/reachability.zig").FunctionSet = null,
-    global_safety_stats: global_safety_checker.SafetyChecker.Stats = .{},
-    safety_ctx: ?global_safety_checker.SafetyChecker = null,
+    global_safety_stats: global_safety_checker.Stats = .{},
+    safety_ctx: ?global_safety_checker.Checker = null,
     safety_arena: ?*std.heap.ArenaAllocator = null,
     safety_ns: u64 = 0,
     module_semantizing_ns: u64 = 0,
@@ -376,7 +376,7 @@ pub const FrontendPipeline = struct {
                 "    tracer_virtual ::= Virtual#(.contract: ErrorTracer)(.value = $&tracer_storage)\n" ++
                 "    assume error_tracer ::= $&tracer_virtual"
         else
-            "assume error_tracer ::= $&noop_error_tracer";
+            "";
         const call_args = if (takes_system) ".system = system" else "";
         // Report while the entry's resources are alive, then explicitly return
         // only the reason to the host status adapter. No trace loan escapes.
@@ -459,15 +459,11 @@ pub const FrontendPipeline = struct {
         const safety_allocator = self.options.safety_allocator orelse self.allocator;
         arena.* = .init(safety_allocator);
         self.safety_arena = arena;
-        self.safety_ctx = global_safety_checker.SafetyChecker.init(arena.allocator(), self.diagnostics, graph);
+        self.safety_ctx = global_safety_checker.Checker.init(arena.allocator(), self.diagnostics, graph);
         self.safety_ctx.?.cancellation = self.options.cancellation;
-        self.safety_ctx.?.state_allocator = safety_allocator;
-        self.safety_ctx.?.graph_allocator = self.allocator;
-        self.safety_ctx.?.unit = if (self.global_unit) |*unit| unit else null;
-        if (self.options.collect_stats) self.safety_ctx.?.enableStats(self.io);
         const safety_start = std.Io.Timestamp.now(self.io, .boot).nanoseconds;
         defer self.safety_ns = @intCast(std.Io.Timestamp.now(self.io, .boot).nanoseconds - safety_start);
-        try self.safety_ctx.?.analyze();
+        try self.safety_ctx.?.analyzeProgram(self.options.semantizing.selected_test_name, if (self.global_unit) |*unit| unit else null);
         self.global_safety_stats = self.safety_ctx.?.stats;
     }
 

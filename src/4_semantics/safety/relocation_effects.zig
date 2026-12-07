@@ -45,7 +45,7 @@ pub const ReducedRelocations = struct {
 
     pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedResultType, RecursiveEffect };
 
-    /// Only known limitations may fall back to the production analysis.
+    /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
@@ -60,6 +60,7 @@ pub const ReducedRelocations = struct {
         lowering: relocation.RelocationSummaries,
         cache: Cache = .empty,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
+        failed_function: ?Graph.GlobalFunctionId = null,
 
         const FlowEntry = union(enum) {
             pending,
@@ -109,6 +110,7 @@ pub const ReducedRelocations = struct {
             const publication = try allocator.create(FlowPublication);
             errdefer allocator.destroy(publication);
             publication.* = self.compileFlow(function) catch |err| {
+                if (self.failed_function == null) self.failed_function = function;
                 if (unsupportedFlow(err)) |reason| self.flows.getPtr(function).?.* = .{ .unsupported = reason };
                 return err;
             };
@@ -1384,10 +1386,10 @@ pub const ReducedRelocations = struct {
                         // Boolean slots retain their actual value. Their
                         // initialization requires a separate fact.
                         if (valueFact(graph, ty) != .initialization) return error.UnsupportedBody;
-                        try operations.append(allocator, .{ .operation = .{ .property = .{
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, .{
                             .target = ports[coordinate],
                             .action = .{ .require = true },
-                        } } });
+                        });
                     },
                     .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
                     .array_index => |access| {

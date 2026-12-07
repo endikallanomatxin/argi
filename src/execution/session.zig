@@ -72,7 +72,7 @@ pub const Session = struct {
         const checked = candidate.checked.?.graph;
         if (@intFromEnum(function) >= checked.functions.items.len) return error.InvalidEntry;
         const command = checked.function(function);
-        if (command.input.len != 0 or command.output.len != 0 or candidate.temporal == null or candidate.entry != function) return error.InvalidCommand;
+        if (command.input.len != 0 or command.output.len != 0 or candidate.entry != function) return error.InvalidCommand;
         const lower_start = profile.timestamp(self.profile_io);
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
         arena.* = .init(self.allocator);
@@ -88,7 +88,7 @@ pub const Session = struct {
         var lower = init_lower: {
             const measurement = if (collector) |c| c.begin(.bytecode_initialization) else null;
             defer if (measurement) |m| m.finish(false);
-            break :init_lower try @import("../5_codegen/bytecode/lower.zig").Lower.init(a, checked, .{ .session = .{ .namespace = self.compiler.namespace, .bindings = bindings }, .scratch_allocator = lowering_scratch.allocator(), .bodies = &self.bodies, .proofs = &candidate.checked.?.bodies });
+            break :init_lower try @import("../5_codegen/bytecode/lower.zig").Lower.init(a, checked, .{ .session = .{ .namespace = self.compiler.namespace, .bindings = bindings }, .scratch_allocator = lowering_scratch.allocator(), .bodies = &self.bodies });
         };
         lower.annotations = &candidate.checked.?.annotations;
         const diagnostics = candidate.semantic.?.options.diagnostics orelse return error.MissingSessionDiagnostics;

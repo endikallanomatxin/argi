@@ -1,0 +1,128 @@
+//! Production boundary for the compositional safety engine.
+const std = @import("std");
+const Graph = @import("../global/graph.zig");
+const Diagnostics = @import("../../1_base/diagnostic.zig").Diagnostics;
+const reachability = @import("../global/reachability.zig");
+const Reduced = @import("relocation_effects.zig").ReducedRelocations;
+const Cancellation = @import("../../1_base/cancellation.zig").Token;
+
+pub const Stats = struct {
+    functions: usize = 0,
+    alternatives: usize = 0,
+};
+
+pub const Checker = struct {
+    allocator: std.mem.Allocator,
+    graph: *const Graph.GlobalSemanticGraph,
+    diagnostics: *Diagnostics,
+    publisher: Reduced.Publisher,
+    cancellation: Cancellation = .{},
+    stats: Stats = .{},
+    annotations: @import("annotations.zig").Annotations = .{},
+
+    pub fn init(allocator: std.mem.Allocator, diagnostics: *Diagnostics, graph: *const Graph.GlobalSemanticGraph) Checker {
+        return .{
+            .allocator = allocator,
+            .graph = graph,
+            .diagnostics = diagnostics,
+            .publisher = Reduced.Publisher.init(allocator, graph),
+        };
+    }
+
+    pub fn deinit(self: *Checker) void {
+        self.publisher.deinit();
+        self.annotations.deinit(self.allocator);
+    }
+
+    pub fn reject(self: *Checker, source: @import("../primitives/schema.zig").SourceRef, reason: []const u8) error{ OutOfMemory, Reported } {
+        const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, source);
+        try self.diagnostics.add(location, .semantic, "compositional safety does not yet support {s}", .{reason});
+        return error.Reported;
+    }
+
+    pub fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId) !void {
+        var unit = try reachability.dependencyUnit(self.allocator, self.graph, roots);
+        defer unit.deinit();
+        var nodes = unit.nodes.keyIterator();
+        while (nodes.next()) |id| {
+            const node = self.graph.node(id.*);
+            switch (node.content) {
+                .auto_deinit_binding, .replacement => return self.reject(node.source, "execution cleanup proofs"),
+                .virtual_call, .virtualize => return self.reject(node.source, "Virtual dispatch and contracts"),
+                else => {},
+            }
+        }
+        var functions = unit.values.keyIterator();
+        while (functions.next()) |id| {
+            const function = self.graph.function(id.*);
+            if (function.flags.is_c_abi or function.flags.is_isolated_callback or function.flags.is_comptime_host_entry)
+                return self.reject(self.graph.declaration(function.declaration).source, "external or isolated execution boundaries");
+        }
+        for (roots) |id| {
+            try self.cancellation.check();
+            const function = self.graph.function(id);
+            const source = self.graph.declaration(function.declaration).source;
+            if (function.input.len != 0 or function.safety_primitive != .none)
+                return self.reject(source, "external entry arguments or primitive entries");
+            const publication = self.publisher.inferFlow(id) catch |err| {
+                const failed = self.graph.function(self.publisher.failed_function orelse id);
+                const failure_source = self.graph.declaration(failed.declaration).source;
+                if (err == error.UninitializedLocalValue) {
+                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                    try self.diagnostics.add(location, .semantic, "compositional safety cannot prove that a local value is initialized", .{});
+                    return error.Reported;
+                }
+                const reason = Reduced.unsupportedFlow(err) orelse return err;
+                return self.reject(failure_source, switch (reason) {
+                    error.UnsupportedBody => "the effects in this function body",
+                    error.UnsupportedResultType => "this function's result type",
+                    error.RecursiveEffect => "recursive function effects",
+                });
+            };
+            if (publication.inputs.len != 0) return error.InvalidClosedEffectInterface;
+            // All obligations at a closed root must reduce to constants.
+            for (publication.effects.effects.items) |*effect| {
+                for (effect.checks.items) |check| {
+                    if (check.origin) |diagnostic| {
+                        const site = publication.diagnostic_sites[@intFromEnum(diagnostic)];
+                        const failure = site.operation orelse site.call;
+                        const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
+                        try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step});
+                        return error.Reported;
+                    }
+                    return self.reject(source, "unresolved control conditions at this entry");
+                }
+            }
+            self.stats.functions += 1;
+            self.stats.alternatives += publication.effects.effects.items.len;
+        }
+    }
+
+    pub fn analyzeProgram(self: *Checker, selection: ?[]const u8, unit: ?*const reachability.FunctionSet) !void {
+        var candidates = try reachability.executionRoots(self.allocator, self.graph, selection);
+        defer candidates.deinit();
+        var roots: std.ArrayList(Graph.GlobalFunctionId) = .empty;
+        defer roots.deinit(self.allocator);
+        for (self.graph.functions.items, 0..) |function, index| {
+            const id: Graph.GlobalFunctionId = @enumFromInt(index);
+            if (unit) |selected| if (!selected.contains(id)) continue;
+            const name = self.graph.text(self.graph.declaration(function.declaration).name);
+            const named_entry = if (selection) |wanted|
+                function.flags.is_test and std.mem.eql(u8, name, wanted)
+            else
+                !function.flags.is_test and std.mem.eql(u8, name, "main");
+            const candidate = candidates.contains(id) and named_entry;
+            if (candidate or function.flags.is_entry or function.flags.is_c_export)
+                try roots.append(self.allocator, id);
+        }
+        if (roots.items.len == 0) {
+            for (self.graph.functions.items, 0..) |function, index| {
+                const id: Graph.GlobalFunctionId = @enumFromInt(index);
+                if (unit) |selected| if (!selected.contains(id)) continue;
+                if (function.body != null and function.safety_primitive == .none)
+                    try roots.append(self.allocator, id);
+            }
+        }
+        try self.analyzeUnit(roots.items);
+    }
+};

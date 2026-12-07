@@ -13,87 +13,15 @@ fn allocateNamespace() !bytecode.SessionNamespace {
     }
 }
 
-const once_verify = @import("../4_semantics/global/once_verify.zig");
-
-const Safety = @import("../4_semantics/safety/checker.zig").SafetyChecker;
-const BodyCache = @import("../4_semantics/safety/body_cache.zig");
-const SummaryCache = @import("../4_semantics/safety/summary_cache.zig");
-
-// Candidate analysis can borrow preceding facts. Publication copies only its
-// final fact graph and then releases that temporary parent dependency.
-const TemporalProof = struct {
-    allocator: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
-    state: Safety.ContinuationState = undefined,
-    once: once_verify.Uses = undefined,
-    parent: ?*TemporalProof,
-    references: usize = 1,
-
-    fn create(allocator: std.mem.Allocator, parent: ?*TemporalProof) !*TemporalProof {
-        const proof = try allocator.create(TemporalProof);
-        errdefer allocator.destroy(proof);
-        proof.* = .{ .allocator = allocator, .arena = .init(allocator), .parent = parent };
-        errdefer proof.arena.deinit();
-        proof.once = if (parent) |previous| try previous.once.cloneWithAllocator(proof.arena.allocator()) else once_verify.Uses.init(proof.arena.allocator());
-        errdefer proof.once.deinit();
-        if (parent) |previous| {
-            if (previous.references == std.math.maxInt(usize)) return error.TemporalProofLimit;
-            previous.references += 1;
-        }
-        // Fork directly into checking scratch, rather than copying all tables
-        // here only to relocate them immediately before analysis.
-        proof.state.init(proof.arena.allocator());
-        return proof;
-    }
-    // Retain only the final state, independently of parents and scratch facts.
-    // The caller must first publish execution annotations independently of scratch.
-    fn seal(self: *TemporalProof, scratch: std.mem.Allocator) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer arena.deinit();
-        var state: Safety.ContinuationState = undefined;
-        try self.state.snapshot(&state, arena.allocator(), scratch);
-        errdefer state.deinit();
-        var once = try self.once.cloneWithAllocator(arena.allocator());
-        errdefer once.deinit();
-        self.state.deinit();
-        self.once.deinit();
-        self.arena.deinit();
-        self.arena = arena;
-        self.state = state;
-        self.state.rebindAllocator(self.arena.allocator());
-        self.once = once;
-        self.once.allocator = self.arena.allocator();
-        const previous = self.parent;
-        self.parent = null;
-        if (previous) |parent| parent.release();
-    }
-    fn release(initial: *TemporalProof) void {
-        var current: ?*TemporalProof = initial;
-        while (current) |proof| {
-            proof.references -= 1;
-            if (proof.references != 0) return;
-            current = proof.parent;
-            proof.state.deinit();
-            proof.once.deinit();
-            proof.arena.deinit();
-            const allocator = proof.allocator;
-            allocator.destroy(proof);
-        }
-    }
-};
+const Safety = @import("../4_semantics/safety/compositional_checker.zig").Checker;
 
 pub const CheckedUnit = struct {
-    summaries: SummaryCache.Batch = .{},
-    bodies: BodyCache.Batch = .{},
-    safety_stats: Safety.Stats = .{},
     annotations: @import("../4_semantics/safety/annotations.zig").Annotations = .{},
     graph: *const @import("../4_semantics/global/graph.zig").GlobalSemanticGraph,
     stats: sema.Stats,
     unit: ?*const @import("../4_semantics/global/reachability.zig").FunctionSet = null,
 
     fn deinit(self: *CheckedUnit, allocator: std.mem.Allocator) void {
-        self.summaries.deinit(allocator);
-        self.bodies.deinit(allocator);
         self.annotations.deinit(allocator);
         self.* = undefined;
     }
@@ -108,15 +36,8 @@ pub const CheckedUnit = struct {
 pub const CompilationSession = struct {
     allocator: std.mem.Allocator,
     semantic: *sema.Session,
-    summary_cache: SummaryCache.Store,
-    body_cache: BodyCache.Store,
     revision: u64 = 0,
     namespace: bytecode.SessionNamespace,
-    temporal: ?*TemporalProof = null,
-    summary_evaluations: u64 = 0,
-    summary_reuses: u64 = 0,
-    bodies_checked: u64 = 0,
-    bodies_reused: u64 = 0,
 
     pub const Candidate = struct {
         allocator: std.mem.Allocator,
@@ -125,12 +46,10 @@ pub const CompilationSession = struct {
         semantic: ?*sema.Session,
         transaction: ?sema.Session.Transaction = null,
         checked: ?*CheckedUnit,
-        temporal: ?*TemporalProof = null,
         is_exit: bool = false,
         entry: ?@import("../4_semantics/global/graph.zig").GlobalFunctionId = null,
 
         pub fn deinit(self: *Candidate) void {
-            if (self.temporal) |proof| proof.release();
             if (self.checked) |checked| {
                 checked.deinit(self.allocator);
                 self.allocator.destroy(checked);
@@ -187,7 +106,7 @@ pub const CompilationSession = struct {
         try semantic.init(allocator, modules, options);
         errdefer semantic.deinit();
         try semantic.advance();
-        return .{ .allocator = allocator, .semantic = semantic, .summary_cache = .init(allocator, &semantic.relocation.graph), .body_cache = .init(allocator, &semantic.relocation.graph), .namespace = try allocateNamespace() };
+        return .{ .allocator = allocator, .semantic = semantic, .namespace = try allocateNamespace() };
     }
 
     /// Fork a prepared module template, retaining its graph identities and
@@ -197,13 +116,10 @@ pub const CompilationSession = struct {
         errdefer allocator.destroy(semantic);
         try template.fork(semantic, allocator, diagnostics);
         errdefer semantic.deinit();
-        return .{ .allocator = allocator, .semantic = semantic, .summary_cache = .init(allocator, &semantic.relocation.graph), .body_cache = .init(allocator, &semantic.relocation.graph), .namespace = try allocateNamespace() };
+        return .{ .allocator = allocator, .semantic = semantic, .namespace = try allocateNamespace() };
     }
 
     pub fn deinit(self: *CompilationSession) void {
-        if (self.temporal) |proof| proof.release();
-        self.body_cache.deinit();
-        self.summary_cache.deinit();
         self.semantic.deinit();
         self.allocator.destroy(self.semantic);
         self.* = undefined;
@@ -279,16 +195,14 @@ pub const CompilationSession = struct {
         }
         try candidate.advance();
         if (continuation) |function| try candidate.retainContinuationBindings(function);
-        const proof = if (continuation != null) try TemporalProof.create(self.allocator, self.temporal) else null;
-        errdefer if (proof) |owned| owned.release();
-        var checked = try checkUnit(candidate, self.allocator, diagnostics, continuation, proof, &self.summary_cache, &self.body_cache);
+        var checked = try checkUnit(candidate, self.allocator, diagnostics, continuation);
         errdefer checked.deinit(self.allocator);
         const checked_unit = try self.allocator.create(CheckedUnit);
         checked_unit.* = checked;
         const transaction = draft.transaction;
         draft.transaction = null;
         draft.semantic = null;
-        return .{ .allocator = self.allocator, .owner = self, .revision = self.revision, .semantic = candidate, .transaction = transaction, .checked = checked_unit, .temporal = proof, .is_exit = exit_bindings != null, .entry = continuation };
+        return .{ .allocator = self.allocator, .owner = self, .revision = self.revision, .semantic = candidate, .transaction = transaction, .checked = checked_unit, .is_exit = exit_bindings != null, .entry = continuation };
     }
 
     /// Publish only after every fallible preparation and lowering step succeeds.
@@ -300,105 +214,41 @@ pub const CompilationSession = struct {
         if (candidate.owner != self or candidate.revision != self.revision or candidate.semantic != self.semantic or candidate.transaction == null or candidate.checked == null)
             return error.StaleCompilationCandidate;
         if (self.revision == std.math.maxInt(u64)) return error.CompilationRevisionLimit;
-        try self.summary_cache.reserve(&candidate.checked.?.summaries);
-        try self.body_cache.reserve(&candidate.checked.?.bodies);
         candidate.transaction.?.commit();
         candidate.transaction = null;
         // Evaluation preserves this work queue until its transaction commits.
         self.semantic.relocation.graph.comptime_requests.clearRetainingCapacity();
         const checked = candidate.checked.?;
-        self.summary_cache.commit(&checked.summaries);
-        self.body_cache.commit(&checked.bodies);
-        self.bodies_checked += checked.safety_stats.bodies_checked;
-        self.bodies_reused += checked.safety_stats.bodies_reused;
-        self.summary_evaluations += checked.safety_stats.summary_evaluations;
-        self.summary_reuses += checked.safety_stats.summary_reused;
         checked.deinit(self.allocator);
         self.allocator.destroy(checked);
         self.revision += 1;
-        if (candidate.temporal) |proof| {
-            if (self.temporal) |previous_proof| previous_proof.release();
-            self.temporal = proof;
-            candidate.temporal = null;
-        }
         candidate.semantic = null;
         candidate.checked = null;
     }
 
     pub fn acceptDefinitions(self: *CompilationSession, candidate: *Candidate) !void {
-        if (candidate.entry != null or candidate.temporal != null or candidate.is_exit) return error.InvalidDefinitionCandidate;
+        if (candidate.entry != null or candidate.is_exit) return error.InvalidDefinitionCandidate;
         return self.accept(candidate);
     }
 };
 
 // Finalization and checking operate in the caller's coordinated transaction.
 // The graph stays owned by Session; only execution proofs belong to this unit.
-fn checkUnit(semantic: *sema.Session, allocator: std.mem.Allocator, diagnostics: *diagnostics_mod.Diagnostics, continuation: ?@import("../4_semantics/global/graph.zig").GlobalFunctionId, proof: ?*TemporalProof, cache: *const SummaryCache.Store, bodies_cache: *const BodyCache.Store) !CheckedUnit {
+fn checkUnit(semantic: *sema.Session, allocator: std.mem.Allocator, diagnostics: *diagnostics_mod.Diagnostics, continuation: ?@import("../4_semantics/global/graph.zig").GlobalFunctionId) !CheckedUnit {
     const stats = try semantic.completeUnit();
     const measurement = if (semantic.resolvers.core.scan_profile) |profile| profile.begin(.checking) else null;
     defer if (measurement) |m| m.finish(false);
     const graph = &semantic.relocation.graph;
     const unit: ?*const @import("../4_semantics/global/reachability.zig").FunctionSet = if (semantic.reachable) |*selected| selected else null;
-    var temporary = std.heap.ArenaAllocator.init(allocator);
-    defer temporary.deinit();
-    // Rejected analysis can leave its candidate tables in scratch storage.
-    // Dispose them while that storage is alive; the caller then releases the
-    // candidate's own arena and its retained parent in the ordinary error path.
-    errdefer if (proof) |owned| {
-        owned.state.deinit();
-        owned.state.init(owned.arena.allocator());
-    };
-    var bodies: BodyCache.Batch = .{};
-    errdefer bodies.deinit(allocator);
-    var summaries: SummaryCache.Batch = .{ .excluded_function = continuation };
-    errdefer summaries.deinit(allocator);
-    const proof_allocator = temporary.allocator();
-    if (proof) |owned| {
-        // All mutable tables and namespace growth during checking use one
-        // allocator. Immutable incoming facts remain borrowed until sealing.
-        const fork_measurement = if (semantic.resolvers.core.scan_profile) |collector| collector.begin(.continuation_fork) else null;
-        defer if (fork_measurement) |m| m.finish(false);
-        var working: Safety.ContinuationState = undefined;
-        if (owned.parent) |previous| try previous.state.fork(&working, proof_allocator) else working.init(proof_allocator);
-        owned.state.deinit();
-        owned.state = working;
-        owned.state.rebindAllocator(proof_allocator);
-    }
-    var safety = Safety.init(proof_allocator, diagnostics, graph);
-    safety.state_allocator = allocator;
-    safety.graph_allocator = allocator;
-    safety.unit = unit;
-    safety.body_cache = bodies_cache;
-    safety.body_publication = &bodies;
-    safety.summary_cache = cache;
-    safety.summary_publication = &summaries;
+    var safety = Safety.init(allocator, diagnostics, graph);
     defer safety.deinit();
     if (continuation) |function| {
-        const command = graph.function(function);
-        // A top-level command has no caller to supply function inputs.
-        if (command.input.len != 0) {
-            const field = graph.fields.items[command.input.start];
-            const source = graph.declaration(command.declaration).source;
-            try diagnostics.add(@import("../4_semantics/global/source_location.zig").location(graph, diagnostics, source), .semantic, "interactive command requires input '.{s}'; pass it explicitly or bind the required capability with assume before the call", .{graph.text(field.name)});
-            return error.Reported;
-        }
+        return safety.reject(graph.declaration(graph.function(function).declaration).source, "persistent execution sessions");
     }
-    // Each evaluation proves its closed dependency unit. Freeze requests before
-    // caching summaries so published bodies already have their final meaning.
     try @import("comptime.zig").resolve(allocator, graph, diagnostics);
     try semantic.stabilizePropagation();
-    // Compile-time invocations own separate once-acquisition scopes. Count
-    // only the frozen runtime continuation against the persistent session.
-    if (continuation) |function| try once_verify.verifyContinuation(proof_allocator, graph, diagnostics, function, &proof.?.once);
-    if (continuation) |function| try safety.analyzeContinuation(function, &proof.?.state) else try safety.analyze();
-    var annotations = try safety.annotations.clone(allocator);
-    errdefer annotations.deinit(allocator);
-    if (proof) |owned| {
-        const seal_measurement = if (semantic.resolvers.core.scan_profile) |collector| collector.begin(.continuation_seal) else null;
-        defer if (seal_measurement) |m| m.finish(false);
-        try owned.seal(temporary.allocator());
-    }
-    return .{ .graph = graph, .stats = stats, .unit = unit, .annotations = annotations, .summaries = summaries, .bodies = bodies, .safety_stats = safety.stats };
+    try safety.analyzeProgram(null, unit);
+    return .{ .graph = graph, .stats = stats, .unit = unit };
 }
 
 test "compilation session publishes checked candidates and rejects stale revisions" {
@@ -555,59 +405,61 @@ test "compilation session shares one graph across executable publications" {
     try std.testing.expectEqual(identity, context.storage.context);
 }
 
-fn prepareContinuationsWithAllocationFailures(allocator: std.mem.Allocator) !void {
+test "compositional production safety checks closed entries and distinguishes missing support" {
     const a = std.testing.allocator;
-    const source = "command := () -> () { helper() }\nhelper := () -> () {}\n";
-    const files = [_]@import("../1_base/source_files.zig").SourceFile{.{ .path = "submission/main.rg", .code = source }};
-    var diagnostics = try diagnostics_mod.Diagnostics.init(&a, &files);
-    defer diagnostics.deinit();
-    var module = try sourceModule(a, source, &diagnostics);
-    defer module.deinit(a);
-    const modules = [_]module_sg.ModuleSemanticGraph{module};
-    var session = try CompilationSession.init(allocator, &.{}, .{ .exhaustive_function_bodies = false });
-    defer session.deinit();
-    var first = try session.prepareContinuation(&modules, &diagnostics, @enumFromInt(0));
-    defer first.deinit();
-    try std.testing.expect(session.temporal == null);
-    try std.testing.expect(first.checked.?.graph.functions.items[0].body != null);
-    try std.testing.expect(first.checked.?.graph.functions.items[1].body != null);
-    try std.testing.expectError(error.InvalidDefinitionCandidate, session.acceptDefinitions(&first));
-    try std.testing.expectEqual(@as(u64, 0), session.revision);
-    try std.testing.expect(session.temporal == null);
-    try session.accept(&first);
-    const accepted = session.temporal.?;
-    const revision = session.revision;
-    if (session.prepareContinuation(&modules, &diagnostics, @enumFromInt(99))) |unexpected| {
-        var owned = unexpected;
-        owned.deinit();
-        return error.ExpectedInvalidContinuation;
-    } else |err| {
-        if (err == error.OutOfMemory) return err;
-        try std.testing.expectEqual(error.InvalidSafetyContinuation, err);
+    const cases = [_]struct { source: []const u8, message: ?[]const u8 }{
+        .{
+            .source = "helper := () -> (.result: Int32 = 0) {}\n" ++
+                "main := () -> (.status_code: Int32) { status_code = helper() }",
+            .message = null,
+        },
+        .{
+            .source = "main := () -> (.status_code: Int32) {}",
+            .message = "cannot prove that a local value is initialized",
+        },
+        .{
+            .source = "main := () -> (.status_code: Int32) { status_code = main() }",
+            .message = "does not yet support recursive function effects",
+        },
+    };
+    for (cases) |case| {
+        var messages = std.heap.ArenaAllocator.init(a);
+        defer messages.deinit();
+        const diagnostic_allocator = messages.allocator();
+        var diagnostics = try diagnostics_mod.Diagnostics.init(&diagnostic_allocator, &.{});
+        defer diagnostics.deinit();
+        var module = try sourceModule(a, case.source, &diagnostics);
+        defer module.deinit(a);
+        var session = try CompilationSession.init(a, &.{}, .{});
+        defer session.deinit();
+        if (case.message) |message| {
+            try std.testing.expectError(error.Reported, session.prepare(&.{module}, &diagnostics));
+            try std.testing.expectEqual(@as(usize, 1), diagnostics.list.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, diagnostics.list.items[0].msg, message) != null);
+            try std.testing.expect(!session.semantic.transaction_active);
+        } else {
+            var candidate = try session.prepare(&.{module}, &diagnostics);
+            defer candidate.deinit();
+            try session.accept(&candidate);
+            try std.testing.expectEqual(@as(u64, 1), session.revision);
+        }
     }
-    try std.testing.expect(session.temporal.? == accepted);
-    try std.testing.expectEqual(revision, session.revision);
-    var candidate = try session.prepareContinuation(&modules, &diagnostics, @enumFromInt(0));
-    defer candidate.deinit();
-    try std.testing.expect(candidate.temporal.?.parent == null);
-    try std.testing.expectEqual(@as(usize, 1), accepted.references);
-    try std.testing.expectError(error.ActiveSemanticTransaction, session.prepareContinuation(&modules, &diagnostics, @enumFromInt(0)));
-    const next_proof = candidate.temporal.?;
-    try session.accept(&candidate);
-    try std.testing.expect(session.temporal.? == next_proof);
-    try std.testing.expect(session.temporal.?.parent == null);
-    try std.testing.expectEqual(@as(usize, 1), session.temporal.?.references);
-    var rejected = try session.prepareContinuation(&modules, &diagnostics, @enumFromInt(0));
-    try std.testing.expect(rejected.temporal.?.parent == null);
-    rejected.deinit();
-    try std.testing.expect(session.temporal.? == next_proof);
-    try std.testing.expectEqual(@as(usize, 1), session.temporal.?.references);
-    try std.testing.expect(!session.semantic.transaction_active);
-    try std.testing.expectError(error.StaleCompilationCandidate, session.accept(&candidate));
 }
 
-test "compilation session publishes temporal continuations and releases rejected proof tails" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, prepareContinuationsWithAllocationFailures, .{});
+test "persistent execution is rejected before publication" {
+    const a = std.testing.allocator;
+    var messages = std.heap.ArenaAllocator.init(a);
+    defer messages.deinit();
+    const diagnostic_allocator = messages.allocator();
+    var diagnostics = try diagnostics_mod.Diagnostics.init(&diagnostic_allocator, &.{});
+    defer diagnostics.deinit();
+    var module = try sourceModule(a, "command := () -> () {}", &diagnostics);
+    defer module.deinit(a);
+    var session = try CompilationSession.init(a, &.{}, .{ .exhaustive_function_bodies = false });
+    defer session.deinit();
+    try std.testing.expectError(error.Reported, session.prepareContinuation(&.{module}, &diagnostics, @enumFromInt(0)));
+    try std.testing.expectEqual(@as(u64, 0), session.revision);
+    try std.testing.expect(!session.semantic.transaction_active);
 }
 
 test "continuation scopes retain direct owners and clean nested owners" {
@@ -1069,64 +921,4 @@ fn rejectEvaluatedCandidate(allocator: std.mem.Allocator) !void {
 
 test "compilation session rolls back evaluated aggregate requests and allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, rejectEvaluatedCandidate, .{});
-}
-
-fn reuseSummariesWithAllocationFailures(allocator: std.mem.Allocator) !void {
-    const a = std.testing.allocator;
-    var diagnostic_arena = std.heap.ArenaAllocator.init(a);
-    defer diagnostic_arena.deinit();
-    const diagnostic_allocator = diagnostic_arena.allocator();
-    var diagnostics = try diagnostics_mod.Diagnostics.init(&diagnostic_allocator, &.{});
-    defer diagnostics.deinit();
-    var module = try sourceModule(a,
-        \\command := () -> () { helper() }
-        \\helper := () -> (.result: Int32 = 42) {}
-    , &diagnostics);
-    defer module.deinit(a);
-    var session = try CompilationSession.init(allocator, &.{}, .{ .exhaustive_function_bodies = false });
-    defer session.deinit();
-    const graph = &session.semantic.relocation.graph;
-    const saved = graph.checkpoint();
-    {
-        var rejected = try session.prepareContinuation(&.{module}, &diagnostics, @enumFromInt(0));
-        defer rejected.deinit();
-        try std.testing.expect(rejected.checked.?.safety_stats.summary_evaluations != 0);
-        try std.testing.expect(rejected.checked.?.summaries.entries.items.len != 0);
-        try std.testing.expectEqual(@as(usize, 0), session.summary_cache.entries.count());
-        try std.testing.expectEqual(@as(usize, 0), session.body_cache.entries.count());
-        try std.testing.expect(rejected.checked.?.bodies.entries.items.len != 0);
-    }
-    try std.testing.expectEqualDeep(saved, graph.checkpoint());
-    try std.testing.expectEqual(@as(usize, 0), session.summary_cache.entries.count());
-    var cold = try session.prepareContinuation(&.{module}, &diagnostics, @enumFromInt(0));
-    defer cold.deinit();
-    try session.accept(&cold);
-    try std.testing.expect(!session.summary_cache.entries.contains(@enumFromInt(0)));
-    const helper = session.summary_cache.entries.get(@enumFromInt(1)).?;
-    const body = session.body_cache.entries.get(@enumFromInt(1)).?;
-    try std.testing.expect(!session.body_cache.entries.contains(@enumFromInt(0)));
-    const revision = session.summary_cache.next_revision;
-    {
-        var rejected = try session.prepareContinuation(&.{module}, &diagnostics, @enumFromInt(0));
-        defer rejected.deinit();
-        try std.testing.expectEqual(@as(u64, 1), rejected.checked.?.safety_stats.summary_evaluations);
-        try std.testing.expect(rejected.checked.?.safety_stats.summary_reused != 0);
-        try std.testing.expectEqual(@as(usize, 1), rejected.checked.?.safety_stats.bodies_reused);
-        try std.testing.expectEqual(@as(usize, 0), rejected.checked.?.safety_stats.bodies_checked);
-    }
-    try std.testing.expectEqual(revision, session.summary_cache.next_revision);
-    try std.testing.expect(helper == session.summary_cache.entries.get(@enumFromInt(1)).?);
-    var warm = try session.prepareContinuation(&.{module}, &diagnostics, @enumFromInt(0));
-    defer warm.deinit();
-    try std.testing.expectEqual(@as(u64, 1), warm.checked.?.safety_stats.summary_evaluations);
-    try std.testing.expect(warm.checked.?.safety_stats.summary_reused != 0);
-    try std.testing.expectEqual(@as(usize, 1), warm.checked.?.safety_stats.bodies_reused);
-    try session.accept(&warm);
-    try std.testing.expect(helper == session.summary_cache.entries.get(@enumFromInt(1)).?);
-    try std.testing.expect(body == session.body_cache.entries.get(@enumFromInt(1)).?);
-    try std.testing.expect(!diagnostics.hasErrors());
-}
-
-test "compilation session reuses summaries and releases rejected cache publications" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, reuseSummariesWithAllocationFailures, .{});
 }

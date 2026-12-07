@@ -1733,12 +1733,10 @@ test "interactive generic specializations retain completed evidence while new ty
         if (std.mem.eql(u8, graph.text(graph.declarationSourceName(graph.familyDeclaration(instance.parameterized_definition))), "dispatch")) break instance.function;
     } else return error.MissingDispatchSpecialization;
     const body = graph.function(first).body;
-    const proof = session.compiler.body_cache.entries.get(first);
     try session.submitDefinitions("implement Identify#(Second) (.identify = (.value: Second) -> (.result: Int32) { result = 42 })");
     try std.testing.expectEqual(@as(u64, 42), (try session.submitInput("dispatch#(Second)(.value = Second(.value = 0))")).?.value.runtime.integer);
     try std.testing.expectEqual(@as(u64, 7), (try session.submitInput("dispatch#(First)(.value = First(.value = 0))")).?.value.runtime.integer);
     try std.testing.expectEqual(body, graph.function(first).body);
-    try std.testing.expect(proof == session.compiler.body_cache.entries.get(first));
     try session.close();
 }
 
@@ -1753,14 +1751,12 @@ test "interactive dormant operation signatures complete at first selected use wi
         if (std.mem.eql(u8, graph.text(graph.declarationSourceName(graph.familyDeclaration(instance.parameterized_definition))), "forward")) break instance.function;
     } else return error.MissingForwardSignature;
     try std.testing.expect(graph.function(method).body == null);
-    try std.testing.expect(!session.compiler.body_cache.entries.contains(method));
     const saved = graph.checkpoint();
     const revision = session.compiler.revision;
     try std.testing.expectError(error.Reported, session.submitInput("Echo#(Box).echo(.value = Box(.value = 0))"));
     try std.testing.expectEqual(revision, session.compiler.revision);
     try std.testing.expectEqualDeep(saved, graph.checkpoint());
     try std.testing.expect(graph.function(method).body == null);
-    try std.testing.expect(!session.compiler.body_cache.entries.contains(method));
     // Merely registering a signature has not resolved its body. The selected
     // use can rely on evidence introduced after the generic definition.
     try session.submitDefinitions("implement Identify#(Box) (.identify = (.value: Box) -> (.result: Int32) { result = 42 })");

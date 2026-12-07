@@ -241,27 +241,8 @@ fn printStats(
 
     const safety = pipeline.global_safety_stats;
     std.debug.print("Safety\n", .{});
-    std.debug.print("  summary evaluations:  {d}\n", .{safety.summary_evaluations});
-    std.debug.print("  summary changes:      {d}\n", .{safety.summary_changes});
-    std.debug.print("  summary inference:    {d:.3} ms\n", .{milliseconds(safety.summary_inference_ns)});
-    std.debug.print("    outputs:            {d:.3} ms\n", .{milliseconds(safety.output_inference_ns)});
-    std.debug.print("    required-live:      {d:.3} ms\n", .{milliseconds(safety.required_live_inference_ns)});
-    std.debug.print("    post-states:        {d:.3} ms\n", .{milliseconds(safety.post_state_inference_ns)});
-    std.debug.print("    outcomes:           {d:.3} ms\n", .{milliseconds(safety.outcome_inference_ns)});
-    std.debug.print("    opaque storage:     {d:.3} ms\n", .{milliseconds(safety.opaque_inference_ns)});
-    std.debug.print("    capabilities:       {d:.3} ms\n", .{milliseconds(safety.capability_inference_ns)});
-    std.debug.print("      flow:             {d:.3} ms\n", .{milliseconds(safety.capability_flow_ns)});
-    std.debug.print("    guards:             {d:.3} ms\n", .{milliseconds(safety.guard_inference_ns)});
-    std.debug.print("  summary bytes requested: {d}\n", .{safety.summary_allocated_bytes});
-    std.debug.print("  retained worklist bytes: {d}\n", .{safety.summary_worklist_bytes});
-    std.debug.print("  virtual contract summary time: {d:.3} ms\n", .{milliseconds(safety.virtual_summary_ns)});
-    std.debug.print("  state copy time:      {d:.3} ms\n", .{milliseconds(safety.state_copy_ns)});
-    std.debug.print("  functions:            {d}\n", .{safety.functions});
-    std.debug.print("  calls:                {d}\n", .{safety.calls});
-    std.debug.print("  state clones:         {d}\n", .{safety.state_clones});
-    std.debug.print("  state elements copied:{d}\n", .{safety.state_elements_copied});
-    std.debug.print("  primitive calls:      {d}\n", .{safety.primitive_calls});
-    std.debug.print("  recursive edges:      {d}\n", .{safety.recursive_edges});
+    std.debug.print("  checked roots:        {d}\n", .{safety.functions});
+    std.debug.print("  effect alternatives:  {d}\n", .{safety.alternatives});
 
     if (generator) |gen| if (gen.collectStats()) |stats| {
         std.debug.print("Codegen\n", .{});
