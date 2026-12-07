@@ -79,6 +79,7 @@ pub const EffectSummary = struct {
             const a = self.classes.representative(left);
             const b = self.classes.representative(right);
             if (a == b) return true;
+            if (Property.isLexicalRegion(a) or Property.isLexicalRegion(b)) return false;
             const known = self.separated.get(aliasKey(a, b)) orelse return null;
             if (kind == .overlap and known != .overlap) return null;
             return false;
@@ -1366,6 +1367,8 @@ pub const EffectSummary = struct {
                 continue;
             }
             if (index >= ports.len) return error.InvalidInterface;
+            if (Property.isLexicalRegion(formal.region) and !std.meta.eql(formal, ports[index]))
+                return error.InvalidInterface;
             const actual = ports[index].kind;
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
             if (formal.kind.isControl() or formal.kind == .generation_snapshot) continue;
@@ -1597,7 +1600,8 @@ pub const EffectSummary = struct {
             if (input_count > public_count or public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
                 return error.InvalidInterface;
             for (source_ports[public_count..]) |property|
-                if (property.kind.followsStorageAlias()) return error.InvalidInterface;
+                if (property.kind.followsStorageAlias() and !Property.isLexicalRegion(property.region))
+                    return error.InvalidInterface;
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
@@ -5828,4 +5832,38 @@ test "compositional custody acquisition gives repeated calls independent identit
     try std.testing.expectEqual(.normal, try twice.executeChecked(allocator, &.{ 0, 1 }, &.{ vacant, vacant }, &output, 2));
     try std.testing.expect(first_invocation[0].custody != output[0].custody);
     try std.testing.expect(first_invocation[1].custody != output[1].custody);
+}
+
+test "compositional lexical storage stays private while its violations survive projection" {
+    const allocator = std.testing.allocator;
+    const external: Property = .{ .region = 0, .kind = .occupancy };
+    const local: Property = .{ .region = Property.lexicalRegion(0), .kind = .occupancy };
+    const interface = [_]Property{ external, local };
+
+    var initialize: InstructionList = .{};
+    defer initialize.deinit(allocator);
+    try initialize.emit(allocator, local, .{ .set = false });
+    var prefix = try EffectSummary.publish(allocator, &initialize, &interface);
+    defer prefix.deinit(allocator);
+    try std.testing.expectEqual(@as(?u32, 0), prefix.exitEntryCoordinate(0));
+
+    const diagnostic: DiagnosticId = @enumFromInt(0);
+    var requirements: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = external, .action = .{ .require = true } } },
+        .diagnostic = diagnostic,
+    }} };
+    var callee = try EffectSummary.publishInstructions(allocator, &.{external}, &requirements);
+    defer callee.deinit(allocator);
+    var bound = try callee.composeBound(allocator, &interface, &.{1}, &prefix, null);
+    defer bound.deinit(allocator);
+    const edges = [_]EffectSummary.FlowEdge{.{ .effect = &bound, .target = 1 }};
+    var closure = try EffectSummary.closeFlow(allocator, &interface, &.{ &edges, &.{} }, 0, 1);
+    defer closure.deinit(allocator);
+    var projected = try closure.projectLocals(allocator, &.{external}, 1);
+    defer projected.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), projected.effects.items.len);
+    const effect = &projected.effects.items[0];
+    try std.testing.expectEqualDeep(&[_]Property{external}, effect.ports);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = diagnostic }, effect.execute(&.{0}, &[_]bool{true}, &output, 1));
 }

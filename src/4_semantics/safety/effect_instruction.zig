@@ -5,6 +5,18 @@ pub const Property = struct {
     region: u32,
     kind: Kind,
 
+    const lexical_bit: u32 = 1 << 31;
+
+    /// A frame-local storage identity. Only the graph that owns the frame may
+    /// name it; published interprocedural boundaries use symbolic regions.
+    pub fn lexicalRegion(ordinal: u31) u32 {
+        return lexical_bit | @as(u32, ordinal);
+    }
+
+    pub fn isLexicalRegion(region: u32) bool {
+        return region & lexical_bit != 0;
+    }
+
     pub const Kind = enum {
         occupancy,
         authority,
@@ -49,7 +61,7 @@ pub const Property = struct {
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
             if (self == .variant_tag or source == .variant_tag) return self == source;
             if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
-            return self == source or (self.isBoolean() and source.isBoolean()) or
+            return self == source or (self.isCustody() and source.isCustody()) or (self.isBoolean() and source.isBoolean()) or
                 (self.isGeneration() and source.isGeneration());
         }
     };

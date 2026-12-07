@@ -320,6 +320,25 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
 
+            var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
+            defer cleanup_receivers.deinit(allocator);
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const node = graph.node(block.action.statement).content;
+                if (node != .auto_deinit_binding) continue;
+                const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+                if (cleanup.storage != .binding) continue;
+                const binding = cleanup.storage.binding;
+                if (!plainRecordFields(graph, graph.binding(binding).ty)) continue;
+                const entry = try cleanup_receivers.getOrPut(allocator, binding);
+                if (entry.found_existing) continue;
+                entry.value_ptr.* = @intCast(ports.items.len);
+                const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge);
+                try ports.appendSlice(allocator, &semantics.regionPorts(region));
+                for ([_]Property.Kind{ .generation_snapshot, .read_authority, .backing_valid }) |kind|
+                    try ports.append(allocator, .{ .region = region, .kind = kind });
+            }
+
             const Transition = struct { effect: EffectSummary, target: usize };
             const Row = struct {
                 transitions: std.ArrayList(Transition) = .empty,
@@ -531,6 +550,62 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
+                            }
+                            continue;
+                        }
+                    }
+                    if (statement_site) |statement| {
+                        const node = graph.node(statement).content;
+                        if (node == .auto_deinit_binding) {
+                            const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+                            if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
+                            const binding = cleanup.storage.binding;
+                            const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup;
+                            const owner = ownerPorts(region);
+                            const publication = try self.cleanupPublication(cleanup);
+                            if (publication) |callee| {
+                                var retire_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                    .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
+                                    .{ .operation = .{ .property = .{ .target = owner[1], .action = .{ .set = false } } } },
+                                } };
+                                var retire = try identity.publishOnInterface(allocator, &retire_stream);
+                                defer retire.deinit(allocator);
+                                if (callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity) {
+                                    try row.transitions.append(allocator, .{ .effect = retire.share(), .target = edge.destination });
+                                    continue;
+                                }
+                                const start = cleanup_receivers.get(binding) orelse return error.UnsupportedCleanup;
+                                const receiver_ports = ports.items[start..][0..cleanup_receiver_ports];
+                                var prefix = try bindCleanupReceiver(allocator, &identity, owner, receiver_ports);
+                                defer prefix.deinit(allocator);
+                                var mapping: [cleanup_receiver_ports]u32 = undefined;
+                                for (callee.inputs, &mapping) |formal, *slot| {
+                                    slot.* = for (receiver_ports, 0..) |actual, offset| {
+                                        if (actual.kind == formal.property.kind) break start + @as(u32, @intCast(offset));
+                                    } else return error.UnsupportedCleanup;
+                                }
+                                try row.transitions.ensureUnusedCapacity(allocator, callee.effects.effects.items.len + 1);
+                                var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = statement };
+                                for (callee.effects.effects.items) |*alternative| {
+                                    var bound = try alternative.composeBound(allocator, ports.items, &mapping, &prefix, .{
+                                        .context = &context,
+                                        .resolve = CallDiagnostics.resolve,
+                                    });
+                                    defer bound.deinit(allocator);
+                                    const complete = try bound.then(allocator, &retire);
+                                    row.transitions.appendAssumeCapacity(.{ .effect = complete, .target = edge.destination });
+                                }
+                                const vacant = try publishGuard(allocator, &identity, owner[1], false);
+                                row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
+                            } else {
+                                try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                const diagnostic = try recordDiagnostic(allocator, &sites, statement, unsupported_cleanup_step);
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
+                                    .operation = .{ .property = .{ .target = owner[1], .action = .{ .require = false } } },
+                                    .diagnostic = diagnostic,
+                                }} };
+                                const vacant = try identity.publishOnInterface(allocator, &instructions);
+                                row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
                             }
                             continue;
                         }
@@ -758,25 +833,6 @@ pub const ReducedRelocations = struct {
                                     break :blk identity.share();
                                 }
                             }
-                            if (node == .auto_deinit_binding) {
-                                const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
-                                if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
-                                const region = ownerRegion(boundary.items, value_ports.items, cleanup.storage.binding) orelse return error.UnsupportedCleanup;
-                                if (try self.cleanupCanRetireLexicalOwner(cleanup)) {
-                                    const owner = ownerPorts(region);
-                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                        .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
-                                        .{ .operation = .{ .property = .{ .target = owner[1], .action = .{ .set = false } } } },
-                                    } };
-                                    break :blk try identity.publishOnInterface(allocator, &instructions);
-                                }
-                                const diagnostic = try recordDiagnostic(allocator, &sites, statement, unsupported_cleanup_step);
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
-                                    .operation = .{ .property = .{ .target = ownerPorts(region)[1], .action = .{ .require = false } } },
-                                    .diagnostic = diagnostic,
-                                }} };
-                                break :blk try identity.publishOnInterface(allocator, &instructions);
-                            }
                             var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
                             defer lowered.releaseOperations(allocator);
                             try relocation.lowerStatement(&self.lowering, &lowered, statement);
@@ -937,60 +993,54 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn cleanupCanRetireLexicalOwner(self: *Publisher, cleanup: Graph.AutoDeinit) !bool {
-            // Complete lexical owners call the selected destructor. Any
-            // auxiliary inputs or structural cleanup need their own binding.
-            const callee = cleanup.deinit_fn orelse return false;
-            if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or cleanup.input == null) return false;
-            const function = self.lowering.graph.function(callee);
-            if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return false;
-            const arguments = relocation.completedArguments(self.lowering.graph, cleanup.input.?) catch return false;
-            if (arguments.len != 1) return false;
+        const cleanup_receiver_ports = semantics.properties_per_region + 3;
+
+        fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit) !?*const FlowPublication {
+            const callee = cleanup.deinit_fn orelse return null;
+            if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or cleanup.input == null) return null;
+            const graph = self.lowering.graph;
+            const function = graph.function(callee);
+            if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
+            const arguments = relocation.completedArguments(graph, cleanup.input.?) catch return null;
+            if (arguments.len != 1) return null;
             const prior_failure = self.failed_function;
             const publication = self.inferFlow(callee) catch |err| {
                 if (unsupportedFlow(err) != null) {
                     self.failed_function = prior_failure;
-                    return false;
+                    return null;
                 }
                 return err;
             };
             const effects = publication.effects.effects.items;
-            if (effects.len == 1 and effects[0].identity) return true;
-
-            // This receiver owns its entire storage and has no observable
-            // reference fields. Its scalar contents disappear at scope exit.
-            // Every reachable destructor obligation must still hold against
-            // the live, fully initialized and exclusively writable receiver.
-            const graph = self.lowering.graph;
-            if (!plainRecordFields(graph, graph.binding(cleanup.storage.binding).ty)) return false;
-            if (publication.outputs.len != 0 or publication.inputs.len != semantics.properties_per_region + 3) return false;
+            if (effects.len == 1 and effects[0].identity) return publication;
+            if (publication.outputs.len != 0 or publication.inputs.len != cleanup_receiver_ports) return null;
             const receiver = graph.binding_refs.items[function.input_bindings.start];
-            var mapping: [semantics.properties_per_region + 3]u32 = undefined;
-            var entry: [mapping.len]EffectSummary.Value = undefined;
-            for (publication.inputs, &mapping, &entry) |port, *mapped, *slot| {
-                if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return false;
-                mapped.* = 0;
-                slot.* = switch (port.property.kind) {
-                    .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = 0 } },
-                    .custody => .{ .custody = 0 },
-                    .occupancy, .authority, .read_authority, .backing_valid => .{ .boolean = true },
-                    else => return false,
-                };
+            for (publication.inputs) |port| {
+                if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return null;
             }
-            var normal = false;
-            for (effects) |*effect| {
-                if (!effect.has_normal_exit) return false;
-                var output: [entry.len]EffectSummary.Value = undefined;
-                switch (effect.execute(&mapping, &entry, &output, 1)) {
-                    .failure => return false,
-                    .disabled => continue,
-                    .normal => normal = true,
-                }
-                // Ordinary scalar writes do not appear in safety state.
-                // Anything else needs a binding that carries its effects.
-                if (!std.meta.eql(entry, output)) return false;
-            }
-            return normal;
+            if (!plainRecordFields(graph, graph.binding(cleanup.storage.binding).ty)) return null;
+            return publication;
+        }
+
+        fn bindCleanupReceiver(allocator: std.mem.Allocator, identity: *const EffectSummary, owner: [2]Property, receiver: []const Property) !EffectSummary {
+            const region = receiver[0].region;
+            const generation: Property = .{ .region = region, .kind = .generation };
+            const custody: Property = .{ .region = region, .kind = .custody };
+            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                guardInstruction(owner[1], true),
+                .{ .operation = .{ .property = .{ .target = generation, .action = .fresh } } },
+                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .generation_snapshot }, .source = generation, .action = .copy } } },
+                .{ .operation = .{ .property = .{ .target = custody, .source = owner[0], .action = .copy } } },
+                setBoolean(.{ .region = region, .kind = .occupancy }),
+                setBoolean(.{ .region = region, .kind = .authority }),
+                setBoolean(.{ .region = region, .kind = .read_authority }),
+                setBoolean(.{ .region = region, .kind = .backing_valid }),
+            } };
+            return identity.publishOnInterface(allocator, &instructions);
+        }
+
+        fn setBoolean(property: Property) effect_instruction.Instruction {
+            return .{ .operation = .{ .property = .{ .target = property, .action = .{ .set = true } } } };
         }
 
         const ReferenceBoundary = enum { input, result };
