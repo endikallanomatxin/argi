@@ -43,12 +43,13 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
+            error.UnsupportedCleanup => error.UnsupportedCleanup,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -743,8 +744,8 @@ pub const ReducedRelocations = struct {
                             }
                             if (node == .auto_deinit_binding) {
                                 const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
-                                if (cleanup.storage != .binding) return error.UnsupportedBody;
-                                const region = ownerRegion(boundary.items, value_ports.items, cleanup.storage.binding) orelse return error.UnsupportedBody;
+                                if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
+                                const region = ownerRegion(boundary.items, value_ports.items, cleanup.storage.binding) orelse return error.UnsupportedCleanup;
                                 if (try self.cleanupHasIdentityEffect(cleanup)) {
                                     const owner = ownerPorts(region);
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
@@ -883,7 +884,7 @@ pub const ReducedRelocations = struct {
                 for (effect.checks.items) |check| {
                     if (check.origin) |origin| {
                         if (sites.items[@intFromEnum(origin)].step == unsupported_cleanup_step)
-                            return error.UnsupportedBody;
+                            return error.UnsupportedCleanup;
                     }
                 }
                 if (!effect.has_normal_exit) continue;
@@ -929,8 +930,12 @@ pub const ReducedRelocations = struct {
             if (function.input.len != 1 or function.output.len != 0) return false;
             const arguments = relocation.completedArguments(self.lowering.graph, cleanup.input.?) catch return false;
             if (arguments.len != 1) return false;
+            const prior_failure = self.failed_function;
             const publication = self.inferFlow(callee) catch |err| {
-                if (unsupportedFlow(err) != null) return false;
+                if (unsupportedFlow(err) != null) {
+                    self.failed_function = prior_failure;
+                    return false;
+                }
                 return err;
             };
             const effects = publication.effects.effects.items;

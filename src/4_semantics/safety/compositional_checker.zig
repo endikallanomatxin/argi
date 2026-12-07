@@ -47,7 +47,7 @@ pub const Checker = struct {
         while (nodes.next()) |id| {
             const node = self.graph.node(id.*);
             switch (node.content) {
-                .auto_deinit_binding, .replacement => return self.reject(node.source, "execution cleanup proofs"),
+                .replacement => return self.reject(node.source, "replacement cleanup proofs"),
                 .virtual_call, .virtualize => return self.reject(node.source, "Virtual dispatch and contracts"),
                 else => {},
             }
@@ -75,6 +75,7 @@ pub const Checker = struct {
                 const reason = Reduced.unsupportedFlow(err) orelse return err;
                 return self.reject(failure_source, switch (reason) {
                     error.UnsupportedBody => "the effects in this function body",
+                    error.UnsupportedCleanup => "the reachable cleanup effects",
                     error.UnsupportedResultType => "this function's result type",
                     error.RecursiveEffect => "recursive function effects",
                 });

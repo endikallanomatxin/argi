@@ -393,7 +393,7 @@ pub const FrontendPipeline = struct {
         else if (returns_status)
             try std.fmt.allocPrint(self.allocator, "{s} = {s}({s})", .{ result, target, call_args })
         else
-            try std.fmt.allocPrint(self.allocator, "__main_result ::= {s}({s})", .{ target, call_args });
+            try std.fmt.allocPrint(self.allocator, "{s}({s})", .{ target, call_args });
         defer self.allocator.free(call);
         const with_system = try std.mem.replaceOwned(u8, self.allocator, template, "__ARGI_SYSTEM_SCOPE__", if (takes_system) entry_interface.system_scope else "");
         defer self.allocator.free(with_system);
