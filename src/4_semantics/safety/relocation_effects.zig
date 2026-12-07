@@ -39,10 +39,6 @@ pub const ReducedRelocations = struct {
         return .{ .region = snapshots.get(binding) orelse region, .kind = .generation_snapshot };
     }
 
-    fn observedGeneration(snapshots: *const Snapshots, binding: Graph.GlobalBindingId, region: u32) effect_instruction.Instruction.PropertyOperation {
-        return semantics.requireObservedGeneration(region, snapshot(snapshots, binding, region));
-    }
-
     const unsupported_cleanup_step = std.math.maxInt(u32) - 15;
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
@@ -459,11 +455,11 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = graph.node(argument).content;
                                     const reference = if (operand == .move_value and wholeOwnerResult(graph, graph.binding(formal.binding).ty))
-                                        try resolveReferenceValue(graph, allocator, boundary.items, &.{}, operand.move_value, formal.projections, true)
+                                        try resolveReferenceValue(graph, allocator, boundary.items, &.{}, &snapshots, operand.move_value, formal.projections, true)
                                     else
-                                        try resolveReference(graph, allocator, boundary.items, argument, formal.projections);
+                                        try resolveReference(graph, allocator, boundary.items, &snapshots, argument, formal.projections);
                                     const property: Property = if (formal.property.kind == .generation_snapshot)
-                                        snapshot(&snapshots, reference.binding, reference.region)
+                                        reference.observation
                                     else
                                         .{ .kind = formal.property.kind, .region = reference.region };
                                     slot.* = for (ports.items, 0..) |candidate, coordinate| {
@@ -646,8 +642,8 @@ pub const ReducedRelocations = struct {
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, path.input_index);
-                                        const reference = try resolveReference(graph, allocator, boundary.items, argument, &.{});
-                                        try requireLiveObservation(allocator, &snapshots, reference, statement, &sites, &reads);
+                                        const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
+                                        try requireLiveObservation(allocator, reference, statement, &sites, &reads);
                                     }
                                     for (accesses) |access| {
                                         if (access.mode != .read or access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
@@ -665,11 +661,11 @@ pub const ReducedRelocations = struct {
                                 graph.function(node.function_call.callee).safety_primitive == .relocate)
                             {
                                 const operands = try semantics.operandExpressions(graph, node.function_call);
-                                const from = try resolveReference(graph, allocator, boundary.items, operands[0], &.{});
-                                const to = try resolveReference(graph, allocator, boundary.items, operands[1], &.{});
+                                const from = try resolveReference(graph, allocator, boundary.items, &snapshots, operands[0], &.{});
+                                const to = try resolveReference(graph, allocator, boundary.items, &snapshots, operands[1], &.{});
                                 var recipe = semantics.observedRelocation(.{ from.region, to.region }, .{
-                                    snapshot(&snapshots, from.binding, from.region),
-                                    snapshot(&snapshots, to.binding, to.region),
+                                    from.observation,
+                                    to.observation,
                                 });
                                 for (recipe.storage[0..recipe.len]) |*instruction| {
                                     if (instruction.diagnostic) |diagnostic| {
@@ -690,12 +686,12 @@ pub const ReducedRelocations = struct {
                                         value_shape.projectedType(graph, pointer.pointer.child, projection) == null)
                                         return error.UnsupportedBody;
                                 }
-                                const reference = try resolveReference(graph, allocator, boundary.items, assignment.pointer, &.{});
+                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, assignment.pointer, &.{});
                                 const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, observedGeneration(&snapshots, reference.binding, region));
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, reference.generationCheck());
                                 if (assignment.index) |offset|
                                     try self.requirePlainValue(allocator, graph, offset, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try self.requirePlainValue(allocator, graph, assignment.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
@@ -719,16 +715,16 @@ pub const ReducedRelocations = struct {
                                 if (snapshots.get(local)) |region| {
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
                                     const base = try readBorrowBase(graph, initializer);
-                                    const source = try resolveReference(graph, allocator, boundary.items, base, &.{});
+                                    const source = try resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{});
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     if (base != initializer) {
-                                        try requireLiveObservation(allocator, &snapshots, source, initializer, &sites, &operations);
+                                        try requireLiveObservation(allocator, source, initializer, &sites, &operations);
                                         try appendAccessCheck(allocator, &sites, &operations, initializer, DiagnosticSite.read_authority_step, booleanCheck(source.region, .read_authority));
                                     }
                                     try operations.append(allocator, .{ .operation = .{ .property = .{
                                         .target = snapshot(&snapshots, local, region),
-                                        .source = snapshot(&snapshots, source.binding, source.region),
+                                        .source = source.observation,
                                         .action = .copy,
                                     } } });
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -1139,7 +1135,7 @@ pub const ReducedRelocations = struct {
                 .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                 .struct_field_access => {
                     if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
-                    _ = try resolveReference(graph, allocator, boundary, expression, &.{});
+                    _ = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
                 },
                 .struct_value_literal => |record| {
                     const shape = value_shape.describe(graph, ty);
@@ -1153,7 +1149,14 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        const ReferenceOperand = struct { binding: Graph.GlobalBindingId, region: u32 };
+        const ReferenceOperand = struct {
+            region: u32,
+            observation: Property,
+
+            fn generationCheck(self: ReferenceOperand) effect_instruction.Instruction.PropertyOperation {
+                return semantics.requireObservedGeneration(self.region, self.observation);
+            }
+        };
 
         fn appendObservationCopies(
             graph: *const Graph.GlobalSemanticGraph,
@@ -1177,11 +1180,11 @@ pub const ReducedRelocations = struct {
                     try path.appendSlice(allocator, leaf.projections);
                     break :projected path.items;
                 };
-                const reference = try resolveReferenceValue(graph, allocator, boundary, values, operand, projections, owner_move);
+                const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, operand, projections, owner_move);
                 const destinations = referencePorts(leaf.property.region);
                 const sources = [3]Property{
                     .{ .region = reference.region, .kind = .reference_origin },
-                    snapshot(snapshots, reference.binding, reference.region),
+                    reference.observation,
                     .{ .region = reference.region, .kind = .backing_valid },
                 };
                 for (destinations, sources) |destination, origin|
@@ -1189,11 +1192,11 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, expression: Site, fields: []const Projection) !ReferenceOperand {
-            return resolveReferenceValue(graph, allocator, boundary, &.{}, expression, fields, false);
+        fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
+            return resolveReferenceValue(graph, allocator, boundary, &.{}, snapshots, expression, fields, false);
         }
 
-        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, expression: Site, fields: []const Projection, owner_move: bool) !ReferenceOperand {
+        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_move: bool) !ReferenceOperand {
             var reverse: std.ArrayList(Projection) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
@@ -1240,7 +1243,7 @@ pub const ReducedRelocations = struct {
                                 else
                                     suffix[index - reverse.items.len];
                                 if (!projection.eql(expected)) break;
-                            } else return .{ .binding = binding, .region = port.property.region };
+                            } else return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
                         }
                     }
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
@@ -1248,7 +1251,7 @@ pub const ReducedRelocations = struct {
                     for (0..graph.bindings.items.len) |_| {
                         for (boundary) |port| {
                             if (port.binding == origin and port.projections.len == 0 and port.property.kind == .generation)
-                                return .{ .binding = binding, .region = port.property.region };
+                                return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
                         }
                         origin = try referenceAliasBinding(graph, origin);
                     }
@@ -1500,25 +1503,33 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            const base = try readBorrowBase(graph, pointer);
-            const reference: ReferenceOperand = reference: {
-                if (graph.node(base).content == .binding_use) {
-                    const binding = graph.node(base).content.binding_use;
-                    if (snapshots.contains(binding)) {
-                        const initializer = graph.binding(binding).initialization orelse return error.UnsupportedBody;
-                        const parent = try readBorrowBase(graph, initializer);
-                        if (parent != initializer) {
-                            const source = try resolveReference(graph, allocator, boundary, parent, &.{});
-                            break :reference .{ .binding = binding, .region = source.region };
-                        }
-                    }
-                }
-                break :reference try resolveReference(graph, allocator, boundary, base, &.{});
-            };
+            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
             const region = reference.region;
-            try requireLiveObservation(allocator, snapshots, reference, site, sites, operations);
+            try requireLiveObservation(allocator, reference, site, sites, operations);
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+        }
+
+        fn resolveReadReference(
+            graph: *const Graph.GlobalSemanticGraph,
+            allocator: std.mem.Allocator,
+            boundary: []const FlowPublication.Port,
+            snapshots: *const Snapshots,
+            pointer: Site,
+        ) !ReferenceOperand {
+            const base = try readBorrowBase(graph, pointer);
+            if (graph.node(base).content == .binding_use) {
+                const binding = graph.node(base).content.binding_use;
+                if (snapshots.contains(binding)) {
+                    const initializer = graph.binding(binding).initialization orelse return error.UnsupportedBody;
+                    const parent = try readBorrowBase(graph, initializer);
+                    if (parent != initializer) {
+                        const source = try resolveReference(graph, allocator, boundary, snapshots, parent, &.{});
+                        return .{ .region = source.region, .observation = snapshot(snapshots, binding, source.region) };
+                    }
+                }
+            }
+            return resolveReference(graph, allocator, boundary, snapshots, base, &.{});
         }
 
         // This is a conservative read footprint. It conveys no projected
@@ -1540,7 +1551,6 @@ pub const ReducedRelocations = struct {
 
         fn requireLiveObservation(
             allocator: std.mem.Allocator,
-            snapshots: *const Snapshots,
             reference: ReferenceOperand,
             site: Site,
             sites: *std.ArrayList(DiagnosticSite),
@@ -1548,7 +1558,7 @@ pub const ReducedRelocations = struct {
         ) !void {
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, observedGeneration(snapshots, reference.binding, region));
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, reference.generationCheck());
         }
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {
