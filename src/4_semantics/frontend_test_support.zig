@@ -2770,7 +2770,10 @@ test "sparse compositional graph preserves reference read obligations across cal
                         if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "drop_mutating"))
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
-                    try std.testing.expectError(error.UnsupportedBody, publisher.inferFlow(drop_mutating));
+                    const mutating_cleanup = try publisher.inferFlow(drop_mutating);
+                    try std.testing.expectEqual(@as(usize, 1), mutating_cleanup.effects.effects.items.len);
+                    const effect = &mutating_cleanup.effects.effects.items[0];
+                    try std.testing.expect(effect.exitIsBooleanConstant(1, false));
                 }
 
                 const pair = for (graph.functions.items, 0..) |item, index| {
@@ -2937,7 +2940,7 @@ test "production compositional safety creates and moves lexical owners" {
     const prefix =
         \\Owner := (.number: Int32)
         \\implement Deinit#(Owner) (
-        \\    .deinit = (.self: $&Owner) -> () {}
+        \\    .deinit = (.self: $&Owner) -> () { self&.number = self&.number + 1 }
         \\)
         \\make := () -> (.result: Owner) {
         \\    value: Owner = (.number = 7)
@@ -2970,5 +2973,25 @@ test "production compositional safety creates and moves lexical owners" {
         .name = "lexical_owner_repeated_move",
         .files = &.{.{ .path = "main.rg", .code = negative }},
         .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+    });
+}
+
+test "production compositional safety rejects cleanup outside the owned receiver" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "nonlocal_cleanup_effect",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\counter :: Int32 = 0
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () { counter = counter + 1 }
+        \\)
+        \\main := () -> () {
+        \\    value: Owner = (.number = 7)
+        \\}
+        }},
+        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects" },
     });
 }

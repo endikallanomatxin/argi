@@ -696,14 +696,15 @@ pub const ReducedRelocations = struct {
                             if (storeOperand(graph, statement)) |assignment| {
                                 const pointer_type = graph.node(assignment.pointer).ty orelse return error.UnsupportedBody;
                                 const pointer = graph.semanticType(pointer_type);
-                                if (pointer != .pointer or pointer.pointer.mutability != .read_write or
-                                    valueFact(graph, pointer.pointer.child) == null)
+                                if (pointer != .pointer or pointer.pointer.mutability != .read_write)
                                     return error.UnsupportedBody;
+                                const pointee = pointer.pointer.child;
                                 if (assignment.projection) |projection| {
-                                    if (!value_shape.isPlainValue(graph, pointer.pointer.child) or
-                                        value_shape.projectedType(graph, pointer.pointer.child, projection) == null)
+                                    if (!value_shape.isPlainValue(graph, pointee) and !plainRecordFields(graph, pointee))
                                         return error.UnsupportedBody;
-                                }
+                                    const projected = value_shape.projectedType(graph, pointee, projection) orelse return error.UnsupportedBody;
+                                    if (!value_shape.isPlainValue(graph, projected)) return error.UnsupportedBody;
+                                } else if (valueFact(graph, pointee) == null) return error.UnsupportedBody;
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, assignment.pointer, &.{});
                                 const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -761,7 +762,7 @@ pub const ReducedRelocations = struct {
                                 const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
                                 if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
                                 const region = ownerRegion(boundary.items, value_ports.items, cleanup.storage.binding) orelse return error.UnsupportedCleanup;
-                                if (try self.cleanupHasIdentityEffect(cleanup)) {
+                                if (try self.cleanupCanRetireLexicalOwner(cleanup)) {
                                     const owner = ownerPorts(region);
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
                                         .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
@@ -936,13 +937,13 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn cleanupHasIdentityEffect(self: *Publisher, cleanup: Graph.AutoDeinit) !bool {
+        fn cleanupCanRetireLexicalOwner(self: *Publisher, cleanup: Graph.AutoDeinit) !bool {
             // Complete lexical owners call the selected destructor. Any
             // auxiliary inputs or structural cleanup need their own binding.
             const callee = cleanup.deinit_fn orelse return false;
             if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or cleanup.input == null) return false;
             const function = self.lowering.graph.function(callee);
-            if (function.input.len != 1 or function.output.len != 0) return false;
+            if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return false;
             const arguments = relocation.completedArguments(self.lowering.graph, cleanup.input.?) catch return false;
             if (arguments.len != 1) return false;
             const prior_failure = self.failed_function;
@@ -954,17 +955,56 @@ pub const ReducedRelocations = struct {
                 return err;
             };
             const effects = publication.effects.effects.items;
-            return effects.len == 1 and effects[0].identity;
+            if (effects.len == 1 and effects[0].identity) return true;
+
+            // This receiver owns its entire storage and has no observable
+            // reference fields. Its scalar contents disappear at scope exit.
+            // Every reachable destructor obligation must still hold against
+            // the live, fully initialized and exclusively writable receiver.
+            const graph = self.lowering.graph;
+            if (!plainRecordFields(graph, graph.binding(cleanup.storage.binding).ty)) return false;
+            if (publication.outputs.len != 0 or publication.inputs.len != semantics.properties_per_region + 3) return false;
+            const receiver = graph.binding_refs.items[function.input_bindings.start];
+            var mapping: [semantics.properties_per_region + 3]u32 = undefined;
+            var entry: [mapping.len]EffectSummary.Value = undefined;
+            for (publication.inputs, &mapping, &entry) |port, *mapped, *slot| {
+                if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return false;
+                mapped.* = 0;
+                slot.* = switch (port.property.kind) {
+                    .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = 0 } },
+                    .custody => .{ .custody = 0 },
+                    .occupancy, .authority, .read_authority, .backing_valid => .{ .boolean = true },
+                    else => return false,
+                };
+            }
+            var normal = false;
+            for (effects) |*effect| {
+                if (!effect.has_normal_exit) return false;
+                var output: [entry.len]EffectSummary.Value = undefined;
+                switch (effect.execute(&mapping, &entry, &output, 1)) {
+                    .failure => return false,
+                    .disabled => continue,
+                    .normal => normal = true,
+                }
+                // Ordinary scalar writes do not appear in safety state.
+                // Anything else needs a binding that carries its effects.
+                if (!std.meta.eql(entry, output)) return false;
+            }
+            return normal;
         }
 
         const ReferenceBoundary = enum { input, result };
 
         fn plainOwnerRecord(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
-            if (!recordHasIndependentFields(graph, ty)) return false;
             const literal = graph.node(initializer).content;
             if (literal != .struct_value_literal or literal.struct_value_literal.assumed_fields.len != 0) return false;
             const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
-            if (fields.len != literal.struct_value_literal.fields.len) return false;
+            return fields.len == literal.struct_value_literal.fields.len and plainRecordFields(graph, ty);
+        }
+
+        fn plainRecordFields(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
+            if (!recordHasIndependentFields(graph, ty)) return false;
+            const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
             for (graph.fields.items[fields.start..][0..fields.len]) |field|
                 if (!value_shape.isPlainValue(graph, field.ty)) return false;
             return true;
