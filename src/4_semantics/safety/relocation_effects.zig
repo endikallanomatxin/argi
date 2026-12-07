@@ -240,6 +240,17 @@ pub const ReducedRelocations = struct {
             const public_count = ports.items.len;
             var snapshots: Snapshots = .empty;
             defer snapshots.deinit(allocator);
+            var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
+            defer addressed.deinit(allocator);
+            var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
+            defer body_nodes.deinit();
+            var node_keys = body_nodes.keyIterator();
+            while (node_keys.next()) |site| {
+                const node = graph.node(site.*).content;
+                if (node != .address_of) continue;
+                const target = graph.node(node.address_of).content;
+                if (target == .binding_use) try addressed.put(allocator, target.binding_use, {});
+            }
             var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
             defer captured_results.deinit(allocator);
             for (flow.blocks) |block| {
@@ -276,6 +287,16 @@ pub const ReducedRelocations = struct {
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
+                if (addressed.contains(node.binding_declaration) and valueFact(graph, binding.ty) == .initialization) {
+                    const local = node.binding_declaration;
+                    if (!locals.contains(local)) {
+                        const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(local)) orelse return error.GraphTooLarge);
+                        try locals.put(allocator, local, @intCast(ports.items.len));
+                        try snapshots.put(allocator, local, region);
+                        try appendStoragePorts(allocator, &ports, region);
+                    }
+                    continue;
+                }
                 const initializer = binding.initialization;
                 if (initializer) |value| {
                     if (checkedObservationCall(graph, callProjection(graph, value).site) != null)
@@ -302,7 +323,7 @@ pub const ReducedRelocations = struct {
                 {
                     const local = node.binding_declaration;
                     if (!snapshots.contains(local)) {
-                        const region = std.math.cast(u32, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
+                        const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
                         try snapshots.put(allocator, local, region);
                         try ports.append(allocator, snapshot(&snapshots, local, region));
                     }
@@ -334,9 +355,7 @@ pub const ReducedRelocations = struct {
                 if (entry.found_existing) continue;
                 entry.value_ptr.* = @intCast(ports.items.len);
                 const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge);
-                try ports.appendSlice(allocator, &semantics.regionPorts(region));
-                for ([_]Property.Kind{ .generation_snapshot, .read_authority, .backing_valid }) |kind|
-                    try ports.append(allocator, .{ .region = region, .kind = kind });
+                try appendStoragePorts(allocator, &ports, region);
             }
 
             const Transition = struct { effect: EffectSummary, target: usize };
@@ -480,7 +499,7 @@ pub const ReducedRelocations = struct {
                                         try resolveReferenceValue(graph, allocator, boundary.items, &.{}, &snapshots, operand.move_value, formal.projections, true)
                                     else
                                         try resolveReference(graph, allocator, boundary.items, &snapshots, argument, formal.projections);
-                                    const property: Property = if (formal.property.kind == .generation_snapshot)
+                                    const property: Property = if (formal.property.kind == .generation_snapshot and reference.observation.kind != .generation)
                                         reference.observation
                                     else
                                         .{ .kind = formal.property.kind, .region = reference.region };
@@ -612,7 +631,21 @@ pub const ReducedRelocations = struct {
                     }
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                     const effect = switch (block.action) {
-                        .none, .leave_scope => identity.share(),
+                        .none => identity.share(),
+                        .leave_scope => |scope| blk: {
+                            const block_nodes = graph.blocks.items[@intFromEnum(scope)].nodes;
+                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer operations.deinit(allocator);
+                            for (graph.node_refs.items[block_nodes.start..][0..block_nodes.len]) |site| {
+                                const node = graph.node(site).content;
+                                if (node != .binding_declaration) continue;
+                                const region = lexicalBindingRegion(&snapshots, node.binding_declaration) orelse continue;
+                                try operations.append(allocator, booleanWrite(.{ .region = region, .kind = .backing_valid }, false));
+                            }
+                            if (operations.items.len == 0) break :blk identity.share();
+                            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                            break :blk try identity.publishOnInterface(allocator, &instructions);
+                        },
                         .statement => |statement| blk: {
                             if (write) |update| {
                                 const target = ports.items[update.target];
@@ -685,6 +718,15 @@ pub const ReducedRelocations = struct {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     try self.requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                    const statement_node = graph.node(statement).content;
+                                    if (statement_node == .binding_declaration and Property.isLexicalRegion(target.region) and target.kind == .occupancy) {
+                                        const binding = graph.binding(statement_node.binding_declaration);
+                                        try operations.appendSlice(allocator, &startLexicalStorage(target.region, binding.mutability != .constant));
+                                        try operations.append(allocator, .{ .operation = .{ .property = .{
+                                            .target = .{ .region = target.region, .kind = .custody },
+                                            .action = .clear_custody,
+                                        } } });
+                                    }
                                     const bit = if (update.kind == .choice_tag)
                                         try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
                                     else
@@ -806,6 +848,15 @@ pub const ReducedRelocations = struct {
                             }
                             if (node == .binding_declaration) {
                                 const local = node.binding_declaration;
+                                if (lexicalBindingRegion(&snapshots, local)) |region| {
+                                    if (graph.binding(local).initialization != null) return error.UnsupportedBody;
+                                    var stream = startLexicalStorage(region, graph.binding(local).mutability != .constant) ++ [_]effect_instruction.Instruction{
+                                        booleanWrite(.{ .region = region, .kind = .occupancy }, false),
+                                        .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .action = .clear_custody } } },
+                                    };
+                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &stream };
+                                    break :blk try identity.publishOnInterface(allocator, &instructions);
+                                }
                                 if (snapshots.get(local)) |region| {
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
                                     const base = try readBorrowBase(graph, initializer);
@@ -1022,25 +1073,39 @@ pub const ReducedRelocations = struct {
             return publication;
         }
 
+        fn appendStoragePorts(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32) !void {
+            try ports.appendSlice(allocator, &semantics.regionPorts(region));
+            for ([_]Property.Kind{ .generation_snapshot, .read_authority, .backing_valid }) |kind|
+                try ports.append(allocator, .{ .region = region, .kind = kind });
+        }
+
+        fn lexicalBindingRegion(snapshots: *const Snapshots, binding: Graph.GlobalBindingId) ?u32 {
+            const region = snapshots.get(binding) orelse return null;
+            return if (Property.isLexicalRegion(region)) region else null;
+        }
+
+        fn startLexicalStorage(region: u32, writable: bool) [4]effect_instruction.Instruction {
+            return .{
+                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .generation }, .action = .fresh } } },
+                booleanWrite(.{ .region = region, .kind = .authority }, writable),
+                booleanWrite(.{ .region = region, .kind = .read_authority }, true),
+                booleanWrite(.{ .region = region, .kind = .backing_valid }, true),
+            };
+        }
+
         fn bindCleanupReceiver(allocator: std.mem.Allocator, identity: *const EffectSummary, owner: [2]Property, receiver: []const Property) !EffectSummary {
             const region = receiver[0].region;
-            const generation: Property = .{ .region = region, .kind = .generation };
-            const custody: Property = .{ .region = region, .kind = .custody };
-            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                guardInstruction(owner[1], true),
-                .{ .operation = .{ .property = .{ .target = generation, .action = .fresh } } },
-                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .generation_snapshot }, .source = generation, .action = .copy } } },
-                .{ .operation = .{ .property = .{ .target = custody, .source = owner[0], .action = .copy } } },
-                setBoolean(.{ .region = region, .kind = .occupancy }),
-                setBoolean(.{ .region = region, .kind = .authority }),
-                setBoolean(.{ .region = region, .kind = .read_authority }),
-                setBoolean(.{ .region = region, .kind = .backing_valid }),
-            } };
+            const instructions_ = [_]effect_instruction.Instruction{guardInstruction(owner[1], true)} ++ startLexicalStorage(region, true) ++ [_]effect_instruction.Instruction{
+                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .generation_snapshot }, .source = .{ .region = region, .kind = .generation }, .action = .copy } } },
+                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .source = owner[0], .action = .copy } } },
+                booleanWrite(.{ .region = region, .kind = .occupancy }, true),
+            };
+            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &instructions_ };
             return identity.publishOnInterface(allocator, &instructions);
         }
 
-        fn setBoolean(property: Property) effect_instruction.Instruction {
-            return .{ .operation = .{ .property = .{ .target = property, .action = .{ .set = true } } } };
+        fn booleanWrite(property: Property, value: bool) effect_instruction.Instruction {
+            return .{ .operation = .{ .property = .{ .target = property, .action = .{ .set = value } } } };
         }
 
         const ReferenceBoundary = enum { input, result };
@@ -1256,6 +1321,15 @@ pub const ReducedRelocations = struct {
                 return self.requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
             switch (operand.content) {
                 .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
+                .address_of => {
+                    const reference = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
+                    if (reference.observation.kind != .generation) return error.UnsupportedBody;
+                    try reads.append(allocator, .{ .operation = .{ .property = .{
+                        .target = .{ .region = reference.region, .kind = .generation_snapshot },
+                        .source = reference.observation,
+                        .action = .copy,
+                    } } });
+                },
                 .struct_field_access => {
                     if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
                     _ = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
@@ -1304,6 +1378,7 @@ pub const ReducedRelocations = struct {
                     break :projected path.items;
                 };
                 const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, operand, projections, owner_move);
+                if (Property.isLexicalRegion(reference.region)) return error.UnsupportedBody;
                 const destinations = referencePorts(leaf.property.region);
                 const sources = [3]Property{
                     .{ .region = reference.region, .kind = .reference_origin },
@@ -1325,6 +1400,13 @@ pub const ReducedRelocations = struct {
             var current = expression;
             var suffix = fields;
             while (true) switch (graph.node(current).content) {
+                .address_of => |target| {
+                    if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
+                    const place = graph.node(target).content;
+                    if (place != .binding_use) return error.UnsupportedBody;
+                    const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
+                    return .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
+                },
                 .struct_field_access => |field| {
                     const base = graph.node(field.value).content;
                     const direct_result = base == .function_call and field.field_index == 0 and
@@ -1370,13 +1452,27 @@ pub const ReducedRelocations = struct {
                         }
                     }
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
-                    var origin = try referenceAliasBinding(graph, binding);
+                    var origin = binding;
                     for (0..graph.bindings.items.len) |_| {
+                        const declaration = graph.binding(origin);
+                        if (declaration.mutability == .constant and !declaration.deferred_initialization) {
+                            if (declaration.initialization) |initializer| {
+                                const node = graph.node(initializer).content;
+                                if (node == .address_of) {
+                                    const place = graph.node(node.address_of).content;
+                                    if (place == .binding_use) {
+                                        const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
+                                        if (!snapshots.contains(binding)) return error.UnsupportedBody;
+                                        return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
+                                    }
+                                }
+                            }
+                        }
+                        origin = try referenceAliasBinding(graph, origin);
                         for (boundary) |port| {
                             if (port.binding == origin and port.projections.len == 0 and port.property.kind == .generation)
                                 return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
                         }
-                        origin = try referenceAliasBinding(graph, origin);
                     }
                     return error.UnsupportedBody;
                 },
@@ -1660,13 +1756,13 @@ pub const ReducedRelocations = struct {
         fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
-                const ty = graph.node(base).ty orelse return error.UnsupportedBody;
-                const shape = value_shape.describe(graph, ty);
-                if (shape != .reference or shape.reference.mutability != .read_only) return error.UnsupportedBody;
                 var place = graph.node(graph.node(base).content.address_of).content;
                 while (place == .struct_field_access)
                     place = graph.node(place.struct_field_access.value).content;
                 if (place != .dereference) break;
+                const ty = graph.node(base).ty orelse return error.UnsupportedBody;
+                const shape = value_shape.describe(graph, ty);
+                if (shape != .reference or shape.reference.mutability != .read_only) return error.UnsupportedBody;
                 base = place.dereference.pointer;
             }
             return base;

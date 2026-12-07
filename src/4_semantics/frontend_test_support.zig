@@ -2995,3 +2995,52 @@ test "production compositional safety rejects cleanup outside the owned receiver
         .diagnostic = .{ .message = "does not yet support the reachable cleanup effects" },
     });
 }
+
+test "production compositional safety composes borrows of lexical storage" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\read_value := (.source: &Int32) -> (.result: Int32) {
+        \\    result = source&
+        \\}
+        \\write_value := (.destination: $&Int32, .value: Int32) -> () {
+        \\    destination& = value
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    value :: Int32
+        \\    alias := $&value
+        \\    observer := &value
+    ;
+    const positive = prefix ++ "\n    write_value(.destination = alias, .value = 7)\n    status_code = read_value(observer)\n}";
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "lexical_borrow_initialized_by_call",
+        .files = &.{.{ .path = "main.rg", .code = positive }},
+    }, .{}));
+    const negative = prefix ++ "\n    status_code = read_value(&value)\n}";
+    _ = try environment.check(.{
+        .name = "lexical_borrow_uninitialized_read",
+        .files = &.{.{ .path = "main.rg", .code = negative }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
+test "production compositional safety rejects returning a lexical loan" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "escaping_lexical_borrow",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\escape := () -> (.result: &Int32) {
+        \\    value: Int32 = 7
+        \\    result = &value
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    borrowed := escape()
+        \\    status_code = borrowed&
+        \\}
+        }},
+        .diagnostic = .{ .message = "does not yet support the effects in this function body" },
+    });
+}
