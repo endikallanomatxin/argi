@@ -220,12 +220,12 @@ const SafetyDecision = @import("4_semantics/safety/decision_transformer.zig");
 
 fn measureEffectDags(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
     const Graph = @import("4_semantics/global/graph.zig");
-    const Publisher = @import("4_semantics/safety/relocation_effects.zig").ReducedRelocations.Publisher;
+    const Reduced = @import("4_semantics/safety/relocation_effects.zig").ReducedRelocations;
     const AllocationCounter = @import("1_base/profile.zig").AllocationCounter;
     var requested: u64 = 0;
     var live: AllocationCounter.LiveBytes = .{};
     var counter: AllocationCounter = .{ .child = allocator, .requested_bytes = &requested, .live = &live };
-    var publisher = Publisher.init(counter.allocator(), &pipeline.global_graph.?);
+    var publisher = Reduced.Publisher.init(counter.allocator(), &pipeline.global_graph.?);
     defer publisher.deinit();
     var failures: std.StringHashMapUnmanaged(usize) = .empty;
     defer failures.deinit(allocator);
@@ -244,11 +244,13 @@ fn measureEffectDags(io: std.Io, allocator: std.mem.Allocator, pipeline: *const 
         const result = publisher.inferFlow(id);
         elapsed += start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
         const publication = result catch |err| {
-            switch (err) {
-                error.UnsupportedBody, error.UnsupportedResultType, error.RecursiveEffect => {},
-                else => return err,
-            }
-            const entry = try failures.getOrPutValue(allocator, @errorName(err), 0);
+            const reason = Reduced.unsupportedFlow(err) orelse {
+                std.debug.print("effect_dag_error function={s} id={d} reason={s}\n", .{
+                    graph.text(graph.declarationSourceName(function.declaration)), index, @errorName(err),
+                });
+                return err;
+            };
+            const entry = try failures.getOrPutValue(allocator, @errorName(reason), 0);
             entry.value_ptr.* += 1;
             unsupported += 1;
             continue;

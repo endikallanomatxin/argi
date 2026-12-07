@@ -1576,13 +1576,13 @@ pub const Infer = struct {
     }
 
     fn effectPublication(self: *Infer, function_id: graph_mod.GlobalFunctionId) !?*const @import("relocation_effects.zig").ReducedRelocations.FlowPublication {
+        const Reduced = @import("relocation_effects.zig").ReducedRelocations;
         if (self.effect_publisher == null)
-            self.effect_publisher = @import("relocation_effects.zig").ReducedRelocations.Publisher.init(self.storage_allocator, self.graph);
+            self.effect_publisher = Reduced.Publisher.init(self.storage_allocator, self.graph);
         const publisher = &self.effect_publisher.?;
-        return publisher.inferFlow(function_id) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            // A graph proof is optional for bodies outside its current domain.
-            else => return null,
+        return publisher.inferFlow(function_id) catch |err| {
+            if (Reduced.unsupportedFlow(err) != null) return null;
+            return err;
         };
     }
 

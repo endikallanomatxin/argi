@@ -47,6 +47,18 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedResultType, RecursiveEffect };
+
+    /// Only known limitations may fall back to the production analysis.
+    pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
+        return switch (err) {
+            error.UnsupportedBody => error.UnsupportedBody,
+            error.UnsupportedResultType => error.UnsupportedResultType,
+            error.RecursiveEffect => error.RecursiveEffect,
+            else => null,
+        };
+    }
+
     /// One publication session per immutable Semantic Graph.
     pub const Publisher = struct {
         lowering: relocation.RelocationSummaries,
@@ -55,7 +67,7 @@ pub const ReducedRelocations = struct {
 
         const FlowEntry = union(enum) {
             pending,
-            unsupported: error{ UnsupportedBody, UnsupportedResultType },
+            unsupported: UnsupportedFlow,
             published: *FlowPublication,
         };
 
@@ -101,10 +113,7 @@ pub const ReducedRelocations = struct {
             const publication = try allocator.create(FlowPublication);
             errdefer allocator.destroy(publication);
             publication.* = self.compileFlow(function) catch |err| {
-                switch (err) {
-                    error.UnsupportedBody, error.UnsupportedResultType => |reason| self.flows.getPtr(function).?.* = .{ .unsupported = reason },
-                    else => {},
-                }
+                if (unsupportedFlow(err)) |reason| self.flows.getPtr(function).?.* = .{ .unsupported = reason };
                 return err;
             };
             self.flows.getPtr(function).?.* = .{ .published = publication };
@@ -922,9 +931,9 @@ pub const ReducedRelocations = struct {
             if (function.input.len != 1 or function.output.len != 0) return false;
             const arguments = relocation.completedArguments(self.lowering.graph, cleanup.input.?) catch return false;
             if (arguments.len != 1) return false;
-            const publication = self.inferFlow(callee) catch |err| switch (err) {
-                error.UnsupportedBody, error.UnsupportedResultType, error.RecursiveEffect => return false,
-                else => return err,
+            const publication = self.inferFlow(callee) catch |err| {
+                if (unsupportedFlow(err) != null) return false;
+                return err;
             };
             const effects = publication.effects.effects.items;
             return effects.len == 1 and effects[0].identity;
