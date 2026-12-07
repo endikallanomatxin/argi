@@ -3044,3 +3044,51 @@ test "production compositional safety rejects returning a lexical loan" {
         .diagnostic = .{ .message = "does not yet support the effects in this function body" },
     });
 }
+
+test "production compositional safety preserves returned lexical loans through calls" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\forward := (.source: &Int32) -> (.result: &Int32) { result = source }
+        \\read_value := (.source: &Int32) -> (.result: Int32) { result = source& }
+    ;
+    _ = try environment.check(.{
+        .name = "return_lexical_loan_to_caller",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    value: Int32 = 7
+            \\    first := forward(&value)
+            \\    second := forward(first)
+            \\    status_code = read_value(second)
+            \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "read_uninitialized_through_returned_loan",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    value :: Int32
+            \\    first := forward(&value)
+            \\    second := forward(first)
+            \\    status_code = read_value(second)
+            \\}
+        }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "escape_lexical_loan_after_forwarding",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\escape := () -> (.result: &Int32) {
+            \\    value: Int32 = 7
+            \\    first := forward(&value)
+            \\    result = first
+            \\}
+            \\main := () -> (.status_code: Int32) {
+            \\    loan := escape()
+            \\    status_code = read_value(loan)
+            \\}
+        }},
+        .diagnostic = .{ .message = "does not yet support the effects in this function body" },
+    });
+}

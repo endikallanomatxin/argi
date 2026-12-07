@@ -33,10 +33,18 @@ pub const ReducedRelocations = struct {
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
-    const Snapshots = std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32);
+    const Snapshots = struct {
+        coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
+        returned: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
+
+        fn deinit(self: *Snapshots, allocator: std.mem.Allocator) void {
+            self.coordinates.deinit(allocator);
+            self.returned.deinit(allocator);
+        }
+    };
 
     fn snapshot(snapshots: *const Snapshots, binding: Graph.GlobalBindingId, region: u32) Property {
-        return .{ .region = snapshots.get(binding) orelse region, .kind = .generation_snapshot };
+        return .{ .region = snapshots.coordinates.get(binding) orelse region, .kind = .generation_snapshot };
     }
 
     const unsupported_cleanup_step = std.math.maxInt(u32) - 15;
@@ -238,7 +246,7 @@ pub const ReducedRelocations = struct {
                 }
             }
             const public_count = ports.items.len;
-            var snapshots: Snapshots = .empty;
+            var snapshots: Snapshots = .{};
             defer snapshots.deinit(allocator);
             var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
             defer addressed.deinit(allocator);
@@ -292,8 +300,9 @@ pub const ReducedRelocations = struct {
                     if (!locals.contains(local)) {
                         const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(local)) orelse return error.GraphTooLarge);
                         try locals.put(allocator, local, @intCast(ports.items.len));
-                        try snapshots.put(allocator, local, region);
+                        try snapshots.coordinates.put(allocator, local, region);
                         try appendStoragePorts(allocator, &ports, region);
+                        try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
                     }
                     continue;
                 }
@@ -322,9 +331,9 @@ pub const ReducedRelocations = struct {
                     binding.mutability == .constant and !binding.deferred_initialization and binding.initialization != null)
                 {
                     const local = node.binding_declaration;
-                    if (!snapshots.contains(local)) {
+                    if (!snapshots.coordinates.contains(local)) {
                         const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
-                        try snapshots.put(allocator, local, region);
+                        try snapshots.coordinates.put(allocator, local, region);
                         try ports.append(allocator, snapshot(&snapshots, local, region));
                     }
                 }
@@ -339,6 +348,28 @@ pub const ReducedRelocations = struct {
                 if (locals.contains(node.binding_declaration)) continue;
                 try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
                 try ports.append(allocator, property);
+            }
+
+            // Resolve immutable returned loans to storage independently of
+            // the result's observation coordinate. Values still flow through
+            // the composed call; the source certificate only selects a place.
+            var returned_ports: std.ArrayList(FlowPublication.Port) = .empty;
+            defer returned_ports.deinit(allocator);
+            for (value_ports.items[public_count - input_count ..]) |port| {
+                const binding = graph.binding(port.binding);
+                if (port.property.kind == .generation_snapshot and port.projections.len == 0 and
+                    binding.mutability == .constant and !binding.deferred_initialization)
+                    try returned_ports.append(allocator, port);
+            }
+            std.mem.sort(FlowPublication.Port, returned_ports.items, {}, struct {
+                fn lessThan(_: void, a: FlowPublication.Port, b: FlowPublication.Port) bool {
+                    return @intFromEnum(a.binding) < @intFromEnum(b.binding);
+                }
+            }.lessThan);
+            for (returned_ports.items) |port| {
+                const actual = try self.returnedLoan(boundary.items, &snapshots, port.binding) orelse continue;
+                try snapshots.returned.put(allocator, port.binding, actual.region);
+                try snapshots.coordinates.put(allocator, port.binding, port.property.region);
             }
 
             var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
@@ -857,7 +888,7 @@ pub const ReducedRelocations = struct {
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &stream };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
                                 }
-                                if (snapshots.get(local)) |region| {
+                                if (snapshots.coordinates.get(local)) |region| {
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
                                     const base = try readBorrowBase(graph, initializer);
                                     const source = try resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{});
@@ -1080,7 +1111,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn lexicalBindingRegion(snapshots: *const Snapshots, binding: Graph.GlobalBindingId) ?u32 {
-            const region = snapshots.get(binding) orelse return null;
+            const region = snapshots.coordinates.get(binding) orelse return null;
             return if (Property.isLexicalRegion(region)) region else null;
         }
 
@@ -1390,6 +1421,32 @@ pub const ReducedRelocations = struct {
             }
         }
 
+        fn returnedLoan(self: *Publisher, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId) !?ReferenceOperand {
+            const graph = self.lowering.graph;
+            const initializer = graph.binding(binding).initialization orelse return null;
+            const projection = callProjection(graph, initializer);
+            const node = graph.node(projection.site).content;
+            if (node != .function_call or node.function_call.callee_value != null) return null;
+            const call = node.function_call;
+            if (graph.function(call.callee).safety_primitive != .none) return null;
+            const prior_failure = self.failed_function;
+            const callee = self.inferFlow(call.callee) catch |err| {
+                if (unsupportedFlow(err) != null) {
+                    self.failed_function = prior_failure;
+                    return null;
+                }
+                return err;
+            };
+            if (projection.index >= callee.results.len) return null;
+            const source = callee.exactReferenceSource(callee.results[projection.index]) orelse return null;
+            const arguments = relocation.completedArguments(graph, call.input) catch return null;
+            const argument = namedArgument(graph, arguments, graph.binding(source.binding).name) catch return null;
+            return resolveReference(graph, self.lowering.allocator, boundary, snapshots, argument, source.projections) catch |err| switch (err) {
+                error.UnsupportedBody => null,
+                else => err,
+            };
+        }
+
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
             return resolveReferenceValue(graph, allocator, boundary, &.{}, snapshots, expression, fields, false);
         }
@@ -1439,6 +1496,11 @@ pub const ReducedRelocations = struct {
                 .binding_use => |binding| {
                     if (!owner_move and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
 
+                    if (reverse.items.len == 0 and suffix.len == 0) {
+                        if (snapshots.returned.get(binding)) |region|
+                            return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
+                    }
+
                     for ([_][]const FlowPublication.Port{ boundary, values }, [_]Property.Kind{ .generation, .reference_origin }) |candidates, kind| {
                         for (candidates) |port| {
                             if (port.property.kind != kind or port.binding != binding or port.projections.len != reverse.items.len + suffix.len) continue;
@@ -1454,6 +1516,10 @@ pub const ReducedRelocations = struct {
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
                     var origin = binding;
                     for (0..graph.bindings.items.len) |_| {
+                        if (snapshots.returned.get(origin)) |region| {
+                            if (!snapshots.coordinates.contains(binding)) return error.UnsupportedBody;
+                            return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
+                        }
                         const declaration = graph.binding(origin);
                         if (declaration.mutability == .constant and !declaration.deferred_initialization) {
                             if (declaration.initialization) |initializer| {
@@ -1462,7 +1528,7 @@ pub const ReducedRelocations = struct {
                                     const place = graph.node(node.address_of).content;
                                     if (place == .binding_use) {
                                         const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
-                                        if (!snapshots.contains(binding)) return error.UnsupportedBody;
+                                        if (!snapshots.coordinates.contains(binding)) return error.UnsupportedBody;
                                         return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
                                     }
                                 }
@@ -1739,7 +1805,7 @@ pub const ReducedRelocations = struct {
             const base = try readBorrowBase(graph, pointer);
             if (graph.node(base).content == .binding_use) {
                 const binding = graph.node(base).content.binding_use;
-                if (snapshots.contains(binding)) {
+                if (snapshots.coordinates.contains(binding)) {
                     const initializer = graph.binding(binding).initialization orelse return error.UnsupportedBody;
                     const parent = try readBorrowBase(graph, initializer);
                     if (parent != initializer) {
