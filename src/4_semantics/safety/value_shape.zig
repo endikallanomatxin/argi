@@ -141,6 +141,19 @@ fn walkAt(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, al
     }
 }
 
+/// A whole value carries custody if its own cleanup or any of its
+/// structural children can destroy a resource. References stop traversal.
+pub fn containsCustody(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    if (types.hasDestructor(semantic, ty)) return true;
+    const shape = describe(semantic, ty);
+    if (shape == .array and types.arrayLength(semantic, ty) == 0) return false;
+    var children: Children = .{ .shape = shape };
+    while (children.next(semantic)) |child| {
+        if (containsCustody(semantic, child.ty)) return true;
+    }
+    return false;
+}
+
 pub fn containsObservation(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     const shape = describe(semantic, ty);
     switch (shape) {

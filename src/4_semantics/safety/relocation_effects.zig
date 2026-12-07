@@ -935,8 +935,7 @@ pub const ReducedRelocations = struct {
         fn wholeOwnerResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
             // A whole move preserves the value's internal custody and tag.
             // Only observations that reach outside the value need leaf ports.
-            const value = value_shape.Value.fromType(graph, ty);
-            return value.requires_custody and supportsWholeOwnerObservations(graph, ty);
+            return value_shape.containsCustody(graph, ty) and supportsWholeOwnerObservations(graph, ty);
         }
 
         fn supportsWholeOwnerObservations(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
@@ -1136,7 +1135,7 @@ pub const ReducedRelocations = struct {
                 .struct_value_literal => |record| {
                     const shape = value_shape.describe(graph, ty);
                     if (shape != .record or record.assumed_fields.len != 0 or shape.record.len != record.fields.len or
-                        value_shape.Value.fromType(graph, ty).requires_custody)
+                        value_shape.containsCustody(graph, ty))
                         return error.UnsupportedBody;
                     for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
                         try self.lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
@@ -1431,7 +1430,7 @@ pub const ReducedRelocations = struct {
                                     try pending.append(allocator, field.value);
                                 } else if (ownerRegion(boundary, &.{}, binding)) |region| {
                                     try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .value_occupied));
-                                } else if (value_shape.Value.fromType(graph, graph.binding(binding).ty).requires_custody) {
+                                } else if (value_shape.containsCustody(graph, graph.binding(binding).ty)) {
                                     return error.UnsupportedBody;
                                 }
                             },

@@ -2336,10 +2336,11 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    held := return_owner(~source)
         \\}
         \\NestedOwner := (.inner: Owned)
-        \\implement Deinit#(NestedOwner) (
-        \\    .deinit = (.self: $&NestedOwner) -> () {}
-        \\)
         \\return_nested_owner := (.source: NestedOwner) -> (.result: NestedOwner) {
+        \\    result = ~source
+        \\}
+        \\MaybeNestedOwner: Type = (..empty, ..some(.value: NestedOwner))
+        \\return_maybe_owner := (.source: MaybeNestedOwner) -> (.result: MaybeNestedOwner) {
         \\    result = ~source
         \\}
         \\OwningChoice: Type = (..left(.reference: &Int32), ..right(.reference: &Int32), ..third(.reference: &Int32))
@@ -2424,6 +2425,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    nested: NestedOwner = (.inner = ~inner)
         \\    nested_result := return_nested_owner(~nested)
         \\    status_code = nested_result.inner.borrow.reference&
+        \\    optional_owner: MaybeNestedOwner = ..some(.value = ~nested_result)
+        \\    forwarded_owner := return_maybe_owner(~optional_owner)
         \\    choice: OwningChoice = ..left(.reference = &source)
         \\    choice_result := relay_owning_choice(~choice)
         \\    match choice_result {
@@ -2678,7 +2681,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
-                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice" }, [_]usize{ 5, 14 }) |name, output_count| {
+                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice", "return_maybe_owner" }, [_]usize{ 5, 14, 7 }) |name, output_count| {
                         const function = for (graph.functions.items, 0..) |item, index| {
                             if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                                 break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
