@@ -61,6 +61,7 @@ pub const Action = union(enum) {
     require: bool,
     copy,
     fresh,
+    acquire_custody,
     clear_custody,
     require_same,
 };
@@ -96,7 +97,7 @@ pub const Instruction = struct {
                     return error.InvalidProperty,
                 .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
                 .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,
-                .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
+                .acquire_custody, .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
                 .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
                 .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
             }

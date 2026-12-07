@@ -330,8 +330,8 @@ test "storage overlap respects union layout without merging field identities" {
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try effect.executeAtPlaces(a, &mapping, &input, &output, 1, &bound));
     try std.testing.expect(!output[0].boolean);
     try std.testing.expect(output[4].boolean);
-    try std.testing.expectEqual(@as(?u32, null), output[3].custody);
-    try std.testing.expectEqual(@as(?u32, 42), output[7].custody);
+    try std.testing.expectEqual(@as(?u128, null), output[3].custody);
+    try std.testing.expectEqual(@as(?u128, 42), output[7].custody);
 }
 
 test "safety effect execution interns identical projected elements at the storage boundary" {

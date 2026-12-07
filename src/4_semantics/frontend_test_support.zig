@@ -1977,7 +1977,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                             .normal => {
                                 for (effects.inputs, output) |port, value| {
                                     if (port.property.kind == .custody)
-                                        try std.testing.expectEqual(@as(?u32, if (port.property.region == 0) null else 7), value.custody);
+                                        try std.testing.expectEqual(@as(?u128, if (port.property.region == 0) null else 7), value.custody);
                                     if (port.property.region != 0 and port.property.kind == .generation_snapshot)
                                         try std.testing.expectEqualDeep(old, value);
                                 }
@@ -2016,7 +2016,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                                 normal += 1;
                                 try std.testing.expect(output[0].boolean);
                                 try std.testing.expect(!output[4].boolean);
-                                try std.testing.expectEqual(@as(?u32, 0), output[3].custody);
+                                try std.testing.expectEqual(@as(?u128, 0), output[3].custody);
                             },
                         }
                     }
@@ -2927,5 +2927,48 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
                 }
             }
         }.check,
+    });
+}
+
+test "production compositional safety creates and moves lexical owners" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () {}
+        \\)
+        \\make := () -> (.result: Owner) {
+        \\    value: Owner = (.number = 7)
+        \\    result = ~value
+        \\}
+        \\forward := (.value: Owner) -> (.result: Owner) {
+        \\    result = ~value
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    first ::= make()
+        \\    second ::= make()
+        \\    moved ::= forward(~first)
+    ;
+    const positive = prefix ++ "\n" ++
+        \\    other ::= forward(~second)
+        \\    index :: Int32 = 0
+        \\    while index < 25 {
+        \\        current ::= make()
+        \\        transferred ::= forward(~current)
+        \\        index = index + 1
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "lexical_owner_acquisition",
+        .files = &.{.{ .path = "main.rg", .code = positive }},
+    }, .{}));
+    const negative = prefix ++ "\n    other ::= forward(~first)\n}";
+    _ = try environment.check(.{
+        .name = "lexical_owner_repeated_move",
+        .files = &.{.{ .path = "main.rg", .code = negative }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot" },
     });
 }

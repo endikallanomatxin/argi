@@ -285,7 +285,7 @@ pub const ReducedRelocations = struct {
                     (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = wholeOwnerResult(graph, binding.ty);
                 if (!binding.deferred_initialization and initializer != null and
-                    ((owner and graph.node(initializer.?).content == .move_value) or
+                    ((owner and (graph.node(initializer.?).content == .move_value or plainOwnerRecord(graph, binding.ty, initializer.?))) or
                         ((referenceResult(graph, binding.ty) or owner) and !captures_copy and
                             graph.node(callProjection(graph, initializer.?).site).content == .function_call)))
                 {
@@ -542,6 +542,21 @@ pub const ReducedRelocations = struct {
                             if (write) |update| {
                                 const target = ports.items[update.target];
                                 if (update.kind == .owner) {
+                                    const site_node = graph.node(statement).content;
+                                    if (site_node == .binding_declaration and plainOwnerRecord(graph, graph.binding(site_node.binding_declaration).ty, update.operand)) {
+                                        var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                        defer operations.deinit(allocator);
+                                        const literal = graph.node(update.operand).content.struct_value_literal;
+                                        for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
+                                            try self.requirePlainValue(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                        const destination = ownerPorts(target.region);
+                                        try operations.appendSlice(allocator, &.{
+                                            .{ .operation = .{ .property = .{ .target = destination[0], .action = .acquire_custody } } },
+                                            .{ .operation = .{ .property = .{ .target = destination[1], .action = .{ .set = true } } } },
+                                        });
+                                        var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                        break :blk try identity.publishOnInterface(allocator, &instructions);
+                                    }
                                     const from = try moveBinding(graph, update.operand);
                                     const source = ownerPorts(ownerRegion(boundary.items, value_ports.items, from) orelse return error.UnsupportedBody);
                                     const destination = ownerPorts(target.region);
@@ -943,6 +958,17 @@ pub const ReducedRelocations = struct {
         }
 
         const ReferenceBoundary = enum { input, result };
+
+        fn plainOwnerRecord(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
+            if (!recordHasIndependentFields(graph, ty)) return false;
+            const literal = graph.node(initializer).content;
+            if (literal != .struct_value_literal or literal.struct_value_literal.assumed_fields.len != 0) return false;
+            const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
+            if (fields.len != literal.struct_value_literal.fields.len) return false;
+            for (graph.fields.items[fields.start..][0..fields.len]) |field|
+                if (!value_shape.isPlainValue(graph, field.ty)) return false;
+            return true;
+        }
 
         fn wholeOwnerResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
             // A whole move preserves the value's internal custody and tag.

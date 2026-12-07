@@ -88,7 +88,11 @@ pub const Checker = struct {
                         const site = publication.diagnostic_sites[@intFromEnum(diagnostic)];
                         const failure = site.operation orelse site.call;
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
-                        try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step});
+                        if (site.step == Reduced.DiagnosticSite.move_occupancy_step) {
+                            try self.diagnostics.add(location, .semantic, "cannot move a value from an empty slot", .{});
+                        } else {
+                            try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step});
+                        }
                         return error.Reported;
                     }
                     return self.reject(source, "unresolved control conditions at this entry");
