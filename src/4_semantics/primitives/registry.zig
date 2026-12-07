@@ -516,7 +516,7 @@ test "opaque move operand identity survives additional capability inputs" {
     try std.testing.expectEqual(@as(?usize, 0), opaqueMoveOperands(.trusted_opaque_move_in, 4).?.storage);
     for ([_]primitives.SafetyPrimitive{ .trusted_opaque_move, .trusted_opaque_move_in }) |primitive| {
         const destination = opaqueMoveOperands(primitive, 4).?.destination;
-        try std.testing.expectEqual(destination, memoryAccesses(primitive).?[0].input);
+        try std.testing.expectEqual(destination, memoryAccesses(primitive).?[0].target.input_index);
         try std.testing.expectEqual(destination, opaqueCleanupTransition(primitive).?.input);
     }
     try std.testing.expectEqual(null, opaqueMoveOperands(.trusted_opaque_move_in, 2));
