@@ -491,7 +491,25 @@ pub const AcquisitionFailure = enum {
     zero,
     one,
     maximum_address,
+
+    pub fn sentinel(self: AcquisitionFailure, target: std.Target) i128 {
+        return switch (self) {
+            .zero => 0,
+            .one => 1,
+            .maximum_address => integerRange(.UIntNative, target).?.maximum,
+        };
+    }
 };
+
+test "acquisition failure sentinel follows the target address width" {
+    const Config = @import("../../1_base/target.zig").Config;
+    const windows32: Config = .{ .arch = .x86, .os = .windows, .abi = .gnu };
+    const windows64: Config = .{ .arch = .x86_64, .os = .windows, .abi = .gnu };
+    try std.testing.expectEqual(@as(i128, 4294967295), AcquisitionFailure.maximum_address.sentinel(windows32.stdTarget()));
+    try std.testing.expectEqual(@as(i128, 18446744073709551615), AcquisitionFailure.maximum_address.sentinel(windows64.stdTarget()));
+    try std.testing.expectEqual(@as(i128, 0), AcquisitionFailure.zero.sentinel(windows64.stdTarget()));
+    try std.testing.expectEqual(@as(i128, 1), AcquisitionFailure.one.sentinel(windows64.stdTarget()));
+}
 
 pub fn Function(comptime Ids: type) type {
     return struct {

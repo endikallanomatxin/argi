@@ -2729,12 +2729,7 @@ pub const ReducedRelocations = struct {
             const binding = if (lhs == .binding_use and rhs == .int_literal) lhs.binding_use else if (rhs == .binding_use and lhs == .int_literal) rhs.binding_use else return null;
             const literal = if (lhs == .int_literal) lhs.int_literal else rhs.int_literal;
             const acquisition = acquisitions.get(binding) orelse return null;
-            const sentinel: i128 = switch (acquisition.failure) {
-                .zero => 0,
-                .one => 1,
-                .maximum_address => return null,
-            };
-            if (literal != sentinel) return null;
+            if (literal != acquisition.failure.sentinel(graph.target.stdTarget())) return null;
             return .{ .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 

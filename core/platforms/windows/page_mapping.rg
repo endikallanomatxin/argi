@@ -10,9 +10,16 @@
     ) -> (.result: Errable#(AcquiredStorage, (..out_of_memory))) {
         assume ffi
         address ::= _memory_acquire_aligned(.length = length, .alignment = alignment).address
-        if address + 1 == 0 {
-            result = ..error(.reason = ..out_of_memory)
-            return
+        #if target_pointer_bits(64) {
+            if address == 18446744073709551615 {
+                result = ..error(.reason = ..out_of_memory)
+                return
+            }
+        } #else {
+            if address == 4294967295 {
+                result = ..error(.reason = ..out_of_memory)
+                return
+            }
         }
         result = ..ok(._address = address, ._size = length, ._alignment = alignment)
     }
