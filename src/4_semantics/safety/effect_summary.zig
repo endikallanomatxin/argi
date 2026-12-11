@@ -7557,6 +7557,31 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     defer live.deinit(allocator);
     try std.testing.expectEqual(.normal, try live.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
+    // Give the caller its own coordinates and a different port order.
+    // The returned observation must select the caller's backing versions.
+    var caller_ports: [ports.len]Property = undefined;
+    var binding: [ports.len]u32 = undefined;
+    var caller_mapping: [ports.len]u32 = undefined;
+    var caller_input: [ports.len]EffectSummary.Value = undefined;
+    for (ports, 0..) |property, port| {
+        const actual = ports.len - 1 - port;
+        caller_ports[actual] = .{ .region = property.region + 10, .kind = property.kind };
+        binding[port] = @intCast(actual);
+        caller_mapping[actual] = mapping[port] + 10;
+        caller_input[actual] = inputs[port];
+    }
+    var caller = try initialized.composeCall(allocator, &caller_ports, &binding, null, null, 1, null);
+    defer caller.deinit(allocator);
+    var caller_access = access;
+    caller_access.operation.access_observation.origin = caller_ports[binding[10]];
+    caller_access.operation.access_observation.use.read.validation.generation = caller_ports[binding[11]];
+    var caller_live = try caller.thenAccessInstructions(allocator, &.{caller_access});
+    defer caller_live.deinit(allocator);
+    try std.testing.expectEqual(.normal, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 10 }, outputs[binding[10]]);
+    caller_input[binding[3]] = .{ .boolean = true };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
+
     var renewal = try EffectSummary.publish(allocator, &renew, &ports);
     defer renewal.deinit(allocator);
     var renewed = try effect.then(allocator, &renewal);
