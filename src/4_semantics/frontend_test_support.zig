@@ -3361,19 +3361,21 @@ test "production compositional safety writes plain fields of borrowed records wi
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+    try std.testing.expectEqual(@as(i128, 43), try environment.execute(.{
         .name = "borrowed_record_plain_field_store",
         .files = &.{.{ .path = "main.rg", .code =
         \\Record := (.reference: &Int32, .number: Int32)
-        \\edit := (.destination: $&Record) -> () {
+        \\edit := (.destination: $&Record) -> (.result: Int32) {
         \\    unused := destination&.reference
         \\    destination&.number = 42
+        \\    result = 1
         \\}
         \\number := (.source: &Record) -> (.result: Int32) { result = source&.number }
         \\run := (.source: &Int32) -> (.result: Int32) {
         \\    record :: Record = (.reference = source, .number = 0)
-        \\    edit($&record)
-        \\    result = number(&record)
+        \\    edited := edit($&record)
+        \\    updated := number(&record)
+        \\    result = updated + edited
         \\}
         \\main := () -> (.status_code: Int32) {
         \\    source: Int32 = 7

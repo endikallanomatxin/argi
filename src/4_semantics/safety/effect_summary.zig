@@ -712,6 +712,19 @@ pub const EffectSummary = struct {
             for (source.nodes.items[2..]) |original| {
                 var node = original;
                 var changed = false;
+                // Projection has already proved these nodes dead from every
+                // retained root. Keep their translation slots without copying.
+                if (binding) |coordinates| {
+                    const discarded = switch (node) {
+                        .input => |port| coordinates[port] == discarded_port,
+                        .select => |select| coordinates[select.read] == discarded_port or coordinates[select.write] == discarded_port,
+                        else => false,
+                    };
+                    if (discarded) {
+                        copy.translation.appendAssumeCapacity(.no);
+                        continue;
+                    }
+                }
                 switch (node) {
                     .input => |*port| if (binding) |coordinates| {
                         port.* = coordinates[port.*];
@@ -1306,6 +1319,8 @@ pub const EffectSummary = struct {
         return std.math.maxInt(u32) - @as(u32, @intFromBool(value));
     }
 
+    const discarded_port = std.math.maxInt(u32) - 2;
+
     fn boundControl(port: u32) ?Id {
         if (port == literalControlBinding(false)) return .no;
         if (port == literalControlBinding(true)) return .yes;
@@ -1453,7 +1468,7 @@ pub const EffectSummary = struct {
         var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
-            if (boundControl(port) != null) continue;
+            if (port == discarded_port or boundControl(port) != null) continue;
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
             if (ports[port].kind == .generation_snapshot) {
                 // Two formal observations can be copied from the same
@@ -1470,7 +1485,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
-                if (boundControl(port) != null or !ports[port].kind.followsStorageAlias()) continue;
+                if (port == discarded_port or boundControl(port) != null or !ports[port].kind.followsStorageAlias()) continue;
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 try changed.getPtr(ports[port].kind).append(allocator, port);
@@ -1600,16 +1615,6 @@ pub const EffectSummary = struct {
         /// Frame entry observations stored in by-value argument fields.
         /// Checks keep seeing the local updates performed during the call.
         pub fn projectBoundary(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize, framed_outputs: []const bool) !Closure {
-            return self.project(allocator, ports, input_count, framed_outputs, false);
-        }
-
-        /// Remove trailing formal inputs that neither affect retained roots
-        /// nor change their own storage on any normal return.
-        pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
-            return self.project(allocator, ports, ports.len, &.{}, true);
-        }
-
-        fn project(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize, framed_outputs: []const bool, unused_inputs: bool) !Closure {
             for (framed_outputs, 0..) |framed, index| {
                 if (framed and (index >= input_count or index >= ports.len or ports[index].kind != .generation_snapshot))
                     return error.InvalidInterface;
@@ -1621,24 +1626,52 @@ pub const EffectSummary = struct {
             const public_count = ports.len;
             if (input_count > public_count or public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
                 return error.InvalidInterface;
-            if (!unused_inputs) for (source_ports[public_count..]) |property| {
+            for (source_ports[public_count..]) |property| {
                 if (property.kind.followsStorageAlias() and !Property.isLexicalRegion(property.region))
                     return error.InvalidInterface;
-            };
+            }
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                if (unused_inputs and effect.has_normal_exit) {
-                    for (public_count..source_ports.len) |index_| {
-                        if (!effect.exitForwardsEntry(index_)) return error.ObservableInput;
+                try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs, null);
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
+            }
+            try result.discardCoveredFailures(allocator);
+            return result;
+        }
+
+        /// Retain an ordered subset of the interface. An omitted port must
+        /// be framed, and no retained output or check may depend on it.
+        pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
+            var result: Closure = .{};
+            errdefer result.deinit(allocator);
+            if (self.effects.items.len == 0) return result;
+            const source_ports = self.effects.items[0].ports;
+            const binding = try allocator.alloc(u32, source_ports.len);
+            defer allocator.free(binding);
+            var retained: usize = 0;
+            for (source_ports, binding) |property, *coordinate| {
+                if (retained < ports.len and std.meta.eql(property, ports[retained])) {
+                    coordinate.* = @intCast(retained);
+                    retained += 1;
+                } else coordinate.* = discarded_port;
+            }
+            if (retained != ports.len) return error.InvalidInterface;
+            var index: EffectIndex = .empty;
+            defer index.deinit(allocator);
+            for (self.effects.items) |*effect| {
+                if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
+                if (effect.has_normal_exit) {
+                    for (binding, 0..) |coordinate, formal| {
+                        if (coordinate == discarded_port and !effect.exitForwardsEntry(formal)) return error.ObservableInput;
                     }
                 }
-                effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs) catch |err| {
-                    if (unused_inputs and err == error.UninitializedLocalValue) return error.ObservableInput;
+                effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
+                    if (err == error.UninitializedLocalValue) return error.ObservableInput;
                     return err;
                 };
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}));
             }
             try result.discardCoveredFailures(allocator);
             return result;
@@ -1854,12 +1887,13 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool) !void {
+    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !void {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
         if (self.has_normal_exit) {
             for (self.outputs.items[0..public_count], 0..) |output, index| {
                 if (index < framed_outputs.len and framed_outputs[index]) continue;
+                if (selection) |binding| if (binding[index] == discarded_port) continue;
                 try pending.append(allocator, output);
             }
         }
@@ -1874,9 +1908,9 @@ pub const EffectSummary = struct {
             if (seen.isSet(index)) continue;
             seen.set(index);
             switch (self.nodes.items[index]) {
-                .input => |port| if (port >= input_count) return error.UninitializedLocalValue,
+                .input => |port| if (!retainsInput(port, input_count, selection)) return error.UninitializedLocalValue,
                 .select => |select| {
-                    if (select.read >= input_count or select.write >= input_count)
+                    if (!retainsInput(select.read, input_count, selection) or !retainsInput(select.write, input_count, selection))
                         return error.UninitializedLocalValue;
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
@@ -1884,6 +1918,11 @@ pub const EffectSummary = struct {
                 .constant, .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
             }
         }
+    }
+
+    fn retainsInput(port: u32, input_count: usize, selection: ?[]const u32) bool {
+        if (port >= input_count) return false;
+        return if (selection) |binding| binding[port] != discarded_port else true;
     }
 
     fn hashNode(node: Node, hashes: []const u64, ports: []const Property) u64 {

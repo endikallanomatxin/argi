@@ -626,19 +626,28 @@ pub const ReducedRelocations = struct {
                             var formal_inputs = callee.inputs;
                             var narrowed: ?EffectSummary.Closure = null;
                             defer if (narrowed) |*closure| closure.deinit(allocator);
-                            if (outputs.len == 0 and alternatives.len != 0) {
-                                var retained = formal_inputs.len;
-                                while (retained != 0 and formal_inputs[retained - 1].projections.len != 0) retained -= 1;
-                                if (retained < formal_inputs.len) {
-                                    const effects = if (discarded) |*closure| closure else &callee.effects;
-                                    narrowed = effects.projectUnusedInputs(allocator, alternatives[0].ports[0..retained]) catch |err| switch (err) {
-                                        error.ObservableInput => null,
-                                        else => return err,
-                                    };
-                                    if (narrowed) |*closure| {
-                                        formal_inputs = formal_inputs[0..retained];
-                                        alternatives = closure.effects.items;
-                                    }
+                            var retained_inputs: std.ArrayList(FlowPublication.Port) = .empty;
+                            defer retained_inputs.deinit(allocator);
+                            if (alternatives.len != 0) project: {
+                                for (formal_inputs) |formal| {
+                                    if (formal.projections.len != 0) break;
+                                } else break :project;
+                                var retained_ports: std.ArrayList(Property) = .empty;
+                                defer retained_ports.deinit(allocator);
+                                for (formal_inputs) |formal| {
+                                    if (formal.projections.len != 0) continue;
+                                    try retained_inputs.append(allocator, formal);
+                                    try retained_ports.append(allocator, formal.property);
+                                }
+                                for (outputs) |formal| try retained_ports.append(allocator, formal.property);
+                                const effects = if (discarded) |*closure| closure else &callee.effects;
+                                narrowed = effects.projectUnusedInputs(allocator, retained_ports.items) catch |err| switch (err) {
+                                    error.ObservableInput => null,
+                                    else => return err,
+                                };
+                                if (narrowed) |*closure| {
+                                    formal_inputs = retained_inputs.items;
+                                    alternatives = closure.effects.items;
                                 }
                             }
                             const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.len);
