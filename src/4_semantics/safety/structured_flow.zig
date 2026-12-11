@@ -23,6 +23,7 @@ pub const Flow = struct {
             switch_case: struct { selection: graph.GlobalSwitchId, case: graph.GlobalSwitchCaseId },
         };
         action: Action,
+        prepared_move: ?graph.GlobalNodeId = null,
         // Tests have matching and nonmatching destinations in that order.
         successors: [2]?usize,
     };
@@ -212,6 +213,31 @@ const Builder = struct {
                 if (self.expand_sequences)
                     return self.lowerBlock(block, next, on_return, parent);
                 return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+            },
+            .replacement => {
+                if (!self.expand_sequences)
+                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+                const replacement = try @import("../global/replacement.zig").plan(self.semantic, id);
+                if (self.semantic.node(replacement.write).content != .assignment)
+                    return error.UnsupportedReplacement;
+                const preparation = self.semantic.node(replacement.value).content.value_sequence;
+                const block = self.semantic.blocks.items[@intFromEnum(preparation)];
+                const nodes = self.semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
+                // The commit consumes the prepared owner. Its trailing
+                // guarded cleanup consequently sees a vacant temporary.
+                var tail = try self.leaveScope(preparation, next);
+                var remaining = nodes.len;
+                while (remaining > 3) {
+                    remaining -= 1;
+                    tail = try self.lowerNode(nodes[remaining], tail, on_return, parent);
+                }
+                const commit = try self.append(.{
+                    .action = .{ .statement = replacement.write },
+                    .prepared_move = replacement.result,
+                    .successors = .{ tail, null },
+                });
+                const cleanup = try self.lowerNode(nodes[1], commit, on_return, parent);
+                return self.lowerNode(nodes[0], cleanup, on_return, parent);
             },
             .break_statement => return (parent orelse return error.InvalidLoopControl).on_break,
             .continue_statement => return (parent orelse return error.InvalidLoopControl).on_continue,

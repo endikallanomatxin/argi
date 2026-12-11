@@ -43,14 +43,6 @@ pub const Checker = struct {
     pub fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId) !void {
         var unit = try reachability.dependencyUnit(self.allocator, self.graph, roots);
         defer unit.deinit();
-        var nodes = unit.nodes.keyIterator();
-        while (nodes.next()) |id| {
-            const node = self.graph.node(id.*);
-            switch (node.content) {
-                .replacement => return self.reject(node.source, "replacement cleanup proofs"),
-                else => {},
-            }
-        }
         var functions = unit.values.keyIterator();
         while (functions.next()) |id| {
             const function = self.graph.function(id.*);
@@ -75,6 +67,7 @@ pub const Checker = struct {
                 return self.reject(failure_source, switch (reason) {
                     error.UnsupportedBody => "the effects in this function body",
                     error.UnsupportedCleanup => "the reachable cleanup effects",
+                    error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                     error.UnsupportedVirtual => "this Virtual dispatch or contract",
                     error.UnsupportedResultType => "this function's result type",
                     error.RecursiveEffect => "recursive function effects",

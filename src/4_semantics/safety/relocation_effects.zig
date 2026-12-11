@@ -51,13 +51,14 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedVirtual, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
             error.UnsupportedCleanup => error.UnsupportedCleanup,
+            error.UnsupportedReplacement => error.UnsupportedReplacement,
             error.UnsupportedVirtual => error.UnsupportedVirtual,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
@@ -326,11 +327,13 @@ pub const ReducedRelocations = struct {
                 const captures_copy = binding.mutability == .constant and
                     (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = wholeOwnerResult(graph, binding.ty);
-                if (!binding.deferred_initialization and initializer != null and
-                    ((owner and (graph.node(initializer.?).content == .move_value or plainOwnerRecord(graph, binding.ty, initializer.?))) or
+                const tracks_initializer = if (initializer) |value|
+                    (owner and (graph.node(value).content == .move_value or plainOwnerRecord(graph, binding.ty, value))) or
                         ((referenceResult(graph, binding.ty) or owner) and !captures_copy and
-                            graph.node(callProjection(graph, initializer.?).site).content == .function_call)))
-                {
+                            graph.node(callProjection(graph, value).site).content == .function_call)
+                else
+                    owner;
+                if (!binding.deferred_initialization and tracks_initializer) {
                     if (!locals.contains(node.binding_declaration)) {
                         try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
                         if (owner)
@@ -446,7 +449,12 @@ pub const ReducedRelocations = struct {
                 for (successors) |edge| {
                     const statement_site = if (block.action == .statement) block.action.statement else null;
                     const write: ?ValueWrite = switch (block.action) {
-                        .statement => |site| valueWrite(graph, site, &locals),
+                        .statement => |site| if (block.prepared_move) |prepared| replacement: {
+                            var commit = valueWrite(graph, site, &locals) orelse return error.UnsupportedReplacement;
+                            if (commit.kind != .owner) return error.UnsupportedReplacement;
+                            commit.operand = prepared;
+                            break :replacement commit;
+                        } else valueWrite(graph, site, &locals),
                         .switch_value => |id| captureWrite(&captured_results, graph.switches.items[@intFromEnum(id)].expression, .choice_tag),
                         .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
@@ -895,6 +903,16 @@ pub const ReducedRelocations = struct {
                             }
                             if (node == .binding_declaration) {
                                 const local = node.binding_declaration;
+                                if (graph.binding(local).initialization == null) {
+                                    if (ownerRegion(boundary.items, value_ports.items, local)) |region| {
+                                        const owner = ownerPorts(region);
+                                        var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                            .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
+                                            booleanWrite(owner[1], false),
+                                        } };
+                                        break :blk try identity.publishOnInterface(allocator, &instructions);
+                                    }
+                                }
                                 if (lexicalBindingRegion(&snapshots, local)) |region| {
                                     if (graph.binding(local).initialization != null) return error.UnsupportedBody;
                                     var stream = startLexicalStorage(region, graph.binding(local).mutability != .constant) ++ [_]effect_instruction.Instruction{

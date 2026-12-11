@@ -3131,3 +3131,39 @@ test "production compositional safety binds known Virtual receiver effects" {
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
 }
+
+test "production compositional safety preserves preparation order for owner replacement" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () { self&.number = self&.number + 1 }
+        \\)
+        \\make := (.number: Int32) -> (.result: Owner) {
+        \\    value: Owner = (.number = number)
+        \\    result = ~value
+        \\}
+        \\forward := (.owner: Owner) -> (.result: Owner) { result = ~owner }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    value :: Owner
+        \\    value = make(9)
+        \\    index :: Int32 = 0
+        \\    while index < 3 {
+        \\        value = make(0)
+        \\        value = forward(~value)
+        \\        index = index + 1
+        \\    }
+        \\    finished ::= forward(~value)
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_replacement_order",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "owner_replacement_repeated_move",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    duplicate ::= forward(~value)\n}" }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+    });
+}
