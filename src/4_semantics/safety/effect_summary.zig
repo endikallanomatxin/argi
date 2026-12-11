@@ -1697,9 +1697,16 @@ pub const EffectSummary = struct {
                 const slot = try receipt_slots.getOrPut(allocator, index);
                 if (slot.found_existing) return error.ConflictingReceiptBindings;
             }
-            if (formal.kind == .acquisition_origin) {
-                const slot = try backing_slots.getOrPut(allocator, index);
-                if (slot.found_existing and ordinal >= input_count) return error.ConflictingBackingBindings;
+            if (has_linear_results) {
+                const backing_result = ordinal >= input_count and formal.kind == .acquisition_origin;
+                const storage_input = ordinal < input_count and switch (formal.kind) {
+                    .occupancy, .generation, .authority, .read_authority, .custody, .acquisition_origin => true,
+                    else => false,
+                };
+                if (backing_result or storage_input) {
+                    const slot = try backing_slots.getOrPut(allocator, ports[index].region);
+                    if (backing_result and slot.found_existing) return error.ConflictingBackingBindings;
+                }
             }
             if (formal.kind == .historical_custody) {
                 const slot = try history_slots.getOrPut(allocator, index);
@@ -7595,6 +7602,16 @@ test "compositional storage publication rejects duplicate backing destinations" 
     const diagnostic: DiagnosticId = @enumFromInt(0);
     try std.testing.expectError(error.ConflictingBackingBindings, effect.composeCall(allocator, destination, &.{ 0, 0 }, null, null, 0, diagnostic));
     try std.testing.expectError(error.ConflictingBackingBindings, effect.composeCall(allocator, destination, &.{ 0, 0 }, null, null, 1, diagnostic));
+    // An input may expose only the current storage version, with no
+    // acquisition provenance at its boundary.
+    const partial = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 1, .kind = .acquisition_origin },
+    };
+    var partial_effect = try EffectSummary.publishIdentity(allocator, &partial);
+    defer partial_effect.deinit(allocator);
+    const shared = [_]Property{ partial[0], .{ .region = 0, .kind = .acquisition_origin } };
+    try std.testing.expectError(error.ConflictingBackingBindings, partial_effect.composeCall(allocator, &shared, &.{ 0, 1 }, null, null, 1, diagnostic));
 }
 
 test "compositional storage establishment consumes one receipt and leaves bytes vacant" {
@@ -7744,7 +7761,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     defer prepare.deinit(allocator);
     var internal = try prepare.then(allocator, &initialized);
     defer internal.deinit(allocator);
-    var publishing_call = try internal.composeCall(allocator, &caller_ports, &binding, null, null, 7, result_vacancy);
+    var publishing_call = try internal.composeCall(allocator, &caller_ports, &binding, null, null, 1, result_vacancy);
     defer publishing_call.deinit(allocator);
     try std.testing.expectEqual(.normal, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
     caller_input[binding[1]] = .{ .custody = 42 };
