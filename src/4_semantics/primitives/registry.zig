@@ -9,9 +9,16 @@ const syntax = @import("../../3_syntax/syntax_tree.zig");
 /// parameters, argument names/modes and output shape. Runtime safety effects
 /// are the Transfer below and are selected by the same primitive identity.
 /// Metadata-only declarations set function flags without replacing body safety.
+pub const AcquisitionFailure = enum {
+    zero,
+    one,
+    maximum_address,
+};
+
 pub const Spec = struct {
     primitive: primitives.SafetyPrimitive = .none,
     flags: primitives.FunctionFlags = .{},
+    acquisition_failure: ?AcquisitionFailure = null,
     path: []const u8,
     name: []const u8,
     signatures: []const []const u8,
@@ -48,10 +55,10 @@ pub const specs = [_]Spec{
     .{ .primitive = .read_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "read_reference", .signatures = &.{"#(.t: Type)(.base: $&t) -> (.reference: &t)"} },
     .{ .primitive = .establish_allocation, .path = "core/memory/heap_allocation/Allocation.rg", .name = "trusted_establish_allocation", .signatures = &.{"(.storage: UIntNative, .size: UIntNative, .alignment: UIntNative, .deallocator: Virtual#(Deallocator), .anchor: &Any = erase_reference#(.t: UInt8)(.base = &allocation_static_anchor).reference) -> (.allocation: Allocation)"} },
     .{ .primitive = .establish_allocation_slot, .path = "core/memory/heap_allocation/allocation_slots.rg", .name = "trusted_establish_allocation_slot", .signatures = &.{"#(.t: Type)(.allocation: &Allocation, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative = ..none) -> (.reference: $&t)"} },
-    .{ .primitive = .native_allocated_storage, .operating_systems = &.{ .linux, .macos }, .path = "core/platforms/posix/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
-    .{ .primitive = .native_allocated_storage, .operating_systems = &.{.windows}, .path = "core/platforms/windows/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
+    .{ .primitive = .native_allocated_storage, .operating_systems = &.{ .linux, .macos }, .acquisition_failure = .one, .path = "core/platforms/posix/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
+    .{ .primitive = .native_allocated_storage, .operating_systems = &.{.windows}, .acquisition_failure = .maximum_address, .path = "core/platforms/windows/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
     .{ .primitive = .acquisition_subaddress, .path = "core/memory/heap_allocation/Memory.rg", .name = "_trusted_acquisition_subaddress", .signatures = &.{"(.base: UIntNative, .address: UIntNative) -> (.result: UIntNative)"} },
-    .{ .primitive = .native_allocated_storage, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_acquire_zeroed_c_heap", .signatures = &.{"(.alignment: UIntNative, .size: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
+    .{ .primitive = .native_allocated_storage, .acquisition_failure = .zero, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_acquire_zeroed_c_heap", .signatures = &.{"(.alignment: UIntNative, .size: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
     .{ .primitive = .relocate, .path = "core/memory/relocation.rg", .name = "relocate", .signatures = &.{"#(.t: Type)(.source: $&t, .destination: $&t) -> ()"} },
     .{ .primitive = .restrict_reference, .path = "core/memory/validity_dependency.rg", .name = "restrict_reference", .signatures = &.{"#(.t: Type)(.input: t, .on: &Any) -> (.reference: t)"} },
     .{ .primitive = .depend_on, .path = "core/memory/validity_dependency.rg", .name = "depend_on", .signatures = &.{"#(.t: Type)(.value: t, .on: &Any) -> (.result: t)"} },
@@ -65,8 +72,8 @@ pub const specs = [_]Spec{
     .{ .primitive = .trusted_opaque_mark_empty, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_mark_empty", .signatures = &.{"#(.t: Type)(.storage: $&t) -> ()"} },
     .{ .primitive = .raw_released_storage, .path = "core/libc/libc.rg", .name = "_free", .signatures = &.{"(.address: UIntNative) -> ()"}, .declaration = .extern_function },
     .{ .primitive = .raw_released_storage, .path = "core/libc/libc.rg", .name = "_aligned_free", .signatures = &.{"(.address: UIntNative) -> ()"}, .declaration = .extern_function },
-    .{ .primitive = .raw_allocated_storage, .path = "core/libc/libc.rg", .name = "_malloc", .signatures = &.{"(.size: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
-    .{ .primitive = .raw_allocated_storage, .path = "core/libc/libc.rg", .name = "_aligned_alloc", .signatures = &.{"(.alignment: UIntNative, .size: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
+    .{ .primitive = .raw_allocated_storage, .acquisition_failure = .zero, .path = "core/libc/libc.rg", .name = "_malloc", .signatures = &.{"(.size: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
+    .{ .primitive = .raw_allocated_storage, .acquisition_failure = .zero, .path = "core/libc/libc.rg", .name = "_aligned_alloc", .signatures = &.{"(.alignment: UIntNative, .size: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
 };
 
 comptime {
@@ -81,6 +88,9 @@ comptime {
         if (count == 0) @compileError("each safety primitive needs a registry specification");
     }
     for (specs, 0..) |spec, index| {
+        const creates_receipt = spec.primitive == .native_allocated_storage or spec.primitive == .raw_allocated_storage;
+        if ((spec.acquisition_failure != null) != creates_receipt)
+            @compileError("each acquisition declaration must identify its failure result");
         for (specs[index + 1 ..]) |other| {
             if (std.mem.eql(u8, spec.path, other.path) and std.mem.eql(u8, spec.name, other.name))
                 @compileError("safety primitive declarations must have unique paths and names");
