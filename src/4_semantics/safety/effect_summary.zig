@@ -135,9 +135,7 @@ pub const EffectSummary = struct {
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: AliasFacts = .{},
         identity_equality: Equivalence = .{},
-        checked_identities: std.AutoHashMapUnmanaged(CheckKey, usize) = .empty,
-        check_hashes: std.ArrayList(u64) = .empty,
-        identity_comparisons: usize = 0,
+        checked_identities: std.AutoHashMapUnmanaged(CheckKey, bool) = .empty,
 
         uses: std.ArrayList(Uses) = .empty,
         unreferenced: Id = .no,
@@ -237,27 +235,23 @@ pub const EffectSummary = struct {
             if (uses.empty()) self.enqueueUnreferenced(producer);
         }
 
-        const CheckKey = struct { left: u64, right: u64, collision: usize = 0 };
+        const CheckKey = struct {
+            left: u32,
+            right: u32,
+        };
 
-        fn seenIdentityCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
-            const start = self.check_hashes.items.len;
-            try self.check_hashes.resize(allocator, self.effect.nodes.items.len);
-            for (self.effect.nodes.items[start..], start..) |node, index|
-                self.check_hashes.items[index] = hashNode(node, self.check_hashes.items[0..index], self.effect.ports);
-            const left = self.check_hashes.items[@intFromEnum(check.operand)];
-            const right = self.check_hashes.items[@intFromEnum(check.other.?)];
-            var key: CheckKey = .{ .left = @min(left, right), .right = @max(left, right) };
-            while (self.checked_identities.get(key)) |index| : (key.collision += 1) {
-                if (@import("builtin").is_test) self.identity_comparisons += 1;
-                const previous = self.effect.checks.items[index];
-                if (try self.effect.sameIdentityCheck(allocator, previous, check)) return true;
-                var reversed = check;
-                reversed.operand = check.other.?;
-                reversed.other = check.operand;
-                if (try self.effect.sameIdentityCheck(allocator, previous, reversed)) return true;
-            }
-            try self.checked_identities.put(allocator, key, self.effect.checks.items.len);
-            return false;
+        // Within one graph, fresh identities are rigid. Alpha equivalence
+        // is only valid when comparing complete summaries.
+        fn previousIdentityCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !?bool {
+            const left = @intFromEnum(check.operand);
+            const right = @intFromEnum(check.other.?);
+            const entry = try self.checked_identities.getOrPut(allocator, .{
+                .left = @min(left, right),
+                .right = @max(left, right),
+            });
+            if (entry.found_existing) return entry.value_ptr.*;
+            entry.value_ptr.* = check.expected;
+            return null;
         }
 
         fn appendCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !void {
@@ -403,8 +397,14 @@ pub const EffectSummary = struct {
                     check.other = null;
                 } else {
                     check.other = other;
-                    if (!try self.seenIdentityCheck(allocator, check))
+                    if (try self.previousIdentityCheck(allocator, check)) |previous| {
+                        if (previous == check.expected) return true;
+                        check.operand = if (check.expected) .no else .yes;
+                        check.other = null;
                         try self.appendCheck(allocator, check);
+                        return false;
+                    }
+                    try self.appendCheck(allocator, check);
                     if (check.expected)
                         _ = try self.identity_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
                     return true;
@@ -1240,7 +1240,6 @@ pub const EffectSummary = struct {
         defer builder.known_alias.deinit(allocator);
         defer builder.identity_equality.deinit(allocator);
         defer builder.checked_identities.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
         defer builder.writes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var scratch: Coordinates = .empty;
@@ -1591,7 +1590,6 @@ pub const EffectSummary = struct {
         defer builder.known_alias.deinit(allocator);
         defer builder.identity_equality.deinit(allocator);
         defer builder.checked_identities.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prior: Builder.TermCopy = undefined;
         if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null, null, null);
@@ -1836,7 +1834,6 @@ pub const EffectSummary = struct {
         defer builder.known_alias.deinit(allocator);
         defer builder.identity_equality.deinit(allocator);
         defer builder.checked_identities.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var copied = try builder.copyTerms(allocator, self, null, null, null, null);
         defer copied.deinit(allocator);
@@ -2675,23 +2672,6 @@ pub const EffectSummary = struct {
             }
         }
         return true;
-    }
-
-    fn sameIdentityCheck(self: *const EffectSummary, allocator: std.mem.Allocator, previous: Check, current: Check) !bool {
-        var left_check = [_]Check{previous};
-        var right_check = [_]Check{current};
-        // The earlier diagnostic wins whenever both checks would
-        // fail, so only their predicates participate in equivalence.
-        right_check[0].origin = previous.origin;
-        const left: EffectSummary = .{
-            .ports = self.ports,
-            .nodes = self.nodes,
-            .checks = .fromOwnedSlice(&left_check),
-            .boolean_interface = false,
-        };
-        var right = left;
-        right.checks = .fromOwnedSlice(&right_check);
-        return left.sameEffect(allocator, &right);
     }
 
     fn sameCheckPrefix(self: *const EffectSummary, allocator: std.mem.Allocator, count: usize, other: *const EffectSummary, other_count: usize) !bool {
@@ -4572,7 +4552,6 @@ test "sparse compositional graph indexes distinct generation obligations" {
     defer builder.uses.deinit(allocator);
     defer builder.identity_equality.deinit(allocator);
     defer builder.checked_identities.deinit(allocator);
-    defer builder.check_hashes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const ports = try allocator.alloc(Property, 1025);
     builder.effect.ports = ports;
@@ -4589,7 +4568,6 @@ test "sparse compositional graph indexes distinct generation obligations" {
         }));
     }
     try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
-    try std.testing.expectEqual(@as(usize, 0), builder.identity_comparisons);
 
     const other = builder.effect.checks.items[0].other.?;
     try std.testing.expect(try builder.recordCheck(allocator, .{
@@ -4599,7 +4577,6 @@ test "sparse compositional graph indexes distinct generation obligations" {
         .origin = @enumFromInt(0),
     }));
     try std.testing.expectEqual(@as(usize, 1024), builder.effect.checks.items.len);
-    try std.testing.expectEqual(@as(usize, 0), builder.identity_comparisons);
 }
 
 test "sparse compositional graph composes guarded control with ordered diagnostics" {
@@ -7299,4 +7276,24 @@ test "compositional lexical storage identity comes from its position" {
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 7 }, &.{ .absent_observation, .absent_observation }, &output, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 7 }, output[0]);
     try std.testing.expectError(error.UninitializedLocalValue, effect.checkLocalProjection(allocator, 1, 0, &.{}, null));
+}
+
+test "compositional check indexing preserves distinct producers" {
+    const allocator = std.testing.allocator;
+    var builder: EffectSummary.Builder = .{};
+    defer builder.checked_identities.deinit(allocator);
+    const first: EffectSummary.Check = .{
+        .operand = @enumFromInt(2),
+        .other = @enumFromInt(3),
+        .origin = null,
+        .expected = false,
+    };
+    try std.testing.expectEqual(null, try builder.previousIdentityCheck(allocator, first));
+    var second = first;
+    second.operand = @enumFromInt(4);
+    try std.testing.expectEqual(null, try builder.previousIdentityCheck(allocator, second));
+    second.operand = first.other.?;
+    second.other = first.operand;
+    second.expected = true;
+    try std.testing.expectEqual(@as(?bool, false), try builder.previousIdentityCheck(allocator, second));
 }
