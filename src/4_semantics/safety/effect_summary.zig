@@ -2100,7 +2100,7 @@ pub const EffectSummary = struct {
 
     fn ageCustody(self: *EffectSummary, allocator: std.mem.Allocator, recent: Property, history: Property) !void {
         if (!self.has_normal_exit) return;
-        if (recent.kind != .value_custody or history.kind != .historical_custody)
+        if (!recent.kind.isCustody() or history.kind != .historical_custody)
             return error.InvalidProperty;
         const owner = self.interface_owner orelse return error.InvalidInterface;
         if (owner.coordinates == null)
@@ -2132,8 +2132,22 @@ pub const EffectSummary = struct {
             .aged = aged,
         }, &resolved);
         const vacant = try builder.intern(allocator, .vacant_custody);
-        for (self.outputs.items, 0..) |output, port| {
-            const value = if (port == history_port) updated_history else if (port == recent_port) vacant else copied.root(output);
+        for (self.outputs.items, self.ports, 0..) |output, property, port| {
+            const previous = copied.root(output);
+            const value = if (port == history_port)
+                updated_history
+            else if (port == recent_port)
+                vacant
+            else if (property.kind == recent.kind and recent.kind.followsStorageAlias()) value: {
+                if (builder.known_alias.get(property.region, recent.region)) |same|
+                    break :value if (same) vacant else previous;
+                break :value try builder.intern(allocator, .{ .select = .{
+                    .read = @intCast(port),
+                    .write = recent_port,
+                    .value = vacant,
+                    .fallback = previous,
+                } });
+            } else previous;
             try builder.appendOutput(allocator, value);
         }
         const updated = try builder.seal(allocator);
@@ -8020,7 +8034,7 @@ test "compositional historical custody inclusion preserves other effects" {
 test "compositional historical custody reaches closure under aging" {
     const allocator = std.testing.allocator;
     const history: Property = .{ .region = Property.lexicalRegion(1), .kind = .historical_custody };
-    const recent: Property = .{ .region = Property.lexicalRegion(1), .kind = .value_custody };
+    const recent: Property = .{ .region = Property.lexicalRegion(1), .kind = .custody };
     const ports = [_]Property{ history, recent };
     var block: InstructionList = .{};
     defer block.deinit(allocator);
@@ -8051,6 +8065,29 @@ test "compositional historical custody reaches closure under aging" {
     for (closed.effects.items, counts) |*effect, expected| {
         try std.testing.expectEqualDeep(expected, effect.exitLeaf(0, &.{ 0, 0 }, null).?.historical_custody);
         try std.testing.expectEqual(.vacant_custody, std.meta.activeTag(effect.exitLeaf(1, &.{ 0, 0 }, null).?));
+    }
+}
+
+test "compositional storage aging clears custody through aliases only" {
+    const allocator = std.testing.allocator;
+    const history: Property = .{ .region = 1, .kind = .historical_custody };
+    const recent: Property = .{ .region = 1, .kind = .custody };
+    const sibling: Property = .{ .region = 2, .kind = .custody };
+    const ports = [_]Property{ history, recent, sibling };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, history, .{ .set_historical_custody = .empty });
+    try block.emit(allocator, recent, .acquire_custody);
+    var effect = try EffectSummary.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+    try effect.ageCustody(allocator, recent, history);
+    for ([_]u32{ 1, 2 }) |actual| {
+        const input = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .custody = 42 }, .{ .custody = 42 } };
+        var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 1, 1, actual }, &input, &output, 1));
+        try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .one = true }, output[0].historical_custody);
+        try std.testing.expectEqual(@as(?u128, null), output[1].custody);
+        try std.testing.expectEqual(@as(?u128, if (actual == 1) null else 42), output[2].custody);
     }
 }
 
