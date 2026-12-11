@@ -632,23 +632,22 @@ pub const ReducedRelocations = struct {
                                 for (formal_inputs) |formal| {
                                     if (formal.projections.len != 0) break;
                                 } else break :project;
+                                const effects = if (discarded) |*closure| closure else &callee.effects;
+                                var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, formal_inputs.len + outputs.len);
+                                defer observed.deinit(allocator);
+                                try effects.includeObservedPorts(allocator, &observed);
                                 var retained_ports: std.ArrayList(Property) = .empty;
                                 defer retained_ports.deinit(allocator);
-                                for (formal_inputs) |formal| {
-                                    if (formal.projections.len != 0) continue;
+                                for (formal_inputs, 0..) |formal, formal_index| {
+                                    if (formal.projections.len != 0 and !observed.isSet(formal_index)) continue;
                                     try retained_inputs.append(allocator, formal);
                                     try retained_ports.append(allocator, formal.property);
                                 }
+                                if (retained_inputs.items.len == formal_inputs.len) break :project;
                                 for (outputs) |formal| try retained_ports.append(allocator, formal.property);
-                                const effects = if (discarded) |*closure| closure else &callee.effects;
-                                narrowed = effects.projectUnusedInputs(allocator, retained_ports.items) catch |err| switch (err) {
-                                    error.ObservableInput => null,
-                                    else => return err,
-                                };
-                                if (narrowed) |*closure| {
-                                    formal_inputs = retained_inputs.items;
-                                    alternatives = closure.effects.items;
-                                }
+                                narrowed = try effects.projectUnusedInputs(allocator, retained_ports.items);
+                                formal_inputs = retained_inputs.items;
+                                alternatives = narrowed.?.effects.items;
                             }
                             const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.len);
                             defer allocator.free(mapping);

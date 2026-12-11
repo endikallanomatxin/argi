@@ -1641,6 +1641,31 @@ pub const EffectSummary = struct {
             return result;
         }
 
+        /// Add the entries that any alternative reads or changes. Framed
+        /// outputs only depend on their own entry, so they add no roots.
+        pub fn includeObservedPorts(self: *const Closure, allocator: std.mem.Allocator, retained: *std.DynamicBitSetUnmanaged) !void {
+            const Mark = struct {
+                retained: *std.DynamicBitSetUnmanaged,
+
+                fn visit(self_: @This(), port: u32) !void {
+                    self_.retained.set(port);
+                }
+            };
+            for (self.effects.items) |*effect| {
+                if (effect.ports.len != retained.capacity()) return error.InvalidInterface;
+                var pending: std.ArrayList(Id) = .empty;
+                defer pending.deinit(allocator);
+                if (effect.has_normal_exit) {
+                    for (effect.outputs.items, 0..) |output, index| {
+                        if (effect.exitForwardsEntry(index)) continue;
+                        retained.set(index);
+                        try pending.append(allocator, output);
+                    }
+                }
+                try effect.walkEntryDependencies(allocator, &pending, Mark{ .retained = retained });
+            }
+        }
+
         /// Retain an ordered subset of the interface. An omitted port must
         /// be framed, and no retained output or check may depend on it.
         pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
@@ -1897,6 +1922,21 @@ pub const EffectSummary = struct {
                 try pending.append(allocator, output);
             }
         }
+        const Validate = struct {
+            input_count: usize,
+            selection: ?[]const u32,
+
+            fn visit(self_: @This(), port: u32) !void {
+                if (port >= self_.input_count) return error.UninitializedLocalValue;
+                if (self_.selection) |binding| {
+                    if (binding[port] == discarded_port) return error.UninitializedLocalValue;
+                }
+            }
+        };
+        try self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .selection = selection });
+    }
+
+    fn walkEntryDependencies(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), visitor: anytype) !void {
         for (self.checks.items) |check| {
             try pending.append(allocator, check.operand);
             if (check.other) |other| try pending.append(allocator, other);
@@ -1908,21 +1948,16 @@ pub const EffectSummary = struct {
             if (seen.isSet(index)) continue;
             seen.set(index);
             switch (self.nodes.items[index]) {
-                .input => |port| if (!retainsInput(port, input_count, selection)) return error.UninitializedLocalValue,
+                .input => |port| try visitor.visit(port),
                 .select => |select| {
-                    if (!retainsInput(select.read, input_count, selection) or !retainsInput(select.write, input_count, selection))
-                        return error.UninitializedLocalValue;
+                    try visitor.visit(select.read);
+                    try visitor.visit(select.write);
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
                 .constant, .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
             }
         }
-    }
-
-    fn retainsInput(port: u32, input_count: usize, selection: ?[]const u32) bool {
-        if (port >= input_count) return false;
-        return if (selection) |binding| binding[port] != discarded_port else true;
     }
 
     fn hashNode(node: Node, hashes: []const u64, ports: []const Property) u64 {
@@ -6127,6 +6162,40 @@ test "compositional custody acquisition gives repeated calls independent identit
     try std.testing.expectEqual(.normal, try twice.executeChecked(allocator, &.{ 0, 1 }, &.{ vacant, vacant }, &output, 2));
     try std.testing.expect(first_invocation[0].custody != output[0].custody);
     try std.testing.expect(first_invocation[1].custody != output[1].custody);
+}
+
+test "sparse compositional graph projects only unobserved ports" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .local_control },
+        .{ .region = 1, .kind = .local_control },
+        .{ .region = 2, .kind = .local_control },
+        .{ .region = 3, .kind = .local_control },
+    };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, ports[2], .{ .require = true });
+    try block.emit(allocator, ports[3], .{ .set = true });
+    var effect = try EffectSummary.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+    const alternatives: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&effect)[0..1]) };
+    var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
+    defer observed.deinit(allocator);
+    observed.set(0);
+    try alternatives.includeObservedPorts(allocator, &observed);
+    try std.testing.expect(observed.isSet(0));
+    try std.testing.expect(!observed.isSet(1));
+    try std.testing.expect(observed.isSet(2));
+    try std.testing.expect(observed.isSet(3));
+
+    try std.testing.expectError(error.ObservableInput, alternatives.projectUnusedInputs(allocator, &.{ ports[0], ports[3] }));
+    try std.testing.expectError(error.ObservableInput, alternatives.projectUnusedInputs(allocator, &.{ ports[0], ports[2] }));
+    var projected = try alternatives.projectUnusedInputs(allocator, &.{ ports[0], ports[2], ports[3] });
+    defer projected.deinit(allocator);
+    var output: [3]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), projected.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, false, false }, &output));
+    try std.testing.expectEqual(null, projected.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, true, false }, &output));
+    try std.testing.expectEqual([3]bool{ false, true, true }, output);
 }
 
 test "compositional lexical storage stays private while its violations survive projection" {
