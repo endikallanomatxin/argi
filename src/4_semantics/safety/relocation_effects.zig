@@ -578,7 +578,7 @@ pub const ReducedRelocations = struct {
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
                             if (invocation.capture) |capture|
-                                try requireLiveObservation(allocator, capture.reference, call_site, &sites, &reads);
+                                try requireLiveObservation(allocator, capture.reference, call_site, .read, &sites, &reads);
                             for (arguments, 0..) |argument, argument_index| {
                                 if (invocation.capture) |capture| {
                                     if (argument_index == capture.position) continue;
@@ -1049,7 +1049,7 @@ pub const ReducedRelocations = struct {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, path.input_index);
                                         const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
-                                        try requireLiveObservation(allocator, reference, statement, &sites, &reads);
+                                        try requireLiveObservation(allocator, reference, statement, .read, &sites, &reads);
                                     }
                                     for (accesses) |access| {
                                         if (access.mode != .read or access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
@@ -1118,13 +1118,10 @@ pub const ReducedRelocations = struct {
                                 if (projected) {
                                     if (!value_shape.isPlainValue(graph, selected_type)) return error.UnsupportedBody;
                                 } else if (valueFact(graph, selected_type) == null) return error.UnsupportedBody;
-                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
-                                const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, pointer_site, &sites, &operations);
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, reference.generationCheck());
+                                const reference = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, pointer_site, statement, .write, &sites, &operations);
+                                const region = reference.region;
                                 if (store.selection) |selection| {
                                     if (selection == .index)
                                         try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
@@ -1177,7 +1174,7 @@ pub const ReducedRelocations = struct {
                                                 const descriptor = graph.virtualizes.items[@intFromEnum(id)];
                                                 try self.verifyVirtualDescriptor(descriptor);
                                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, descriptor.value, &.{});
-                                                try requireLiveObservation(allocator, reference, initializer, &sites, &operations);
+                                                try requireLiveObservation(allocator, reference, initializer, .read, &sites, &operations);
                                                 break :direct reference.observation;
                                             },
                                             .binding_use => |source| copied: {
@@ -1200,7 +1197,7 @@ pub const ReducedRelocations = struct {
                                     defer operations.deinit(allocator);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
                                     if (base != initializer) {
-                                        try requireLiveObservation(allocator, source, initializer, &sites, &operations);
+                                        try requireLiveObservation(allocator, source, initializer, .read, &sites, &operations);
                                         try appendAccessCheck(allocator, &sites, &operations, initializer, DiagnosticSite.read_authority_step, booleanCheck(source.region, .read_authority));
                                     }
                                     try operations.append(allocator, .{ .operation = .{ .property = .{
@@ -1467,7 +1464,7 @@ pub const ReducedRelocations = struct {
             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer operations.deinit(allocator);
             const source: ReferenceOperand = .{ .region = 0, .observation = .{ .region = 0, .kind = .generation_snapshot } };
-            try requireLiveObservation(allocator, source, null, &sites, &operations);
+            try requireLiveObservation(allocator, source, null, .read, &sites, &operations);
             try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(0, .occupancy));
             try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.write_authority_step, booleanCheck(0, .authority));
             for (results, outputs) |binding, *port| {
@@ -2389,12 +2386,35 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
-            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
+            const reference = try resolveStorageAccess(allocator, graph, boundary, snapshots, pointer, site, .read, sites, operations);
             const region = reference.region;
-            try requireLiveObservation(allocator, reference, site, sites, operations);
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+        }
+
+        const StorageAccess = enum { read, write };
+
+        // Resolve the observation together with the obligations needed to
+        // reach it. Authority and occupancy belong to the subsequent effect:
+        // a write may initialize an empty slot, and the RHS precedes the write.
+        fn resolveStorageAccess(
+            allocator: std.mem.Allocator,
+            graph: *const Graph.GlobalSemanticGraph,
+            boundary: []const FlowPublication.Port,
+            snapshots: *const Snapshots,
+            pointer: Site,
+            site: Site,
+            mode: StorageAccess,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) anyerror!ReferenceOperand {
+            try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
+            const reference = switch (mode) {
+                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer),
+                .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
+            };
+            try requireLiveObservation(allocator, reference, site, mode, sites, operations);
+            return reference;
         }
 
         fn resolveReadReference(
@@ -2438,12 +2458,13 @@ pub const ReducedRelocations = struct {
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
             site: ?Site,
+            mode: StorageAccess,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const region = reference.region;
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, reference.generationCheck());
+            try appendAccessCheck(allocator, sites, operations, site, if (mode == .read) DiagnosticSite.read_backing_step else DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
+            try appendAccessCheck(allocator, sites, operations, site, if (mode == .read) DiagnosticSite.read_generation_step else DiagnosticSite.write_generation_step, reference.generationCheck());
         }
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {
