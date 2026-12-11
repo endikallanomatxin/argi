@@ -313,6 +313,7 @@ pub const ReducedRelocations = struct {
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 try discoverReceiptLeaves(graph, allocator, paths.allocator(), statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
+                try self.appendCallReceiptPorts(paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
             }
             const public_count = ports.items.len;
             var snapshots: Snapshots = .{};
@@ -458,6 +459,8 @@ pub const ReducedRelocations = struct {
                         if (owner)
                             try appendOwnerPorts(allocator, node.binding_declaration, paths.allocator(), ownerVariants(graph, binding.ty), &next_region, &ports, &value_ports);
                         try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .result);
+                        if (owner and initializer != null)
+                            try self.appendCallReceiptPorts(paths.allocator(), initializer.?, node.binding_declaration, &next_region, &ports, &value_ports);
                     }
                     continue;
                 }
@@ -2286,6 +2289,54 @@ pub const ReducedRelocations = struct {
             return valueFact(graph, ty) == .initialization;
         }
 
+        fn appendCallReceiptPorts(
+            self: *Publisher,
+            paths: std.mem.Allocator,
+            value: Site,
+            binding: Graph.GlobalBindingId,
+            next_region: *usize,
+            ports: *std.ArrayList(Property),
+            values: *std.ArrayList(FlowPublication.Port),
+        ) anyerror!void {
+            const graph = self.lowering.graph;
+            const projection = callProjection(graph, value);
+            const node = graph.node(projection.site).content;
+            if (node != .function_call or node.function_call.callee_value != null) return;
+            const function = node.function_call.callee;
+            if (graph.function(function).safety_primitive != .none) return;
+            const previous_failure = self.failure;
+            const callee = self.inferFlow(function) catch |err| {
+                if (unsupportedFlow(err) == null) return err;
+                // The ordinary call path reports unsupported reachable calls.
+                self.failure = previous_failure;
+                return;
+            };
+            self.failure = previous_failure;
+            if (projection.index >= callee.results.len) return;
+            const selected = callee.results[projection.index];
+            for (callee.outputs) |port| {
+                if (port.binding != selected or port.property.kind != .acquisition_receipt) continue;
+                try appendReceiptPort(self.lowering.allocator, paths, binding, port.projections, next_region, ports, values);
+            }
+        }
+
+        fn appendReceiptPort(
+            allocator: std.mem.Allocator,
+            paths: std.mem.Allocator,
+            binding: Graph.GlobalBindingId,
+            path: []const Projection,
+            next_region: *usize,
+            ports: *std.ArrayList(Property),
+            values: *std.ArrayList(FlowPublication.Port),
+        ) !void {
+            if (findValuePort(values.items, binding, path, .acquisition_receipt) != null) return;
+            const region = std.math.cast(u31, next_region.*) orelse return error.GraphTooLarge;
+            next_region.* += 1;
+            const property: Property = .{ .region = region, .kind = .acquisition_receipt };
+            try ports.append(allocator, property);
+            try values.append(allocator, .{ .binding = binding, .property = property, .projections = try paths.dupe(Projection, path) });
+        }
+
         fn discoverReceiptLeaves(
             graph: *const Graph.GlobalSemanticGraph,
             allocator: std.mem.Allocator,
@@ -2301,13 +2352,8 @@ pub const ReducedRelocations = struct {
             switch (node.content) {
                 .binding_use => |source| {
                     const initializer = graph.binding(source).initialization orelse return;
-                    if (nativeAcquisition(graph, initializer) == null or findValuePort(values.items, binding, path.items, .acquisition_receipt) != null)
-                        return;
-                    const region = std.math.cast(u31, next_region.*) orelse return error.GraphTooLarge;
-                    next_region.* += 1;
-                    const property: Property = .{ .region = region, .kind = .acquisition_receipt };
-                    try ports.append(allocator, property);
-                    try values.append(allocator, .{ .binding = binding, .property = property, .projections = try paths.dupe(Projection, path.items) });
+                    if (nativeAcquisition(graph, initializer) != null)
+                        try appendReceiptPort(allocator, paths, binding, path.items, next_region, ports, values);
                 },
                 .struct_value_literal => {
                     const ty = node.ty orelse return;
