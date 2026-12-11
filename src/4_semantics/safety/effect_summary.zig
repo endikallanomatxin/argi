@@ -1299,7 +1299,7 @@ pub const EffectSummary = struct {
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
                 },
-                .require_receipt => {
+                .require_receipt, .consume_receipt => {
                     const absent = try builder.intern(allocator, .absent_receipt);
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
@@ -1307,6 +1307,8 @@ pub const EffectSummary = struct {
                         .origin = instruction.diagnostic,
                         .other = absent,
                     })) return builder.sealTerminal(allocator);
+                    if (operation.action == .consume_receipt)
+                        try builder.write(allocator, port, property.kind, absent);
                 },
                 .require_same => {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
@@ -2824,7 +2826,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_same, .require_receipt => @enumFromInt(self.operations.items.len),
+                .require, .require_same, .require_receipt, .consume_receipt => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -6522,9 +6524,8 @@ test "compositional receipt consumption requires availability on each use" {
     const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
     var block: InstructionList = .{};
     defer block.deinit(allocator);
-    try block.emit(allocator, receipt, .require_receipt);
+    try block.emit(allocator, receipt, .consume_receipt);
     block.operations.items[0].diagnostic = @enumFromInt(17);
-    try block.emit(allocator, receipt, .clear_receipt);
     var consume = try EffectSummary.publish(allocator, &block, &.{receipt});
     defer consume.deinit(allocator);
     var twice = try consume.then(allocator, &consume);
@@ -6539,8 +6540,7 @@ test "compositional receipt consumption requires availability on each use" {
     try std.testing.expectEqualDeep(missing, try twice.executeChecked(allocator, &.{0}, &.{available}, &output, 1));
 
     const second: Property = .{ .region = 1, .kind = .acquisition_receipt };
-    try block.emit(allocator, second, .require_receipt);
-    try block.emit(allocator, second, .clear_receipt);
+    try block.emit(allocator, second, .consume_receipt);
     var consume_both = try EffectSummary.publish(allocator, &block, &.{ receipt, second });
     defer consume_both.deinit(allocator);
     try std.testing.expectError(error.ConflictingReceiptBindings, consume_both.rebind(allocator, &.{receipt}, &.{ 0, 0 }));
