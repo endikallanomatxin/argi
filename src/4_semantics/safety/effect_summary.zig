@@ -1264,6 +1264,7 @@ pub const EffectSummary = struct {
                     const region = storage.region;
                     const custody = coordinates.get(.{ .region = region, .kind = .custody }) orelse return error.InvalidInterface;
                     const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
+                    const origin = coordinates.get(.{ .region = region, .kind = .acquisition_origin }) orelse return error.InvalidInterface;
                     const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse return error.InvalidInterface;
                     const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
                     const authority = coordinates.get(.{ .region = region, .kind = .authority }) orelse return error.InvalidInterface;
@@ -1282,6 +1283,9 @@ pub const EffectSummary = struct {
                         .origin = storage.vacant,
                     })) return builder.sealTerminal(allocator);
 
+                    // Retain the identity in a non-consumable property
+                    // before clearing the slot that granted authorization.
+                    try builder.write(allocator, origin, .acquisition_origin, try builder.read(allocator, receipt, ports));
                     try builder.write(allocator, receipt, .acquisition_receipt, try builder.intern(allocator, .absent_receipt));
                     try builder.write(allocator, custody, .custody, try builder.freshIdentity(allocator, .fresh_custody));
                     try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
@@ -2903,10 +2907,10 @@ pub const EffectSummary = struct {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
-                .absent_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
+                .absent_receipt => if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) return error.InvalidInterface,
                 .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
-                .acquisition_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
+                .acquisition_receipt => if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) return error.InvalidInterface,
             }
             if (formal.kind == .reference_origin and Property.isLexicalRegion(formal.region)) {
                 if (value != .reference_origin) return error.InvalidInterface;
@@ -2917,8 +2921,10 @@ pub const EffectSummary = struct {
             if (value == .acquisition_receipt) {
                 const receipt = value.acquisition_receipt;
                 if (receipt.invocation == invocation) return error.InvalidInterface;
-                const entry = try receipts.getOrPut(allocator, receipt);
-                if (entry.found_existing) return error.ConflictingReceiptBindings;
+                if (formal.kind == .acquisition_receipt) {
+                    const entry = try receipts.getOrPut(allocator, receipt);
+                    if (entry.found_existing) return error.ConflictingReceiptBindings;
+                }
             }
             if (!formal.kind.isControl() and formal.kind != .acquisition_receipt) {
                 const binding = try bindings.getOrPut(allocator, formal.region);
@@ -7261,6 +7267,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .region = 0, .kind = .occupancy },
         .{ .region = 0, .kind = .authority },
         .{ .region = 0, .kind = .read_authority },
+        .{ .region = 0, .kind = .acquisition_origin },
     };
     const missing: DiagnosticId = @enumFromInt(17);
     const occupied: DiagnosticId = @enumFromInt(18);
@@ -7270,7 +7277,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     }} };
     var effect = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
     defer effect.deinit(allocator);
-    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0 };
+    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0 };
     const previous: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
     var inputs = [_]EffectSummary.Value{
         .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } },
@@ -7280,6 +7287,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .boolean = false },
         .{ .boolean = false },
         .{ .boolean = false },
+        .absent_receipt,
     };
     var outputs: [ports.len]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
@@ -7289,6 +7297,17 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expect(outputs[3].boolean);
     try std.testing.expect(!outputs[4].boolean);
     try std.testing.expect(outputs[5].boolean and outputs[6].boolean);
+    try std.testing.expectEqualDeep(inputs[0], outputs[7]);
+
+    var counterfeit: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = receipt, .source = ports[7], .action = .copy } },
+    }} };
+    try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &counterfeit));
+
+    var consume_origin: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = ports[7], .action = .consume_receipt } },
+    }} };
+    try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &consume_origin));
 
     var repeated = try effect.then(allocator, &effect);
     defer repeated.deinit(allocator);

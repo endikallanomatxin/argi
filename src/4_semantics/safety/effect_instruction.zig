@@ -34,13 +34,14 @@ pub const Property = struct {
         generation,
         generation_snapshot,
         acquisition_receipt,
+        acquisition_origin,
         reference_origin,
         custody,
         value_custody,
         value_occupied,
 
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and self != .acquisition_receipt and !self.isCustody() and self != .reference_origin;
+            return !self.isGeneration() and self != .acquisition_receipt and self != .acquisition_origin and !self.isCustody() and self != .reference_origin;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -68,7 +69,8 @@ pub const Property = struct {
         fn canCompareIdentity(self: Kind, other: Kind) bool {
             return (self.isGeneration() and other.isGeneration()) or
                 (self == .reference_origin and other == .reference_origin) or
-                (self == .acquisition_receipt and other == .acquisition_receipt);
+                (self == .acquisition_receipt and other == .acquisition_receipt) or
+                (self == .acquisition_origin and other == .acquisition_origin);
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
