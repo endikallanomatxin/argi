@@ -1959,11 +1959,10 @@ pub const ReducedRelocations = struct {
                 .address_of => {
                     const reference = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
                     if (reference.observation.kind != .generation) return error.UnsupportedBody;
-                    try reads.append(allocator, .{ .operation = .{ .property = .{
-                        .target = .{ .region = reference.region, .kind = .generation_snapshot },
-                        .source = reference.observation,
-                        .action = .copy,
-                    } } });
+                    try reads.append(allocator, .{
+                        .operation = .{ .capture_storage = .{ .storage = reference.region, .observation = reference.region } },
+                        .diagnostic = try recordDiagnostic(allocator, sites, expression, DiagnosticSite.read_backing_step),
+                    });
                 },
                 .struct_field_access => {
                     if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
