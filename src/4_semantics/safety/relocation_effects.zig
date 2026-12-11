@@ -621,11 +621,29 @@ pub const ReducedRelocations = struct {
                                     discarded = try callee.effects.projectLocals(allocator, entry_ports, entry_ports.len);
                                 }
                             }
-                            const alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
+                            var alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
                             const outputs = if (discarded != null) callee.outputs[0..0] else callee.outputs;
-                            const mapping = try allocator.alloc(u32, callee.inputs.len + outputs.len);
+                            var formal_inputs = callee.inputs;
+                            var narrowed: ?EffectSummary.Closure = null;
+                            defer if (narrowed) |*closure| closure.deinit(allocator);
+                            if (outputs.len == 0 and alternatives.len != 0) {
+                                var retained = formal_inputs.len;
+                                while (retained != 0 and formal_inputs[retained - 1].projections.len != 0) retained -= 1;
+                                if (retained < formal_inputs.len) {
+                                    const effects = if (discarded) |*closure| closure else &callee.effects;
+                                    narrowed = effects.projectUnusedInputs(allocator, alternatives[0].ports[0..retained]) catch |err| switch (err) {
+                                        error.ObservableInput => null,
+                                        else => return err,
+                                    };
+                                    if (narrowed) |*closure| {
+                                        formal_inputs = formal_inputs[0..retained];
+                                        alternatives = closure.effects.items;
+                                    }
+                                }
+                            }
+                            const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.len);
                             defer allocator.free(mapping);
-                            for (callee.inputs, mapping[0..callee.inputs.len], 0..) |formal, *slot, port_index| {
+                            for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
                                 const formal_name = graph.binding(formal.binding).name;
                                 if (invocation.capture) |capture| {
                                     const field = graph.fields.items[graph.function(invocation.callee).input.start + capture.position];
@@ -696,7 +714,7 @@ pub const ReducedRelocations = struct {
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
                             } else null;
-                            for (outputs, mapping[callee.inputs.len..]) |formal, *slot| {
+                            for (outputs, mapping[formal_inputs.len..]) |formal, *slot| {
                                 const selected = if (formal.binding == selected_result) write else null;
                                 slot.* = if (selected) |update| blk: {
                                     if (update.kind == .reference or update.kind == .owner) {
@@ -748,7 +766,7 @@ pub const ReducedRelocations = struct {
                             };
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..callee.inputs.len], alternative);
+                                try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
                                 var bound = try alternative.composeBound(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
