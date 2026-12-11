@@ -19,6 +19,7 @@ pub const EffectSummary = struct {
         fresh_custody: u32,
         vacant_custody,
         absent_observation,
+        absent_receipt,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
     };
     fn aliasKey(read: u32, write: u32) u64 {
@@ -690,7 +691,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
+                    .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -748,7 +749,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
+                                    .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1262,12 +1263,13 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             try operation.validate();
             switch (operation.action) {
-                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation => {
+                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => if (property.kind == .acquisition_receipt) try builder.freshIdentity(allocator, .fresh_receipt) else try builder.fresh(allocator),
                         .acquire_custody => try builder.freshIdentity(allocator, .fresh_custody),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
+                        .clear_receipt => try builder.intern(allocator, .absent_receipt),
                         .clear_observation => switch (property.kind) {
                             .reference_origin, .generation_snapshot => try builder.intern(allocator, .absent_observation),
                             // Identity tests compare tokens. A live access
@@ -1551,7 +1553,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation => false,
+            .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -1736,7 +1738,7 @@ pub const EffectSummary = struct {
         fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
-                .input, .constant, .vacant_custody, .absent_observation => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .input, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
                 .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
@@ -1981,7 +1983,7 @@ pub const EffectSummary = struct {
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
-                .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => {},
+                .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -1995,7 +1997,7 @@ pub const EffectSummary = struct {
             .constant => |value| std.hash.autoHash(&hash, value),
             .input => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
-            .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => {},
+            .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -2353,7 +2355,7 @@ pub const EffectSummary = struct {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
-                .vacant_custody, .absent_observation => {},
+                .vacant_custody, .absent_observation, .absent_receipt => {},
                 .input => |port| if (port != right.input) return false,
                 .fresh, .fresh_receipt, .fresh_custody => |name| {
                     const right_name = switch (right) {
@@ -2394,7 +2396,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -2423,6 +2425,7 @@ pub const EffectSummary = struct {
         custody: ?u128,
         reference_origin: u32,
         absent_observation,
+        absent_receipt,
         generation: struct { invocation: u64, name: u64 },
         acquisition_receipt: struct { invocation: u64, name: u64 },
     };
@@ -2437,6 +2440,7 @@ pub const EffectSummary = struct {
             .constant => |value| .{ .boolean = value },
             .vacant_custody => .{ .custody = null },
             .absent_observation => .absent_observation,
+            .absent_receipt => .absent_receipt,
             .input => |port| readEntry(input, port, self.ports[port]),
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_receipt => |name| .{ .acquisition_receipt = .{ .invocation = invocation, .name = name } },
@@ -2522,6 +2526,7 @@ pub const EffectSummary = struct {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
+                .absent_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
                 .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
                 .acquisition_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
@@ -2712,6 +2717,7 @@ pub const EffectSummary = struct {
         fresh_custody: u32,
         vacant_custody,
         absent_observation,
+        absent_receipt,
     };
 
     /// Inspect a normal exit under a particular storage binding. Entry
@@ -2726,6 +2732,7 @@ pub const EffectSummary = struct {
             .fresh_custody => |name| .{ .fresh_custody = name },
             .vacant_custody => .vacant_custody,
             .absent_observation => .absent_observation,
+            .absent_receipt => .absent_receipt,
             .select => unreachable,
         };
     }
@@ -6446,6 +6453,16 @@ test "compositional acquisition receipts remain distinct from storage generation
     }} };
     try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &counterfeit));
     try std.testing.expectError(error.InvalidInterface, issued.rebind(allocator, &ports, &.{ 2, 1, 0 }));
+
+    var clear: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = receipt, .action = .clear_receipt } },
+    }} };
+    var unavailable = try EffectSummary.publishInstructions(allocator, &ports, &clear);
+    defer unavailable.deinit(allocator);
+    var forwarded_absence = try unavailable.then(allocator, &forwarded);
+    defer forwarded_absence.deinit(allocator);
+    try std.testing.expectEqual(.normal, try forwarded_absence.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, prior_receipt, prior }, &output, 1));
+    try std.testing.expectEqualDeep([_]EffectSummary.Value{ .absent_receipt, .absent_receipt, prior }, output);
 }
 
 test "compositional acquisition closure preserves consecutive resource identities" {
