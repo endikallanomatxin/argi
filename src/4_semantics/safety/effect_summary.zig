@@ -1588,6 +1588,8 @@ pub const EffectSummary = struct {
         defer regions.deinit(allocator);
         var receipt_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer receipt_slots.deinit(allocator);
+        var history_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer history_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (index == discarded_result) {
                 if (ordinal < input_count or formal.kind.followsStorageAlias() or formal.kind.requiresDisposition())
@@ -1612,6 +1614,10 @@ pub const EffectSummary = struct {
             if (formal.kind == .acquisition_receipt) {
                 const slot = try receipt_slots.getOrPut(allocator, index);
                 if (slot.found_existing) return error.ConflictingReceiptBindings;
+            }
+            if (formal.kind == .historical_custody) {
+                const slot = try history_slots.getOrPut(allocator, index);
+                if (slot.found_existing) return error.ConflictingHistoricalCustodyBindings;
             }
             if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .acquisition_receipt) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
@@ -7655,11 +7661,27 @@ test "compositional historical custody aging remains parametric across calls" {
     try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&body}, &.{
         &closure.effects.items[0], &closure.effects.items[1], &closure.effects.items[2],
     }));
+    const caller_ports = [_]Property{
+        .{ .region = 4, .kind = .value_custody },
+        .{ .region = 4, .kind = .historical_custody },
+    };
+    var caller = try body.rebind(allocator, &caller_ports, &.{ 1, 0 });
+    defer caller.deinit(allocator);
+    var rebound = try body.composeCall(allocator, &caller_ports, &.{ 1, 0 }, &caller, null, ports.len, null);
+    defer rebound.deinit(allocator);
+    var duplicate = try EffectSummary.publishIdentity(allocator, &.{
+        history, .{ .region = 2, .kind = .historical_custody },
+    });
+    defer duplicate.deinit(allocator);
+    try std.testing.expectError(error.ConflictingHistoricalCustodyBindings, duplicate.rebind(allocator, &.{history}, &.{ 0, 0 }));
     for (0..8) |bits| {
         const count: elementary.HistoricalCustody = @bitCast(@as(u3, @intCast(bits)));
         const input = [_]EffectSummary.Value{ .{ .historical_custody = count }, .{ .custody = null } };
         var output: [ports.len]EffectSummary.Value = undefined;
         try std.testing.expectEqual(.normal, try twice.executeChecked(allocator, &.{ 0, 0 }, &input, &output, 1));
         try std.testing.expectEqualDeep(count.ageOwner().ageOwner(), output[0].historical_custody);
+        const caller_input = [_]EffectSummary.Value{ input[1], input[0] };
+        try std.testing.expectEqual(.normal, try rebound.executeChecked(allocator, &.{ 0, 0 }, &caller_input, &output, 1));
+        try std.testing.expectEqualDeep(count.ageOwner().ageOwner(), output[1].historical_custody);
     }
 }
