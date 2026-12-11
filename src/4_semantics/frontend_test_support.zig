@@ -3269,3 +3269,52 @@ test "production compositional safety publishes individually written record fiel
         .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
     });
 }
+
+test "production compositional safety verifies outcome-dependent Virtual custody" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const interface =
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () { self&.number = self&.number + 1 }
+        \\)
+        \\Outcome: Type = (..some Owner, ..none)
+        \\Factory := (.number: Int32)
+        \\Maker#(.T: Type): Contract = (
+        \\    .create: (.self: &T, .success: Bool) -> (.result: Outcome) where {
+    ;
+    const implementation =
+        \\    }
+        \\)
+        \\implement Maker#(Factory) (
+        \\    .create = (.self: &Factory, .success: Bool) -> (.result: Outcome) {
+        \\        if success {
+        \\            value: Owner = (.number = 7)
+        \\            result = ..some ~value
+        \\        } else {
+        \\            result = ..none
+        \\        }
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    factory: Factory = (.number = 0)
+        \\    handle := Virtual#(Maker)(&factory)
+        \\    first ::= create(&handle, true)
+        \\    match first {
+        \\        ..some ~payload {}
+        \\        ..none {}
+        \\    }
+        \\    second ::= create(&handle, false)
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "virtual_choice_declares_custody_on_success",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..some { owns(result) }\n" ++ implementation }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_choice_lacks_declared_custody_on_failure",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..none { owns(result) }\n" ++ implementation }},
+        .diagnostic = .{ .message = "Virtual implementation does not prove the declared output ownership" },
+    });
+}

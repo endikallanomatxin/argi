@@ -2358,6 +2358,40 @@ pub const EffectSummary = struct {
         return if (node == .input) node.input else null;
     }
 
+    pub fn exitProvesFreshCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
+        if (!self.has_normal_exit) return true;
+        const Pair = struct { custody: Id, guard: Id };
+        var pending: std.ArrayList(Pair) = .empty;
+        defer pending.deinit(allocator);
+        var visited: std.AutoHashMapUnmanaged(Pair, void) = .empty;
+        defer visited.deinit(allocator);
+        try pending.append(allocator, .{
+            .custody = self.outputs.items[port],
+            .guard = if (active) |tag| self.outputs.items[tag] else .yes,
+        });
+        while (pending.pop()) |pair| {
+            const custody = self.nodes.items[@intFromEnum(pair.custody)];
+            if (pair.guard == .no or custody == .fresh_custody) continue;
+            const entry = try visited.getOrPut(allocator, pair);
+            if (entry.found_existing) continue;
+            const guard = self.nodes.items[@intFromEnum(pair.guard)];
+            if (custody != .select) {
+                if (guard != .select) return false;
+                try pending.appendSlice(allocator, &.{
+                    .{ .custody = pair.custody, .guard = guard.select.value },
+                    .{ .custody = pair.custody, .guard = guard.select.fallback },
+                });
+                continue;
+            }
+            const aligned = guard == .select and predicateKey(self.ports, guard.select) == predicateKey(self.ports, custody.select);
+            try pending.appendSlice(allocator, &.{
+                .{ .custody = custody.select.value, .guard = if (aligned) guard.select.value else pair.guard },
+                .{ .custody = custody.select.fallback, .guard = if (aligned) guard.select.fallback else pair.guard },
+            });
+        }
+        return true;
+    }
+
     pub fn exitForwardsEntry(self: *const EffectSummary, port: usize) bool {
         return (self.exitEntryCoordinate(port) orelse return false) == port;
     }
