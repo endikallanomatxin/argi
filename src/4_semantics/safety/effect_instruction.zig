@@ -198,6 +198,9 @@ pub const Instruction = struct {
             /// backing storage whose generation it captures.
             observation: ?u32 = null,
         },
+        /// Commit a release after its implementation and access obligations
+        /// have been checked. The selected storage must still have custody.
+        retire_storage: u32,
         access_observation: ObservationAccess,
         age_custody: struct {
             recent: Property,
