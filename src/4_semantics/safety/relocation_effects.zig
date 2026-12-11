@@ -504,7 +504,7 @@ pub const ReducedRelocations = struct {
                     }
                 }
                 const kind = valueFact(graph, binding.ty) orelse continue;
-                if (binding.deferred_initialization or binding.initialization == null) continue;
+                if ((binding.deferred_initialization or binding.initialization == null) and !acquisitions.contains(node.binding_declaration)) continue;
                 if (kind == .boolean and binding.mutability == .constant) {
                     const value = graph.node(binding.initialization.?).content;
                     const candidate = if (value == .struct_field_access) graph.node(value.struct_field_access.value).content else value;
@@ -1297,6 +1297,18 @@ pub const ReducedRelocations = struct {
                                         break :blk try identity.publishOnInterface(allocator, &instructions);
                                     }
                                 }
+                                if (acquisitions.get(local)) |acquisition| {
+                                    const coordinate = locals.get(local) orelse return error.UnsupportedAcquisition;
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                        .{
+                                            .operation = .{ .property = .{ .target = acquisition.receipt, .action = .{ .require_receipt = false } } },
+                                            .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.receipt_vacancy_step),
+                                        },
+                                        booleanWrite(ports.items[coordinate], false),
+                                        booleanWrite(acquisition.outcome, false),
+                                    } };
+                                    break :blk try identity.publishOnInterface(allocator, &stream);
+                                }
                                 if (lexicalBindingRegion(&snapshots, local)) |region| {
                                     if (graph.binding(local).initialization != null) return error.UnsupportedBody;
                                     var stream = startLexicalStorage(region, graph.binding(local).mutability != .constant) ++ [_]effect_instruction.Instruction{
@@ -1370,8 +1382,17 @@ pub const ReducedRelocations = struct {
                                 }
                             }
                             const value = graph.node(condition.expression).content;
-                            if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard|
-                                break :blk try publishGuard(allocator, &identity, guard.outcome, guard.success == expected);
+                            if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard| {
+                                const coordinate = locals.get(guard.binding) orelse return error.UnsupportedAcquisition;
+                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                    .{
+                                        .operation = .{ .property = booleanCheck(ports.items[coordinate].region, ports.items[coordinate].kind) },
+                                        .diagnostic = try recordDiagnostic(allocator, &sites, condition.expression, DiagnosticSite.read_occupancy_step),
+                                    },
+                                    guardInstruction(guard.outcome, guard.success == expected),
+                                } };
+                                break :blk try identity.publishOnInterface(allocator, &stream);
+                            }
                             if (value == .comparison and
                                 usesInitializationOnly(graph, value.comparison.left) and
                                 usesInitializationOnly(graph, value.comparison.right))
@@ -2985,7 +3006,7 @@ pub const ReducedRelocations = struct {
             return .{ .call = node.function_call, .failure = failure };
         }
 
-        fn acquisitionGuard(graph: *const Graph.GlobalSemanticGraph, expression: Site, acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition)) ?struct { outcome: Property, success: bool } {
+        fn acquisitionGuard(graph: *const Graph.GlobalSemanticGraph, expression: Site, acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition)) ?struct { binding: Graph.GlobalBindingId, outcome: Property, success: bool } {
             const node = graph.node(expression).content;
             if (node != .comparison) return null;
             const compare = node.comparison;
@@ -2996,7 +3017,7 @@ pub const ReducedRelocations = struct {
             const literal = if (lhs == .int_literal) lhs.int_literal else rhs.int_literal;
             const acquisition = acquisitions.get(binding) orelse return null;
             if (literal != acquisition.failure.sentinel(graph.target.stdTarget())) return null;
-            return .{ .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
+            return .{ .binding = binding, .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 
         fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
