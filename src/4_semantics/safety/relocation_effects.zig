@@ -747,7 +747,8 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 if (formal.property.kind != .control) {
-                                    const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal);
+                                    const operand = try self.forwardedObservationOperand(argument);
+                                    const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, formal);
                                     slot.* = try referenceCoordinate(ports.items, reference, formal.property.kind);
                                     continue;
                                 }
@@ -1952,11 +1953,44 @@ pub const ReducedRelocations = struct {
             });
         }
 
+        /// A nested call can reuse its argument's observation when its
+        /// published effect proves forwarding with no checks or state changes.
+        fn forwardedObservationOperand(self: *Publisher, root: Site) !Site {
+            const graph = self.lowering.graph;
+            var site = root;
+            while (true) {
+                const ty = graph.node(site).ty orelse return site;
+                if (value_shape.describe(graph, ty) != .reference) return site;
+                const projection = callProjection(graph, site);
+                const node = graph.node(projection.site).content;
+                if (projection.index != 0 or node != .function_call or node.function_call.callee_value != null) return site;
+                const call = node.function_call;
+                if (referenceCopyOperand(graph, call)) |operand| {
+                    site = operand;
+                    continue;
+                }
+                const function = graph.function(call.callee);
+                if (function.safety_primitive != .none or function.flags.is_once or function.flags.is_c_abi or
+                    function.input.len != 1 or function.output.len != 1) return site;
+                const summary = try self.inferFlow(call.callee);
+                if (summary.effects.effects.items.len != 1) return site;
+                const effect = &summary.effects.effects.items[0];
+                if (!effect.has_normal_exit or effect.checks.items.len != 0) return site;
+                for (summary.inputs, 0..) |_, port| {
+                    if (!effect.exitForwardsEntry(port)) return site;
+                }
+                const input = graph.binding_refs.items[function.input_bindings.start];
+                if (!summary.provesExactReference(summary.results[0], input)) return site;
+                const arguments = try selectedCallArguments(graph, call.input, function.input);
+                site = arguments[0].value;
+            }
+        }
+
         fn lowerArgument(
             self: *Publisher,
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
-            expression: Site,
+            root: Site,
             inputs: []const Graph.GlobalBindingId,
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
@@ -1965,6 +1999,7 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             reads: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
+            const expression = try self.forwardedObservationOperand(root);
             const operand = graph.node(expression);
             const ty = operand.ty orelse return error.UnsupportedBody;
             const fact = valueFact(graph, ty);
@@ -2198,7 +2233,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             const transfer = registry.forPrimitive(function.safety_primitive);
             const accesses = registry.memoryAccesses(function.safety_primitive) orelse return null;
-            if (transfer.value != .reference_copy or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
+            if ((transfer.value != .reference_copy and transfer.value != .reference_view) or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
                 !registry.preservesReferenceStorage(graph, function)) return null;
             const arguments = relocation.completedArguments(graph, call.input) catch return null;
             return if (arguments.len == 1) arguments[0].value else null;

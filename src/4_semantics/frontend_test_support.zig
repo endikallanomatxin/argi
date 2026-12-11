@@ -3232,6 +3232,43 @@ test "production compositional safety reads the selected storage of a returned o
     });
 }
 
+test "production compositional safety composes a nested reference erasure" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+
+    _ = try environment.check(.{
+        .name = "nested_reference_erasure",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\keep := (.base: &Any) -> (.result: &Any) {
+        \\    result = base
+        \\}
+        \\test_nested_erase_forward := (.base: &UIntNative) -> (.result: &Any) {
+        \\    result = keep(.base = erase_reference#(UIntNative)(.base = base).reference).result
+        \\}
+        \\main := () -> () {
+        \\    number: UIntNative = 1
+        \\    result := test_nested_erase_forward(.base = &number).result
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                var publisher = @import("safety/relocation_effects.zig").ReducedRelocations.Publisher.init(std.testing.allocator, graph);
+                defer publisher.deinit();
+                for (graph.functions.items, 0..) |function, index| {
+                    const name = graph.text(graph.declarationSourceName(function.declaration));
+                    if (!std.mem.eql(u8, name, "test_nested_erase_forward")) continue;
+                    const summary = try publisher.inferFlow(@enumFromInt(index));
+                    const input = graph.binding_refs.items[function.input_bindings.start];
+                    try std.testing.expect(summary.provesExactReference(summary.results[0], input));
+                    return;
+                }
+                return error.MissingForwarder;
+            }
+        }.check,
+    });
+}
+
 test "production compositional safety binds known Virtual receiver effects" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
