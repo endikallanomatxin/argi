@@ -2241,6 +2241,14 @@ pub const EffectSummary = struct {
     }
 
     fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !std.DynamicBitSetUnmanaged {
+        if (self.has_normal_exit) {
+            for (self.ports, 0..) |property, port| {
+                const omitted = port >= public_count or
+                    (if (selection) |binding| binding[port] == discarded_result else false);
+                if (omitted and property.kind == .acquisition_receipt and !self.exitHasNoReceipt(port))
+                    return error.OutstandingAcquisitionReceipt;
+            }
+        }
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
         try self.appendOutputRoots(allocator, &pending, public_count, framed_outputs, selection);
@@ -3017,7 +3025,7 @@ pub const EffectSummary = struct {
         return false;
     }
 
-    pub fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
+    fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
         return self.has_normal_exit and self.ports[port].kind == .acquisition_receipt and
             self.nodes.items[@intFromEnum(self.outputs.items[port])] == .absent_receipt;
     }
@@ -7121,4 +7129,30 @@ test "compositional origin dispatch checks current storage and rejects unknown t
         }
         try std.testing.expect(seen);
     }
+}
+
+test "compositional boundary projection preserves linear receipts" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const ports = [_]Property{receipt};
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, receipt, .clear_receipt);
+    try block.emit(allocator, receipt, .fresh);
+    var effects: EffectSummary.Closure = .{};
+    defer effects.deinit(allocator);
+    try effects.effects.ensureUnusedCapacity(allocator, 1);
+    effects.effects.appendAssumeCapacity(try EffectSummary.publish(allocator, &block, &ports));
+    try std.testing.expectError(error.OutstandingAcquisitionReceipt, effects.projectBoundary(allocator, &.{}, 0, &.{}));
+
+    block.operations.clearRetainingCapacity();
+    try block.emit(allocator, receipt, .consume_receipt);
+    var consume = try EffectSummary.publish(allocator, &block, &ports);
+    defer consume.deinit(allocator);
+    var consumed = try effects.then(allocator, &.{&consume});
+    defer consumed.deinit(allocator);
+    var projected = try consumed.projectBoundary(allocator, &.{}, 0, &.{});
+    defer projected.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), projected.effects.items.len);
+    try std.testing.expect(projected.effects.items[0].identity);
 }

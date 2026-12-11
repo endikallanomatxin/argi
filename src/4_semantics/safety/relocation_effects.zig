@@ -1442,8 +1442,6 @@ pub const ReducedRelocations = struct {
                         return error.UnsupportedBody;
                 }
                 for (ports.items[public_count..], public_count..) |port, coordinate| {
-                    if (port.kind == .acquisition_receipt and !effect.exitHasNoReceipt(coordinate))
-                        return error.UnsupportedAcquisition;
                     if (port.kind == .value_occupied and !effect.exitIsBooleanConstant(coordinate, false) and
                         !effect.exitForwardsEntry(coordinate))
                         return error.UnsupportedBody;
@@ -1454,7 +1452,10 @@ pub const ReducedRelocations = struct {
             for (boundary.items, framed) |port, *slot|
                 slot.* = port.projections.len != 0 and port.property.kind == .generation_snapshot;
             if (input_count != ports.items.len or std.mem.indexOfScalar(bool, framed, true) != null) {
-                const projected = try effects.projectBoundary(allocator, ports.items[0..public_count], input_count, framed);
+                const projected = effects.projectBoundary(allocator, ports.items[0..public_count], input_count, framed) catch |err| switch (err) {
+                    error.OutstandingAcquisitionReceipt => return error.UnsupportedAcquisition,
+                    else => return err,
+                };
                 effects.deinit(allocator);
                 effects = projected;
             }
