@@ -1444,6 +1444,11 @@ pub const ReducedRelocations = struct {
             defer entry_operations.deinit(allocator);
             for (ports.items[public_count..]) |property| {
                 switch (property.kind) {
+                    .reference_origin => if (Property.isLexicalRegion(property.region)) {
+                        try entry_operations.append(allocator, .{
+                            .operation = .{ .property = .{ .target = property, .action = .name_lexical_storage } },
+                        });
+                    },
                     .acquisition_receipt => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
                     }),
