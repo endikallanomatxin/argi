@@ -3237,6 +3237,19 @@ test "production compositional safety composes borrows of lexical storage" {
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read_value(observer)\n    status_code = 0\n}" }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
+    _ = try environment.check(.{
+        .name = "lexical_borrow_after_relocation",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> (.status_code: Int32) {
+        \\    source :: Int32 = 42
+        \\    destination :: Int32
+        \\    old := &source
+        \\    relocate(.source = $&source, .destination = $&destination)
+        \\    status_code = old&
+        \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
 }
 
 test "production compositional safety rejects returning a lexical loan" {
