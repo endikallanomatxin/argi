@@ -3187,9 +3187,10 @@ test "production compositional safety reads the selected storage of a returned o
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, true)\n" ++ suffix }},
     }, .{}));
     const dynamic_reader = definitions ++ "\n" ++
+        \\forward_ref := (.source: &Int32) -> (.result: &Int32) { result = source }
         \\read_selected := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Int32) {
         \\    selected := relay(left, right, flag)
-        \\    alias := selected.reference
+        \\    alias := forward_ref(selected.reference)
         \\    result = alias&
         \\}
     ;

@@ -1509,16 +1509,27 @@ pub const ReducedRelocations = struct {
             // and explicit results retain their interface coordinates.
             if (effects.effects.items.len != 0) reduce: {
                 for (boundary.items) |port| {
-                    if (port.projections.len != 0) break;
+                    if (port.projections.len != 0 or port.property.kind == .reference_origin) break;
                 } else break :reduce;
                 var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, public_count);
                 defer observed.deinit(allocator);
                 try effects.includeObservedPorts(allocator, &observed);
+                var addressed_regions: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                defer addressed_regions.deinit(allocator);
+                var observation_regions: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                defer observation_regions.deinit(allocator);
+                for (boundary.items, 0..) |port, coordinate| {
+                    if (port.property.kind == .reference_origin)
+                        try observation_regions.put(allocator, port.property.region, {});
+                    if (port.property.kind.followsStorageAlias() and observed.isSet(coordinate))
+                        try addressed_regions.put(allocator, port.property.region, {});
+                }
                 var retained: std.ArrayList(Property) = .empty;
                 defer retained.deinit(allocator);
                 var kept: usize = 0;
                 for (boundary.items, 0..) |port, coordinate| {
-                    if (port.projections.len != 0 and !observed.isSet(coordinate)) continue;
+                    const transport_only = observation_regions.contains(port.property.region) and !addressed_regions.contains(port.property.region);
+                    if ((port.projections.len != 0 or transport_only) and !observed.isSet(coordinate)) continue;
                     try retained.append(allocator, port.property);
                     boundary.items[kept] = port;
                     kept += 1;
@@ -2925,10 +2936,14 @@ pub const ReducedRelocations = struct {
         }
 
         fn referenceCoordinate(ports: []const Property, reference: ReferenceOperand, kind: Property.Kind) !u32 {
-            const property: Property = if (kind == .generation_snapshot and reference.observation.kind != .generation)
-                reference.observation
-            else
-                .{ .kind = kind, .region = reference.region };
+            const property: Property = switch (kind) {
+                .generation_snapshot => if (reference.observation.kind != .generation)
+                    reference.observation
+                else
+                    .{ .kind = kind, .region = reference.region },
+                .reference_origin, .backing_valid => .{ .kind = kind, .region = reference.bundle_region orelse reference.region },
+                else => .{ .kind = kind, .region = reference.region },
+            };
             for (ports, 0..) |candidate, index| {
                 if (std.meta.eql(property, candidate)) return @intCast(index);
             }
