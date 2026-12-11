@@ -99,7 +99,8 @@ implement Deallocator#($&Memory) (
             .size = size, .alignment = self&._page_size
         ).rounded
 
-        if _memory_release_aligned(.address = data.address, .length = physical_size).status != 0 {
+        status ::= _memory_release_aligned(.address = data.address, .length = physical_size).status
+        if status != 0 {
             abort
         }
     }
