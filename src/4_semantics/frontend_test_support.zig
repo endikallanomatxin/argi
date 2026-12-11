@@ -3077,6 +3077,11 @@ test "production compositional safety composes borrows of lexical storage" {
         .files = &.{.{ .path = "main.rg", .code = negative }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
+    _ = try environment.check(.{
+        .name = "lexical_borrow_uninitialized_read_with_discarded_result",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read_value(observer)\n    status_code = 0\n}" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
 }
 
 test "production compositional safety rejects returning a lexical loan" {

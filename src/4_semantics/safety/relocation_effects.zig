@@ -610,16 +610,12 @@ pub const ReducedRelocations = struct {
                             defer if (read_effect) |*effect| effect.deinit(allocator);
                             var discarded: ?EffectSummary.Closure = null;
                             defer if (discarded) |*closure| closure.deinit(allocator);
-                            if (write == null and callee.effects.effects.items.len != 0) {
-                                var needs_projection = false;
+                            if (write == null and callee.outputs.len != 0 and callee.effects.effects.items.len != 0) {
                                 for (callee.outputs) |port| {
                                     if (port.property.kind.isCustody()) return error.UnsupportedBody;
-                                    needs_projection = needs_projection or !port.property.kind.isControl();
                                 }
-                                if (needs_projection) {
-                                    const entry_ports = callee.effects.effects.items[0].ports[0..callee.inputs.len];
-                                    discarded = try callee.effects.projectLocals(allocator, entry_ports, entry_ports.len);
-                                }
+                                const entry_ports = callee.effects.effects.items[0].ports[0..callee.inputs.len];
+                                discarded = try callee.effects.projectLocals(allocator, entry_ports, entry_ports.len);
                             }
                             const alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
                             const outputs = if (discarded != null) callee.outputs[0..0] else callee.outputs;
