@@ -3028,6 +3028,7 @@ pub const EffectSummary = struct {
 
     pub const ExitLeaf = union(enum) {
         entry: Property,
+        storage_identity: Property,
         boolean: bool,
         fresh: u32,
         fresh_receipt: u32,
@@ -3043,7 +3044,7 @@ pub const EffectSummary = struct {
         if (!self.has_normal_exit) return null;
         return switch (self.resolveLeafWithInput(self.outputs.items[port], mapping, overlap, null) orelse return null) {
             .input => |index| .{ .entry = self.ports[index] },
-            .storage_identity => |index| .{ .entry = self.ports[index] },
+            .storage_identity => |index| .{ .storage_identity = self.ports[index] },
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },

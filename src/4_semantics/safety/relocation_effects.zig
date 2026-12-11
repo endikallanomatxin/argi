@@ -1996,14 +1996,12 @@ pub const ReducedRelocations = struct {
         fn copyObservation(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             // A lexical origin can circulate inside its frame. Boundary
             // projection rejects it when retained as an escaping result.
-            const sources: [3]Property = if (reference.bundle_region) |bundle|
-                referencePorts(bundle)
-            else
-                .{
-                    .{ .region = reference.region, .kind = .reference_origin },
-                    reference.observation,
-                    .{ .region = reference.region, .kind = .backing_valid },
-                };
+            const origin_region = reference.bundle_region orelse reference.region;
+            const sources = [3]Property{
+                .{ .region = origin_region, .kind = .reference_origin },
+                reference.observation,
+                .{ .region = origin_region, .kind = .backing_valid },
+            };
             for (referencePorts(region), sources) |destination, origin|
                 try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = origin, .action = .copy } } });
         }
