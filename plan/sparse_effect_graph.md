@@ -2084,3 +2084,45 @@ region does not prove token equality. This lets a reduced loop retain a
 failure from a later iteration without assigning a new storage coordinate
 to each incarnation. The production loop state still needs to supply these
 properties for reachable symbolic values and propagate custody separately.
+
+## Cyclic boundaries with dynamic storage
+
+The production flow solver at `686c38825` closes a block by composing each
+incoming effect with its successors. Its index proves coverage through
+equivalent roots, with limited inclusion for silent guards. The acquisition
+loop test closes over two surviving receipts because renaming the fresh
+identities preserves their equality relation. This argument applies to a
+fixed tuple of visible tokens. An opaque container can retain additional
+live resources beyond that tuple.
+
+The boundary of a cycle needs an abstract state with bounded support.
+Build the support from the typed projections and memory domains exposed
+by the function and its callees. A projected value slot, a storage
+region, an observation of its generation, and a custody obligation must
+remain distinguishable even when they share an allocation origin.
+
+- Partition named identities by equality. Use strong updates only for a
+  singleton storage selection. An access through a summary region needs
+  a weak update covering all consistent targets.
+- Represent unbounded retained storage by allocation origin and enclosing
+  ownership domain. Preserve whether outstanding custody is absent,
+  singleton, or summarized. Widening away a name must preserve the
+  obligation to destroy its resource.
+- An observation of a summarized region requires independent evidence for
+  access. A checked operation can establish that evidence by selecting
+  an initialized element under the live container's custody. A historical
+  name alone conveys neither validity nor authority.
+- Join and inclusion must compare the complete abstract state and its
+  reachable violations. A candidate cycle invariant is usable only if
+  it contains entry and applying every backedge stays within it. Keep
+  check failures reachable on paths that never return. Use the same
+  transfer rules when solving over symbolic inputs for a summary.
+
+On `686c38825`, the bridge growth, capacity-reserved and straight-line
+programs all stop at the aligned acquisition in
+`core/platforms/posix/page_mapping.rg`. The stale-alias control stops
+there too. None currently reaches the collection operations that would
+test the cycle abstraction. The next vertical validation requires
+transporting acquisition receipts across the native result boundary and
+discharging them when storage is established or released. Preserve
+distinct outcomes for failed and successful acquisitions.
