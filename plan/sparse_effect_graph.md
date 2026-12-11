@@ -2177,3 +2177,10 @@ call requires a published load or update term. Allocation partitions and
 the cyclic inclusion check remain separate implementation work. The
 current version vector is the existing positional interface and may
 still require visiting all outputs to publish an update.
+
+The lowering no longer certifies a single origin for immutable returned
+observations by inspecting initializers and callee summaries. Copies
+transport the captured values and local projection rejects any surviving
+dependency on a lexical entry. Calls that still require positional storage
+bindings can reject a transported reference until their bindings consume
+location terms.

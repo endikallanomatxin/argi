@@ -3107,7 +3107,7 @@ test "production compositional safety rejects returning a lexical loan" {
         \\    status_code = borrowed&
         \\}
         }},
-        .diagnostic = .{ .message = "does not yet support the effects in this function body" },
+        .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
     });
 }
 

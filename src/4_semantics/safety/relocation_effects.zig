@@ -39,12 +39,10 @@ pub const ReducedRelocations = struct {
         coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
         aggregate_ports: []const FlowPublication.Port = &.{},
-        observation_storage: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
         fn deinit(self: *Snapshots, allocator: std.mem.Allocator) void {
             self.coordinates.deinit(allocator);
             self.virtual_descriptors.deinit(allocator);
-            self.observation_storage.deinit(allocator);
         }
     };
 
@@ -499,41 +497,6 @@ pub const ReducedRelocations = struct {
             }
 
             snapshots.aggregate_ports = value_ports.items;
-            // Each successful resolution certifies one immutable leaf.
-            // Retry unresolved leaves only after another certificate is
-            // established. Binding identifiers do not encode dependencies.
-            var observations: std.ArrayList(FlowPublication.Port) = .empty;
-            defer observations.deinit(allocator);
-            for (value_ports.items[public_count - input_count ..]) |port| {
-                const binding = graph.binding(port.binding);
-                if (port.property.kind == .generation_snapshot and
-                    binding.mutability == .constant and !binding.deferred_initialization)
-                    try observations.append(allocator, port);
-            }
-            var backing: std.AutoHashMapUnmanaged(u32, void) = .empty;
-            defer backing.deinit(allocator);
-            for (ports.items) |property| {
-                if (property.kind == .generation) try backing.put(allocator, property.region, {});
-            }
-            while (observations.items.len != 0) {
-                var unresolved: usize = 0;
-                for (observations.items) |port| {
-                    const actual = try self.initialObservation(boundary.items, &snapshots, port);
-                    if (actual) |reference| {
-                        if (backing.contains(reference.region)) {
-                            try snapshots.observation_storage.put(allocator, port.property.region, reference.region);
-                            if (port.projections.len == 0)
-                                try snapshots.coordinates.put(allocator, port.binding, port.property.region);
-                            continue;
-                        }
-                    }
-                    observations.items[unresolved] = port;
-                    unresolved += 1;
-                }
-                if (unresolved == observations.items.len) break;
-                observations.shrinkRetainingCapacity(unresolved);
-            }
-
             var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer cleanup_receivers.deinit(allocator);
             for (flow.blocks) |block| {
@@ -1994,12 +1957,7 @@ pub const ReducedRelocations = struct {
                     break :projected path.items;
                 };
                 const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, operand, projections, owner_move);
-                if (snapshots.observation_storage.get(leaf.property.region)) |region| {
-                    if (region != reference.region) return error.UnsupportedBody;
-                    // The origin remains a private entry symbol. If this
-                    // aggregate escapes, boundary projection rejects that root.
-                    try emitObservationCopy(allocator, leaf.property.region, reference, operations);
-                } else try copyObservation(allocator, leaf.property.region, reference, operations);
+                try copyObservation(allocator, leaf.property.region, reference, operations);
             }
         }
 
@@ -2031,11 +1989,8 @@ pub const ReducedRelocations = struct {
         }
 
         fn copyObservation(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            if (Property.isLexicalRegion(reference.region)) return error.UnsupportedBody;
-            return emitObservationCopy(allocator, region, reference, operations);
-        }
-
-        fn emitObservationCopy(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            // A lexical origin can circulate inside its frame. Boundary
+            // projection rejects it when retained as an escaping result.
             const sources: [3]Property = if (reference.bundle_region) |bundle|
                 referencePorts(bundle)
             else
@@ -2054,84 +2009,6 @@ pub const ReducedRelocations = struct {
                     FlowPublication.sameProjectionPath(port.projections, path)) return port;
             }
             return null;
-        }
-
-        fn initialObservation(self: *Publisher, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, port: FlowPublication.Port) !?ReferenceOperand {
-            const graph = self.lowering.graph;
-            const initializer = graph.binding(port.binding).initialization orelse return null;
-            if (graph.node(initializer).content == .struct_value_literal) {
-                const source = resolveReference(graph, self.lowering.allocator, boundary, snapshots, initializer, port.projections) catch |err| switch (err) {
-                    error.UnsupportedBody => return null,
-                    else => return err,
-                };
-                return if (Property.isLexicalRegion(source.region)) source else null;
-            }
-            const path = port.projections;
-            const projection = callProjection(graph, initializer);
-            const node = graph.node(projection.site).content;
-            if (node != .function_call or node.function_call.callee_value != null) return null;
-            const call = node.function_call;
-            if (graph.function(call.callee).safety_primitive != .none) return null;
-            const prior_failure = self.failure;
-            const callee = self.inferFlow(call.callee) catch |err| {
-                if (unsupportedFlow(err) != null) {
-                    self.failure = prior_failure;
-                    return null;
-                }
-                return err;
-            };
-            if (projection.index >= callee.results.len) return null;
-            const arguments = relocation.completedArguments(graph, call.input) catch return null;
-            const result = callee.results[projection.index];
-            const source = callee.exactReferenceSourceAt(result, path) orelse known: {
-                const allocator = self.lowering.allocator;
-                const controls = try allocator.alloc(?bool, callee.inputs.len);
-                defer allocator.free(controls);
-                @memset(controls, null);
-                const entries = try allocator.alloc(u32, callee.inputs.len);
-                defer allocator.free(entries);
-                const Key = struct { reference: ReferenceOperand, kind: Property.Kind };
-                var representatives: std.AutoHashMapUnmanaged(Key, u32) = .empty;
-                defer representatives.deinit(allocator);
-                var previous_region: ?u32 = null;
-                var resolved: ?ReferenceOperand = null;
-                for (callee.inputs, entries, controls, 0..) |formal, *entry, *control, index| {
-                    entry.* = @intCast(index);
-                    switch (formal.property.kind) {
-                        .control, .reference_origin, .generation_snapshot, .backing_valid => {},
-                        else => continue,
-                    }
-                    if (formal.property.kind == .control) {
-                        const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
-                        const operand = graph.node(argument).content;
-                        if (formal.projections.len == 0 and operand == .bool_literal) control.* = operand.bool_literal;
-                        continue;
-                    }
-                    if (previous_region != formal.property.region) {
-                        previous_region = formal.property.region;
-                        resolved = resolvePublishedArgument(graph, allocator, boundary, snapshots, arguments, formal) catch |err| switch (err) {
-                            error.UnsupportedBody => null,
-                            else => return err,
-                        };
-                    }
-                    const reference = resolved orelse continue;
-                    const binding = try representatives.getOrPut(allocator, .{ .reference = reference, .kind = formal.property.kind });
-                    if (!binding.found_existing) binding.value_ptr.* = entry.*;
-                    entry.* = binding.value_ptr.*;
-                }
-                var query: EffectSummary.ControlledTerms = .{ .allocator = allocator, .controls = controls, .equivalent_entries = entries };
-                defer query.deinit();
-                break :known (try callee.exactReferenceSourceWithControls(result, path, &query)) orelse return null;
-            };
-            return resolvePublishedArgument(graph, self.lowering.allocator, boundary, snapshots, arguments, source) catch |err| switch (err) {
-                error.UnsupportedBody => null,
-                else => err,
-            };
-        }
-
-        fn resolvePublishedArgument(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, arguments: []const Graph.ValueField, formal: FlowPublication.Port) !ReferenceOperand {
-            const argument = try namedArgument(graph, arguments, graph.binding(formal.binding).name);
-            return resolveArgumentReference(graph, allocator, boundary, snapshots, argument, formal);
         }
 
         fn resolveArgumentReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, argument: Site, formal: FlowPublication.Port) !ReferenceOperand {
@@ -2191,7 +2068,7 @@ pub const ReducedRelocations = struct {
                                 if (!projection.eql(expected)) break;
                             } else {
                                 if (kind == .reference_origin) return .{
-                                    .region = snapshots.observation_storage.get(port.property.region) orelse port.property.region,
+                                    .region = port.property.region,
                                     .observation = .{ .region = port.property.region, .kind = .generation_snapshot },
                                     .bundle_region = port.property.region,
                                 };
@@ -2203,16 +2080,16 @@ pub const ReducedRelocations = struct {
                     var origin = binding;
                     for (0..graph.bindings.items.len) |_| {
                         const declaration = graph.binding(origin);
-                        if (snapshots.coordinates.get(origin)) |coordinate| {
-                            if (snapshots.observation_storage.get(coordinate)) |region| {
-                                if (!snapshots.coordinates.contains(binding)) return error.UnsupportedBody;
-                                return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
-                            }
+                        if (snapshots.coordinates.contains(origin)) {
                             if (declaration.initialization) |initializer| {
                                 const node = graph.node(initializer).content;
                                 if (node == .struct_field_access) {
                                     const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, initializer, &.{}, false);
-                                    return .{ .region = reference.region, .observation = snapshot(snapshots, binding, reference.region) };
+                                    return .{
+                                        .region = reference.region,
+                                        .observation = snapshot(snapshots, binding, reference.region),
+                                        .bundle_region = reference.bundle_region,
+                                    };
                                 }
                                 if (node == .address_of) {
                                     const place = graph.node(node.address_of).content;
@@ -2809,6 +2686,7 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
+            if (reference.originProperty() != null) return error.UnsupportedBody;
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
             try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step, reference.generationCheck());
@@ -3332,10 +3210,6 @@ pub const ReducedRelocations = struct {
         }
 
         pub fn exactReferenceSourceAt(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection) ?Port {
-            return self.exactReferenceSourceWithControls(result, path, null) catch unreachable;
-        }
-
-        fn exactReferenceSourceWithControls(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection, query: ?*EffectSummary.ControlledTerms) !?Port {
             const start = for (self.outputs, self.inputs.len..) |port, coordinate| {
                 if (port.binding == result and port.property.kind == .reference_origin and sameProjectionPath(port.projections, path))
                     break coordinate;
@@ -3343,12 +3217,9 @@ pub const ReducedRelocations = struct {
             var source: ?Port = null;
             for (self.effects.effects.items) |*effect| {
                 if (!effect.has_normal_exit) continue;
-                if (query) |controls| {
-                    if (!try controls.mayReturn(effect)) continue;
-                }
                 // The three reference properties occupy consecutive ports.
                 for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, start..) |kind, coordinate| {
-                    const entry = (if (query) |controls| try controls.exitEntry(effect, coordinate) else effect.exitEntryCoordinate(coordinate)) orelse return null;
+                    const entry = effect.exitEntryCoordinate(coordinate) orelse return null;
                     if (entry >= self.inputs.len) return null;
                     const incoming = self.inputs[entry];
                     if (incoming.property.kind != kind) return null;
