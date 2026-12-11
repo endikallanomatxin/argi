@@ -3679,3 +3679,24 @@ test "production compositional safety writes through a selected observation" {
         .diagnostic = .{ .message = "cannot write a field or element of an uninitialized value" },
     });
 }
+
+test "production compositional safety evaluates completed record fields under lexical assumptions" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "record_with_lexical_candidates",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Cell := (.number: Int32)
+        \\read := (.source: &Int32) -> (.result: Int32) {
+        \\    assume source
+        \\    cell: Cell = (.number = source&)
+        \\    result = cell.number
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    value: Int32 = 42
+        \\    status_code = read(&value)
+        \\}
+        }},
+    }, .{}));
+}

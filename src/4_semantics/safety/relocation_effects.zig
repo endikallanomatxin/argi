@@ -2583,7 +2583,9 @@ pub const ReducedRelocations = struct {
                     },
                     .struct_value_literal => |record| {
                         const fields = @import("../global/types.zig").fields(graph, ty) orelse return error.UnsupportedBody;
-                        if (record.assumed_fields.len != 0 or record.fields.len != fields.len) return error.UnsupportedBody;
+                        // Lexical candidates are resolved by sema. The
+                        // runtime record evaluates only its completed fields.
+                        if (record.fields.len != fields.len) return error.UnsupportedBody;
                         const values = graph.value_fields.items[record.fields.start..][0..record.fields.len];
                         // The pending list is LIFO. Evaluate fields in the
                         // order in which the Semantic Graph stores them.
