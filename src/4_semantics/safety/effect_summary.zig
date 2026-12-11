@@ -701,30 +701,34 @@ pub const EffectSummary = struct {
         // enqueue predicates affected by the new interface.
         fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary) !TermCopy {
             const start = self.effect.nodes.items.len;
-            const size = std.math.add(usize, start, source.nodes.items.len - 2) catch return error.GraphTooLarge;
+            const source_count = source.nodes.items.len;
+            var live: ?std.DynamicBitSetUnmanaged = null;
+            defer if (live) |*roots| roots.deinit(allocator);
+            if (binding) |coordinates| {
+                if (std.mem.indexOfScalar(u32, coordinates, discarded_result) != null)
+                    live = try source.liveTermsForBinding(allocator, coordinates);
+            }
+            const copied_count = if (live) |roots|
+                roots.count() - @as(usize, @intFromBool(roots.isSet(0))) - @as(usize, @intFromBool(roots.isSet(1)))
+            else
+                source_count - 2;
+            const size = std.math.add(usize, start, copied_count) catch return error.GraphTooLarge;
             if (size > std.math.maxInt(u32) / 2) return error.GraphTooLarge;
             var copy: TermCopy = .{ .offset = @intCast(start - 2) };
             errdefer copy.deinit(allocator);
             const fresh_offset = self.next_fresh;
             try self.effect.nodes.ensureTotalCapacity(allocator, size);
             try self.uses.ensureTotalCapacity(allocator, size);
-            try copy.translation.ensureTotalCapacity(allocator, source.nodes.items.len - 2);
-            for (source.nodes.items[2..]) |original| {
-                var node = original;
-                var changed = false;
-                // Projection has already proved these nodes dead from every
-                // retained root. Keep their translation slots without copying.
-                if (binding) |coordinates| {
-                    const discarded = switch (node) {
-                        .input => |port| coordinates[port] == discarded_result,
-                        .select => |select| coordinates[select.read] == discarded_result or coordinates[select.write] == discarded_result,
-                        else => false,
-                    };
-                    if (discarded) {
+            try copy.translation.ensureTotalCapacity(allocator, source_count - 2);
+            for (source.nodes.items[2..], 2..) |original, index| {
+                if (live) |roots| {
+                    if (!roots.isSet(index)) {
                         copy.translation.appendAssumeCapacity(.no);
                         continue;
                     }
                 }
+                var node = original;
+                var changed = false;
                 switch (node) {
                     .input => |*port| if (binding) |coordinates| {
                         port.* = coordinates[port.*];
@@ -1931,6 +1935,29 @@ pub const EffectSummary = struct {
             self.effects.deinit(allocator);
         }
     };
+
+    fn liveTermsForBinding(self: *const EffectSummary, allocator: std.mem.Allocator, binding: []const u32) !std.DynamicBitSetUnmanaged {
+        var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.nodes.items.len);
+        for (self.checks.items) |check| {
+            live.set(@intFromEnum(check.operand));
+            if (check.other) |other| live.set(@intFromEnum(other));
+        }
+        for (self.outputs.items, 0..) |output, port| {
+            if (binding[port] != discarded_result) live.set(@intFromEnum(output));
+        }
+        // Producers precede their consumers in a published graph.
+        var index = self.nodes.items.len;
+        while (index > 2) {
+            index -= 1;
+            if (!live.isSet(index)) continue;
+            const node = self.nodes.items[index];
+            if (node == .select) {
+                live.set(@intFromEnum(node.select.value));
+                live.set(@intFromEnum(node.select.fallback));
+            }
+        }
+        return live;
+    }
 
     fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !void {
         var pending: std.ArrayList(Id) = .empty;
