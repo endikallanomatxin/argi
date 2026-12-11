@@ -1075,6 +1075,16 @@ pub const EffectSummary = struct {
             try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
         }
 
+        fn openStorage(self: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, region: u32, writable: bool) !void {
+            const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
+            try self.write(allocator, generation, .generation, try self.fresh(allocator));
+            const kinds = [_]Property.Kind{ .authority, .read_authority, .backing_valid };
+            for (kinds, [_]bool{ writable, true, true }) |kind, value| {
+                const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
+                try self.write(allocator, port, kind, if (value) .yes else .no);
+            }
+        }
+
         fn write(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, value: Id) !void {
             const order = self.write_order.getPtr(kind);
             const entry = try self.writes.getOrPut(allocator, port);
@@ -1344,17 +1354,19 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
+                .open_lexical_storage => |storage| {
+                    if (!Property.isLexicalRegion(storage.region)) return error.InvalidProperty;
+                    try builder.openStorage(allocator, coordinates, storage.region, storage.writable);
+                    continue;
+                },
                 .establish_storage => |storage| {
                     if (storage.receipt.kind != .acquisition_receipt) return error.InvalidProperty;
                     const receipt = coordinates.get(storage.receipt) orelse return error.InvalidInterface;
                     const region = storage.region;
                     const custody = coordinates.get(.{ .region = region, .kind = .custody }) orelse return error.InvalidInterface;
-                    const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
                     const origin = coordinates.get(.{ .region = region, .kind = .acquisition_origin }) orelse return error.InvalidInterface;
                     const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse return error.InvalidInterface;
                     const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
-                    const authority = coordinates.get(.{ .region = region, .kind = .authority }) orelse return error.InvalidInterface;
-                    const read_authority = coordinates.get(.{ .region = region, .kind = .read_authority }) orelse return error.InvalidInterface;
                     if (!try builder.checkReceipt(allocator, receipt, true, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
                     if (!try builder.recordCheck(allocator, .{
@@ -1374,15 +1386,12 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, origin, .acquisition_origin, try builder.read(allocator, receipt, ports));
                     try builder.write(allocator, receipt, .acquisition_receipt, try builder.intern(allocator, .absent_receipt));
                     try builder.write(allocator, custody, .custody, try builder.freshIdentity(allocator, .fresh_custody));
-                    try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
                     if (coordinates.get(.{ .region = region, .kind = .reference_origin })) |backing_origin| {
                         const identity = try builder.intern(allocator, .{ .storage_identity = backing_origin });
                         try builder.write(allocator, backing_origin, .reference_origin, identity);
                     }
-                    try builder.write(allocator, backing, .backing_valid, .yes);
+                    try builder.openStorage(allocator, coordinates, region, true);
                     try builder.write(allocator, occupancy, .occupancy, .no);
-                    try builder.write(allocator, authority, .authority, .yes);
-                    try builder.write(allocator, read_authority, .read_authority, .yes);
                     continue;
                 },
                 .capture_storage => |capture| {

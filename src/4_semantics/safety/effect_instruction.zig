@@ -193,6 +193,7 @@ pub const Instruction = struct {
     operation: union(enum) {
         property: PropertyOperation,
         stop,
+        open_lexical_storage: struct { region: u32, writable: bool },
         establish_storage: struct {
             receipt: Property,
             region: u32,

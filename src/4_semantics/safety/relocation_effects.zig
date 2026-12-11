@@ -1725,13 +1725,8 @@ pub const ReducedRelocations = struct {
             return if (Property.isLexicalRegion(region)) region else null;
         }
 
-        fn startLexicalStorage(region: u32, writable: bool) [4]effect_instruction.Instruction {
-            return .{
-                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .generation }, .action = .fresh } } },
-                booleanWrite(.{ .region = region, .kind = .authority }, writable),
-                booleanWrite(.{ .region = region, .kind = .read_authority }, true),
-                booleanWrite(.{ .region = region, .kind = .backing_valid }, true),
-            };
+        fn startLexicalStorage(region: u32, writable: bool) [1]effect_instruction.Instruction {
+            return .{.{ .operation = .{ .open_lexical_storage = .{ .region = region, .writable = writable } } }};
         }
 
         fn clearStorageCustody(region: u32) effect_instruction.Instruction {
