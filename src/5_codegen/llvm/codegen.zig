@@ -2149,7 +2149,13 @@ pub const CodeGenerator = struct {
         c.LLVMPositionBuilderAtEnd(self.builder, valid);
     }
 
-    const MetadataInput = struct { receipt: c.LLVMValueRef, layout: @import("../bytecode/acquired_receipt.zig").Layout, state: [5]c.LLVMValueRef };
+    const MetadataInput = struct {
+        receipt: c.LLVMValueRef,
+        layout: @import("../bytecode/acquired_receipt.zig").Layout,
+        token: c.LLVMValueRef,
+        count: c.LLVMValueRef,
+        element_size: c.LLVMValueRef,
+    };
 
     fn metadataInput(self: *CodeGenerator, binding: graph_mod.GlobalBindingId) !MetadataInput {
         const pointer = try self.bindingValue(binding);
@@ -2161,22 +2167,18 @@ pub const CodeGenerator = struct {
         const word = try self.nativeUIntType();
         const zero = c.LLVMConstInt(word, 0, 0);
         const token = c.LLVMBuildExtractValue(self.builder, record, description.field, "metadata.handle");
-        const backing = c.LLVMBuildExtractValue(self.builder, record, layout.address, "metadata.backing");
-        try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, token, zero, "metadata.absent"), c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, token, backing, "metadata.origin"), "metadata.valid.origin"));
         const extent = c.LLVMBuildExtractValue(self.builder, record, description.extent, "metadata.extent");
         const tag = c.LLVMBuildExtractValue(self.builder, extent, 0, "metadata.extent.tag");
         const payload = c.LLVMBuildExtractValue(self.builder, extent, description.some_ordinal + 1, "metadata.extent.payload");
         const extent_value = c.LLVMBuildExtractValue(self.builder, payload, description.value, "metadata.extent.value");
         const present = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, tag, c.LLVMConstInt(c.LLVMTypeOf(tag), description.some_ordinal, 0), "metadata.extent.present");
-        var header_types = [_]c.LLVMTypeRef{ word, word };
-        const header = reference_evidence.loadOptionalValue(self.builder, c.LLVMBuildIntToPtr(self.builder, token, c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.header.address"), c.LLVMStructType(&header_types, header_types.len, 0));
-        return .{ .receipt = record, .layout = layout, .state = .{
-            token,
-            c.LLVMBuildSelect(self.builder, present, c.LLVMBuildExtractValue(self.builder, extent_value, description.count, "metadata.count"), zero, "metadata.selected.count"),
-            c.LLVMBuildSelect(self.builder, present, c.LLVMBuildExtractValue(self.builder, extent_value, description.element_size, "metadata.element.size"), zero, "metadata.selected.size"),
-            c.LLVMBuildExtractValue(self.builder, header, 0, "metadata.flag.stride"),
-            c.LLVMBuildExtractValue(self.builder, header, 1, "metadata.reference.stride"),
-        } };
+        return .{
+            .receipt = record,
+            .layout = layout,
+            .token = token,
+            .count = c.LLVMBuildSelect(self.builder, present, c.LLVMBuildExtractValue(self.builder, extent_value, description.count, "metadata.count"), zero, "metadata.selected.count"),
+            .element_size = c.LLVMBuildSelect(self.builder, present, c.LLVMBuildExtractValue(self.builder, extent_value, description.element_size, "metadata.element.size"), zero, "metadata.selected.size"),
+        };
     }
 
     fn prepareAllocationMetadata(self: *CodeGenerator, id: graph_mod.GlobalFunctionId, function: graph_mod.Function) !void {
@@ -2194,17 +2196,17 @@ pub const CodeGenerator = struct {
         const address = c.LLVMBuildExtractValue(self.builder, data, input.layout.grant.?.address, "metadata.data.address");
         const base = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.address, "metadata.backing");
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, c.LLVMBuildURem(self.builder, base, c.LLVMConstInt(word, shape.alignment, 0), "metadata.alignment"), zero, "metadata.aligned"));
-        try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.state[0], zero, "metadata.vacant"));
+        try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.token, zero, "metadata.vacant"));
         const representation = try types.layoutOf(self.graph, ty);
-        try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.state[2], c.LLVMConstInt(word, representation.size, 0), "metadata.shape"));
+        try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.element_size, c.LLVMConstInt(word, representation.size, 0), "metadata.shape"));
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntUGE, address, base, "metadata.prefix"));
         const prefix = c.LLVMBuildSub(self.builder, address, base, "metadata.bytes");
         const extent = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.size, "metadata.backing.size");
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, prefix, extent, "metadata.prefix.bounded"));
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntUGE, prefix, c.LLVMConstInt(word, shape.header_bytes, 0), "metadata.header.bounded"));
         const payload_prefix = c.LLVMBuildSub(self.builder, prefix, c.LLVMConstInt(word, shape.header_bytes, 0), "metadata.available.prefix");
-        const flags_bytes = c.LLVMBuildMul(self.builder, input.state[1], c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flag.bytes");
-        if (shape.cleanup_flags != 0) try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.state[1], c.LLVMBuildUDiv(self.builder, payload_prefix, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flag.capacity"), "metadata.flags.bounded"));
+        const flags_bytes = c.LLVMBuildMul(self.builder, input.count, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flag.bytes");
+        if (shape.cleanup_flags != 0) try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.count, c.LLVMBuildUDiv(self.builder, payload_prefix, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flag.capacity"), "metadata.flags.bounded"));
         if (shape.reference_leaves != 0) {
             const stride = try std.math.mul(u64, shape.reference_leaves, shape.reference_bytes);
             const reference_start = c.LLVMBuildAnd(self.builder, c.LLVMBuildAdd(self.builder, flags_bytes, c.LLVMConstInt(word, 7, 0), "metadata.references.padding"), c.LLVMConstInt(word, @bitCast(@as(i64, -8)), 0), "metadata.references.start");
@@ -2213,7 +2215,7 @@ pub const CodeGenerator = struct {
             try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntUGE, reference_start, flags_bytes, "metadata.references.no_wrap"));
             try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, reference_start, payload_prefix, "metadata.references.prefix"));
             const available = c.LLVMBuildSub(self.builder, payload_prefix, reference_start, "metadata.references.available");
-            try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.state[1], c.LLVMBuildUDiv(self.builder, available, c.LLVMConstInt(word, stride, 0), "metadata.reference.capacity"), "metadata.references.bounded"));
+            try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.count, c.LLVMBuildUDiv(self.builder, available, c.LLVMConstInt(word, stride, 0), "metadata.reference.capacity"), "metadata.references.bounded"));
         }
         const pointer = c.LLVMBuildIntToPtr(self.builder, base, c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.storage");
         _ = c.LLVMBuildMemSet(self.builder, pointer, c.LLVMConstInt(c.LLVMInt8Type(), 0, 0), prefix, 1);
@@ -2242,23 +2244,36 @@ pub const CodeGenerator = struct {
         const payload = c.LLVMBuildExtractValue(self.builder, index_value.value_ref, ordinal + 1, "metadata.index.payload");
         const selected = c.LLVMBuildExtractValue(self.builder, payload, 0, "metadata.index");
         const word = try self.nativeUIntType();
-        const present = c.LLVMBuildAnd(self.builder, c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, tag, c.LLVMConstInt(c.LLVMTypeOf(tag), ordinal, 0), "metadata.index.present"), c.LLVMBuildICmp(self.builder, c.LLVMIntNE, input.state[0], c.LLVMConstInt(word, 0, 0), "metadata.prepared"), "metadata.available");
-        for ([_]usize{ 2, 3, 4 }, [_]u64{ (try types.layoutOf(self.graph, ty)).size, shape.cleanup_flags, shape.reference_leaves }) |index, expected| {
-            const same = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.state[index], c.LLVMConstInt(word, expected, 0), "metadata.borrow.shape");
+        const zero = c.LLVMConstInt(word, 0, 0);
+        const prepared = c.LLVMBuildICmp(self.builder, c.LLVMIntNE, input.token, zero, "metadata.prepared");
+        const backing = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.address, "metadata.backing");
+        try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, prepared, "metadata.absent"), c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.token, backing, "metadata.origin"), "metadata.valid.origin"));
+        const present = c.LLVMBuildAnd(self.builder, c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, tag, c.LLVMConstInt(c.LLVMTypeOf(tag), ordinal, 0), "metadata.index.present"), prepared, "metadata.available");
+        // Only a prepared, selected slot uses the companion header.
+        const header_address = c.LLVMBuildSelect(self.builder, present, input.token, zero, "metadata.selected.header");
+        var header_types = [_]c.LLVMTypeRef{ word, word };
+        const header = reference_evidence.loadOptionalValue(self.builder, c.LLVMBuildIntToPtr(self.builder, header_address, c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.header.address"), c.LLVMStructType(&header_types, header_types.len, 0));
+        const shape_words = [_]c.LLVMValueRef{
+            input.element_size,
+            c.LLVMBuildExtractValue(self.builder, header, 0, "metadata.flag.stride"),
+            c.LLVMBuildExtractValue(self.builder, header, 1, "metadata.reference.stride"),
+        };
+        for (shape_words, [_]u64{ (try types.layoutOf(self.graph, ty)).size, shape.cleanup_flags, shape.reference_leaves }) |value, expected| {
+            const same = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, value, c.LLVMConstInt(word, expected, 0), "metadata.borrow.shape");
             try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, present, "metadata.unprepared"), same, "metadata.shape.compatible"));
         }
-        try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, present, "metadata.unprepared"), c.LLVMBuildICmp(self.builder, c.LLVMIntULT, selected, input.state[1], "metadata.index.bounded"), "metadata.borrow.bounded"));
+        try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, present, "metadata.unprepared"), c.LLVMBuildICmp(self.builder, c.LLVMIntULT, selected, input.count, "metadata.index.bounded"), "metadata.borrow.bounded"));
         // Unprepared raw establishment retains the existing native boundary.
         // It cannot acquire a companion or infer an owner from its data address.
         const safe_index = c.LLVMBuildSelect(self.builder, present, selected, c.LLVMConstInt(word, 0, 0), "metadata.selected.index");
-        const base = c.LLVMBuildIntToPtr(self.builder, input.state[0], c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.base");
+        const base = c.LLVMBuildIntToPtr(self.builder, input.token, c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.base");
         var header_index = [_]c.LLVMValueRef{c.LLVMConstInt(word, shape.header_bytes, 0)};
         const flags_base = c.LLVMBuildGEP2(self.builder, c.LLVMInt8Type(), base, &header_index, 1, "metadata.flags.base");
         const flag_offset = c.LLVMBuildMul(self.builder, safe_index, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flags.offset");
         var flag_indices = [_]c.LLVMValueRef{flag_offset};
         const flag_pointer = c.LLVMBuildGEP2(self.builder, c.LLVMInt1Type(), flags_base, &flag_indices, 1, "metadata.flags");
         const cleanup_pointer = if (shape.cleanup_flags != 0) c.LLVMBuildSelect(self.builder, present, flag_pointer, c.LLVMConstNull(c.LLVMTypeOf(base)), "metadata.cleanup") else c.LLVMConstNull(c.LLVMTypeOf(base));
-        const flags_size = c.LLVMBuildMul(self.builder, input.state[1], c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flags.size");
+        const flags_size = c.LLVMBuildMul(self.builder, input.count, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flags.size");
         const padded = c.LLVMBuildAnd(self.builder, c.LLVMBuildAdd(self.builder, flags_size, c.LLVMConstInt(word, 7, 0), "metadata.padding"), c.LLVMConstInt(word, @bitCast(@as(i64, -8)), 0), "metadata.aligned");
         const reference_offset = c.LLVMBuildAdd(self.builder, padded, c.LLVMBuildMul(self.builder, safe_index, c.LLVMConstInt(word, try std.math.mul(u64, shape.reference_leaves, shape.reference_bytes), 0), "metadata.references.stride"), "metadata.references.offset");
         var reference_indices = [_]c.LLVMValueRef{reference_offset};
