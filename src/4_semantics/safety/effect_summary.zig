@@ -866,35 +866,33 @@ pub const EffectSummary = struct {
         }
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            // On a terminal path only diagnostics are observable. Silent
+            // checks after the last diagnostic cannot affect its reachability.
             if (!self.effect.has_normal_exit) {
-                if (self.effect.checks.getLastOrNull()) |last| {
-                    if (last.origin == null and last.other == null and
-                        last.operand == (if (last.expected) Id.no else Id.yes))
-                        _ = self.effect.checks.pop();
+                while (self.effect.checks.getLastOrNull()) |last| {
+                    if (last.origin != null) break;
+                    _ = self.effect.checks.pop();
+                    self.removeRoot(last.operand);
+                    if (last.other) |other| self.removeRoot(other);
                 }
             }
             const checks = self.effect.checks.items;
             if (!self.effect.has_normal_exit and checks.len != 0) terminal: {
-                const origin = checks[0].origin;
+                const origin = checks[0].origin orelse break :terminal;
                 const last = checks[checks.len - 1];
-                if (origin != null and (last.other != null or
-                    last.operand != (if (last.expected) Id.no else Id.yes))) break :terminal;
+                if (last.other != null or
+                    last.operand != (if (last.expected) Id.no else Id.yes)) break :terminal;
                 for (checks[1..]) |check| {
                     if (check.origin != origin) break :terminal;
                 }
-                // A terminal graph with no diagnostics is always disabled.
-                // With a definite last failure, a single common diagnostic
-                // also makes the intervening checks unobservable.
+                // A definite last failure with the same diagnostic as
+                // every earlier check makes those checks unobservable.
                 for (checks) |check| {
                     self.removeRoot(check.operand);
                     if (check.other) |other| self.removeRoot(other);
                 }
-                if (origin == null) {
-                    self.effect.checks.clearAndFree(allocator);
-                } else {
-                    checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
-                    self.effect.checks.shrinkAndFree(allocator, 1);
-                }
+                checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
+                self.effect.checks.shrinkAndFree(allocator, 1);
             }
             try self.trimDeadSuffix(allocator);
             if (self.unreferenced != .no) try self.compact(allocator);
@@ -6668,4 +6666,38 @@ test "compositional acquisition issues a receipt only on success" {
         &output,
         1,
     ));
+}
+
+test "compositional terminal effects retain only guards that reach diagnostics" {
+    const allocator = std.testing.allocator;
+    const value: Property = .{ .region = 0, .kind = .occupancy };
+    const flag: Property = .{ .region = 1, .kind = .control };
+    const ports = [_]Property{ value, flag };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, value, .{ .require = true });
+    var check = try EffectSummary.publish(allocator, &block, &ports);
+    defer check.deinit(allocator);
+    block.operations.clearRetainingCapacity();
+    try block.emit(allocator, flag, .{ .require = true });
+    var guard = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+    defer guard.deinit(allocator);
+    var stop = try EffectSummary.disabledEffect(allocator, &ports);
+    defer stop.deinit(allocator);
+    var baseline = try check.then(allocator, &stop);
+    defer baseline.deinit(allocator);
+    var trailing = try check.then(allocator, &guard);
+    defer trailing.deinit(allocator);
+    var terminal = try trailing.then(allocator, &stop);
+    defer terminal.deinit(allocator);
+    try std.testing.expect(try baseline.sameEffect(allocator, &terminal));
+    try std.testing.expectEqual(baseline.nodes.items.len, terminal.nodes.items.len);
+
+    var guarded = try guard.then(allocator, &check);
+    defer guarded.deinit(allocator);
+    var guarded_terminal = try guarded.then(allocator, &stop);
+    defer guarded_terminal.deinit(allocator);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(.disabled, guarded_terminal.execute(&.{ 0, 1 }, &[_]bool{ false, false }, &output, 0));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, guarded_terminal.execute(&.{ 0, 1 }, &[_]bool{ false, true }, &output, 0));
 }
