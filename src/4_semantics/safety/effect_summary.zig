@@ -1347,12 +1347,12 @@ pub const EffectSummary = struct {
                     if (operation.action == .consume_receipt)
                         try builder.write(allocator, port, property.kind, try builder.intern(allocator, .absent_receipt));
                 },
-                .require_same => {
+                .require_identity => |expected| {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const other = coordinates.get(operation.other.?) orelse return error.InvalidInterface;
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
-                        .expected = true,
+                        .expected = expected,
                         .origin = instruction.diagnostic,
                         .other = try builder.read(allocator, other, ports),
                     })) return builder.sealTerminal(allocator);
@@ -2144,7 +2144,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_same, .require_receipt => {},
+                .require, .require_identity, .require_receipt => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -2898,7 +2898,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_same, .require_receipt, .consume_receipt, .move_receipt => @enumFromInt(self.operations.items.len),
+                .require, .require_identity, .require_receipt, .consume_receipt, .move_receipt => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -4048,7 +4048,7 @@ test "sparse compositional graph reduces definite generation comparisons" {
     const ports = [_]Property{ generation, snapshot };
     var block: InstructionList = .{};
     defer block.deinit(allocator);
-    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try block.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
     var check = try EffectSummary.publish(allocator, &block, &ports);
     defer check.deinit(allocator);
     try std.testing.expect(check.checks.items[0].other != null);
@@ -4106,7 +4106,7 @@ test "sparse compositional graph evaluates mixed diagnostics in temporal order" 
     defer block.deinit(allocator);
     try block.emit(allocator, occupancy, .{ .require = true });
     try block.emit(allocator, generation, .fresh);
-    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try block.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
     var effect = try EffectSummary.publish(allocator, &block, &ports);
     defer effect.deinit(allocator);
 
@@ -4170,7 +4170,7 @@ test "sparse compositional graph closes mixed effects with bounded fresh names" 
     defer block.deinit(allocator);
     try block.emit(allocator, occupancy, .{ .require = true });
     try block.emit(allocator, generation, .fresh);
-    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try block.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
     var closure = try EffectSummary.closeBlocks(allocator, &ports, &.{&block});
     defer closure.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
@@ -4198,7 +4198,7 @@ test "sparse compositional graph closes mixed effects with bounded fresh names" 
 
     var unchecked: InstructionList = .{};
     defer unchecked.deinit(allocator);
-    try unchecked.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try unchecked.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
     var entry_closure = try EffectSummary.closeBlocks(allocator, &ports, &.{&unchecked});
     defer entry_closure.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), entry_closure.effects.items.len);
@@ -4231,7 +4231,7 @@ test "sparse compositional graph reduces nested generation comparisons with cons
         defer block.deinit(allocator);
         try block.emit(allocator, other, .fresh);
         try block.emit(allocator, generation, .fresh);
-        try block.emitOperands(allocator, ports[compared], ports[compared], snapshot, .require_same);
+        try block.emitOperands(allocator, ports[compared], ports[compared], snapshot, .{ .require_identity = true });
         var effect = try EffectSummary.publish(allocator, &block, &ports);
         defer effect.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), effect.checks.items.len);
@@ -4264,7 +4264,7 @@ test "sparse compositional graph closes residual checks modulo local fresh names
     var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, renewed, .fresh);
-    try block.emitOperands(allocator, a, a, b, .require_same);
+    try block.emitOperands(allocator, a, a, b, .{ .require_identity = true });
     var body = try EffectSummary.publish(allocator, &block, &ports);
     defer body.deinit(allocator);
     try std.testing.expect(body.checks.items[0].other != null);
@@ -4680,14 +4680,14 @@ test "sparse compositional graph propagates generation equality across a call bo
     const ports = [_]Property{ a, b, c };
     var prefix: InstructionList = .{};
     defer prefix.deinit(allocator);
-    try prefix.emitOperands(allocator, a, a, b, .require_same);
-    try prefix.emitOperands(allocator, b, b, c, .require_same);
+    try prefix.emitOperands(allocator, a, a, b, .{ .require_identity = true });
+    try prefix.emitOperands(allocator, b, b, c, .{ .require_identity = true });
     var first = try EffectSummary.publish(allocator, &prefix, &ports);
     defer first.deinit(allocator);
 
     var suffix: InstructionList = .{};
     defer suffix.deinit(allocator);
-    try suffix.emitOperands(allocator, a, a, c, .require_same);
+    try suffix.emitOperands(allocator, a, a, c, .{ .require_identity = true });
     suffix.operations.items[0].diagnostic = @enumFromInt(17);
     var second = try EffectSummary.publish(allocator, &suffix, &ports);
     defer second.deinit(allocator);
@@ -5374,7 +5374,7 @@ test "sparse compositional graph closes renewal without updating a snapshot of t
     try std.testing.expect(try capture.sameEffect(allocator, &lowered));
     var block: InstructionList = .{};
     defer block.deinit(allocator);
-    try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try block.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
     try block.emit(allocator, generation, .fresh);
     var iteration = try EffectSummary.publish(allocator, &block, &ports);
     defer iteration.deinit(allocator);
@@ -5690,7 +5690,7 @@ test "sparse compositional graph factors returning branches with ordered obligat
         try block.emit(allocator, flag, .{ .require = value });
         try block.emit(allocator, storage, .{ .require = value });
         block.operations.items[1].diagnostic = @enumFromInt(@as(u32, if (value) 4 else 3));
-        if (value) try block.emitOperands(allocator, generation, generation, snapshot, .require_same);
+        if (value) try block.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
         branch.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
         initialized += 1;
     }
@@ -5803,7 +5803,7 @@ test "sparse compositional graph closes retries with custody and stale observati
 
     var read: InstructionList = .{};
     defer read.deinit(allocator);
-    try read.emitOperands(allocator, generation, generation, snapshot, .require_same);
+    try read.emitOperands(allocator, generation, generation, snapshot, .{ .require_identity = true });
     var observation = try EffectSummary.publish(allocator, &read, &ports);
     defer observation.deinit(allocator);
     const held: EffectSummary.Value = .{ .custody = 42 };
@@ -6207,7 +6207,7 @@ test "sparse compositional graph projects a local generation snapshot" {
     const ports = [_]Property{ generation, observed, saved };
     var instructions: InstructionList = .{};
     defer instructions.deinit(allocator);
-    try instructions.emitOperands(allocator, saved, saved, observed, .require_same);
+    try instructions.emitOperands(allocator, saved, saved, observed, .{ .require_identity = true });
     var unchecked = try EffectSummary.publish(allocator, &instructions, &ports);
     defer unchecked.deinit(allocator);
     const before: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&unchecked)[0..1]) };
@@ -6216,7 +6216,7 @@ test "sparse compositional graph projects a local generation snapshot" {
     instructions.operations.clearRetainingCapacity();
     try instructions.emitFrom(allocator, saved, generation, .copy);
     try instructions.emit(allocator, generation, .fresh);
-    try instructions.emitOperands(allocator, saved, saved, observed, .require_same);
+    try instructions.emitOperands(allocator, saved, saved, observed, .{ .require_identity = true });
     var captured = try EffectSummary.publish(allocator, &instructions, &ports);
     defer captured.deinit(allocator);
     const after: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&captured)[0..1]) };
@@ -6255,7 +6255,7 @@ test "sparse compositional graph joins observation exports bound to the same arg
 
     // Formal snapshots remain separate inside the callee even when
     // they are initialized from one caller observation.
-    try instructions.emitOperands(allocator, generation, generation, forwarded, .require_same);
+    try instructions.emitOperands(allocator, generation, generation, forwarded, .{ .require_identity = true });
     var checking = try EffectSummary.publish(allocator, &instructions, &ports);
     defer checking.deinit(allocator);
     var checked = try checking.rebind(allocator, ports[0..2], &.{ 0, 1, 1 });
@@ -6283,7 +6283,7 @@ test "sparse compositional graph keeps distinct snapshots after proving storage 
     try instructions.emit(allocator, left, .{ .set = true });
     // The second read can succeed only when the two places are identical.
     try instructions.emit(allocator, right, .{ .require = true });
-    try instructions.emitOperands(allocator, first, first, second, .require_same);
+    try instructions.emitOperands(allocator, first, first, second, .{ .require_identity = true });
     var body = try EffectSummary.publish(allocator, &instructions, &ports);
     defer body.deinit(allocator);
 
@@ -6316,7 +6316,7 @@ test "sparse compositional graph merges repeated argument updates proved equal b
     const ports = [_]Property{ generation, other_generation, selected, forwarded };
     var instructions: InstructionList = .{};
     defer instructions.deinit(allocator);
-    try instructions.emitOperands(allocator, generation, generation, other_generation, .require_same);
+    try instructions.emitOperands(allocator, generation, generation, other_generation, .{ .require_identity = true });
     try instructions.emitFrom(allocator, selected, generation, .copy);
     try instructions.emitFrom(allocator, forwarded, other_generation, .copy);
     var transfer = try EffectSummary.publish(allocator, &instructions, &ports);
@@ -6347,8 +6347,8 @@ test "sparse compositional graph composes identity obligations on returned refer
 
     var checks: InstructionList = .{};
     defer checks.deinit(allocator);
-    try checks.emitOperands(allocator, result, result, source, .require_same);
-    try checks.emitOperands(allocator, result, result, other, .require_same);
+    try checks.emitOperands(allocator, result, result, source, .{ .require_identity = true });
+    try checks.emitOperands(allocator, result, result, other, .{ .require_identity = true });
     var consumer = try EffectSummary.publish(allocator, &checks, &ports);
     defer consumer.deinit(allocator);
     var composed = try producer.then(allocator, &consumer);
@@ -6361,6 +6361,38 @@ test "sparse compositional graph composes identity obligations on returned refer
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, origin, distinct }, &output, 1));
     try std.testing.expectEqualDeep(origin, output[2]);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, distinct, distinct }, &output, 1));
+}
+
+test "compositional origin guards compare the value after substitution" {
+    const allocator = std.testing.allocator;
+    const candidate: Property = .{ .region = 0, .kind = .reference_origin };
+    const source: Property = .{ .region = 1, .kind = .reference_origin };
+    const observation: Property = .{ .region = 2, .kind = .reference_origin };
+    const ports = [_]Property{ candidate, source, observation };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, observation, source, .copy);
+    var transfer = try EffectSummary.publish(allocator, &block, &ports);
+    defer transfer.deinit(allocator);
+    for ([_]bool{ false, true }) |matches| {
+        block.operations.clearRetainingCapacity();
+        try block.emitOperands(allocator, observation, observation, candidate, .{ .require_identity = matches });
+        var branch = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        defer branch.deinit(allocator);
+        var composed = try transfer.then(allocator, &branch);
+        defer composed.deinit(allocator);
+        for ([_]bool{ false, true }) |same| {
+            const inputs = [_]EffectSummary.Value{
+                .{ .reference_origin = 7 },
+                .{ .reference_origin = if (same) 7 else 8 },
+                .{ .reference_origin = 9 },
+            };
+            var output: [3]EffectSummary.Value = undefined;
+            const expected: EffectSummary.Outcome = if (same == matches) .normal else .disabled;
+            try std.testing.expectEqual(expected, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &inputs, &output, 1));
+            if (expected == .normal) try std.testing.expectEqualDeep(inputs[1], output[2]);
+        }
+    }
 }
 
 test "sparse compositional graph preserves checked disjointness through identity unification" {

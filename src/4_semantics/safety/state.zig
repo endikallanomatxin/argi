@@ -2108,7 +2108,7 @@ test "embedded symbolic fields keep backing across parent replacement" {
     const storage: elementary.Property = .{ .region = 0, .kind = .generation };
     const snapshot: elementary.Property = .{ .region = storage.region, .kind = .generation_snapshot };
     var checks: elementary.Instruction.Cursor = .{ .remaining = &.{.{
-        .operation = .{ .property = .{ .target = storage, .other = snapshot, .action = .require_same } },
+        .operation = .{ .property = .{ .target = storage, .other = snapshot, .action = .{ .require_identity = true } } },
         .diagnostic = @enumFromInt(0),
     }} };
     var effect = try Effect.publishInstructions(a, &.{ storage, snapshot }, &checks);

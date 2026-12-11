@@ -125,7 +125,7 @@ pub fn requireObservedGeneration(region: u32, observation: elementary.Property) 
     return .{
         .target = .{ .region = region, .kind = .generation },
         .other = observation,
-        .action = .require_same,
+        .action = .{ .require_identity = true },
     };
 }
 

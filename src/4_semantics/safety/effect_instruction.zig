@@ -94,7 +94,7 @@ pub const Action = union(enum) {
     move_receipt,
     issue_receipt_if,
     clear_custody,
-    require_same,
+    require_identity: bool,
 };
 
 pub const Instruction = struct {
@@ -121,10 +121,10 @@ pub const Instruction = struct {
         pub fn validate(self: PropertyOperation) error{InvalidProperty}!void {
             const target = self.target.kind;
             const source = self.operand().kind;
-            if ((self.action == .require_same) != (self.other != null))
+            if ((self.action == .require_identity) != (self.other != null))
                 return error.InvalidProperty;
             switch (self.action) {
-                .require_same => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
+                .require_identity => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
                 .fresh => if (target != source or (target != .generation and target != .acquisition_receipt)) return error.InvalidProperty,
                 .copy => if (target == .acquisition_receipt or !target.canCopyFrom(source)) return error.InvalidProperty,
