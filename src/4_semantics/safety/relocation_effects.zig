@@ -2523,6 +2523,13 @@ pub const ReducedRelocations = struct {
                     .function_call => |call| {
                         if (call.callee_value != null) return error.UnsupportedBody;
                         const callee = graph.function(call.callee);
+                        // This primitive is lowered to immutable type
+                        // geometry by both backends. It cannot reach storage.
+                        if (callee.safety_primitive == .allocation_metadata_layout) {
+                            if (callee.input.len != 0 or callee.output.len != 1) return error.InvalidInterface;
+                            _ = try selectedCallArguments(graph, call.input, callee.input);
+                            continue;
+                        }
                         if (callee.safety_primitive != .none or callee.output.len != 1)
                             return error.UnsupportedBody;
                         const publication = try self.inferFlow(call.callee);
