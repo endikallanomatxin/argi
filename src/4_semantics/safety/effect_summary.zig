@@ -17,6 +17,7 @@ pub const EffectSummary = struct {
         fresh: u32,
         fresh_custody: u32,
         vacant_custody,
+        absent_observation,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
     };
     fn aliasKey(read: u32, write: u32) u64 {
@@ -688,7 +689,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .fresh, .fresh_custody, .vacant_custody => return error.InvalidProperty,
+                    .fresh, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -735,7 +736,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .fresh, .fresh_custody, .vacant_custody => return error.InvalidProperty,
+                                    .fresh, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1249,12 +1250,20 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             try operation.validate();
             switch (operation.action) {
-                .set, .copy, .fresh, .acquire_custody, .clear_custody => {
+                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => try builder.fresh(allocator),
                         .acquire_custody => try builder.freshIdentity(allocator, true),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
+                        .clear_observation => switch (property.kind) {
+                            .reference_origin, .generation_snapshot => try builder.intern(allocator, .absent_observation),
+                            // Identity tests compare tokens. A live access
+                            // also needs backing validity, which clearing
+                            // an inactive observation always removes.
+                            .backing_valid => .no,
+                            else => unreachable,
+                        },
                         .copy => capture: {
                             const source = coordinates.get(operation.operand()) orelse
                                 return error.InvalidInterface;
@@ -1511,7 +1520,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .fresh, .fresh_custody, .select, .vacant_custody => false,
+            .fresh, .fresh_custody, .select, .vacant_custody, .absent_observation => false,
         };
     }
 
@@ -1631,7 +1640,7 @@ pub const EffectSummary = struct {
         fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
-                .input, .constant, .vacant_custody => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .input, .constant, .vacant_custody, .absent_observation => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
                 .select, .fresh, .fresh_custody => false,
             };
         }
@@ -1828,7 +1837,7 @@ pub const EffectSummary = struct {
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
-                .constant, .fresh, .fresh_custody, .vacant_custody => {},
+                .constant, .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
             }
         }
     }
@@ -1841,7 +1850,7 @@ pub const EffectSummary = struct {
             .constant => |value| std.hash.autoHash(&hash, value),
             .input => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
-            .fresh, .fresh_custody, .vacant_custody => {},
+            .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -2150,7 +2159,7 @@ pub const EffectSummary = struct {
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
-                .vacant_custody => {},
+                .vacant_custody, .absent_observation => {},
                 .input => |port| if (port != right.input) return false,
                 .fresh, .fresh_custody => |name| {
                     const right_name = if (right == .fresh) right.fresh else right.fresh_custody;
@@ -2188,7 +2197,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .fresh, .fresh_custody, .vacant_custody => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .fresh, .fresh_custody, .vacant_custody, .absent_observation => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -2216,6 +2225,7 @@ pub const EffectSummary = struct {
         // a separate namespace bit and the invocation and local identity.
         custody: ?u128,
         reference_origin: u32,
+        absent_observation,
         generation: struct { invocation: u64, name: u64 },
     };
 
@@ -2228,6 +2238,7 @@ pub const EffectSummary = struct {
         return switch (self.resolveLeafWithInput(id, mapping, overlap, input).?) {
             .constant => |value| .{ .boolean = value },
             .vacant_custody => .{ .custody = null },
+            .absent_observation => .absent_observation,
             .input => |port| readEntry(input, port, self.ports[port]),
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
@@ -2312,6 +2323,7 @@ pub const EffectSummary = struct {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
+                .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
@@ -2436,6 +2448,7 @@ pub const EffectSummary = struct {
         fresh: u32,
         fresh_custody: u32,
         vacant_custody,
+        absent_observation,
     };
 
     /// Inspect a normal exit under a particular storage binding. Entry
@@ -2448,6 +2461,7 @@ pub const EffectSummary = struct {
             .fresh => |name| .{ .fresh = name },
             .fresh_custody => |name| .{ .fresh_custody = name },
             .vacant_custody => .vacant_custody,
+            .absent_observation => .absent_observation,
             .select => unreachable,
         };
     }

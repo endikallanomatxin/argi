@@ -3318,3 +3318,86 @@ test "production compositional safety verifies outcome-dependent Virtual custody
         .diagnostic = .{ .message = "Virtual implementation does not prove the declared output ownership" },
     });
 }
+
+test "production compositional safety publishes observations only in the active owning variant" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "owning_choice_observation",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Owner := (.observation: &Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {})
+        \\Outcome: Type = (..some Owner, ..none)
+        \\make := (.source: &Int32, .success: Bool) -> (.result: Outcome) {
+        \\    if success {
+        \\        value: Owner = (.observation = source)
+        \\        result = ..some ~value
+        \\    } else {
+        \\        result = ..none
+        \\    }
+        \\}
+        \\main := () -> () {
+        \\    source: Int32 = 0
+        \\    first ::= make(&source, true)
+        \\    match first {
+        \\        ..some ~payload {}
+        \\        ..none {}
+        \\    }
+        \\    second ::= make(&source, false)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "make"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const publication = try publisher.inferFlow(function);
+                const count = publication.inputs.len + publication.outputs.len;
+                const mapping = try allocator.alloc(u32, count);
+                defer allocator.free(mapping);
+                const input = try allocator.alloc(Effect.Value, count);
+                defer allocator.free(input);
+                const output = try allocator.alloc(Effect.Value, count);
+                defer allocator.free(output);
+                const observed: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 37 } };
+                const origin: Effect.Value = .{ .reference_origin = 21 };
+                for ([_]bool{ false, true }) |success| {
+                    var reached = false;
+                    for (publication.effects.effects.items) |*effect| {
+                        for (effect.ports, input, mapping) |property, *slot, *mapped| {
+                            mapped.* = property.region;
+                            slot.* = switch (property.kind) {
+                                .generation, .generation_snapshot => observed,
+                                .reference_origin => origin,
+                                .custody, .value_custody => .{ .custody = null },
+                                .control => .{ .boolean = success },
+                                else => .{ .boolean = true },
+                            };
+                        }
+                        switch (try effect.executeChecked(allocator, mapping, input, output, 1)) {
+                            .disabled => continue,
+                            .failure => return error.UnexpectedDiagnostic,
+                            .normal => reached = true,
+                        }
+                        for (publication.outputs, output[publication.inputs.len..]) |port, actual| {
+                            switch (port.property.kind) {
+                                .reference_origin => try std.testing.expectEqualDeep(if (success) origin else .absent_observation, actual),
+                                .generation_snapshot => try std.testing.expectEqualDeep(if (success) observed else .absent_observation, actual),
+                                .backing_valid => try std.testing.expectEqual(success, actual.boolean),
+                                .value_custody => try std.testing.expectEqual(success, actual.custody != null),
+                                else => {},
+                            }
+                        }
+                    }
+                    try std.testing.expect(reached);
+                }
+            }
+        }.check,
+    });
+}
