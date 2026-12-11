@@ -376,6 +376,15 @@ pub const EffectSummary = struct {
             return results.get(root).?;
         }
 
+        fn checkReceipt(self: *Builder, allocator: std.mem.Allocator, port: u32, available: bool, diagnostic: ?DiagnosticId) !bool {
+            return self.recordCheck(allocator, .{
+                .operand = try self.read(allocator, port, self.effect.ports),
+                .expected = !available,
+                .origin = diagnostic,
+                .other = try self.intern(allocator, .absent_receipt),
+            });
+        }
+
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             var check = original;
@@ -1267,7 +1276,12 @@ pub const EffectSummary = struct {
                 .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
-                        .fresh => if (property.kind == .acquisition_receipt) try builder.freshIdentity(allocator, .fresh_receipt) else try builder.fresh(allocator),
+                        .fresh => fresh: {
+                            if (property.kind != .acquisition_receipt) break :fresh try builder.fresh(allocator);
+                            if (!try builder.checkReceipt(allocator, port, false, instruction.diagnostic))
+                                return builder.sealTerminal(allocator);
+                            break :fresh try builder.freshIdentity(allocator, .fresh_receipt);
+                        },
                         .acquire_custody => try builder.freshIdentity(allocator, .fresh_custody),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .clear_receipt => try builder.intern(allocator, .absent_receipt),
@@ -1304,25 +1318,16 @@ pub const EffectSummary = struct {
                     if (source == port) continue;
                     const value = try builder.read(allocator, source, ports);
                     const absent = try builder.intern(allocator, .absent_receipt);
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, port, ports),
-                        .expected = true,
-                        .origin = instruction.diagnostic,
-                        .other = absent,
-                    })) return builder.sealTerminal(allocator);
+                    if (!try builder.checkReceipt(allocator, port, false, instruction.diagnostic))
+                        return builder.sealTerminal(allocator);
                     try builder.write(allocator, source, property.kind, absent);
                     try builder.write(allocator, port, property.kind, value);
                 },
                 .require_receipt, .consume_receipt => {
-                    const absent = try builder.intern(allocator, .absent_receipt);
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, port, ports),
-                        .expected = false,
-                        .origin = instruction.diagnostic,
-                        .other = absent,
-                    })) return builder.sealTerminal(allocator);
+                    if (!try builder.checkReceipt(allocator, port, true, instruction.diagnostic))
+                        return builder.sealTerminal(allocator);
                     if (operation.action == .consume_receipt)
-                        try builder.write(allocator, port, property.kind, absent);
+                        try builder.write(allocator, port, property.kind, try builder.intern(allocator, .absent_receipt));
                 },
                 .require_same => {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
@@ -6475,6 +6480,7 @@ test "compositional acquisition receipts remain distinct from storage generation
 
     var acquire: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = receipt, .action = .fresh } },
+        .diagnostic = @enumFromInt(18),
     }} };
     var issued = try EffectSummary.publishInstructions(allocator, &ports, &acquire);
     defer issued.deinit(allocator);
@@ -6495,13 +6501,14 @@ test "compositional acquisition receipts remain distinct from storage generation
     const prior: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const prior_receipt: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } };
     var output: [ports.len]EffectSummary.Value = undefined;
-    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, .absent_receipt, prior }, &output, 1));
+    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ .absent_receipt, .absent_receipt, prior }, &output, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[0]);
     try std.testing.expect(output[1] == .acquisition_receipt);
     try std.testing.expect(!std.meta.eql(prior_receipt, output[1]));
     try std.testing.expectEqualDeep(prior, output[2]);
     const occupied: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 2 } };
-    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(17) }, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, occupied, prior }, &output, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(17) }, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ .absent_receipt, occupied, prior }, &output, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(18) }, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, .absent_receipt, prior }, &output, 1));
     try std.testing.expectError(error.InvalidInterface, composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior, prior_receipt, prior }, &output, 1));
 
     var counterfeit: elementary.Instruction.Cursor = .{ .remaining = &.{.{
