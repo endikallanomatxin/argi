@@ -48,7 +48,6 @@ pub const Checker = struct {
             const node = self.graph.node(id.*);
             switch (node.content) {
                 .replacement => return self.reject(node.source, "replacement cleanup proofs"),
-                .virtual_call, .virtualize => return self.reject(node.source, "Virtual dispatch and contracts"),
                 else => {},
             }
         }
@@ -76,6 +75,7 @@ pub const Checker = struct {
                 return self.reject(failure_source, switch (reason) {
                     error.UnsupportedBody => "the effects in this function body",
                     error.UnsupportedCleanup => "the reachable cleanup effects",
+                    error.UnsupportedVirtual => "this Virtual dispatch or contract",
                     error.UnsupportedResultType => "this function's result type",
                     error.RecursiveEffect => "recursive function effects",
                 });

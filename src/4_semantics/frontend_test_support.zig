@@ -3092,3 +3092,42 @@ test "production compositional safety preserves returned lexical loans through c
         .diagnostic = .{ .message = "does not yet support the effects in this function body" },
     });
 }
+
+test "production compositional safety binds known Virtual receiver effects" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Editor#(.T: Type): Contract = (
+        \\    .read: (.self: &T) -> (.result: Int32) where {}
+        \\    .write: (.self: $&T, .number: Int32) -> () where {}
+        \\)
+        \\Cell := (.number: Int32)
+        \\implement Editor#(Cell) (
+        \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number }
+        \\    .write = (.self: $&Cell, .number: Int32) -> () { self&.number = number }
+        \\)
+    ;
+    _ = try environment.check(.{
+        .name = "known_virtual_receiver",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    cell :: Cell = (.number = 1)
+            \\    editor := Virtual#(Editor)($&cell)
+            \\    write($&editor, 0)
+            \\    status_code = read(&editor)
+            \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "known_virtual_receiver_is_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    cell :: Cell
+            \\    editor := Virtual#(Editor)($&cell)
+            \\    status_code = read(&editor)
+            \\}
+        }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}

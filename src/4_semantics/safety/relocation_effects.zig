@@ -51,13 +51,14 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedVirtual, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
             error.UnsupportedCleanup => error.UnsupportedCleanup,
+            error.UnsupportedVirtual => error.UnsupportedVirtual,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -311,6 +312,17 @@ pub const ReducedRelocations = struct {
                     if (checkedObservationCall(graph, callProjection(graph, value).site) != null)
                         continue;
                 }
+                if (initializer) |value| {
+                    if (graph.node(value).content == .virtualize and binding.mutability == .constant and !binding.deferred_initialization) {
+                        const local = node.binding_declaration;
+                        if (!snapshots.coordinates.contains(local)) {
+                            const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
+                            try snapshots.coordinates.put(allocator, local, region);
+                            try ports.append(allocator, snapshot(&snapshots, local, region));
+                        }
+                        continue;
+                    }
+                }
                 const captures_copy = binding.mutability == .constant and
                     (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = wholeOwnerResult(graph, binding.ty);
@@ -443,16 +455,17 @@ pub const ReducedRelocations = struct {
                         const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
                         const call_site = projection.site;
                         const result_index = projection.index;
-                        const node = graph.node(call_site).content;
-                        if (node == .function_call and node.function_call.callee_value == null and
-                            graph.function(node.function_call.callee).safety_primitive == .none)
-                        {
-                            const callee = try self.inferFlow(node.function_call.callee);
-
-                            const arguments = try relocation.completedArguments(graph, node.function_call.input);
+                        if (try resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
+                            const callee = try self.inferFlow(invocation.callee);
+                            const arguments = try relocation.completedArguments(graph, invocation.input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
-                            for (arguments) |argument| {
+                            if (invocation.capture) |capture|
+                                try requireLiveObservation(allocator, capture.reference, call_site, &sites, &reads);
+                            for (arguments, 0..) |argument, argument_index| {
+                                if (invocation.capture) |capture| {
+                                    if (argument_index == capture.position) continue;
+                                }
                                 const operand = graph.node(argument.value);
                                 if (operand.content == .move_value) {
                                     const ty = operand.ty orelse return error.UnsupportedBody;
@@ -491,7 +504,16 @@ pub const ReducedRelocations = struct {
                             const mapping = try allocator.alloc(u32, callee.inputs.len + outputs.len);
                             defer allocator.free(mapping);
                             for (callee.inputs, mapping[0..callee.inputs.len], 0..) |formal, *slot, port_index| {
-                                const argument = try namedArgument(graph, arguments, graph.binding(formal.binding).name);
+                                const formal_name = graph.binding(formal.binding).name;
+                                if (invocation.capture) |capture| {
+                                    const field = graph.fields.items[graph.function(invocation.callee).input.start + capture.position];
+                                    if (std.mem.eql(u8, graph.text(formal_name), graph.text(field.name))) {
+                                        if (formal.projections.len != 0) return error.UnsupportedVirtual;
+                                        slot.* = try referenceCoordinate(ports.items, capture.reference, formal.property.kind);
+                                        continue;
+                                    }
+                                }
+                                const argument = try namedArgument(graph, arguments, formal_name);
                                 if (formal.property.kind == .control) {
                                     const operand = graph.node(argument).content;
                                     if (operand == .binding_use) {
@@ -530,13 +552,7 @@ pub const ReducedRelocations = struct {
                                         try resolveReferenceValue(graph, allocator, boundary.items, &.{}, &snapshots, operand.move_value, formal.projections, true)
                                     else
                                         try resolveReference(graph, allocator, boundary.items, &snapshots, argument, formal.projections);
-                                    const property: Property = if (formal.property.kind == .generation_snapshot and reference.observation.kind != .generation)
-                                        reference.observation
-                                    else
-                                        .{ .kind = formal.property.kind, .region = reference.region };
-                                    slot.* = for (ports.items, 0..) |candidate, coordinate| {
-                                        if (std.meta.eql(property, candidate)) break @intCast(coordinate);
-                                    } else return error.UnsupportedBody;
+                                    slot.* = try referenceCoordinate(ports.items, reference, formal.property.kind);
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -890,6 +906,21 @@ pub const ReducedRelocations = struct {
                                 }
                                 if (snapshots.coordinates.get(local)) |region| {
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
+                                    if (graph.node(initializer).content == .virtualize) {
+                                        const descriptor = graph.virtualizes.items[@intFromEnum(graph.node(initializer).content.virtualize)];
+                                        try verifyVirtualDescriptor(graph, descriptor);
+                                        const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, descriptor.value, &.{});
+                                        var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                        defer operations.deinit(allocator);
+                                        try requireLiveObservation(allocator, reference, initializer, &sites, &operations);
+                                        try operations.append(allocator, .{ .operation = .{ .property = .{
+                                            .target = snapshot(&snapshots, local, region),
+                                            .source = reference.observation,
+                                            .action = .copy,
+                                        } } });
+                                        var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                        break :blk try identity.publishOnInterface(allocator, &instructions);
+                                    }
                                     const base = try readBorrowBase(graph, initializer);
                                     const source = try resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{});
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1849,6 +1880,84 @@ pub const ReducedRelocations = struct {
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {
             if (ordinal >= formals.len) return error.UnsupportedBody;
             return namedArgument(graph, arguments, formals[ordinal].name);
+        }
+
+        const ResolvedCall = struct {
+            callee: Graph.GlobalFunctionId,
+            input: Site,
+            capture: ?struct { position: u32, reference: ReferenceOperand } = null,
+        };
+
+        fn verifyVirtualDescriptor(graph: *const Graph.GlobalSemanticGraph, descriptor: Graph.Virtualize) !void {
+            if (descriptor.domains.len != 0) return error.UnsupportedVirtual;
+            const methods = graph.virtual_registries.items[descriptor.safety_methods.start..][0..descriptor.safety_methods.len];
+            for (methods) |method| {
+                const contract = method.safety_contract orelse return error.UnsupportedVirtual;
+                if (contract.bounded_access or contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
+                inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
+                    if (comptime @typeInfo(field.type) == .pointer) {
+                        if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
+                    }
+                }
+            }
+        }
+
+        fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
+            const node = graph.node(site).content;
+            if (node == .function_call) {
+                const call = node.function_call;
+                if (call.callee_value != null or graph.function(call.callee).safety_primitive != .none) return null;
+                return .{ .callee = call.callee, .input = call.input };
+            }
+            if (node != .virtual_call) return null;
+            const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
+            const address = graph.node(call.handle).content;
+            if (address != .address_of) return error.UnsupportedVirtual;
+            const handle = graph.node(address.address_of).content;
+            if (handle != .binding_use) return error.UnsupportedVirtual;
+            const binding = handle.binding_use;
+            const declaration = graph.binding(binding);
+            if (declaration.mutability != .constant or declaration.deferred_initialization or
+                !snapshots.coordinates.contains(binding)) return error.UnsupportedVirtual;
+            const initializer = graph.node(declaration.initialization orelse return error.UnsupportedVirtual).content;
+            if (initializer != .virtualize) return error.UnsupportedVirtual;
+            // The constructor validates the descriptor and defines the
+            // capture snapshot consumed at every call.
+            const descriptor = graph.virtualizes.items[@intFromEnum(initializer.virtualize)];
+            if (call.method_index >= descriptor.methods.len or call.method_index >= descriptor.safety_methods.len)
+                return error.InvalidInterface;
+            const method = graph.virtual_registries.items[descriptor.safety_methods.start + call.method_index];
+            if (method.receiver_input_index != call.self_input_index) return error.UnsupportedVirtual;
+            const callee = graph.function_refs.items[descriptor.methods.start + call.method_index];
+            const concrete = graph.function(callee);
+            if (call.self_input_index >= concrete.input.len or concrete.safety_primitive != .none) return error.UnsupportedVirtual;
+            const receiver_ty = graph.fields.items[concrete.input.start + call.self_input_index].ty;
+            const receiver = graph.semanticType(receiver_ty);
+            const captured_ty = graph.node(descriptor.value).ty orelse return error.UnsupportedVirtual;
+            const captured = graph.semanticType(captured_ty);
+            if (receiver != .pointer or captured != .pointer or
+                (receiver.pointer.mutability == .read_write and captured.pointer.mutability != .read_write))
+                return error.UnsupportedVirtual;
+            const reference = try resolveReference(graph, allocator, boundary, snapshots, descriptor.value, &.{});
+            return .{
+                .callee = callee,
+                .input = call.input,
+                .capture = .{ .position = call.self_input_index, .reference = .{
+                    .region = reference.region,
+                    .observation = snapshot(snapshots, binding, reference.region),
+                } },
+            };
+        }
+
+        fn referenceCoordinate(ports: []const Property, reference: ReferenceOperand, kind: Property.Kind) !u32 {
+            const property: Property = if (kind == .generation_snapshot and reference.observation.kind != .generation)
+                reference.observation
+            else
+                .{ .kind = kind, .region = reference.region };
+            for (ports, 0..) |candidate, index| {
+                if (std.meta.eql(property, candidate)) return @intCast(index);
+            }
+            return error.UnsupportedBody;
         }
 
         fn namedArgument(graph: *const Graph.GlobalSemanticGraph, arguments: []const Graph.ValueField, formal_name: Graph.StringRange) !Site {
