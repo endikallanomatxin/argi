@@ -451,8 +451,9 @@ pub const ReducedRelocations = struct {
             }
 
             snapshots.aggregate_ports = value_ports.items;
-            // Resolve immutable observations in binding order so an
-            // initializer can refer to an earlier captured observation.
+            // Each successful resolution certifies one immutable leaf.
+            // Retry unresolved leaves only after another certificate is
+            // established. Binding identifiers do not encode dependencies.
             var observations: std.ArrayList(FlowPublication.Port) = .empty;
             defer observations.deinit(allocator);
             for (value_ports.items[public_count - input_count ..]) |port| {
@@ -461,16 +462,28 @@ pub const ReducedRelocations = struct {
                     binding.mutability == .constant and !binding.deferred_initialization)
                     try observations.append(allocator, port);
             }
-            std.mem.sort(FlowPublication.Port, observations.items, {}, struct {
-                fn lessThan(_: void, a: FlowPublication.Port, b: FlowPublication.Port) bool {
-                    return @intFromEnum(a.binding) < @intFromEnum(b.binding);
+            var backing: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer backing.deinit(allocator);
+            for (ports.items) |property| {
+                if (property.kind == .generation) try backing.put(allocator, property.region, {});
+            }
+            while (observations.items.len != 0) {
+                var unresolved: usize = 0;
+                for (observations.items) |port| {
+                    const actual = try self.initialObservation(boundary.items, &snapshots, port);
+                    if (actual) |reference| {
+                        if (backing.contains(reference.region)) {
+                            try snapshots.observation_storage.put(allocator, port.property.region, reference.region);
+                            if (port.projections.len == 0)
+                                try snapshots.coordinates.put(allocator, port.binding, port.property.region);
+                            continue;
+                        }
+                    }
+                    observations.items[unresolved] = port;
+                    unresolved += 1;
                 }
-            }.lessThan);
-            for (observations.items) |port| {
-                const actual = try self.initialObservation(boundary.items, &snapshots, port) orelse continue;
-                try snapshots.observation_storage.put(allocator, port.property.region, actual.region);
-                if (port.projections.len == 0)
-                    try snapshots.coordinates.put(allocator, port.binding, port.property.region);
+                if (unresolved == observations.items.len) break;
+                observations.shrinkRetainingCapacity(unresolved);
             }
 
             var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
