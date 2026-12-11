@@ -2575,7 +2575,7 @@ pub const EffectSummary = struct {
             self.seen.deinit(self.allocator);
         }
 
-        fn uniform(self: *ControlledTerms, effect: *const EffectSummary, root: Id) !?Node {
+        fn uniform(self: *ControlledTerms, effect: *const EffectSummary, root: Id, comptime evaluate_boolean: bool) !?Node {
             self.pending.clearRetainingCapacity();
             self.seen.clearRetainingCapacity();
             try self.pending.append(self.allocator, root);
@@ -2584,6 +2584,9 @@ pub const EffectSummary = struct {
                 var node = effect.nodes.items[@intFromEnum(id)];
                 if (node == .input and node.input < self.equivalent_entries.len)
                     node.input = self.equivalent_entries[node.input];
+                if (evaluate_boolean and node == .input and node.input < self.controls.len) {
+                    if (self.controls[node.input]) |value| node = .{ .constant = value };
+                }
                 switch (node) {
                     .select => |select| {
                         if (!select.control) return null;
@@ -2607,7 +2610,7 @@ pub const EffectSummary = struct {
 
         pub fn exitEntry(self: *ControlledTerms, effect: *const EffectSummary, port: usize) !?u32 {
             if (!effect.has_normal_exit) return null;
-            const node = (try self.uniform(effect, effect.outputs.items[port])) orelse return null;
+            const node = (try self.uniform(effect, effect.outputs.items[port], false)) orelse return null;
             return if (node == .input) node.input else null;
         }
 
@@ -2615,13 +2618,8 @@ pub const EffectSummary = struct {
             if (!effect.has_normal_exit) return false;
             for (effect.checks.items) |check| {
                 if (check.other != null) continue;
-                const node = (try self.uniform(effect, check.operand)) orelse continue;
-                const value = switch (node) {
-                    .constant => |value| value,
-                    .input => |port| if (port < self.controls.len) self.controls[port] orelse continue else continue,
-                    else => unreachable,
-                };
-                if (value != check.expected) return false;
+                const node = (try self.uniform(effect, check.operand, true)) orelse continue;
+                if (node == .constant and node.constant != check.expected) return false;
             }
             return true;
         }
@@ -4342,6 +4340,16 @@ test "sparse compositional graph recognizes a uniform observation after binding 
     try std.testing.expectEqual(null, try query.exitEntry(&effect, 0));
     query.equivalent_entries = &.{ 0, 1, 2, 2 };
     try std.testing.expectEqual(@as(?u32, 2), try query.exitEntry(&effect, 0));
+
+    // Distinct boolean inputs can agree without sharing an identity.
+    var checks = [_]EffectSummary.Check{.{ .operand = @enumFromInt(6), .expected = false, .origin = null }};
+    var guarded = effect;
+    guarded.checks = .fromOwnedSlice(&checks);
+    query.equivalent_entries = &.{};
+    query.controls = &.{ null, false, true, true };
+    try std.testing.expect(!try query.mayReturn(&guarded));
+    query.controls = &.{ null, false, false, true };
+    try std.testing.expect(try query.mayReturn(&guarded));
 }
 
 test "sparse compositional graph composes correlated control alternatives" {
