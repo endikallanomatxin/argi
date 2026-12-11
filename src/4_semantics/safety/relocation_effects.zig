@@ -488,8 +488,12 @@ pub const ReducedRelocations = struct {
                         if (owner)
                             try appendOwnerPorts(allocator, node.binding_declaration, paths.allocator(), ownerVariants(graph, binding.ty), &next_region, &ports, &value_ports);
                         try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .result);
-                        if (owner and initializer != null)
-                            try self.appendCallReceiptPorts(paths.allocator(), initializer.?, node.binding_declaration, &next_region, &ports, &value_ports);
+                        if (owner) if (initializer) |value| {
+                            var path: std.ArrayList(Projection) = .empty;
+                            defer path.deinit(allocator);
+                            try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, value, node.binding_declaration, &path, &next_region, &ports, &value_ports);
+                            try self.appendCallReceiptPorts(paths.allocator(), value, node.binding_declaration, &next_region, &ports, &value_ports);
+                        };
                     }
                     continue;
                 }
@@ -992,6 +996,7 @@ pub const ReducedRelocations = struct {
                                         for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
                                             try self.lowerArgument(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                         try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, site_node.binding_declaration, update.operand, &.{}, false, &operations);
+                                        _ = try transferReceiptLeaves(graph, allocator, &acquisitions, value_ports.items, site_node.binding_declaration, update.operand, &sites, &operations);
                                         const destination = ownerPorts(target.region);
                                         try operations.appendSlice(allocator, &.{
                                             .{ .operation = .{ .property = .{ .target = destination[0], .action = .acquire_custody } } },

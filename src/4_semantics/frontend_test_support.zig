@@ -1274,6 +1274,14 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        }
         \\    }
         \\}
+        \\test_reuse_transferred_receipt := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    owner: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
+        \\    _require_storage_capability(.address = owner._address)
+        \\    _require_storage_capability(.address = address)
+        \\    abort
+        \\}
         \\test_failed_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -1312,6 +1320,16 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\}
         }},
         .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt" },
+    });
+    _ = try environment.check(.{
+        .name = "reuse_transferred_receipt",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_reuse_transferred_receipt(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "_require_storage_capability(.address = address)" },
     });
 }
 
