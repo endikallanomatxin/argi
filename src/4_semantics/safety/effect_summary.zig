@@ -2572,8 +2572,9 @@ pub const EffectSummary = struct {
                 .storage_identity => |port| try visitor.visit(port, .storage_identity),
                 .aged_history => |age| try visitor.visit(age.port, .entry_value),
                 .select => |select| {
-                    try visitor.visit(select.read, .entry_value);
-                    try visitor.visit(select.write, .entry_value);
+                    const dependency: BoundaryDependency = if (select.control) .entry_value else .storage_identity;
+                    try visitor.visit(select.read, dependency);
+                    try visitor.visit(select.write, dependency);
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
