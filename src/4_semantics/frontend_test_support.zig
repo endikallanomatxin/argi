@@ -1269,7 +1269,8 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    match acquired {
         \\        ..error _ { return }
         \\        ..ok ~owner {
-        \\            _require_storage_capability(.address = owner._address)
+        \\            moved ::= ~owner
+        \\            _require_storage_capability(.address = moved._address)
         \\            abort
         \\        }
         \\    }

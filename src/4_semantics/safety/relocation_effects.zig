@@ -541,6 +541,34 @@ pub const ReducedRelocations = struct {
                     }
                 }
             }
+            // A whole move preserves the receipt paths of its source.
+            // Propagate layout facts over the moves before publishing effects.
+            var receipt_moves: std.ArrayList(struct { from: Graph.GlobalBindingId, to: Graph.GlobalBindingId }) = .empty;
+            defer receipt_moves.deinit(allocator);
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const statement = graph.node(block.action.statement).content;
+                if (statement != .binding_declaration) continue;
+                const to = statement.binding_declaration;
+                if (!locals.contains(to) or !wholeOwnerResult(graph, graph.binding(to).ty)) continue;
+                const initializer = graph.binding(to).initialization orelse continue;
+                const from = moveBinding(graph, initializer) catch continue;
+                try receipt_moves.append(allocator, .{ .from = from, .to = to });
+            }
+            while (true) {
+                const previous = value_ports.items.len;
+                for (receipt_moves.items) |move| {
+                    for ([_]bool{ true, false }) |incoming| {
+                        const len = if (incoming) boundary.items.len else value_ports.items.len;
+                        for (0..len) |index| {
+                            const leaf = if (incoming) boundary.items[index] else value_ports.items[index];
+                            if (leaf.binding != move.from or leaf.property.kind != .acquisition_receipt) continue;
+                            try appendReceiptPort(allocator, paths.allocator(), move.to, leaf.projections, &next_region, &ports, &value_ports);
+                        }
+                    }
+                }
+                if (previous == value_ports.items.len) break;
+            }
             snapshots.aggregate_ports = value_ports.items;
             var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer cleanup_receivers.deinit(allocator);
@@ -1066,6 +1094,23 @@ pub const ReducedRelocations = struct {
                                         .binding_declaration => |binding| binding,
                                         else => return error.UnsupportedBody,
                                     };
+                                    for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
+                                        for (layout) |origin| {
+                                            if (origin.binding != from or origin.property.kind != .acquisition_receipt) continue;
+                                            if (findValuePort(value_ports.items, binding, origin.projections, .acquisition_receipt) != null) continue;
+                                            return error.UnsupportedAcquisition;
+                                        }
+                                    }
+                                    for (value_ports.items) |leaf| {
+                                        if (leaf.binding != binding or leaf.property.kind != .acquisition_receipt) continue;
+                                        const origin = findValuePort(value_ports.items, from, leaf.projections, .acquisition_receipt) orelse
+                                            findValuePort(boundary.items, from, leaf.projections, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+                                        try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_vacancy_step, .{
+                                            .target = leaf.property,
+                                            .source = origin.property,
+                                            .action = .move_receipt,
+                                        });
+                                    }
                                     try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, graph.node(update.operand).content.move_value, &.{}, true, &operations);
                                     for (0..ownerVariants(graph, graph.binding(binding).ty)) |variant| {
                                         try operations.append(allocator, .{ .operation = .{ .property = .{
