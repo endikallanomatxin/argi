@@ -318,6 +318,17 @@ pub const ReducedRelocations = struct {
                     continue;
                 const binding = statement.assignment.binding;
                 if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
+                if (allocationCall(graph, callProjection(graph, statement.assignment.value).site) != null) {
+                    const backing = findValuePort(value_ports.items, binding, &allocation_backing_path, .reference_origin) orelse return error.UnsupportedAcquisition;
+                    for (semantics.regionPorts(backing.property.region) ++ [_]Property{
+                        .{ .region = backing.property.region, .kind = .read_authority },
+                        .{ .region = backing.property.region, .kind = .acquisition_origin },
+                    }) |property| {
+                        if (findValuePort(value_ports.items, binding, backing.projections, property.kind) != null) continue;
+                        try ports.append(allocator, property);
+                        try value_ports.append(allocator, .{ .binding = binding, .property = property, .projections = backing.projections });
+                    }
+                }
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 try discoverReceiptLeaves(graph, allocator, paths.allocator(), statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
@@ -606,6 +617,51 @@ pub const ReducedRelocations = struct {
                                 continue;
                             }
                         };
+                        if (allocationCall(graph, call_site)) |call| {
+                            const update = write orelse return error.UnsupportedAcquisition;
+                            const binding = update.binding orelse return error.UnsupportedAcquisition;
+                            if (result_index != 0 or std.mem.indexOfScalar(Graph.GlobalBindingId, results, binding) == null)
+                                return error.UnsupportedAcquisition;
+                            const callee = graph.function(call.callee);
+                            const arguments = try selectedCallArguments(graph, call.input, callee.input);
+                            const formals = graph.fields.items[callee.input.start..][0..callee.input.len];
+                            const demand = try primitiveArgument(graph, formals, arguments, AllocationTransfer.origin_input);
+                            const receipt = try resolveCapability(graph, allocator, demand, &acquisitions, boundary.items, value_ports.items);
+                            const observation = findValuePort(value_ports.items, binding, &allocation_backing_path, .reference_origin) orelse return error.UnsupportedAcquisition;
+                            const region = observation.property.region;
+                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer operations.deinit(allocator);
+                            for (arguments) |argument|
+                                try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                            for (AllocationTransfer.borrowed_fields) |borrowed| {
+                                const argument = try primitiveArgument(graph, formals, arguments, borrowed.input);
+                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
+                                const leaf = findValuePort(value_ports.items, binding, &.{.{ .field = borrowed.field }}, .reference_origin) orelse return error.UnsupportedAcquisition;
+                                try copyObservation(allocator, leaf.property.region, reference, &operations);
+                            }
+                            const missing = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_required_step);
+                            const vacancy = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
+                            try operations.append(allocator, .{
+                                .operation = .{ .establish_storage = .{ .receipt = receipt, .region = region, .vacant = vacancy, .observation = region } },
+                                .diagnostic = missing,
+                            });
+                            const owner = ownerPorts(ports.items[update.target].region);
+                            try operations.appendSlice(allocator, &.{
+                                .{ .operation = .{ .property = .{ .target = owner[0], .source = .{ .region = region, .kind = .custody }, .action = .copy } } },
+                                booleanWrite(owner[1], true),
+                            });
+                            // The optional observation is absent on a zero-size
+                            // result. Preserve both possibilities while the
+                            // integer size is abstract.
+                            var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                            try row.transitions.ensureUnusedCapacity(allocator, 2);
+                            row.transitions.appendAssumeCapacity(.{ .effect = try identity.publishOnInterface(allocator, &stream), .target = edge.destination });
+                            for (referencePorts(region)[0..2]) |property|
+                                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
+                            stream.remaining = operations.items;
+                            row.transitions.appendAssumeCapacity(.{ .effect = try identity.publishOnInterface(allocator, &stream), .target = edge.destination });
+                            continue;
+                        }
                         if (try resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
@@ -723,6 +779,9 @@ pub const ReducedRelocations = struct {
                                     slot.* = EffectSummary.discarded_result;
                                     continue;
                                 }
+                                // Fresh backing needs a vacant caller
+                                // destination and its own published versions.
+                                if (formal.property.kind == .acquisition_origin) return error.UnsupportedAcquisition;
                                 const update = write.?;
                                 slot.* = blk: {
                                     if (update.kind == .reference or update.kind == .owner) {
@@ -1164,6 +1223,22 @@ pub const ReducedRelocations = struct {
                                 var path: std.ArrayList(Projection) = .empty;
                                 defer path.deinit(allocator);
                                 const storage = try store.resolveTarget(graph, .{ .allocator = allocator, .reverse = &path });
+                                if (storage == .direct and path.items.len != 0 and graph.node(storage.direct).content == .binding_use) {
+                                    const binding = graph.node(storage.direct).content.binding_use;
+                                    const ty = graph.node(store.value).ty orelse return error.UnsupportedBody;
+                                    if (valueFact(graph, ty) == .initialization and !addressed.contains(binding)) {
+                                        if (ownerRegion(boundary.items, value_ports.items, binding)) |region| {
+                                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                            defer operations.deinit(allocator);
+                                            try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .value_occupied));
+                                            try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                            // Bytes of an initialized plain field
+                                            // carry no independent safety state.
+                                            var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                            break :blk try identity.publishOnInterface(allocator, &stream);
+                                        }
+                                    }
+                                }
                                 const pointer_site = switch (storage) {
                                     .indirect => |pointer| pointer,
                                     .direct => |target| direct: {
@@ -1452,6 +1527,10 @@ pub const ReducedRelocations = struct {
                 }
             }
             for (ports.items[input_count..public_count]) |property| {
+                if (property.kind == .acquisition_origin) {
+                    try entry_operations.append(allocator, clearStorageCustody(property.region));
+                    try entry_operations.append(allocator, booleanWrite(.{ .region = property.region, .kind = .backing_valid }, false));
+                }
                 if (property.kind == .acquisition_receipt)
                     try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_receipt } } });
             }
@@ -2806,6 +2885,20 @@ pub const ReducedRelocations = struct {
                     value_shape.containsObservation(graph, shape.reference.child))
                     try traversed.put(allocator, node.binding_use, {});
             }
+        }
+
+        const AllocationTransfer = @import("../primitives/registry.zig").AllocationTransfer;
+        const allocation_backing_path = [_]Projection{
+            .{ .field = AllocationTransfer.backing_reference_field },
+            .{ .variant = 1 },
+            .{ .field = 0 },
+        };
+
+        fn allocationCall(graph: *const Graph.GlobalSemanticGraph, site: Site) ?@FieldType(Graph.Node.Content, "function_call") {
+            const node = graph.node(site).content;
+            if (node != .function_call or node.function_call.callee_value != null) return null;
+            const primitive = graph.function(node.function_call.callee).safety_primitive;
+            return if (@import("../primitives/registry.zig").forPrimitive(primitive).value == .allocation) node.function_call else null;
         }
 
         fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
