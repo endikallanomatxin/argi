@@ -1088,32 +1088,26 @@ pub const ReducedRelocations = struct {
                             if (storeOperand(graph, statement)) |store| {
                                 var path: std.ArrayList(Projection) = .empty;
                                 defer path.deinit(allocator);
-                                if (store.selection) |selection| try path.append(allocator, selection.projection());
-                                const storage = switch (store.target) {
-                                    .indirect => store.target,
-                                    .direct => |target| StorageOperand.fromPlace(graph, try peelFields(graph, target, .{ .allocator = allocator, .reverse = &path })),
-                                };
+                                const storage = try store.resolveTarget(graph, .{ .allocator = allocator, .reverse = &path });
                                 const pointer_site = switch (storage) {
                                     .indirect => |pointer| pointer,
                                     .direct => |target| direct: {
-                                        // Whole-storage checks use the address
-                                        // already evaluated by the store.
-                                        if (node != .struct_field_store or graph.node(node.struct_field_store.struct_ptr).content.address_of != target)
-                                            return error.UnsupportedBody;
-                                        break :direct node.struct_field_store.struct_ptr;
+                                        const address = store.address orelse return error.UnsupportedBody;
+                                        if (graph.node(address).content.address_of != target) return error.UnsupportedBody;
+                                        break :direct address;
                                     },
                                 };
                                 const pointer_type = graph.node(pointer_site).ty orelse return error.UnsupportedBody;
                                 const pointer = graph.semanticType(pointer_type);
                                 if (pointer != .pointer or pointer.pointer.mutability != .read_write)
                                     return error.UnsupportedBody;
+                                const projected = path.items.len != 0;
                                 var selected_type = pointer.pointer.child;
                                 while (path.pop()) |projection| {
                                     if (projection == .field and !recordHasIndependentFields(graph, selected_type))
                                         return error.UnsupportedBody;
                                     selected_type = value_shape.projectedType(graph, selected_type, projection) orelse return error.UnsupportedBody;
                                 }
-                                const projected = store.selection != null;
                                 if (projected) {
                                     if (!value_shape.isPlainValue(graph, selected_type)) return error.UnsupportedBody;
                                 } else if (valueFact(graph, selected_type) == null) return error.UnsupportedBody;
@@ -1128,7 +1122,7 @@ pub const ReducedRelocations = struct {
                                 try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                 const occupancy: Property = .{ .region = region, .kind = .occupancy };
-                                if (store.selection != null) {
+                                if (projected) {
                                     // A projected write cannot certify complete
                                     // initialization of an otherwise vacant aggregate.
                                     try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .occupancy));
@@ -2294,8 +2288,7 @@ pub const ReducedRelocations = struct {
                         // occupancy is sufficient to read its plain field.
                         var path: std.ArrayList(Projection) = .empty;
                         defer path.deinit(allocator);
-                        const storage_root = try peelFields(graph, site, .{ .allocator = allocator, .reverse = &path });
-                        const storage = StorageOperand.fromPlace(graph, storage_root);
+                        const storage = try StorageOperand.resolvePlace(graph, site, .{ .allocator = allocator, .reverse = &path });
                         if (storage == .indirect) {
                             try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, site, sites, operations);
                             continue;
@@ -2369,7 +2362,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
-            const storage = StorageOperand.fromPlace(graph, try peelFields(graph, expression, null));
+            const storage = try StorageOperand.resolvePlace(graph, expression, null);
             if (storage == .indirect)
                 try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, expression, sites, operations);
         }
@@ -2442,7 +2435,7 @@ pub const ReducedRelocations = struct {
         fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
-                const storage = StorageOperand.fromPlace(graph, try peelFields(graph, graph.node(base).content.address_of, null));
+                const storage = try StorageOperand.resolvePlace(graph, graph.node(base).content.address_of, null);
                 if (storage != .indirect) break;
                 const ty = graph.node(base).ty orelse return error.UnsupportedBody;
                 const shape = value_shape.describe(graph, ty);
@@ -2711,6 +2704,10 @@ pub const ReducedRelocations = struct {
                 return if (node == .dereference) .{ .indirect = node.dereference.pointer } else .{ .direct = site };
             }
 
+            fn resolvePlace(graph: *const Graph.GlobalSemanticGraph, site: Site, capture: ?ProjectionBuffer) !StorageOperand {
+                return fromPlace(graph, try peelFields(graph, site, capture));
+            }
+
             fn fromAddress(graph: *const Graph.GlobalSemanticGraph, site: Site) StorageOperand {
                 const node = graph.node(site).content;
                 return if (node == .address_of) fromPlace(graph, node.address_of) else .{ .indirect = site };
@@ -2721,6 +2718,16 @@ pub const ReducedRelocations = struct {
             target: StorageOperand,
             value: Site,
             selection: ?Selection = null,
+            // The evaluated address of a syntactically direct store.
+            address: ?Site = null,
+
+            fn resolveTarget(self: Store, graph: *const Graph.GlobalSemanticGraph, path: ProjectionBuffer) !StorageOperand {
+                if (self.selection) |selection| try path.reverse.append(path.allocator, selection.projection());
+                return switch (self.target) {
+                    .indirect => self.target,
+                    .direct => |target| StorageOperand.resolvePlace(graph, target, path),
+                };
+            }
 
             const Selection = union(enum) {
                 field: u32,
@@ -2752,6 +2759,7 @@ pub const ReducedRelocations = struct {
                 },
                 .struct_field_store => |write| .{
                     .target = StorageOperand.fromAddress(graph, write.struct_ptr),
+                    .address = if (graph.node(write.struct_ptr).content == .address_of) write.struct_ptr else null,
                     .value = write.value,
                     .selection = .{ .field = write.field_index },
                 },
