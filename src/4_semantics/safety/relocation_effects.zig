@@ -2781,10 +2781,11 @@ pub const ReducedRelocations = struct {
         fn verifyVirtualDescriptor(self: *Publisher, descriptor: Graph.Virtualize) !void {
             const graph = self.lowering.graph;
             if (descriptor.domains.len != 0) return error.UnsupportedVirtual;
-            const methods = graph.virtual_registries.items[descriptor.safety_methods.start..][0..descriptor.safety_methods.len];
+            const methods = graph.virtual_registry_refs.items[descriptor.safety_methods.start..][0..descriptor.safety_methods.len];
             const implementations = graph.function_refs.items[descriptor.methods.start..][0..descriptor.methods.len];
             if (methods.len != implementations.len) return error.InvalidInterface;
-            for (methods, implementations) |method, implementation| {
+            for (methods, implementations) |registry, implementation| {
+                const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
                 if (contract.bounded_access or contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
@@ -2933,7 +2934,8 @@ pub const ReducedRelocations = struct {
             const descriptor = try virtualDescriptor(graph, allocator, snapshots, binding);
             if (call.method_index >= descriptor.methods.len or call.method_index >= descriptor.safety_methods.len)
                 return error.InvalidInterface;
-            const method = graph.virtual_registries.items[descriptor.safety_methods.start + call.method_index];
+            const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + call.method_index];
+            const method = graph.virtual_registries.items[@intFromEnum(registry)];
             if (method.receiver_input_index != call.self_input_index) return error.UnsupportedVirtual;
             const callee = graph.function_refs.items[descriptor.methods.start + call.method_index];
             const concrete = graph.function(callee);
