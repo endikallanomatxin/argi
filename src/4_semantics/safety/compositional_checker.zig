@@ -80,6 +80,7 @@ pub const Checker = struct {
                     error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                     error.UnsupportedVirtual => "this Virtual dispatch or contract",
                     error.UnsupportedForeign => "this foreign signature or access contract",
+                    error.UnsupportedAcquisition => "transport of native storage acquisition receipts",
                     error.UnsupportedResultType => "this function's result type",
                     error.RecursiveEffect => "recursive function effects",
                 });

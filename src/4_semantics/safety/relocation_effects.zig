@@ -54,7 +54,7 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -64,6 +64,7 @@ pub const ReducedRelocations = struct {
             error.UnsupportedReplacement => error.UnsupportedReplacement,
             error.UnsupportedVirtual => error.UnsupportedVirtual,
             error.UnsupportedForeign => error.UnsupportedForeign,
+            error.UnsupportedAcquisition => error.UnsupportedAcquisition,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -205,6 +206,11 @@ pub const ReducedRelocations = struct {
             var field_nodes = body_nodes.keyIterator();
             while (field_nodes.next()) |site| {
                 const node = graph.node(site.*);
+                if (node.content == .function_call) {
+                    const call = node.content.function_call;
+                    if (call.callee_value == null)
+                        try demandForwardedPointees(graph, allocator, call, input, &traversed);
+                }
                 if (node.content != .struct_field_access) continue;
                 const shape = value_shape.describe(graph, node.ty orelse continue);
                 if (shape != .reference) continue;
@@ -2402,11 +2408,30 @@ pub const ReducedRelocations = struct {
             return graph.virtualizes.items[@intFromEnum(id)];
         }
 
+        fn demandForwardedPointees(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, call: @FieldType(Graph.Node.Content, "function_call"), formals: []const Graph.GlobalBindingId, traversed: *std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
+            const function = graph.function(call.callee);
+            if (function.safety_primitive != .none or function.body == null) return;
+            const arguments = selectedCallArguments(graph, call.input, function.input) catch return;
+            for (arguments) |argument| {
+                const node = graph.node(argument.value).content;
+                if (node != .binding_use or std.mem.indexOfScalar(Graph.GlobalBindingId, formals, node.binding_use) == null)
+                    continue;
+                const shape = value_shape.describe(graph, graph.binding(node.binding_use).ty);
+                if (shape == .reference and value_shape.describe(graph, shape.reference.child) == .record and
+                    value_shape.containsObservation(graph, shape.reference.child))
+                    try traversed.put(allocator, node.binding_use, {});
+            }
+        }
+
         fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
             const node = graph.node(site).content;
             if (node == .function_call) {
                 const call = node.function_call;
-                if (call.callee_value != null or graph.function(call.callee).safety_primitive != .none) return null;
+                if (call.callee_value != null) return null;
+                const primitive = graph.function(call.callee).safety_primitive;
+                if (@import("../primitives/registry.zig").forPrimitive(primitive).value == .raw_storage)
+                    return error.UnsupportedAcquisition;
+                if (primitive != .none) return null;
                 return .{ .callee = call.callee, .input = call.input };
             }
             if (node != .virtual_call) return null;
