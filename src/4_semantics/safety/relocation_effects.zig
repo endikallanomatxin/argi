@@ -1948,7 +1948,9 @@ pub const ReducedRelocations = struct {
                     const operand = graph.node(argument).content;
                     if (operand == .bool_literal) control.* = operand.bool_literal;
                 }
-                break :known callee.exactReferenceSourceWithControls(result, path, controls) orelse return null;
+                var query: EffectSummary.ControlledTerms = .{ .allocator = allocator, .controls = controls };
+                defer query.deinit();
+                break :known (try callee.exactReferenceSourceWithControls(result, path, &query)) orelse return null;
             };
             const argument = namedArgument(graph, arguments, graph.binding(source.binding).name) catch return null;
             return resolveReference(graph, self.lowering.allocator, boundary, snapshots, argument, source.projections) catch |err| switch (err) {
@@ -2860,20 +2862,23 @@ pub const ReducedRelocations = struct {
         }
 
         pub fn exactReferenceSourceAt(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection) ?Port {
-            return self.exactReferenceSourceWithControls(result, path, &.{});
+            return self.exactReferenceSourceWithControls(result, path, null) catch unreachable;
         }
 
-        fn exactReferenceSourceWithControls(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection, controls: []const ?bool) ?Port {
+        fn exactReferenceSourceWithControls(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection, query: ?*EffectSummary.ControlledTerms) !?Port {
             const start = for (self.outputs, self.inputs.len..) |port, coordinate| {
                 if (port.binding == result and port.property.kind == .reference_origin and sameProjectionPath(port.projections, path))
                     break coordinate;
             } else return null;
             var source: ?Port = null;
             for (self.effects.effects.items) |*effect| {
-                if (!effect.mayReturnWithControls(controls)) continue;
+                if (!effect.has_normal_exit) continue;
+                if (query) |controls| {
+                    if (!try controls.mayReturn(effect)) continue;
+                }
                 // The three reference properties occupy consecutive ports.
                 for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, start..) |kind, coordinate| {
-                    const entry = effect.exitEntryCoordinateWithControls(coordinate, controls) orelse return null;
+                    const entry = (if (query) |controls| try controls.exitEntry(effect, coordinate) else effect.exitEntryCoordinate(coordinate)) orelse return null;
                     if (entry >= self.inputs.len) return null;
                     const incoming = self.inputs[entry];
                     if (incoming.property.kind != kind) return null;

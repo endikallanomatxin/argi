@@ -2558,54 +2558,71 @@ pub const EffectSummary = struct {
     }
 
     pub fn exitEntryCoordinate(self: *const EffectSummary, port: usize) ?u32 {
-        return self.exitEntryCoordinateWithControls(port, &.{});
-    }
-
-    pub fn exitEntryCoordinateWithControls(self: *const EffectSummary, port: usize, controls: []const ?bool) ?u32 {
         if (!self.has_normal_exit) return null;
-        const node = self.resolveControlTerm(self.outputs.items[port], controls);
+        const node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
         return if (node == .input) node.input else null;
     }
 
-    pub fn mayReturnWithControls(self: *const EffectSummary, controls: []const ?bool) bool {
-        if (!self.has_normal_exit) return false;
-        for (self.checks.items) |check| {
-            if (check.other != null) continue;
-            const node = self.resolveControlTerm(check.operand, controls);
-            const value = switch (node) {
-                .constant => |value| value,
-                .input => |port| if (port < controls.len) controls[port] orelse continue else continue,
-                else => continue,
-            };
-            if (value != check.expected) return false;
+    pub const ControlledTerms = struct {
+        allocator: std.mem.Allocator,
+        controls: []const ?bool,
+        pending: std.ArrayList(Id) = .empty,
+        seen: std.AutoHashMapUnmanaged(Id, void) = .empty,
+
+        pub fn deinit(self: *ControlledTerms) void {
+            self.pending.deinit(self.allocator);
+            self.seen.deinit(self.allocator);
         }
-        return true;
-    }
 
-    fn resolveControlTerm(self: *const EffectSummary, root: Id, controls: []const ?bool) Node {
-        return self.resolveControlTermWithJoin(root, controls, true);
-    }
-
-    fn resolveControlTermWithJoin(self: *const EffectSummary, root: Id, controls: []const ?bool, join: bool) Node {
-        var id = root;
-        while (true) {
-            const node = self.nodes.items[@intFromEnum(id)];
-            if (node != .select or !node.select.control or node.select.read >= controls.len) return node;
-            if (controls[node.select.read]) |value| {
-                id = if (value) node.select.value else node.select.fallback;
-            } else {
-                // Both arms may reduce to the same entry after applying
-                // the known controls below this decision.
-                if (!join) return node;
-                const yes = self.resolveControlTermWithJoin(node.select.value, controls, false);
-                const no = self.resolveControlTermWithJoin(node.select.fallback, controls, false);
-                return switch (yes) {
-                    .input, .constant => if (std.meta.eql(yes, no)) yes else node,
-                    else => node,
-                };
+        fn uniform(self: *ControlledTerms, effect: *const EffectSummary, root: Id) !?Node {
+            self.pending.clearRetainingCapacity();
+            self.seen.clearRetainingCapacity();
+            try self.pending.append(self.allocator, root);
+            var representative: ?Node = null;
+            while (self.pending.pop()) |id| {
+                const node = effect.nodes.items[@intFromEnum(id)];
+                switch (node) {
+                    .select => |select| {
+                        if (!select.control) return null;
+                        const entry = try self.seen.getOrPut(self.allocator, id);
+                        if (entry.found_existing) continue;
+                        const value = if (select.read < self.controls.len) self.controls[select.read] else null;
+                        if (value) |selected| {
+                            try self.pending.append(self.allocator, if (selected) select.value else select.fallback);
+                        } else try self.pending.appendSlice(self.allocator, &.{ select.value, select.fallback });
+                    },
+                    .input, .constant => {
+                        if (representative) |prior| {
+                            if (!std.meta.eql(prior, node)) return null;
+                        } else representative = node;
+                    },
+                    else => return null,
+                }
             }
+            return representative;
         }
-    }
+
+        pub fn exitEntry(self: *ControlledTerms, effect: *const EffectSummary, port: usize) !?u32 {
+            if (!effect.has_normal_exit) return null;
+            const node = (try self.uniform(effect, effect.outputs.items[port])) orelse return null;
+            return if (node == .input) node.input else null;
+        }
+
+        pub fn mayReturn(self: *ControlledTerms, effect: *const EffectSummary) !bool {
+            if (!effect.has_normal_exit) return false;
+            for (effect.checks.items) |check| {
+                if (check.other != null) continue;
+                const node = (try self.uniform(effect, check.operand)) orelse continue;
+                const value = switch (node) {
+                    .constant => |value| value,
+                    .input => |port| if (port < self.controls.len) self.controls[port] orelse continue else continue,
+                    else => unreachable,
+                };
+                if (value != check.expected) return false;
+            }
+            return true;
+        }
+    };
 
     pub fn exitProvesFreshCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
         if (!self.has_normal_exit) return true;
@@ -4307,15 +4324,19 @@ test "sparse compositional graph recognizes a uniform observation after binding 
         .{ .input = 3 },
         .{ .select = .{ .control = true, .read = 1, .write = 1, .value = @enumFromInt(2), .fallback = @enumFromInt(3) } },
         .{ .select = .{ .control = true, .read = 0, .write = 0, .value = @enumFromInt(4), .fallback = @enumFromInt(2) } },
+        .{ .select = .{ .control = true, .read = 4, .write = 4, .value = @enumFromInt(5), .fallback = @enumFromInt(4) } },
     };
     var storage = nodes;
-    var outputs = [_]EffectSummary.Id{@enumFromInt(5)};
+    var outputs = [_]EffectSummary.Id{@enumFromInt(6)};
     const effect: EffectSummary = .{
         .nodes = .fromOwnedSlice(&storage),
         .outputs = .fromOwnedSlice(&outputs),
     };
-    try std.testing.expectEqual(@as(?u32, 2), effect.exitEntryCoordinateWithControls(0, &.{ null, true }));
-    try std.testing.expectEqual(null, effect.exitEntryCoordinateWithControls(0, &.{ null, false }));
+    var query: EffectSummary.ControlledTerms = .{ .allocator = std.testing.allocator, .controls = &.{ null, true } };
+    defer query.deinit();
+    try std.testing.expectEqual(@as(?u32, 2), try query.exitEntry(&effect, 0));
+    query.controls = &.{ null, false };
+    try std.testing.expectEqual(null, try query.exitEntry(&effect, 0));
 }
 
 test "sparse compositional graph composes correlated control alternatives" {
