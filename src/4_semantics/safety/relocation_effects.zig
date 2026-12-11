@@ -451,41 +451,23 @@ pub const ReducedRelocations = struct {
             }
 
             snapshots.aggregate_ports = value_ports.items;
-            for (value_ports.items[public_count - input_count ..]) |leaf| {
-                if (leaf.property.kind != .reference_origin or leaf.projections.len == 0) continue;
-                const binding = graph.binding(leaf.binding);
-                if (binding.mutability != .constant) continue;
-                var source = binding.initialization orelse continue;
-                for (leaf.projections) |projection| {
-                    source = literalField(graph, source, projection) catch break;
-                } else {
-                    const address = graph.node(source).content;
-                    if (address != .address_of) continue;
-                    const place = graph.node(address.address_of).content;
-                    if (place != .binding_use) continue;
-                    const region = lexicalBindingRegion(&snapshots, place.binding_use) orelse continue;
-                    try snapshots.observation_storage.put(allocator, leaf.property.region, region);
-                }
-            }
-
-            // Resolve immutable returned loans to storage independently of
-            // the result's observation coordinate. Values still flow through
-            // the composed call; the source certificate only selects a place.
-            var returned_ports: std.ArrayList(FlowPublication.Port) = .empty;
-            defer returned_ports.deinit(allocator);
+            // Resolve immutable observations in binding order so an
+            // initializer can refer to an earlier captured observation.
+            var observations: std.ArrayList(FlowPublication.Port) = .empty;
+            defer observations.deinit(allocator);
             for (value_ports.items[public_count - input_count ..]) |port| {
                 const binding = graph.binding(port.binding);
                 if (port.property.kind == .generation_snapshot and
                     binding.mutability == .constant and !binding.deferred_initialization)
-                    try returned_ports.append(allocator, port);
+                    try observations.append(allocator, port);
             }
-            std.mem.sort(FlowPublication.Port, returned_ports.items, {}, struct {
+            std.mem.sort(FlowPublication.Port, observations.items, {}, struct {
                 fn lessThan(_: void, a: FlowPublication.Port, b: FlowPublication.Port) bool {
                     return @intFromEnum(a.binding) < @intFromEnum(b.binding);
                 }
             }.lessThan);
-            for (returned_ports.items) |port| {
-                const actual = try self.returnedLoan(boundary.items, &snapshots, port.binding, port.projections) orelse continue;
+            for (observations.items) |port| {
+                const actual = try self.initialObservation(boundary.items, &snapshots, port) orelse continue;
                 try snapshots.observation_storage.put(allocator, port.property.region, actual.region);
                 if (port.projections.len == 0)
                     try snapshots.coordinates.put(allocator, port.binding, port.property.region);
@@ -1909,9 +1891,17 @@ pub const ReducedRelocations = struct {
             return null;
         }
 
-        fn returnedLoan(self: *Publisher, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId, path: []const Projection) !?ReferenceOperand {
+        fn initialObservation(self: *Publisher, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, port: FlowPublication.Port) !?ReferenceOperand {
             const graph = self.lowering.graph;
-            const initializer = graph.binding(binding).initialization orelse return null;
+            const initializer = graph.binding(port.binding).initialization orelse return null;
+            if (graph.node(initializer).content == .struct_value_literal) {
+                const source = resolveReference(graph, self.lowering.allocator, boundary, snapshots, initializer, port.projections) catch |err| switch (err) {
+                    error.UnsupportedBody => return null,
+                    else => return err,
+                };
+                return if (Property.isLexicalRegion(source.region)) source else null;
+            }
+            const path = port.projections;
             const projection = callProjection(graph, initializer);
             const node = graph.node(projection.site).content;
             if (node != .function_call or node.function_call.callee_value != null) return null;

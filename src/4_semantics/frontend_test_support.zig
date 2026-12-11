@@ -3343,7 +3343,8 @@ test "production compositional safety transports a local borrow in a record argu
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
             \\main := () -> (.status_code: Int32) {
             \\    source: Int32 = 42
-            \\    record: Record = (.reference = &source)
+            \\    alias := &source
+            \\    record: Record = (.reference = alias)
             \\    status_code = read(record)
             \\}
         }},
