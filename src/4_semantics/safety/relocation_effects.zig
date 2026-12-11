@@ -1091,7 +1091,16 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             if (storeOperand(graph, statement)) |store| {
-                                const pointer_site = store.pointer(graph) orelse return error.UnsupportedBody;
+                                const pointer_site = switch (store.target) {
+                                    .indirect => |pointer| pointer,
+                                    .direct => |target| direct: {
+                                        // Whole-storage checks use the address
+                                        // already evaluated by the store.
+                                        if (node != .struct_field_store or graph.node(node.struct_field_store.struct_ptr).content.address_of != target)
+                                            return error.UnsupportedBody;
+                                        break :direct node.struct_field_store.struct_ptr;
+                                    },
+                                };
                                 const pointer_type = graph.node(pointer_site).ty orelse return error.UnsupportedBody;
                                 const pointer = graph.semanticType(pointer_type);
                                 if (pointer != .pointer or pointer.pointer.mutability != .read_write)
@@ -2242,7 +2251,13 @@ pub const ReducedRelocations = struct {
                         // occupancy is sufficient to read its plain field.
                         var path: std.ArrayList(Projection) = .empty;
                         defer path.deinit(allocator);
-                        const base = graph.node(try peelFields(graph, site, .{ .allocator = allocator, .reverse = &path })).content;
+                        const storage_root = try peelFields(graph, site, .{ .allocator = allocator, .reverse = &path });
+                        const storage = StorageOperand.fromPlace(graph, storage_root);
+                        if (storage == .indirect) {
+                            try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, site, sites, operations);
+                            continue;
+                        }
+                        const base = graph.node(storage.direct).content;
                         std.mem.reverse(Projection, path.items);
                         if (base == .binding_use) {
                             if (findValuePort(snapshots.aggregate_ports, base.binding_use, path.items, .local_control)) |port| {
@@ -2251,7 +2266,6 @@ pub const ReducedRelocations = struct {
                             }
                         }
                         switch (base) {
-                            .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
                             .binding_use => |binding| {
                                 // The same whole-slot fact applies to a
                                 // by-value owner whether it came from an
@@ -2312,9 +2326,9 @@ pub const ReducedRelocations = struct {
         }
 
         fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            const receiver = graph.node(try peelFields(graph, expression, null)).content;
-            if (receiver == .dereference)
-                try requireStorageRead(allocator, graph, boundary, snapshots, receiver.dereference.pointer, expression, sites, operations);
+            const storage = StorageOperand.fromPlace(graph, try peelFields(graph, expression, null));
+            if (storage == .indirect)
+                try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, expression, sites, operations);
         }
 
         fn requireStorageRead(
@@ -2361,12 +2375,12 @@ pub const ReducedRelocations = struct {
         fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
-                const place = graph.node(try peelFields(graph, graph.node(base).content.address_of, null)).content;
-                if (place != .dereference) break;
+                const storage = StorageOperand.fromPlace(graph, try peelFields(graph, graph.node(base).content.address_of, null));
+                if (storage != .indirect) break;
                 const ty = graph.node(base).ty orelse return error.UnsupportedBody;
                 const shape = value_shape.describe(graph, ty);
                 if (shape != .reference or shape.reference.mutability != .read_only) return error.UnsupportedBody;
-                base = place.dereference.pointer;
+                base = storage.indirect;
             }
             return base;
         }
@@ -2618,9 +2632,25 @@ pub const ReducedRelocations = struct {
             return node.function_call;
         }
 
+        // A storage selection retains how its root is reached. A projection
+        // selects within that storage and does not create an observation.
+        const StorageOperand = union(enum) {
+            direct: Site,
+            indirect: Site,
+
+            fn fromPlace(graph: *const Graph.GlobalSemanticGraph, site: Site) StorageOperand {
+                const node = graph.node(site).content;
+                return if (node == .dereference) .{ .indirect = node.dereference.pointer } else .{ .direct = site };
+            }
+
+            fn fromAddress(graph: *const Graph.GlobalSemanticGraph, site: Site) StorageOperand {
+                const node = graph.node(site).content;
+                return if (node == .address_of) fromPlace(graph, node.address_of) else .{ .indirect = site };
+            }
+        };
+
         const Store = struct {
-            // A place is reached directly, a pointer through its observation.
-            target: union(enum) { place: Site, pointer: Site },
+            target: StorageOperand,
             value: Site,
             selection: ?Selection = null,
 
@@ -2635,41 +2665,16 @@ pub const ReducedRelocations = struct {
                     };
                 }
             };
-
-            fn place(self: Store, graph: *const Graph.GlobalSemanticGraph) ?Site {
-                return switch (self.target) {
-                    .place => |site| site,
-                    .pointer => |site| switch (graph.node(site).content) {
-                        .address_of => |target| target,
-                        else => null,
-                    },
-                };
-            }
-
-            fn pointer(self: Store, graph: *const Graph.GlobalSemanticGraph) ?Site {
-                return switch (self.target) {
-                    .pointer => |site| site,
-                    .place => |site| switch (graph.node(site).content) {
-                        .dereference => |load| load.pointer,
-                        else => null,
-                    },
-                };
-            }
         };
-
-        fn storeTarget(graph: *const Graph.GlobalSemanticGraph, pointer: Site) @FieldType(Store, "target") {
-            const node = graph.node(pointer).content;
-            return if (node == .address_of) .{ .place = node.address_of } else .{ .pointer = pointer };
-        }
 
         fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?Store {
             return switch (graph.node(site).content) {
                 .pointer_assignment => |write| store: {
-                    const target = storeTarget(graph, write.pointer);
-                    if (target == .pointer) break :store .{ .target = target, .value = write.value };
-                    break :store switch (graph.node(target.place).content) {
+                    const address = graph.node(write.pointer).content;
+                    if (address != .address_of) break :store .{ .target = .{ .indirect = write.pointer }, .value = write.value };
+                    break :store switch (graph.node(address.address_of).content) {
                         .struct_field_access => |field| .{
-                            .target = .{ .place = field.value },
+                            .target = StorageOperand.fromPlace(graph, field.value),
                             .value = write.value,
                             .selection = .{ .field = field.field_index },
                         },
@@ -2678,7 +2683,7 @@ pub const ReducedRelocations = struct {
                     };
                 },
                 .struct_field_store => |write| .{
-                    .target = .{ .pointer = write.struct_ptr },
+                    .target = StorageOperand.fromAddress(graph, write.struct_ptr),
                     .value = write.value,
                     .selection = .{ .field = write.field_index },
                 },
@@ -2688,8 +2693,9 @@ pub const ReducedRelocations = struct {
         }
 
         fn arrayStore(graph: *const Graph.GlobalSemanticGraph, array: Site, index: Site, value: Site) Store {
+            const root = StorageOperand.fromPlace(graph, array);
             return .{
-                .target = if (graph.node(array).content == .dereference) .{ .place = array } else .{ .pointer = array },
+                .target = if (root == .indirect) root else .{ .indirect = array },
                 .selection = .{ .index = index },
                 .value = value,
             };
@@ -2733,7 +2739,8 @@ pub const ReducedRelocations = struct {
                     const store = storeOperand(graph, site) orelse return null;
                     const selection = store.selection orelse return null;
                     if (selection != .field) return null;
-                    const base = store.place(graph) orelse return null;
+                    if (store.target != .direct) return null;
+                    const base = store.target.direct;
                     const ty = value_shape.projectedType(graph, graph.node(base).ty orelse return null, selection.projection()) orelse return null;
                     break :field try fieldWrite(allocator, graph, base, selection.field, ty, store.value, locals, ports, values);
                 },
