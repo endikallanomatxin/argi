@@ -1090,13 +1090,15 @@ pub const ReducedRelocations = struct {
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
-                            if (storeOperand(graph, statement)) |assignment| {
-                                const pointer_type = graph.node(assignment.pointer).ty orelse return error.UnsupportedBody;
+                            if (storeOperand(graph, statement)) |store| {
+                                const pointer_site = store.pointer(graph) orelse return error.UnsupportedBody;
+                                const pointer_type = graph.node(pointer_site).ty orelse return error.UnsupportedBody;
                                 const pointer = graph.semanticType(pointer_type);
                                 if (pointer != .pointer or pointer.pointer.mutability != .read_write)
                                     return error.UnsupportedBody;
                                 const pointee = pointer.pointer.child;
-                                if (assignment.projection) |projection| {
+                                if (store.selection) |selection| {
+                                    const projection = selection.projection();
                                     // Only the selected storage is written. Other
                                     // fields may carry loans or custody when their
                                     // layout is independent of this projection.
@@ -1105,18 +1107,20 @@ pub const ReducedRelocations = struct {
                                     const projected = value_shape.projectedType(graph, pointee, projection) orelse return error.UnsupportedBody;
                                     if (!value_shape.isPlainValue(graph, projected)) return error.UnsupportedBody;
                                 } else if (valueFact(graph, pointee) == null) return error.UnsupportedBody;
-                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, assignment.pointer, &.{});
+                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
                                 const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, reference.generationCheck());
-                                if (assignment.index) |offset|
-                                    try self.requirePlainValue(allocator, graph, offset, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                try self.requirePlainValue(allocator, graph, assignment.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                if (store.selection) |selection| {
+                                    if (selection == .index)
+                                        try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                }
+                                try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                 const occupancy: Property = .{ .region = region, .kind = .occupancy };
-                                if (assignment.projection != null) {
+                                if (store.selection != null) {
                                     // A projected write cannot certify complete
                                     // initialization of an otherwise vacant aggregate.
                                     try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .occupancy));
@@ -2614,53 +2618,80 @@ pub const ReducedRelocations = struct {
             return node.function_call;
         }
 
-        fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?struct {
-            pointer: Site,
+        const Store = struct {
+            // A place is reached directly, a pointer through its observation.
+            target: union(enum) { place: Site, pointer: Site },
             value: Site,
-            projection: ?Projection = null,
-            index: ?Site = null,
-        } {
+            selection: ?Selection = null,
+
+            const Selection = union(enum) {
+                field: u32,
+                index: Site,
+
+                fn projection(self: Selection) Projection {
+                    return switch (self) {
+                        .field => |index| .{ .field = index },
+                        .index => .dynamic_index,
+                    };
+                }
+            };
+
+            fn place(self: Store, graph: *const Graph.GlobalSemanticGraph) ?Site {
+                return switch (self.target) {
+                    .place => |site| site,
+                    .pointer => |site| switch (graph.node(site).content) {
+                        .address_of => |target| target,
+                        else => null,
+                    },
+                };
+            }
+
+            fn pointer(self: Store, graph: *const Graph.GlobalSemanticGraph) ?Site {
+                return switch (self.target) {
+                    .pointer => |site| site,
+                    .place => |site| switch (graph.node(site).content) {
+                        .dereference => |load| load.pointer,
+                        else => null,
+                    },
+                };
+            }
+        };
+
+        fn storeTarget(graph: *const Graph.GlobalSemanticGraph, pointer: Site) @FieldType(Store, "target") {
+            const node = graph.node(pointer).content;
+            return if (node == .address_of) .{ .place = node.address_of } else .{ .pointer = pointer };
+        }
+
+        fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?Store {
             return switch (graph.node(site).content) {
-                .pointer_assignment => |write| blk: {
-                    const address = graph.node(write.pointer).content;
-                    if (address != .address_of) break :blk .{ .pointer = write.pointer, .value = write.value };
-                    break :blk switch (graph.node(address.address_of).content) {
-                        .struct_field_access => |field| field: {
-                            const base = graph.node(field.value).content;
-                            if (base != .dereference) break :field null;
-                            break :field .{
-                                .pointer = base.dereference.pointer,
-                                .value = write.value,
-                                .projection = .{ .field = field.field_index },
-                            };
-                        },
-                        .array_index => |element| .{
-                            .pointer = switch (graph.node(element.array_ptr).content) {
-                                .dereference => |base| base.pointer,
-                                else => element.array_ptr,
-                            },
+                .pointer_assignment => |write| store: {
+                    const target = storeTarget(graph, write.pointer);
+                    if (target == .pointer) break :store .{ .target = target, .value = write.value };
+                    break :store switch (graph.node(target.place).content) {
+                        .struct_field_access => |field| .{
+                            .target = .{ .place = field.value },
                             .value = write.value,
-                            .projection = .dynamic_index,
-                            .index = element.index,
+                            .selection = .{ .field = field.field_index },
                         },
+                        .array_index => |element| arrayStore(graph, element.array_ptr, element.index, write.value),
                         else => null,
                     };
                 },
                 .struct_field_store => |write| .{
-                    .pointer = write.struct_ptr,
+                    .target = .{ .pointer = write.struct_ptr },
                     .value = write.value,
-                    .projection = .{ .field = write.field_index },
+                    .selection = .{ .field = write.field_index },
                 },
-                .array_store => |write| .{
-                    .pointer = switch (graph.node(write.array_ptr).content) {
-                        .dereference => |base| base.pointer,
-                        else => write.array_ptr,
-                    },
-                    .value = write.value,
-                    .projection = .dynamic_index,
-                    .index = write.index,
-                },
+                .array_store => |write| arrayStore(graph, write.array_ptr, write.index, write.value),
                 else => null,
+            };
+        }
+
+        fn arrayStore(graph: *const Graph.GlobalSemanticGraph, array: Site, index: Site, value: Site) Store {
+            return .{
+                .target = if (graph.node(array).content == .dereference) .{ .place = array } else .{ .pointer = array },
+                .selection = .{ .index = index },
+                .value = value,
             };
         }
 
@@ -2698,20 +2729,14 @@ pub const ReducedRelocations = struct {
                     .operand = assignment.value,
                     .kind = writableFact(graph, graph.binding(assignment.binding).ty),
                 },
-                .struct_field_store => |store| field: {
-                    const address = graph.node(store.struct_ptr).content;
-                    if (address != .address_of) return null;
-                    break :field try fieldWrite(allocator, graph, address.address_of, store.field_index, store.field_type, store.value, locals, ports, values);
+                else => field: {
+                    const store = storeOperand(graph, site) orelse return null;
+                    const selection = store.selection orelse return null;
+                    if (selection != .field) return null;
+                    const base = store.place(graph) orelse return null;
+                    const ty = value_shape.projectedType(graph, graph.node(base).ty orelse return null, selection.projection()) orelse return null;
+                    break :field try fieldWrite(allocator, graph, base, selection.field, ty, store.value, locals, ports, values);
                 },
-                .pointer_assignment => |store| field: {
-                    const address = graph.node(store.pointer).content;
-                    if (address != .address_of) return null;
-                    const place = graph.node(address.address_of);
-                    if (place.content != .struct_field_access) return null;
-                    const field = place.content.struct_field_access;
-                    break :field try fieldWrite(allocator, graph, field.value, field.field_index, place.ty orelse return null, store.value, locals, ports, values);
-                },
-                else => null,
             };
         }
 
