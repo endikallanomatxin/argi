@@ -8,6 +8,17 @@ raw_pointer := #(.t: Type) (.address: UIntNative) -> (.raw: RawPointer#(.t: t)) 
     raw = (.address = address)
 }
 
+-- Check that the selected byte interval lies inside an explicit extent.
+-- Subtraction after the lower-bound check avoids wrapping either end.
+_require_byte_subrange := (
+    .base: UIntNative, .extent: UIntNative, .address: UIntNative, .size: UIntNative
+) -> () {
+    if address < base { abort }
+    offset ::= address - base
+    if offset > extent { abort }
+    if size > extent - offset { abort }
+}
+
 erase_reference := #(.t: Type) (.base: &t) -> (.reference: &Any) {
     reference = trusted_reinterpret_reference#(.from: t, .to: Any)(.base = base).reference
 }

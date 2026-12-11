@@ -1241,6 +1241,44 @@ test "safety preserves argument reads at registered range checks" {
     });
 }
 
+test "compositional safety executes explicit byte extent checks" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const core_file = for (environment.core.items) |*file| {
+        if (std.mem.endsWith(u8, file.path, "/heap_allocation/RawPointer.rg")) break file;
+    } else return error.MissingCoreRawPointer;
+    const original = core_file.code;
+    const extended = try std.mem.concat(allocator, u8, &.{
+        original, "\n",
+        \\test_byte_subrange := (.address: UIntNative, .size: UIntNative) -> () {
+        \\    _require_byte_subrange(.base = 16, .extent = 8, .address = address, .size = size)
+        \\}
+    });
+    defer allocator.free(extended);
+    core_file.code = extended;
+    defer core_file.code = original;
+
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "empty_byte_subrange_at_end",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> (.status_code: Int32) {
+        \\    test_byte_subrange(.address = 24, .size = 0)
+        \\    status_code = 42
+        \\}
+        }},
+    }, .{}));
+    try std.testing.expectError(error.ExecutionAborted, environment.execute(.{
+        .name = "byte_subrange_past_end",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> (.status_code: Int32) {
+        \\    test_byte_subrange(.address = 24, .size = 1)
+        \\    status_code = 42
+        \\}
+        }},
+    }, .{}));
+}
+
 test "safety publishes checked slot range and address effects" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);
