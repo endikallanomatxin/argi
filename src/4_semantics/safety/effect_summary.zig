@@ -269,21 +269,23 @@ pub const EffectSummary = struct {
             if (check.other) |other| self.addRoot(other);
         }
 
-        fn followKnownAlias(self: *const Builder, term: Id) Id {
+        fn followKnownDecision(self: *const Builder, term: Id) Id {
             var current = term;
             while (@intFromEnum(current) < self.effect.nodes.items.len) {
                 const node = self.effect.nodes.items[@intFromEnum(current)];
                 if (node != .select) break;
                 const select = node.select;
-                if (select.control) break;
-                const holds = self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) orelse break;
+                const holds = if (select.control) holds: {
+                    const input = self.interned.get(.{ .input = select.read }) orelse break;
+                    break :holds self.passed.get(input) orelse break;
+                } else self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) orelse break;
                 current = if (holds) select.value else select.fallback;
             }
             return current;
         }
 
         fn knownValue(self: *const Builder, term: Id) ?bool {
-            return switch (self.followKnownAlias(term)) {
+            return switch (self.followKnownDecision(term)) {
                 .no => false,
                 .yes => true,
                 else => |resolved| self.passed.get(resolved),
@@ -294,7 +296,7 @@ pub const EffectSummary = struct {
             const constant: Id = if (expected) .yes else .no;
             var current = operand;
             while (true) {
-                current = self.followKnownAlias(current);
+                current = self.followKnownDecision(current);
                 if (current == constant) return true;
                 if (self.passed.get(current)) |value| return value == expected;
                 if (@intFromEnum(current) >= self.effect.nodes.items.len) return false;
@@ -388,9 +390,9 @@ pub const EffectSummary = struct {
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             var check = original;
-            check.operand = self.followKnownAlias(check.operand);
+            check.operand = self.followKnownDecision(check.operand);
             if (check.other) |raw_other| {
-                const other = self.followKnownAlias(raw_other);
+                const other = self.followKnownDecision(raw_other);
                 if (try self.reduceIdentityCheck(allocator, check.operand, other)) |condition| {
                     check.operand = condition;
                     check.other = null;
@@ -441,7 +443,7 @@ pub const EffectSummary = struct {
         }
 
         fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
-            const resolved = self.followKnownAlias(original);
+            const resolved = self.followKnownDecision(original);
             var term = resolved;
             // Checked entry values are interchangeable on a normal exit.
             // Keep conditional updates in their storage coordinates so a
@@ -6638,4 +6640,32 @@ test "compositional acquisition issues a receipt only on success" {
         try std.testing.expectEqualDeep(expected, try bound.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
         if (ok) try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[0]);
     }
+
+    block.operations.clearRetainingCapacity();
+    try block.emit(allocator, success, .{ .require = true });
+    var guard = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+    defer guard.deinit(allocator);
+    var guarded_issue = try guard.then(allocator, &issue);
+    defer guarded_issue.deinit(allocator);
+    var guarded_consume = try guarded_issue.then(allocator, &consume);
+    defer guarded_consume.deinit(allocator);
+
+    // Keep the symbolic guard and the vacancy check. The consume adds no obligation.
+    try std.testing.expectEqual(guarded_issue.checks.items.len, guarded_consume.checks.items.len);
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try guarded_consume.executeChecked(
+        allocator,
+        &.{ 0, 1 },
+        &.{ .{ .boolean = true }, .absent_receipt },
+        &output,
+        1,
+    ));
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[1]);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, try guarded_consume.executeChecked(
+        allocator,
+        &.{ 0, 1 },
+        &.{ .{ .boolean = false }, .absent_receipt },
+        &output,
+        1,
+    ));
 }
