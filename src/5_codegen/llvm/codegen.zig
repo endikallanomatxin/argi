@@ -2249,20 +2249,22 @@ pub const CodeGenerator = struct {
         const backing = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.address, "metadata.backing");
         try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, prepared, "metadata.absent"), c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.token, backing, "metadata.origin"), "metadata.valid.origin"));
         const present = c.LLVMBuildAnd(self.builder, c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, tag, c.LLVMConstInt(c.LLVMTypeOf(tag), ordinal, 0), "metadata.index.present"), prepared, "metadata.available");
+        const unprepared = c.LLVMBuildNot(self.builder, present, "metadata.unprepared");
+        const matching_element = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.element_size, c.LLVMConstInt(word, (try types.layoutOf(self.graph, ty)).size, 0), "metadata.borrow.element.size");
+        try self.metadataCondition(c.LLVMBuildOr(self.builder, unprepared, matching_element, "metadata.element.compatible"));
+        try self.metadataCondition(c.LLVMBuildOr(self.builder, unprepared, c.LLVMBuildICmp(self.builder, c.LLVMIntULT, selected, input.count, "metadata.index.bounded"), "metadata.borrow.bounded"));
         // Only a prepared, selected slot uses the companion header.
         const header_address = c.LLVMBuildSelect(self.builder, present, input.token, zero, "metadata.selected.header");
         var header_types = [_]c.LLVMTypeRef{ word, word };
         const header = reference_evidence.loadOptionalValue(self.builder, c.LLVMBuildIntToPtr(self.builder, header_address, c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.header.address"), c.LLVMStructType(&header_types, header_types.len, 0));
         const shape_words = [_]c.LLVMValueRef{
-            input.element_size,
             c.LLVMBuildExtractValue(self.builder, header, 0, "metadata.flag.stride"),
             c.LLVMBuildExtractValue(self.builder, header, 1, "metadata.reference.stride"),
         };
-        for (shape_words, [_]u64{ (try types.layoutOf(self.graph, ty)).size, shape.cleanup_flags, shape.reference_leaves }) |value, expected| {
+        for (shape_words, [_]u64{ shape.cleanup_flags, shape.reference_leaves }) |value, expected| {
             const same = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, value, c.LLVMConstInt(word, expected, 0), "metadata.borrow.shape");
-            try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, present, "metadata.unprepared"), same, "metadata.shape.compatible"));
+            try self.metadataCondition(c.LLVMBuildOr(self.builder, unprepared, same, "metadata.shape.compatible"));
         }
-        try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, present, "metadata.unprepared"), c.LLVMBuildICmp(self.builder, c.LLVMIntULT, selected, input.count, "metadata.index.bounded"), "metadata.borrow.bounded"));
         // Unprepared raw establishment retains the existing native boundary.
         // It cannot acquire a companion or infer an owner from its data address.
         const safe_index = c.LLVMBuildSelect(self.builder, present, selected, c.LLVMConstInt(word, 0, 0), "metadata.selected.index");
