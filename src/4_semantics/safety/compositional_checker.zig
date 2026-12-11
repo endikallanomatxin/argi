@@ -96,6 +96,7 @@ pub const Checker = struct {
                         switch (site.step) {
                             Reduced.DiagnosticSite.move_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot move a value from an empty slot", .{}),
                             Reduced.DiagnosticSite.read_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot read an uninitialized value", .{}),
+                            Reduced.DiagnosticSite.write_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot write a field or element of an uninitialized value", .{}),
                             else => try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step}),
                         }
                         return error.Reported;

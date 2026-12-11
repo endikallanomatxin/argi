@@ -1248,7 +1248,7 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
-                .read_observation => return error.UnsupportedBody,
+                .access_observation => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -1668,13 +1668,13 @@ pub const EffectSummary = struct {
     const EffectKey = struct { hash: u64, collision: usize = 0 };
     const EffectIndex = std.AutoHashMapUnmanaged(EffectKey, usize);
 
-    pub fn publishObservationReads(
+    pub fn publishObservationAccesses(
         interface: *const EffectSummary,
         allocator: std.mem.Allocator,
         operations: []const elementary.Instruction,
     ) !?Closure {
         for (operations) |instruction| {
-            if (instruction.operation == .read_observation) break;
+            if (instruction.operation == .access_observation) break;
         } else return null;
 
         var prefixes: Closure = .{};
@@ -1683,9 +1683,9 @@ pub const EffectSummary = struct {
         prefixes.effects.appendAssumeCapacity(interface.share());
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
-            if (instruction.operation != .read_observation) continue;
+            if (instruction.operation != .access_observation) continue;
             try appendObservationSegment(allocator, interface, &prefixes, operations[start..position]);
-            const read = instruction.operation.read_observation;
+            const access = instruction.operation.access_observation;
             var checks: std.ArrayList(EffectSummary) = .empty;
             defer {
                 for (checks.items) |*check| check.deinit(allocator);
@@ -1699,15 +1699,30 @@ pub const EffectSummary = struct {
                 for (interface.ports) |property| {
                     if (std.meta.eql(property, generation)) break;
                 } else continue;
-                const requirements = [_]elementary.Instruction{
-                    .{ .operation = .{ .property = readRequirement(origin.region, .backing_valid) }, .diagnostic = read.backing },
-                    .{ .operation = .{ .property = .{ .target = generation, .other = read.generation, .action = .{ .require_identity = true } } }, .diagnostic = read.temporal },
-                    .{ .operation = .{ .property = readRequirement(origin.region, .read_authority) }, .diagnostic = read.authority },
-                    .{ .operation = .{ .property = readRequirement(origin.region, .occupancy) }, .diagnostic = read.occupancy },
+                var requirements: [4]elementary.Instruction = undefined;
+                const count = switch (access.use) {
+                    .validate => |validation| observationValidation(&requirements, generation, validation),
+                    .read => |read| count: {
+                        const checked = observationValidation(&requirements, generation, read.validation);
+                        requirements[checked] = observationRequirement(origin.region, .read_authority, read.authority);
+                        requirements[checked + 1] = observationRequirement(origin.region, .occupancy, read.occupancy);
+                        break :count checked + 2;
+                    },
+                    .write => |write| count: {
+                        requirements[0] = observationRequirement(origin.region, .authority, write.authority);
+                        requirements[1] = if (write.projected_occupancy) |diagnostic|
+                            observationRequirement(origin.region, .occupancy, diagnostic)
+                        else
+                            .{ .operation = .{ .property = .{
+                                .target = .{ .region = origin.region, .kind = .occupancy },
+                                .action = .{ .set = true },
+                            } } };
+                        break :count 2;
+                    },
                 };
                 try origins.append(allocator, origin);
                 try checks.ensureUnusedCapacity(allocator, 1);
-                var stream: elementary.Instruction.Cursor = .{ .remaining = &requirements };
+                var stream: elementary.Instruction.Cursor = .{ .remaining = requirements[0..count] };
                 checks.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
             }
             const targets = try allocator.alloc(EffectSummary.OriginTarget, origins.items.len);
@@ -1717,7 +1732,7 @@ pub const EffectSummary = struct {
             var selected: EffectSummary.Closure = .{};
             errdefer selected.deinit(allocator);
             for (prefixes.effects.items) |*prefix| {
-                var choices = try prefix.dispatchOrigin(allocator, read.origin, targets, read.unresolved);
+                var choices = try prefix.dispatchOrigin(allocator, access.origin, targets, access.unresolved);
                 defer choices.deinit(allocator);
                 try selected.effects.ensureUnusedCapacity(allocator, choices.effects.items.len);
                 for (choices.effects.items) |*effect| selected.effects.appendAssumeCapacity(effect.share());
@@ -1745,8 +1760,25 @@ pub const EffectSummary = struct {
         prefixes.* = next;
     }
 
-    fn readRequirement(region: u32, kind: Property.Kind) elementary.Instruction.PropertyOperation {
-        return .{ .target = .{ .region = region, .kind = kind }, .action = .{ .require = true } };
+    fn observationRequirement(region: u32, kind: Property.Kind, diagnostic: DiagnosticId) elementary.Instruction {
+        return .{ .operation = .{ .property = .{
+            .target = .{ .region = region, .kind = kind },
+            .action = .{ .require = true },
+        } }, .diagnostic = diagnostic };
+    }
+
+    fn observationValidation(
+        instructions: []elementary.Instruction,
+        generation: Property,
+        validation: elementary.Instruction.ObservationAccess.Validation,
+    ) usize {
+        instructions[0] = observationRequirement(generation.region, .backing_valid, validation.backing);
+        instructions[1] = .{ .operation = .{ .property = .{
+            .target = generation,
+            .other = validation.generation,
+            .action = .{ .require_identity = true },
+        } }, .diagnostic = validation.temporal };
+        return 2;
     }
 
     pub const OriginTarget = struct {

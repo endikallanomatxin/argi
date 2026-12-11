@@ -3628,3 +3628,42 @@ test "production compositional safety publishes observations only in the active 
         }.check,
     });
 }
+
+test "production compositional safety writes through a selected observation" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.number: Int32)
+        \\Handle := (.reference: $&Cell)
+        \\select_handle := (.left: $&Cell, .right: $&Cell, .flag: Bool) -> (.result: Handle) {
+        \\    if flag { result = (.reference = left) } else { result = (.reference = right) }
+        \\}
+        \\write_selected := (.left: $&Cell, .right: $&Cell, .flag: Bool) -> () {
+        \\    selected := select_handle(left, right, flag)
+        \\    selected.reference&.number = 42
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    left :: Cell = (.number = 1)
+    ;
+    const suffix =
+        \\    status_code = left.number - right.number
+        \\}
+    ;
+    inline for ([_]bool{ true, false }) |left| {
+        const call = if (left)
+            "\n    write_selected($&left, $&right, true)\n"
+        else
+            "\n    write_selected($&left, $&right, false)\n";
+        const expected: i128 = if (left) 40 else -41;
+        try std.testing.expectEqual(expected, try environment.execute(.{
+            .name = if (left) "write_selected_left" else "write_selected_right",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    right :: Cell = (.number = 2)\n" ++ call ++ suffix }},
+        }, .{}));
+    }
+    _ = try environment.check(.{
+        .name = "write_selected_uninitialized_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    right :: Cell\n    write_selected($&left, $&right, false)\n    status_code = 0\n}\n" }},
+        .diagnostic = .{ .message = "cannot write a field or element of an uninitialized value" },
+    });
+}

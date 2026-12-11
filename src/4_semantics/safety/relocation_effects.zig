@@ -1005,14 +1005,8 @@ pub const ReducedRelocations = struct {
                                         .target = target,
                                         .action = .{ .set = bit },
                                     } } });
-                                    if (try identity.publishObservationReads(allocator, operations.items)) |alternatives| {
-                                        var effects = alternatives;
-                                        defer effects.deinit(allocator);
-                                        try row.transitions.ensureUnusedCapacity(allocator, effects.effects.items.len);
-                                        for (effects.effects.items) |*effect|
-                                            row.transitions.appendAssumeCapacity(.{ .effect = effect.share(), .target = edge.destination });
+                                    if (try appendAccessTransitions(allocator, &identity, operations.items, edge.destination, &row.transitions))
                                         continue;
-                                    }
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
                                 }
@@ -1120,25 +1114,48 @@ pub const ReducedRelocations = struct {
                                 } else if (valueFact(graph, selected_type) == null) return error.UnsupportedBody;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                const reference = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, pointer_site, statement, .write, &sites, &operations);
+                                try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, pointer_site, &sites, &operations);
+                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
+                                const origin = unresolvedOrigin(&snapshots, reference);
                                 const region = reference.region;
+                                if (origin) |property| {
+                                    const validation = try observationValidation(allocator, reference, statement, .write, &sites);
+                                    try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                                        .origin = property,
+                                        .unresolved = validation.backing,
+                                        .use = .{ .validate = validation },
+                                    } } });
+                                } else try requireLiveObservation(allocator, reference, statement, .write, &sites, &operations);
                                 if (store.selection) |selection| {
                                     if (selection == .index)
                                         try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 }
                                 try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
-                                const occupancy: Property = .{ .region = region, .kind = .occupancy };
-                                if (projected) {
-                                    // A projected write cannot certify complete
-                                    // initialization of an otherwise vacant aggregate.
-                                    try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .occupancy));
-                                } else {
-                                    try operations.append(allocator, .{ .operation = .{ .property = .{
-                                        .target = occupancy,
-                                        .action = .{ .set = true },
+                                if (origin) |property| {
+                                    try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                                        .origin = property,
+                                        .unresolved = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_backing_step),
+                                        .use = .{ .write = .{
+                                            .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
+                                            .projected_occupancy = if (projected) try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_occupancy_step) else null,
+                                        } },
                                     } } });
+                                } else {
+                                    try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
+                                    const occupancy: Property = .{ .region = region, .kind = .occupancy };
+                                    if (projected) {
+                                        // A projected write cannot certify complete
+                                        // initialization of an otherwise vacant aggregate.
+                                        try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .occupancy));
+                                    } else {
+                                        try operations.append(allocator, .{ .operation = .{ .property = .{
+                                            .target = occupancy,
+                                            .action = .{ .set = true },
+                                        } } });
+                                    }
                                 }
+                                if (try appendAccessTransitions(allocator, &identity, operations.items, edge.destination, &row.transitions))
+                                    continue;
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -2393,24 +2410,58 @@ pub const ReducedRelocations = struct {
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
-            if (reference.bundle_region) |bundle| {
-                if (!snapshots.observation_storage.contains(bundle)) {
-                    try operations.append(allocator, .{ .operation = .{ .read_observation = .{
-                        .origin = .{ .region = bundle, .kind = .reference_origin },
-                        .generation = reference.observation,
-                        .unresolved = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step),
-                        .backing = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step),
-                        .temporal = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_generation_step),
+            if (unresolvedOrigin(snapshots, reference)) |origin| {
+                const validation = try observationValidation(allocator, reference, site, .read, sites);
+                try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                    .origin = origin,
+                    .unresolved = validation.backing,
+                    .use = .{ .read = .{
+                        .validation = validation,
                         .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
                         .occupancy = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step),
-                    } } });
-                    return;
-                }
+                    } },
+                } } });
+                return;
             }
             try requireLiveObservation(allocator, reference, site, .read, sites, operations);
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+        }
+
+        fn unresolvedOrigin(snapshots: *const Snapshots, reference: ReferenceOperand) ?Property {
+            const bundle = reference.bundle_region orelse return null;
+            if (snapshots.observation_storage.contains(bundle)) return null;
+            return .{ .region = bundle, .kind = .reference_origin };
+        }
+
+        fn observationValidation(
+            allocator: std.mem.Allocator,
+            reference: ReferenceOperand,
+            site: Site,
+            mode: StorageAccess,
+            sites: *std.ArrayList(DiagnosticSite),
+        ) !effect_instruction.Instruction.ObservationAccess.Validation {
+            return .{
+                .generation = reference.observation,
+                .backing = try recordDiagnostic(allocator, sites, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step),
+                .temporal = try recordDiagnostic(allocator, sites, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step),
+            };
+        }
+
+        fn appendAccessTransitions(
+            allocator: std.mem.Allocator,
+            interface: *const EffectSummary,
+            operations: []const effect_instruction.Instruction,
+            destination: usize,
+            transitions: *std.ArrayList(Transition),
+        ) !bool {
+            var effects = (try interface.publishObservationAccesses(allocator, operations)) orelse return false;
+            defer effects.deinit(allocator);
+            try transitions.ensureUnusedCapacity(allocator, effects.effects.items.len);
+            for (effects.effects.items) |*effect|
+                transitions.appendAssumeCapacity(.{ .effect = effect.share(), .target = destination });
+            return true;
         }
 
         const StorageAccess = enum { observe, read, write };

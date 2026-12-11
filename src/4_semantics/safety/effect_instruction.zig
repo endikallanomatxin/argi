@@ -140,18 +140,33 @@ pub const Instruction = struct {
         }
     };
 
+    pub const ObservationAccess = struct {
+        origin: Property,
+        unresolved: DiagnosticId,
+        use: union(enum) {
+            validate: Validation,
+            read: struct {
+                validation: Validation,
+                authority: DiagnosticId,
+                occupancy: DiagnosticId,
+            },
+            write: struct {
+                authority: DiagnosticId,
+                projected_occupancy: ?DiagnosticId,
+            },
+        },
+
+        pub const Validation = struct {
+            generation: Property,
+            backing: DiagnosticId,
+            temporal: DiagnosticId,
+        };
+    };
+
     operation: union(enum) {
         property: PropertyOperation,
         stop,
-        read_observation: struct {
-            origin: Property,
-            generation: Property,
-            unresolved: DiagnosticId,
-            backing: DiagnosticId,
-            temporal: DiagnosticId,
-            authority: DiagnosticId,
-            occupancy: DiagnosticId,
-        },
+        access_observation: ObservationAccess,
         require_separation: struct {
             operands: [2]Property,
             relation: @import("place.zig").StorageRelation,
