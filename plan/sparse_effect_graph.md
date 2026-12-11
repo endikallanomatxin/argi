@@ -2192,3 +2192,73 @@ owners leaves either one or at least two. An empty alternative contributes
 a possible violation. Only an effect that proves disposal of every owner
 can set a partition to empty unconditionally. These counts carry no
 information about generation equality or referent identity.
+
+## Storage boundary and execution metadata
+
+Storage identity and temporal validity belong to the effect graph. The library
+chooses physical addresses, allocation strategies, release routines and record
+layouts. A trusted boundary must certify the exact range and the rights it
+introduces. An integer address carries neither a receipt nor permission.
+
+| Operation | Effect on the storage model |
+| --- | --- |
+| Acquire | Produce a linear receipt for a physical extent on the success edge. |
+| Establish | Consume the receipt and publish a storage identity, initial generation, authority and custody. Contents start vacant unless there is independent initialization evidence. |
+| Derive | Select a typed subregion from a live source and an extent proof. Retain the source generation and restrict authority to the selected region. |
+| Depend | Preserve a temporal dependency without accessing or initializing its bytes. |
+| Initialize and transfer | Update occupancy and carry custody and dependencies with the value. Strong updates need a singleton selection. |
+| Destroy | Compose the selected destructor and consume its value custody on normal completion. |
+| Invalidate | End observed generations without discharging custody. |
+| Retire | Consume storage custody after its release obligation is satisfied or transferred, and end temporal access. |
+
+The primitive boundary should return independent semantic values. Library code
+then constructs its own aggregates by ordinary moves and copies. In particular,
+a primitive returning an entire library record requires the checker to know
+both its layout and how to reconstruct its dependencies. The compositional
+lowering for that record is removed. Reintroduce establishment through an
+explicit receipt, a selected extent and explicit results before extending
+allocation coverage.
+
+Static storage starts with authority and a lifetime supplied by the enclosing
+frame or module. Dynamic storage obtains them at establishment. Thereafter
+the same access, observation and custody rules apply. Heap release consumes
+the physical release obligation. Arena retirement ends the child's lifetime
+while physical release belongs to the enclosing reservation. Pool reuse ends
+the old generation before publishing the replacement. Repeated establishment
+at a cycle boundary uses the recent and historical partitions regardless of
+the physical provider. The historical count preserves destruction obligations.
+Checking an individual observation still requires separate liveness evidence.
+
+### Execution metadata inventory
+
+- Native cleanup flags select which destructors execute after control-flow joins,
+  moves and partial replacements. This is runtime state when initialization
+  differs between concrete executions. A backend can specialize flags whose
+  value or target is statically determined at every use.
+- The native companion is a private 40-byte record on the supported 64-bit
+  targets. Its pointers locate cleanup flags and companions for nested
+  reference values, and its owner pointer, refresh function and projection
+  offset let an indirect write update ancestor cleanup state. These fields
+  locate runtime state. Ordinary lifetime checks in the effect graph do
+  not need the companion. Leaf-wise specialization would require proving
+  that every consumer can recover the same cleanup targets across copies,
+  alias selection, calls and partial writes.
+- Native preparation checks the reservation geometry, zeroes the metadata
+  prefix and writes the two stride words. Prepared reference recovery checks
+  the shape and index before deriving the addresses of flags and companions.
+  The shape and bounds guards are candidates for removal only when the
+  establishment boundary already certifies those exact invariants through
+  projection and reuse. The runtime index and current cleanup state can
+  still be needed to execute the operation.
+- Bytecode uses the same geometry to check the prefix but prepares a VM-owned
+  reservation with a physical layout, a logical value layout and optional
+  cleanup state. Prepared reference recovery uses the acquisition identity,
+  range and index to select that reservation. This VM bookkeeping also
+  enforces the interpreter's own memory boundary and must be audited
+  independently of native code generation.
+
+The validation cases are heap acquisition success and failure, arena
+retirement with live aliases, pool reuse followed by a stale access, partial
+cleanup through static projections, and a growing collection that retains
+owners from repeated acquisitions. These exercise the same operations through
+different lifetime and release policies.

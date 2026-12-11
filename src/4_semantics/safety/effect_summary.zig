@@ -2007,6 +2007,7 @@ pub const EffectSummary = struct {
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
         const validation = switch (access.use) {
+            .observe => |observe| observe,
             .read => |read| read.validation,
             .write => |write| write.validation,
         };
@@ -2028,7 +2029,7 @@ pub const EffectSummary = struct {
 
         const commit = phase != .validate and access.use == .write;
         const initialize = commit and access.use.write.projected_occupancy == null;
-        if (phase != .validate) {
+        if (phase != .validate and access.use != .observe) {
             const authority: Property.Kind = if (commit) .authority else .read_authority;
             const authority_diagnostic = if (commit) access.use.write.authority else access.use.read.authority;
             const occupancy_diagnostic = if (commit) access.use.write.projected_occupancy else access.use.read.occupancy;
@@ -2164,7 +2165,7 @@ pub const EffectSummary = struct {
                         .require, .require_identity, .require_receipt => {},
                         else => return error.UnsupportedProjection,
                     },
-                    .access_observation => |nested| if (nested.use != .read) return error.UnsupportedProjection,
+                    .access_observation => |nested| if (nested.use == .write) return error.UnsupportedProjection,
                     else => return error.UnsupportedProjection,
                 };
                 var evaluated = try current.thenAccessInstructions(allocator, access.use.write.operands);
@@ -7623,6 +7624,15 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     var uninitialized = try effect.thenAccessInstructions(allocator, &.{access});
     defer uninitialized.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try uninitialized.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    var observe = access;
+    observe.operation.access_observation.use = .{ .observe = access.operation.access_observation.use.read.validation };
+    // A lifetime dependency can be captured before the backing bytes are
+    // initialized, and does not change any reaching storage version.
+    var observed = try effect.thenAccessInstructions(allocator, &.{observe});
+    defer observed.deinit(allocator);
+    try std.testing.expectEqual(.normal, try observed.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expect(!outputs[4].boolean);
+
     var initialize: InstructionList = .{};
     defer initialize.deinit(allocator);
     try initialize.emit(allocator, ports[4], .{ .set = true });
@@ -7691,6 +7701,10 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     var stale = try renewed.thenAccessInstructions(allocator, &.{access});
     defer stale.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+
+    var stale_dependency = try renewed.thenAccessInstructions(allocator, &.{observe});
+    defer stale_dependency.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale_dependency.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
     const release_error: DiagnosticId = @enumFromInt(21);
     var release_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{

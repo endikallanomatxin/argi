@@ -167,6 +167,9 @@ pub const Instruction = struct {
     pub const ObservationAccess = struct {
         origin: Property,
         use: union(enum) {
+            /// Establishes only temporal validity. Forming a dependency
+            /// does not read the referent or initialize its storage.
+            observe: Validation,
             read: struct {
                 validation: Validation,
                 authority: DiagnosticId,
