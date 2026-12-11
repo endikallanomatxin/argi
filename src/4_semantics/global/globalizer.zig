@@ -362,6 +362,7 @@ fn appendFunctions(allocator: std.mem.Allocator, result: *global_sg.GlobalSemant
             .foreign_symbol = if (value.foreign_symbol) |name| try relocateString(module, name, o.string_base) else null,
             .declared_access = declared_access,
             .safety_primitive = value.safety_primitive,
+            .acquisition_failure = value.acquisition_failure,
             .flags = value.flags,
         });
     }

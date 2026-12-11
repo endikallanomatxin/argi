@@ -487,6 +487,12 @@ pub fn accessBoundsEql(left: ?[]const MethodSafetyContract.AccessBound, right: ?
     return true;
 }
 
+pub const AcquisitionFailure = enum {
+    zero,
+    one,
+    maximum_address,
+};
+
 pub fn Function(comptime Ids: type) type {
     return struct {
         declaration: Ids.DeclId,
@@ -503,6 +509,7 @@ pub fn Function(comptime Ids: type) type {
         /// Names are immutable declaration recipes, resolved against the signature.
         declared_access: ?[]const MethodSafetyContract.AccessBound = null,
         safety_primitive: SafetyPrimitive = .none,
+        acquisition_failure: ?AcquisitionFailure = null,
         flags: FunctionFlags = .{},
     };
 }

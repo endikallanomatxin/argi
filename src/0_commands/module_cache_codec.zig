@@ -2,7 +2,7 @@ const std = @import("std");
 const graph_mod = @import("../4_semantics/module/graph.zig");
 const verifier = @import("../4_semantics/module/complete_verify.zig");
 
-pub const format_version: u32 = 152;
+pub const format_version: u32 = 153;
 pub const max_file_bytes = 32 * 1024 * 1024;
 const max_allocation_bytes = 64 * 1024 * 1024;
 const magic = "ARGIMSG1";
@@ -208,4 +208,22 @@ test "cache integer encoding excludes native integer padding" {
     var reader = Reader{ .allocator = std.testing.allocator, .bytes = bytes.items };
     try std.testing.expectEqualDeep(sample, try reader.readValue(@TypeOf(sample)));
     try std.testing.expectEqual(@as(usize, 0), reader.bytes.len);
+}
+
+test "module cache codec preserves trusted acquisition failure metadata" {
+    const allocator = std.testing.allocator;
+    const Function = @import("../4_semantics/module/entities.zig").Function;
+    const function: Function = .{
+        .declaration = @enumFromInt(0),
+        .input = .{ .start = 0, .len = 0 },
+        .output = .{ .start = 0, .len = 0 },
+        .safety_primitive = .native_allocated_storage,
+        .acquisition_failure = .maximum_address,
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try writeValue(allocator, &bytes, function);
+    var reader: Reader = .{ .allocator = allocator, .bytes = bytes.items };
+    const decoded = try reader.readValue(Function);
+    try std.testing.expectEqualDeep(function, decoded);
 }

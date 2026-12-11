@@ -19,6 +19,7 @@ pub fn lower(
         const file = files[declaration.module_file_index];
         if (file.is_bundled_core) if (registry.findBundled(graph.text(declaration.name), file.path)) |spec| {
             semantic.safety_primitive = spec.primitive;
+            semantic.acquisition_failure = spec.acquisition_failure;
             semantic.flags.is_source_location_id = spec.flags.is_source_location_id;
             semantic.flags.is_source_location_resolver = spec.flags.is_source_location_resolver;
         };

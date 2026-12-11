@@ -9,16 +9,10 @@ const syntax = @import("../../3_syntax/syntax_tree.zig");
 /// parameters, argument names/modes and output shape. Runtime safety effects
 /// are the Transfer below and are selected by the same primitive identity.
 /// Metadata-only declarations set function flags without replacing body safety.
-pub const AcquisitionFailure = enum {
-    zero,
-    one,
-    maximum_address,
-};
-
 pub const Spec = struct {
     primitive: primitives.SafetyPrimitive = .none,
     flags: primitives.FunctionFlags = .{},
-    acquisition_failure: ?AcquisitionFailure = null,
+    acquisition_failure: ?primitives.AcquisitionFailure = null,
     path: []const u8,
     name: []const u8,
     signatures: []const []const u8,
