@@ -1478,7 +1478,7 @@ pub const ReducedRelocations = struct {
 
         fn supportsWholeOwnerObservations(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
             switch (value_shape.describe(graph, ty)) {
-                .reference => return true,
+                .reference, .virtual => return true,
                 .record => |fields| {
                     if (!recordHasIndependentFields(graph, ty)) return !value_shape.containsObservation(graph, ty);
                     for (graph.fields.items[fields.start..][0..fields.len]) |field|
@@ -1631,7 +1631,9 @@ pub const ReducedRelocations = struct {
                     // each variant. These ports do not establish an active tag.
                     if (shape == .choice and self.whole_owner) return true;
                     const plain = side == .result and !self.whole_owner and path.len != 0 and valueFact(self.graph, leaf_ty) != null;
-                    if (shape != .reference and !plain) return false;
+                    // A moved handle carries its captured receiver evidence.
+                    // Dispatch still requires a resolved descriptor or contract.
+                    if (shape != .reference and !(self.whole_owner and shape == .virtual) and !plain) return false;
                     const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                     self.next_region.* += 1;
                     const projections = try self.paths.dupe(Projection, path);
