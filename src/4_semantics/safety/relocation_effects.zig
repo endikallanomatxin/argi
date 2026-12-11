@@ -1118,29 +1118,29 @@ pub const ReducedRelocations = struct {
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
                                 const origin = unresolvedOrigin(&snapshots, reference);
                                 const region = reference.region;
+                                if (origin == null)
+                                    try requireLiveObservation(allocator, reference, statement, .write, &sites, &operations);
+                                var operands: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operands.deinit(allocator);
+                                if (store.selection) |selection| {
+                                    if (selection == .index)
+                                        try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
+                                }
+                                try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
                                 if (origin) |property| {
                                     const validation = try observationValidation(allocator, reference, statement, .write, &sites);
                                     try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                                         .origin = property,
                                         .unresolved = validation.backing,
-                                        .use = .{ .validate = validation },
-                                    } } });
-                                } else try requireLiveObservation(allocator, reference, statement, .write, &sites, &operations);
-                                if (store.selection) |selection| {
-                                    if (selection == .index)
-                                        try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                }
-                                try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                if (origin) |property| {
-                                    try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                                        .origin = property,
-                                        .unresolved = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_backing_step),
                                         .use = .{ .write = .{
+                                            .validation = validation,
+                                            .operands = operands.items,
                                             .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
                                             .projected_occupancy = if (projected) try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_occupancy_step) else null,
                                         } },
                                     } } });
                                 } else {
+                                    try operations.appendSlice(allocator, operands.items);
                                     try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
                                     const occupancy: Property = .{ .region = region, .kind = .occupancy };
                                     if (projected) {

@@ -144,13 +144,14 @@ pub const Instruction = struct {
         origin: Property,
         unresolved: DiagnosticId,
         use: union(enum) {
-            validate: Validation,
             read: struct {
                 validation: Validation,
                 authority: DiagnosticId,
                 occupancy: DiagnosticId,
             },
             write: struct {
+                validation: Validation,
+                operands: []const Instruction,
                 authority: DiagnosticId,
                 projected_occupancy: ?DiagnosticId,
             },

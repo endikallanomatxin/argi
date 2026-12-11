@@ -3661,6 +3661,18 @@ test "production compositional safety writes through a selected observation" {
             .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    right :: Cell = (.number = 2)\n" ++ call ++ suffix }},
         }, .{}));
     }
+    const read_modify_write = try std.mem.replaceOwned(
+        u8,
+        allocator,
+        prefix ++ "\n    right :: Cell = (.number = 2)\n    write_selected($&left, $&right, true)\n" ++ suffix,
+        "selected.reference&.number = 42",
+        "selected.reference&.number = selected.reference&.number + 40",
+    );
+    defer allocator.free(read_modify_write);
+    try std.testing.expectEqual(@as(i128, 39), try environment.execute(.{
+        .name = "read_modify_write_selected_field",
+        .files = &.{.{ .path = "main.rg", .code = read_modify_write }},
+    }, .{}));
     _ = try environment.check(.{
         .name = "write_selected_uninitialized_field",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    right :: Cell\n    write_selected($&left, $&right, false)\n    status_code = 0\n}\n" }},

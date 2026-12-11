@@ -1672,7 +1672,7 @@ pub const EffectSummary = struct {
         interface: *const EffectSummary,
         allocator: std.mem.Allocator,
         operations: []const elementary.Instruction,
-    ) !?Closure {
+    ) anyerror!?Closure {
         for (operations) |instruction| {
             if (instruction.operation == .access_observation) break;
         } else return null;
@@ -1686,6 +1686,17 @@ pub const EffectSummary = struct {
             if (instruction.operation != .access_observation) continue;
             try appendObservationSegment(allocator, interface, &prefixes, operations[start..position]);
             const access = instruction.operation.access_observation;
+            var operands: Closure = .{};
+            defer operands.deinit(allocator);
+            if (access.use == .write and access.use.write.operands.len != 0) {
+                if (try interface.publishObservationAccesses(allocator, access.use.write.operands)) |effects| {
+                    operands = effects;
+                } else {
+                    try operands.effects.ensureUnusedCapacity(allocator, 1);
+                    var stream: elementary.Instruction.Cursor = .{ .remaining = access.use.write.operands };
+                    operands.effects.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
+                }
+            }
             var checks: std.ArrayList(EffectSummary) = .empty;
             defer {
                 for (checks.items) |*check| check.deinit(allocator);
@@ -1701,7 +1712,6 @@ pub const EffectSummary = struct {
                 } else continue;
                 var requirements: [4]elementary.Instruction = undefined;
                 const count = switch (access.use) {
-                    .validate => |validation| observationValidation(&requirements, generation, validation),
                     .read => |read| count: {
                         const checked = observationValidation(&requirements, generation, read.validation);
                         requirements[checked] = observationRequirement(origin.region, .read_authority, read.authority);
@@ -1709,21 +1719,38 @@ pub const EffectSummary = struct {
                         break :count checked + 2;
                     },
                     .write => |write| count: {
-                        requirements[0] = observationRequirement(origin.region, .authority, write.authority);
-                        requirements[1] = if (write.projected_occupancy) |diagnostic|
+                        requirements[2] = observationRequirement(origin.region, .authority, write.authority);
+                        requirements[3] = if (write.projected_occupancy) |diagnostic|
                             observationRequirement(origin.region, .occupancy, diagnostic)
                         else
                             .{ .operation = .{ .property = .{
                                 .target = .{ .region = origin.region, .kind = .occupancy },
                                 .action = .{ .set = true },
                             } } };
-                        break :count 2;
+                        _ = observationValidation(&requirements, generation, write.validation);
+                        break :count 4;
                     },
                 };
-                try origins.append(allocator, origin);
-                try checks.ensureUnusedCapacity(allocator, 1);
-                var stream: elementary.Instruction.Cursor = .{ .remaining = requirements[0..count] };
-                checks.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
+                if (access.use == .write and access.use.write.operands.len != 0) {
+                    var before: elementary.Instruction.Cursor = .{ .remaining = requirements[0..2] };
+                    var validated = try interface.publishOnInterface(allocator, &before);
+                    defer validated.deinit(allocator);
+                    var after: elementary.Instruction.Cursor = .{ .remaining = requirements[2..count] };
+                    var updated = try interface.publishOnInterface(allocator, &after);
+                    defer updated.deinit(allocator);
+                    for (operands.effects.items) |*effect| {
+                        var prefix = try validated.then(allocator, effect);
+                        defer prefix.deinit(allocator);
+                        try origins.append(allocator, origin);
+                        try checks.ensureUnusedCapacity(allocator, 1);
+                        checks.appendAssumeCapacity(try prefix.then(allocator, &updated));
+                    }
+                } else {
+                    var stream: elementary.Instruction.Cursor = .{ .remaining = requirements[0..count] };
+                    try origins.append(allocator, origin);
+                    try checks.ensureUnusedCapacity(allocator, 1);
+                    checks.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
+                }
             }
             const targets = try allocator.alloc(EffectSummary.OriginTarget, origins.items.len);
             defer allocator.free(targets);
