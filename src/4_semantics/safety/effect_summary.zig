@@ -2439,9 +2439,38 @@ pub const EffectSummary = struct {
     }
 
     pub fn exitEntryCoordinate(self: *const EffectSummary, port: usize) ?u32 {
+        return self.exitEntryCoordinateWithControls(port, &.{});
+    }
+
+    pub fn exitEntryCoordinateWithControls(self: *const EffectSummary, port: usize, controls: []const ?bool) ?u32 {
         if (!self.has_normal_exit) return null;
-        const node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
+        const node = self.resolveControlTerm(self.outputs.items[port], controls);
         return if (node == .input) node.input else null;
+    }
+
+    pub fn mayReturnWithControls(self: *const EffectSummary, controls: []const ?bool) bool {
+        if (!self.has_normal_exit) return false;
+        for (self.checks.items) |check| {
+            if (check.other != null) continue;
+            const node = self.resolveControlTerm(check.operand, controls);
+            const value = switch (node) {
+                .constant => |value| value,
+                .input => |port| if (port < controls.len) controls[port] orelse continue else continue,
+                else => continue,
+            };
+            if (value != check.expected) return false;
+        }
+        return true;
+    }
+
+    fn resolveControlTerm(self: *const EffectSummary, root: Id, controls: []const ?bool) Node {
+        var id = root;
+        while (true) {
+            const node = self.nodes.items[@intFromEnum(id)];
+            if (node != .select or !node.select.control or node.select.read >= controls.len) return node;
+            const value = controls[node.select.read] orelse return node;
+            id = if (value) node.select.value else node.select.fallback;
+        }
     }
 
     pub fn exitProvesFreshCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {

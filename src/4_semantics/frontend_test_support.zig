@@ -3093,6 +3093,37 @@ test "production compositional safety preserves returned lexical loans through c
     });
 }
 
+test "production compositional safety reads the selected storage of a returned observation" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Record := (.reference: &Int32)
+        \\select := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Record) {
+        \\    if flag { result = (.reference = left) } else { result = (.reference = right) }
+        \\}
+        \\relay := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Record) {
+        \\    result = select(left, right, flag)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    initialized: Int32 = 42
+        \\    vacant :: Int32
+    ;
+    const suffix =
+        \\    status_code = selected.reference&
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "selected_returned_record_reference",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, true)\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "selected_returned_record_reference_is_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, false)\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
 test "production compositional safety binds known Virtual receiver effects" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

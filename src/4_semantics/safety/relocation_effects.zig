@@ -35,16 +35,14 @@ pub const ReducedRelocations = struct {
 
     const Snapshots = struct {
         coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
-        returned: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
         aggregate_ports: []const FlowPublication.Port = &.{},
-        exact_leaf_storage: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+        observation_storage: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
         fn deinit(self: *Snapshots, allocator: std.mem.Allocator) void {
             self.coordinates.deinit(allocator);
-            self.returned.deinit(allocator);
             self.virtual_descriptors.deinit(allocator);
-            self.exact_leaf_storage.deinit(allocator);
+            self.observation_storage.deinit(allocator);
         }
     };
 
@@ -457,7 +455,7 @@ pub const ReducedRelocations = struct {
                     const place = graph.node(address.address_of).content;
                     if (place != .binding_use) continue;
                     const region = lexicalBindingRegion(&snapshots, place.binding_use) orelse continue;
-                    try snapshots.exact_leaf_storage.put(allocator, leaf.property.region, region);
+                    try snapshots.observation_storage.put(allocator, leaf.property.region, region);
                 }
             }
 
@@ -468,7 +466,7 @@ pub const ReducedRelocations = struct {
             defer returned_ports.deinit(allocator);
             for (value_ports.items[public_count - input_count ..]) |port| {
                 const binding = graph.binding(port.binding);
-                if (port.property.kind == .generation_snapshot and port.projections.len == 0 and
+                if (port.property.kind == .generation_snapshot and
                     binding.mutability == .constant and !binding.deferred_initialization)
                     try returned_ports.append(allocator, port);
             }
@@ -478,9 +476,10 @@ pub const ReducedRelocations = struct {
                 }
             }.lessThan);
             for (returned_ports.items) |port| {
-                const actual = try self.returnedLoan(boundary.items, &snapshots, port.binding) orelse continue;
-                try snapshots.returned.put(allocator, port.binding, actual.region);
-                try snapshots.coordinates.put(allocator, port.binding, port.property.region);
+                const actual = try self.returnedLoan(boundary.items, &snapshots, port.binding, port.projections) orelse continue;
+                try snapshots.observation_storage.put(allocator, port.property.region, actual.region);
+                if (port.projections.len == 0)
+                    try snapshots.coordinates.put(allocator, port.binding, port.property.region);
             }
 
             var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
@@ -1813,7 +1812,7 @@ pub const ReducedRelocations = struct {
                     break :projected path.items;
                 };
                 const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, operand, projections, owner_move);
-                if (snapshots.exact_leaf_storage.get(leaf.property.region)) |region| {
+                if (snapshots.observation_storage.get(leaf.property.region)) |region| {
                     if (region != reference.region) return error.UnsupportedBody;
                     // The origin remains a private entry symbol. If this
                     // aggregate escapes, boundary projection rejects that root.
@@ -1872,7 +1871,7 @@ pub const ReducedRelocations = struct {
             return null;
         }
 
-        fn returnedLoan(self: *Publisher, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId) !?ReferenceOperand {
+        fn returnedLoan(self: *Publisher, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId, path: []const Projection) !?ReferenceOperand {
             const graph = self.lowering.graph;
             const initializer = graph.binding(binding).initialization orelse return null;
             const projection = callProjection(graph, initializer);
@@ -1889,8 +1888,21 @@ pub const ReducedRelocations = struct {
                 return err;
             };
             if (projection.index >= callee.results.len) return null;
-            const source = callee.exactReferenceSource(callee.results[projection.index]) orelse return null;
             const arguments = relocation.completedArguments(graph, call.input) catch return null;
+            const result = callee.results[projection.index];
+            const source = callee.exactReferenceSourceAt(result, path) orelse known: {
+                const allocator = self.lowering.allocator;
+                const controls = try allocator.alloc(?bool, callee.inputs.len);
+                defer allocator.free(controls);
+                @memset(controls, null);
+                for (callee.inputs, controls) |formal, *control| {
+                    if (formal.property.kind != .control or formal.projections.len != 0) continue;
+                    const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
+                    const operand = graph.node(argument).content;
+                    if (operand == .bool_literal) control.* = operand.bool_literal;
+                }
+                break :known callee.exactReferenceSourceWithControls(result, path, controls) orelse return null;
+            };
             const argument = namedArgument(graph, arguments, graph.binding(source.binding).name) catch return null;
             return resolveReference(graph, self.lowering.allocator, boundary, snapshots, argument, source.projections) catch |err| switch (err) {
                 error.UnsupportedBody => null,
@@ -1938,11 +1950,6 @@ pub const ReducedRelocations = struct {
                 .binding_use => |binding| {
                     if (!owner_move and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
 
-                    if (reverse.items.len == 0 and suffix.len == 0) {
-                        if (snapshots.returned.get(binding)) |region|
-                            return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
-                    }
-
                     for ([_][]const FlowPublication.Port{ boundary, values }, [_]Property.Kind{ .generation, .reference_origin }) |candidates, kind| {
                         for (candidates) |port| {
                             if (port.property.kind != kind or port.binding != binding or port.projections.len != reverse.items.len + suffix.len) continue;
@@ -1953,7 +1960,7 @@ pub const ReducedRelocations = struct {
                                     suffix[index - reverse.items.len];
                                 if (!projection.eql(expected)) break;
                             } else {
-                                if (snapshots.exact_leaf_storage.get(port.property.region)) |region| {
+                                if (snapshots.observation_storage.get(port.property.region)) |region| {
                                     return .{
                                         .region = region,
                                         .observation = .{ .region = port.property.region, .kind = .generation_snapshot },
@@ -1966,12 +1973,12 @@ pub const ReducedRelocations = struct {
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
                     var origin = binding;
                     for (0..graph.bindings.items.len) |_| {
-                        if (snapshots.returned.get(origin)) |region| {
-                            if (!snapshots.coordinates.contains(binding)) return error.UnsupportedBody;
-                            return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
-                        }
                         const declaration = graph.binding(origin);
-                        if (snapshots.coordinates.contains(origin)) {
+                        if (snapshots.coordinates.get(origin)) |coordinate| {
+                            if (snapshots.observation_storage.get(coordinate)) |region| {
+                                if (!snapshots.coordinates.contains(binding)) return error.UnsupportedBody;
+                                return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
+                            }
                             if (declaration.initialization) |initializer| {
                                 const node = graph.node(initializer).content;
                                 if (node == .struct_field_access) {
@@ -2786,16 +2793,20 @@ pub const ReducedRelocations = struct {
         }
 
         pub fn exactReferenceSourceAt(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection) ?Port {
+            return self.exactReferenceSourceWithControls(result, path, &.{});
+        }
+
+        fn exactReferenceSourceWithControls(self: *const FlowPublication, result: Graph.GlobalBindingId, path: []const Projection, controls: []const ?bool) ?Port {
             const start = for (self.outputs, self.inputs.len..) |port, coordinate| {
                 if (port.binding == result and port.property.kind == .reference_origin and sameProjectionPath(port.projections, path))
                     break coordinate;
             } else return null;
             var source: ?Port = null;
             for (self.effects.effects.items) |*effect| {
-                if (!effect.has_normal_exit) continue;
+                if (!effect.mayReturnWithControls(controls)) continue;
                 // The three reference properties occupy consecutive ports.
                 for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, start..) |kind, coordinate| {
-                    const entry = effect.exitEntryCoordinate(coordinate) orelse return null;
+                    const entry = effect.exitEntryCoordinateWithControls(coordinate, controls) orelse return null;
                     if (entry >= self.inputs.len) return null;
                     const incoming = self.inputs[entry];
                     if (incoming.property.kind != kind) return null;
