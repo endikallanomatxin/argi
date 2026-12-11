@@ -1422,7 +1422,7 @@ pub const EffectSummary = struct {
         defer receipt_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (index == discarded_result) {
-                if (ordinal < input_count or formal.kind.followsStorageAlias() or formal.kind.isCustody())
+                if (ordinal < input_count or formal.kind.followsStorageAlias() or formal.kind.requiresDisposition())
                     return error.ObservableInput;
                 continue;
             }
@@ -6470,6 +6470,7 @@ test "compositional acquisition receipts remain distinct from storage generation
     }} };
     var issued = try EffectSummary.publishInstructions(allocator, &ports, &acquire);
     defer issued.deinit(allocator);
+    try std.testing.expectError(error.ObservableInput, issued.composeCall(allocator, ports[1..], &.{ EffectSummary.discarded_result, 0, 1 }, null, null, 0));
     var copy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .move_receipt } },
     }} };

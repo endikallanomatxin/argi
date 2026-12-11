@@ -676,7 +676,7 @@ pub const ReducedRelocations = struct {
                             }
                             for (callee.outputs, mapping[formal_inputs.len..]) |formal, *slot| {
                                 if (formal.binding != selected_result) {
-                                    if (formal.property.kind.isCustody()) return error.UnsupportedBody;
+                                    if (formal.property.kind.requiresDisposition()) return error.UnsupportedBody;
                                     slot.* = EffectSummary.discarded_result;
                                     continue;
                                 }

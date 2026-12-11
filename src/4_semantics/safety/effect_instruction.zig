@@ -51,6 +51,12 @@ pub const Property = struct {
             return !self.isControl() and self != .generation_snapshot and self != .acquisition_receipt and self != .backing_valid and self != .reference_origin and self != .value_custody and self != .value_occupied;
         }
 
+        /// Dropping an interface result with a linear obligation needs an
+        /// explicit transfer or disposal, even for properties of local slots.
+        pub fn requiresDisposition(self: Kind) bool {
+            return self.isCustody() or self == .acquisition_receipt;
+        }
+
         pub fn isCustody(self: Kind) bool {
             return self == .custody or self == .value_custody;
         }
