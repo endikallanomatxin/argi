@@ -1365,6 +1365,30 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    /// Publish one execution of an acquisition. The outcome is a value
+    /// that survives receipt consumption. Either transition can be taken
+    /// again at the next execution of the producer.
+    pub fn acquireOnInterface(self: *const EffectSummary, allocator: std.mem.Allocator, outcome: Property, receipt: Property, diagnostic: DiagnosticId) ![2]EffectSummary {
+        if (outcome.kind != .local_control or receipt.kind != .acquisition_receipt)
+            return error.InvalidProperty;
+        var effects: [2]EffectSummary = undefined;
+        var count: usize = 0;
+        errdefer for (effects[0..count]) |*effect| effect.deinit(allocator);
+        for ([_]bool{ false, true }) |success| {
+            const operations = [_]elementary.Instruction{
+                .{ .operation = .{ .property = .{
+                    .target = receipt,
+                    .action = if (success) .fresh else .{ .require_receipt = false },
+                } }, .diagnostic = diagnostic },
+                .{ .operation = .{ .property = .{ .target = outcome, .action = .{ .set = success } } } },
+            };
+            var stream: elementary.Instruction.Cursor = .{ .remaining = &operations };
+            effects[count] = try self.publishOnInterface(allocator, &stream);
+            count += 1;
+        }
+        return effects;
+    }
+
     pub fn literalControlBinding(value: bool) u32 {
         return std.math.maxInt(u32) - @as(u32, @intFromBool(value));
     }
@@ -6740,4 +6764,46 @@ test "compositional terminal effects retain only guards that reach diagnostics" 
     var output: [2]bool = undefined;
     try std.testing.expectEqual(.disabled, guarded_terminal.execute(&.{ 0, 1 }, &[_]bool{ false, false }, &output, 0));
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, guarded_terminal.execute(&.{ 0, 1 }, &[_]bool{ false, true }, &output, 0));
+}
+
+test "compositional acquisitions re-evaluate their result after consumption" {
+    const allocator = std.testing.allocator;
+    const outcome: Property = .{ .region = 0, .kind = .local_control };
+    const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const ports = [_]Property{ outcome, receipt };
+    var identity = try EffectSummary.publishIdentity(allocator, &ports);
+    defer identity.deinit(allocator);
+    var acquisitions = try identity.acquireOnInterface(allocator, outcome, receipt, @enumFromInt(0));
+    defer for (&acquisitions) |*effect| effect.deinit(allocator);
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, receipt, .consume_receipt);
+    var consume = try EffectSummary.publish(allocator, &block, &ports);
+    defer consume.deinit(allocator);
+    var completed = try acquisitions[1].then(allocator, &consume);
+    defer completed.deinit(allocator);
+    const input = [_]EffectSummary.Value{ .{ .boolean = false }, .absent_receipt };
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try completed.executeChecked(allocator, &.{ 0, 1 }, &input, &output, 1));
+    try std.testing.expect(output[0].boolean);
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[1]);
+
+    var failed_retry = try completed.then(allocator, &acquisitions[0]);
+    defer failed_retry.deinit(allocator);
+    try std.testing.expectEqual(.normal, try failed_retry.executeChecked(allocator, &.{ 0, 1 }, &input, &output, 1));
+    try std.testing.expect(!output[0].boolean);
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[1]);
+
+    const arms = [_]*const EffectSummary{ &acquisitions[0], &completed };
+    var closure = try EffectSummary.closeLoop(allocator, &ports, &arms, &.{&identity});
+    defer closure.deinit(allocator);
+    var candidates: std.ArrayList(*const EffectSummary) = .empty;
+    defer candidates.deinit(allocator);
+    for (closure.effects.items) |*effect| try candidates.append(allocator, effect);
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &arms, candidates.items));
+
+    const occupied = [_]EffectSummary.Value{ .{ .boolean = false }, .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } } };
+    for (&acquisitions) |*effect| {
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try effect.executeChecked(allocator, &.{ 0, 1 }, &occupied, &output, 1));
+    }
 }
