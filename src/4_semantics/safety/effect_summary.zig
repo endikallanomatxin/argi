@@ -1668,6 +1668,8 @@ pub const EffectSummary = struct {
         defer regions.deinit(allocator);
         var receipt_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer receipt_slots.deinit(allocator);
+        var backing_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer backing_slots.deinit(allocator);
         var history_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer history_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
@@ -1694,6 +1696,10 @@ pub const EffectSummary = struct {
             if (formal.kind == .acquisition_receipt) {
                 const slot = try receipt_slots.getOrPut(allocator, index);
                 if (slot.found_existing) return error.ConflictingReceiptBindings;
+            }
+            if (formal.kind == .acquisition_origin) {
+                const slot = try backing_slots.getOrPut(allocator, index);
+                if (slot.found_existing and ordinal >= input_count) return error.ConflictingBackingBindings;
             }
             if (formal.kind == .historical_custody) {
                 const slot = try history_slots.getOrPut(allocator, index);
@@ -7575,6 +7581,20 @@ test "compositional receipt results require a vacant caller destination" {
         EffectSummary.Outcome{ .failure = diagnostic },
         try call.executeChecked(allocator, &.{0}, &.{outstanding}, &output, 1),
     );
+}
+
+test "compositional storage publication rejects duplicate backing destinations" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .acquisition_origin },
+        .{ .region = 1, .kind = .acquisition_origin },
+    };
+    var effect = try EffectSummary.publishIdentity(allocator, &ports);
+    defer effect.deinit(allocator);
+    const destination = ports[0..1];
+    const diagnostic: DiagnosticId = @enumFromInt(0);
+    try std.testing.expectError(error.ConflictingBackingBindings, effect.composeCall(allocator, destination, &.{ 0, 0 }, null, null, 0, diagnostic));
+    try std.testing.expectError(error.ConflictingBackingBindings, effect.composeCall(allocator, destination, &.{ 0, 0 }, null, null, 1, diagnostic));
 }
 
 test "compositional storage establishment consumes one receipt and leaves bytes vacant" {
