@@ -204,6 +204,9 @@ pub const Instruction = struct {
             storage: u32,
             observation: u32,
         },
+        /// End temporal access after checking authority. Values and custody
+        /// remain the responsibility of the owner until explicitly disposed.
+        end_storage_lifetime: u32,
         /// Commit a release after its implementation and access obligations
         /// have been checked. The selected storage must still have custody.
         retire_storage: u32,

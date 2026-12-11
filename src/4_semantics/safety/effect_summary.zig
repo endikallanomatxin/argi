@@ -1403,26 +1403,26 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, observed_backing, .backing_valid, .yes);
                     continue;
                 },
-                .retire_storage => |region| {
-                    const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                    const custody = coordinates.get(.{ .region = region, .kind = .custody }) orelse return error.InvalidInterface;
-                    const vacant = try builder.intern(allocator, .vacant_custody);
+                .end_storage_lifetime, .retire_storage => |region| {
+                    const retire = instruction.operation == .retire_storage;
+                    const required: Property.Kind = if (retire) .custody else .authority;
+                    const permission = coordinates.get(.{ .region = region, .kind = required }) orelse return error.InvalidInterface;
+                    const vacant = if (retire) try builder.intern(allocator, .vacant_custody) else null;
                     if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, backing, ports),
-                        .expected = true,
-                        .origin = instruction.diagnostic,
-                    })) return builder.sealTerminal(allocator);
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, custody, ports),
+                        .operand = try builder.read(allocator, permission, ports),
                         .other = vacant,
-                        .expected = false,
+                        .expected = !retire,
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
 
                     // Keep the storage coordinate and historical provenance.
-                    // Observations consult the current backing and generation.
-                    try builder.write(allocator, custody, .custody, vacant);
-                    for ([_]Property.Kind{ .backing_valid, .occupancy, .authority, .read_authority }) |kind| {
+                    // Ending the lifetime does not dispose of the contents.
+                    if (vacant) |value| {
+                        try builder.write(allocator, permission, .custody, value);
+                        const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
+                        try builder.write(allocator, occupancy, .occupancy, .no);
+                    }
+                    for ([_]Property.Kind{ .backing_valid, .authority, .read_authority }) |kind| {
                         const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
                         try builder.write(allocator, port, kind, .no);
                     }
@@ -7759,6 +7759,25 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectError(error.OutstandingCustody, effect.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
     var retired_projection = try retired.checkLocalProjection(allocator, 0, ports.len, &.{}, null);
     defer retired_projection.deinit(allocator);
+    var end_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .end_storage_lifetime = 0 },
+        .diagnostic = release_error,
+    }} };
+    var end = try EffectSummary.publishInstructions(allocator, &ports, &end_stream);
+    defer end.deinit(allocator);
+    var ended = try initialized.then(allocator, &end);
+    defer ended.deinit(allocator);
+    try std.testing.expectEqual(.normal, try ended.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expect(outputs[1].custody != null and outputs[4].boolean);
+    try std.testing.expect(!outputs[3].boolean and !outputs[5].boolean and !outputs[6].boolean);
+    try std.testing.expectError(error.OutstandingCustody, ended.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
+    var ended_observation = try ended.thenAccessInstructions(allocator, &.{observe});
+    defer ended_observation.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try ended_observation.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    var disposed = try ended.then(allocator, &release);
+    defer disposed.deinit(allocator);
+    try std.testing.expectEqual(.normal, try disposed.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expect(outputs[1].custody == null and !outputs[4].boolean);
     var capture_after_release = try retired.then(allocator, &capture);
     defer capture_after_release.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = unavailable }, try capture_after_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
