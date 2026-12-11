@@ -198,6 +198,24 @@ pub const ReducedRelocations = struct {
                 }
             }
 
+            var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
+            defer body_nodes.deinit();
+            var traversed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
+            defer traversed.deinit(allocator);
+            var field_nodes = body_nodes.keyIterator();
+            while (field_nodes.next()) |site| {
+                const node = graph.node(site.*);
+                if (node.content != .struct_field_access) continue;
+                const shape = value_shape.describe(graph, node.ty orelse continue);
+                if (shape != .reference) continue;
+                var receiver = node.content;
+                while (receiver == .struct_field_access)
+                    receiver = graph.node(receiver.struct_field_access.value).content;
+                if (receiver != .dereference) continue;
+                const pointer = graph.node(receiver.dereference.pointer).content;
+                if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
+            }
+
             var paths: std.heap.ArenaAllocator = .init(allocator);
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
@@ -207,6 +225,10 @@ pub const ReducedRelocations = struct {
                 if (owner) {
                     transports_reference = transports_reference or value_shape.containsObservation(graph, ty);
                     try appendOwnerPorts(allocator, binding, paths.allocator(), ownerVariants(graph, ty), &next_region, &ports, &boundary);
+                }
+                const shape = value_shape.describe(graph, ty);
+                if (traversed.contains(binding) and shape == .reference and value_shape.describe(graph, shape.reference.child) == .record) {
+                    try appendValuePorts(graph, allocator, paths.allocator(), binding, shape.reference.child, &next_region, &ports, &boundary, .pointee);
                 }
                 if (!owner and value_shape.describe(graph, ty) != .record) continue;
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
@@ -270,8 +292,6 @@ pub const ReducedRelocations = struct {
             defer addressed.deinit(allocator);
             var reassigned: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
             defer reassigned.deinit(allocator);
-            var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
-            defer body_nodes.deinit();
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -903,6 +923,7 @@ pub const ReducedRelocations = struct {
                                     const binding = update.binding orelse return error.UnsupportedBody;
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
+                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, update.operand, &sites, &operations);
                                     if (update.field) |field| {
                                         const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, update.operand, &.{});
                                         const leaf = findValuePort(value_ports.items, binding, field, .reference_origin) orelse return error.UnsupportedBody;
@@ -1112,6 +1133,7 @@ pub const ReducedRelocations = struct {
                                     const source = try resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{});
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
+                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
                                     if (base != initializer) {
                                         try requireLiveObservation(allocator, source, initializer, &sites, &operations);
                                         try appendAccessCheck(allocator, &sites, &operations, initializer, DiagnosticSite.read_authority_step, booleanCheck(source.region, .read_authority));
@@ -1453,7 +1475,7 @@ pub const ReducedRelocations = struct {
             return .{ .operation = .{ .property = .{ .target = property, .action = .{ .set = value } } } };
         }
 
-        const ReferenceBoundary = enum { input, result };
+        const ReferenceBoundary = enum { input, pointee, result };
 
         fn ownerRecordLiteral(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
             const literal = graph.node(initializer).content;
@@ -1636,7 +1658,12 @@ pub const ReducedRelocations = struct {
                     if (shape != .reference and !(self.whole_owner and shape == .virtual) and !plain) return false;
                     const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                     self.next_region.* += 1;
-                    const projections = try self.paths.dupe(Projection, path);
+                    const projections = if (side == .pointee) projected: {
+                        const projected = try self.paths.alloc(Projection, path.len + 1);
+                        projected[0] = .dereference;
+                        @memcpy(projected[1..], path);
+                        break :projected projected;
+                    } else try self.paths.dupe(Projection, path);
                     if (plain) {
                         const property: Property = .{ .region = region, .kind = .local_control };
                         try self.ports.append(self.allocator, property);
@@ -1703,6 +1730,7 @@ pub const ReducedRelocations = struct {
                 .struct_field_access => {
                     if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
                     _ = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
+                    try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                 },
                 .struct_value_literal => |record| {
                     const shape = value_shape.describe(graph, ty);
@@ -1841,6 +1869,10 @@ pub const ReducedRelocations = struct {
                     const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
                     return .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
                 },
+                .dereference => |load| {
+                    try reverse.append(allocator, .dereference);
+                    current = load.pointer;
+                },
                 .struct_field_access => |field| {
                     const base = graph.node(field.value).content;
                     const direct_result = base == .function_call and field.field_index == 0 and
@@ -1901,6 +1933,10 @@ pub const ReducedRelocations = struct {
                         if (snapshots.coordinates.contains(origin)) {
                             if (declaration.initialization) |initializer| {
                                 const node = graph.node(initializer).content;
+                                if (node == .struct_field_access) {
+                                    const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, initializer, &.{}, false);
+                                    return .{ .region = reference.region, .observation = snapshot(snapshots, binding, reference.region) };
+                                }
                                 if (node == .address_of) {
                                     const place = graph.node(node.address_of).content;
                                     if (place == .binding_use) {
@@ -2195,6 +2231,14 @@ pub const ReducedRelocations = struct {
                     else => return error.UnsupportedBody,
                 }
             }
+        }
+
+        fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            var receiver = graph.node(expression).content;
+            while (receiver == .struct_field_access)
+                receiver = graph.node(receiver.struct_field_access.value).content;
+            if (receiver == .dereference)
+                try requireStorageRead(allocator, graph, boundary, snapshots, receiver.dereference.pointer, expression, sites, operations);
         }
 
         fn requireStorageRead(
