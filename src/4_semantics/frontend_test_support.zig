@@ -3163,7 +3163,7 @@ test "production compositional safety reads the selected storage of a returned o
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    const prefix =
+    const definitions =
         \\Record := (.reference: &Int32)
         \\select := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Record) {
         \\    if flag { result = (.reference = left) } else { result = (.reference = right) }
@@ -3171,6 +3171,8 @@ test "production compositional safety reads the selected storage of a returned o
         \\relay := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Record) {
         \\    result = select(left, right, flag)
         \\}
+    ;
+    const prefix = definitions ++ "\n" ++
         \\main := () -> (.status_code: Int32) {
         \\    initialized: Int32 = 42
         \\    vacant :: Int32
@@ -3183,6 +3185,23 @@ test "production compositional safety reads the selected storage of a returned o
         .name = "selected_returned_record_reference",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, true)\n" ++ suffix }},
     }, .{}));
+    const probe = definitions ++ "\n" ++
+        \\probe := (.flag: Bool) -> (.status_code: Int32) {
+    ;
+    const entry =
+        \\}
+        \\main := () -> (.status_code: Int32) { status_code = probe(false) }
+    ;
+    const read_selected = "\n    selected := relay(&value, &value, flag)\n    status_code = selected.reference&\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "aliased_returned_record_reference",
+        .files = &.{.{ .path = "main.rg", .code = probe ++ "\n    value: Int32 = 42" ++ read_selected ++ entry }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "aliased_returned_record_reference_is_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = probe ++ "\n    value :: Int32" ++ read_selected ++ entry }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
     _ = try environment.check(.{
         .name = "selected_returned_record_reference_is_uninitialized",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, false)\n" ++ suffix }},
