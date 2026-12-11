@@ -2456,7 +2456,9 @@ pub const EffectSummary = struct {
         absent_observation,
         absent_receipt,
         generation: struct { invocation: u64, name: u64 },
-        acquisition_receipt: struct { invocation: u64, name: u64 },
+        acquisition_receipt: Receipt,
+
+        const Receipt = struct { invocation: u64, name: u64 };
     };
 
     fn readEntry(input: anytype, port: u32, property: Property) Value {
@@ -2550,6 +2552,8 @@ pub const EffectSummary = struct {
         defer bindings.deinit(allocator);
         var storage: std.AutoHashMapUnmanaged(Property, Value) = .empty;
         defer storage.deinit(allocator);
+        var receipts: std.AutoHashMapUnmanaged(Value.Receipt, void) = .empty;
+        defer receipts.deinit(allocator);
         for (self.ports, mapping, input) |formal, actual, value| {
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
@@ -2561,7 +2565,12 @@ pub const EffectSummary = struct {
                 .acquisition_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
-            if (value == .acquisition_receipt and value.acquisition_receipt.invocation == invocation) return error.InvalidInterface;
+            if (value == .acquisition_receipt) {
+                const receipt = value.acquisition_receipt;
+                if (receipt.invocation == invocation) return error.InvalidInterface;
+                const entry = try receipts.getOrPut(allocator, receipt);
+                if (entry.found_existing) return error.ConflictingReceiptBindings;
+            }
             if (formal.kind.isControl()) continue;
             const binding = try bindings.getOrPut(allocator, formal.region);
             if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
@@ -6476,7 +6485,7 @@ test "compositional acquisition receipts remain distinct from storage generation
     const prior: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const prior_receipt: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } };
     var output: [ports.len]EffectSummary.Value = undefined;
-    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, prior_receipt, prior }, &output, 1));
+    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, .absent_receipt, prior }, &output, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[0]);
     try std.testing.expect(output[1] == .acquisition_receipt);
     try std.testing.expect(!std.meta.eql(prior_receipt, output[1]));
@@ -6496,7 +6505,7 @@ test "compositional acquisition receipts remain distinct from storage generation
     defer unavailable.deinit(allocator);
     var forwarded_absence = try unavailable.then(allocator, &forwarded);
     defer forwarded_absence.deinit(allocator);
-    try std.testing.expectEqual(.normal, try forwarded_absence.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, prior_receipt, prior }, &output, 1));
+    try std.testing.expectEqual(.normal, try forwarded_absence.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, .absent_receipt, prior }, &output, 1));
     try std.testing.expectEqualDeep([_]EffectSummary.Value{ .absent_receipt, .absent_receipt, prior }, output);
 }
 
@@ -6524,7 +6533,7 @@ test "compositional acquisition closure preserves consecutive resource identitie
     var observed: [3]bool = @splat(false);
     for (closed.effects.items) |*effect| {
         var output: [2]EffectSummary.Value = undefined;
-        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 1 }, &.{ entry, entry }, &output, 1));
+        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 1 }, &.{ entry, .absent_receipt }, &output, 1));
         const retained: usize = if (std.meta.eql(output[0], entry)) 0 else if (std.meta.eql(output[1], entry)) 1 else 2;
         if (retained != 0) try std.testing.expect(!std.meta.eql(output[0], output[1]));
         observed[retained] = true;
@@ -6557,4 +6566,8 @@ test "compositional receipt consumption requires availability on each use" {
     var consume_both = try EffectSummary.publish(allocator, &block, &.{ receipt, second });
     defer consume_both.deinit(allocator);
     try std.testing.expectError(error.ConflictingReceiptBindings, consume_both.rebind(allocator, &.{receipt}, &.{ 0, 0 }));
+    var two_outputs: [2]EffectSummary.Value = undefined;
+    try std.testing.expectError(error.ConflictingReceiptBindings, consume_both.executeChecked(allocator, &.{ 0, 1 }, &.{ available, available }, &two_outputs, 1));
+    const distinct: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 2 } };
+    try std.testing.expectEqual(.normal, try consume_both.executeChecked(allocator, &.{ 0, 1 }, &.{ available, distinct }, &two_outputs, 1));
 }
