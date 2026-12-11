@@ -1441,7 +1441,7 @@ pub const EffectSummary = struct {
                 const slot = try receipt_slots.getOrPut(allocator, index);
                 if (slot.found_existing) return error.ConflictingReceiptBindings;
             }
-            if (formal.kind.isControl() or formal.kind == .generation_snapshot) continue;
+            if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .acquisition_receipt) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -2572,10 +2572,11 @@ pub const EffectSummary = struct {
                 const entry = try receipts.getOrPut(allocator, receipt);
                 if (entry.found_existing) return error.ConflictingReceiptBindings;
             }
-            if (formal.kind.isControl()) continue;
-            const binding = try bindings.getOrPut(allocator, formal.region);
-            if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
-            binding.value_ptr.* = actual;
+            if (!formal.kind.isControl() and formal.kind != .acquisition_receipt) {
+                const binding = try bindings.getOrPut(allocator, formal.region);
+                if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
+                binding.value_ptr.* = actual;
+            }
 
             // Observations retain independent values while still naming
             // the same referent as the other properties of their formal.
@@ -6499,6 +6500,13 @@ test "compositional acquisition receipts remain distinct from storage generation
     }} };
     try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &counterfeit));
     try std.testing.expectError(error.InvalidInterface, issued.rebind(allocator, &ports, &.{ 2, 1, 0 }));
+    const caller_ports = [_]Property{ .{ .region = 2, .kind = .acquisition_receipt }, copied, generation };
+    try std.testing.expectEqual(.normal, try issued.executeChecked(allocator, &.{ 2, 1, 0 }, &.{ .absent_receipt, .absent_receipt, prior }, &output, 1));
+    var bound = try issued.rebind(allocator, &caller_ports, &.{ 0, 1, 2 });
+    defer bound.deinit(allocator);
+    try std.testing.expectEqual(.normal, try bound.executeChecked(allocator, &.{ 2, 1, 0 }, &.{ .absent_receipt, .absent_receipt, prior }, &output, 1));
+    try std.testing.expect(output[0] == .acquisition_receipt);
+    try std.testing.expectEqualDeep(prior, output[2]);
 
     var clear: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = receipt, .action = .clear_receipt } },
