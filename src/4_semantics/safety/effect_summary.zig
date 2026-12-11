@@ -8031,6 +8031,60 @@ test "compositional historical custody inclusion preserves other effects" {
     try std.testing.expect((try closure.uncoveredKey(allocator, &index, &checked)) != null);
 }
 
+test "compositional storage acquisition closes over historical custody" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const outcome: Property = .{ .region = 1, .kind = .local_control };
+    const recent: Property = .{ .region = 0, .kind = .custody };
+    const history: Property = .{ .region = 0, .kind = .historical_custody };
+    const backing: Property = .{ .region = 0, .kind = .backing_valid };
+    const occupancy: Property = .{ .region = 0, .kind = .occupancy };
+    const ports = [_]Property{
+        receipt,                               outcome,                              recent,                                    history,                                       backing, occupancy,
+        .{ .region = 0, .kind = .generation }, .{ .region = 0, .kind = .authority }, .{ .region = 0, .kind = .read_authority }, .{ .region = 0, .kind = .acquisition_origin },
+    };
+    var initial_stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = receipt, .action = .clear_receipt } } },
+        .{ .operation = .{ .property = .{ .target = recent, .action = .clear_custody } } },
+        .{ .operation = .{ .property = .{ .target = history, .action = .{ .set_historical_custody = .empty } } } },
+        .{ .operation = .{ .property = .{ .target = backing, .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = occupancy, .action = .{ .set = false } } } },
+    } };
+    var initial = try EffectSummary.publishInstructions(allocator, &ports, &initial_stream);
+    defer initial.deinit(allocator);
+    const diagnostic: DiagnosticId = @enumFromInt(0);
+    var acquisitions = try initial.acquireOnInterface(allocator, outcome, receipt, diagnostic);
+    defer for (&acquisitions) |*acquisition| acquisition.deinit(allocator);
+    const establish = [_]elementary.Instruction{
+        .{ .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = diagnostic } }, .diagnostic = diagnostic },
+        .{ .operation = .{ .end_storage_lifetime = 0 }, .diagnostic = diagnostic },
+    };
+    var establishment_stream: elementary.Instruction.Cursor = .{ .remaining = &establish };
+    var established = try initial.publishOnInterface(allocator, &establishment_stream);
+    defer established.deinit(allocator);
+    var success = try acquisitions[1].then(allocator, &established);
+    defer success.deinit(allocator);
+    const age = [_]elementary.Instruction{
+        .{ .operation = .{ .age_custody = .{ .recent = recent, .history = history } } },
+    };
+    const transfer = [_]EffectSummary.FlowEdge{.{ .target = 1, .accesses = &age }};
+    const entry = [_]EffectSummary.FlowEdge{.{ .target = 1, .effect = &initial }};
+    const loop = [_]EffectSummary.FlowEdge{
+        .{ .target = 2, .effect = &success },
+        .{ .target = 3, .effect = &acquisitions[0] },
+    };
+    var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &entry, &loop, &transfer, &.{} }, 0, 3);
+    defer closed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closed.effects.items.len);
+    const mapping = [_]u32{ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const counts = [_]elementary.HistoricalCustody{ .empty, .{ .one = true }, .{ .multiple = true } };
+    for (closed.effects.items, counts) |*effect, expected| {
+        try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
+        try std.testing.expectEqualDeep(expected, effect.exitLeaf(3, &mapping, null).?.historical_custody);
+        try std.testing.expectEqual(.vacant_custody, std.meta.activeTag(effect.exitLeaf(2, &mapping, null).?));
+    }
+}
+
 test "compositional historical custody reaches closure under aging" {
     const allocator = std.testing.allocator;
     const history: Property = .{ .region = Property.lexicalRegion(1), .kind = .historical_custody };
