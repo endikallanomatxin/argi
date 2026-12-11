@@ -516,6 +516,27 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
 
+            for (flow.blocks) |block| {
+                if (block.action != .switch_case) continue;
+                const selected = block.action.switch_case;
+                const arm = graph.switch_cases.items[@intFromEnum(selected.case)];
+                if (arm.payload_mode != .move) continue;
+                const binding = arm.payload_binding orelse continue;
+                const selection = graph.switches.items[@intFromEnum(selected.selection)];
+                const choice = ownerSwitch(boundary.items, value_ports.items, graph, selection.expression) orelse continue;
+                const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
+                const variants = @import("../global/types.zig").variants(graph, ty) orelse return error.UnsupportedBody;
+                const variant = @intFromEnum(arm.variant) - variants.start;
+                for ([_]bool{ true, false }) |incoming| {
+                    const len = if (incoming) boundary.items.len else value_ports.items.len;
+                    for (0..len) |index| {
+                        const leaf = if (incoming) boundary.items[index] else value_ports.items[index];
+                        if (leaf.binding != choice.binding or leaf.property.kind != .acquisition_receipt or
+                            leaf.projections.len == 0 or !leaf.projections[0].eql(.{ .variant = variant })) continue;
+                        try appendReceiptPort(allocator, paths.allocator(), binding, leaf.projections[1..], &next_region, &ports, &value_ports);
+                    }
+                }
+            }
             snapshots.aggregate_ports = value_ports.items;
             var cleanup_receivers: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer cleanup_receivers.deinit(allocator);
@@ -1466,6 +1487,21 @@ pub const ReducedRelocations = struct {
                                         defer operations.deinit(allocator);
                                         try operations.append(allocator, guardInstruction(property.?, true));
                                         try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, selection.expression, &.{.{ .variant = variant }}, true, &operations);
+                                        var receipt_path: std.ArrayList(Projection) = .empty;
+                                        defer receipt_path.deinit(allocator);
+                                        try receipt_path.append(allocator, .{ .variant = variant });
+                                        for (value_ports.items) |leaf| {
+                                            if (leaf.binding != binding or leaf.property.kind != .acquisition_receipt) continue;
+                                            receipt_path.shrinkRetainingCapacity(1);
+                                            try receipt_path.appendSlice(allocator, leaf.projections);
+                                            const parent = findValuePort(value_ports.items, choice.binding, receipt_path.items, .acquisition_receipt) orelse
+                                                findValuePort(boundary.items, choice.binding, receipt_path.items, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+                                            try appendAccessCheck(allocator, &sites, &operations, selection.expression, DiagnosticSite.receipt_vacancy_step, .{
+                                                .target = leaf.property,
+                                                .source = parent.property,
+                                                .action = .move_receipt,
+                                            });
+                                        }
                                         try operations.appendSlice(allocator, &moveCustody(source, destination));
                                         var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                         break :blk try identity.publishOnInterface(allocator, &instructions);
