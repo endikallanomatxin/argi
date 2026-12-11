@@ -699,15 +699,9 @@ pub const EffectSummary = struct {
 
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary) !TermCopy {
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged) !TermCopy {
             const start = self.effect.nodes.items.len;
             const source_count = source.nodes.items.len;
-            var live: ?std.DynamicBitSetUnmanaged = null;
-            defer if (live) |*roots| roots.deinit(allocator);
-            if (binding) |coordinates| {
-                if (std.mem.indexOfScalar(u32, coordinates, discarded_result) != null)
-                    live = try source.liveTermsForBinding(allocator, coordinates);
-            }
             const copied_count = if (live) |roots|
                 roots.count() - @as(usize, @intFromBool(roots.isSet(0))) - @as(usize, @intFromBool(roots.isSet(1)))
             else
@@ -1378,8 +1372,10 @@ pub const EffectSummary = struct {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
+        var live: ?std.DynamicBitSetUnmanaged = null;
+        defer if (live) |*roots| roots.deinit(allocator);
         if (std.mem.indexOfScalar(u32, binding, discarded_result) != null)
-            try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
+            live = try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
         if (self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
@@ -1430,10 +1426,10 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{});
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live);
     }
 
-    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool) !EffectSummary {
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged) !EffectSummary {
         var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -1445,7 +1441,7 @@ pub const EffectSummary = struct {
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prior: Builder.TermCopy = undefined;
-        if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null);
+        if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null, null);
         defer if (prefix != null) prior.deinit(allocator);
         if (prefix) |effect| {
             _ = try prior.reduce(&builder, allocator);
@@ -1456,7 +1452,7 @@ pub const EffectSummary = struct {
                 return builder.seal(allocator);
             }
         }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix);
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live);
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
@@ -1570,7 +1566,7 @@ pub const EffectSummary = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = !first.has_normal_exit;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        return second.composeTerms(allocator, first.ports, null, first, diagnostics, &.{});
+        return second.composeTerms(allocator, first.ports, null, first, diagnostics, &.{}, null);
     }
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
@@ -1653,8 +1649,9 @@ pub const EffectSummary = struct {
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs, null);
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
+                var live = try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs, null);
+                defer live.deinit(allocator);
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs, live));
             }
             try result.reduceAlternatives(allocator);
             return result;
@@ -1712,11 +1709,12 @@ pub const EffectSummary = struct {
                         if (coordinate == discarded_result and !effect.exitForwardsEntry(formal)) return error.ObservableInput;
                     }
                 }
-                effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
+                var live = effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
                     if (err == error.UninitializedLocalValue) return error.ObservableInput;
                     return err;
                 };
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}));
+                defer live.deinit(allocator);
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}, live));
             }
             try result.reduceAlternatives(allocator);
             return result;
@@ -1783,10 +1781,10 @@ pub const EffectSummary = struct {
             try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
             const yes_effect = if (a.expected) first else second;
             const no_effect = if (a.expected) second else first;
-            var yes = try builder.copyTerms(allocator, yes_effect, null, null);
+            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null);
             defer yes.deinit(allocator);
             _ = try yes.reduce(&builder, allocator);
-            var no = try builder.copyTerms(allocator, no_effect, null, null);
+            var no = try builder.copyTerms(allocator, no_effect, null, null, null);
             defer no.deinit(allocator);
             _ = try no.reduce(&builder, allocator);
             for (yes_effect.checks.items[0..common]) |check| {
@@ -1937,16 +1935,6 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn liveTermsForBinding(self: *const EffectSummary, allocator: std.mem.Allocator, binding: []const u32) !std.DynamicBitSetUnmanaged {
-        const IgnorePorts = struct {
-            fn visit(_: @This(), _: u32) !void {}
-        };
-        var pending: std.ArrayList(Id) = .empty;
-        defer pending.deinit(allocator);
-        try self.appendOutputRoots(allocator, &pending, self.outputs.items.len, &.{}, binding);
-        return self.walkEntryDependencies(allocator, &pending, IgnorePorts{});
-    }
-
     fn appendOutputRoots(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), count: usize, framed: []const bool, selection: ?[]const u32) !void {
         if (!self.has_normal_exit) return;
         for (self.outputs.items[0..count], 0..) |output, index| {
@@ -1956,7 +1944,7 @@ pub const EffectSummary = struct {
         }
     }
 
-    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !void {
+    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !std.DynamicBitSetUnmanaged {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
         try self.appendOutputRoots(allocator, &pending, public_count, framed_outputs, selection);
@@ -1971,8 +1959,7 @@ pub const EffectSummary = struct {
                 }
             }
         };
-        var live = try self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .selection = selection });
-        live.deinit(allocator);
+        return self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .selection = selection });
     }
 
     fn walkEntryDependencies(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), visitor: anytype) !std.DynamicBitSetUnmanaged {
@@ -5726,7 +5713,7 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, prior_generation);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -5757,7 +5744,7 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -5785,7 +5772,7 @@ test "sparse compositional graph reduces copied alias and control predicates aft
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null);
+    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null);
     defer copy.deinit(allocator);
     try copy.connectEntries(&target, allocator, null, null);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -5825,7 +5812,7 @@ test "sparse compositional graph checks a copied caller control before publishin
     defer target.interned.deinit(allocator);
     defer target.passed.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, caller.nodes.items);
-    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller);
+    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller, null);
     defer copy.deinit(allocator);
     _ = try copy.reduce(&target, allocator);
     try std.testing.expect(!try copy.recordChecks(&target, allocator, &callee.effect));
@@ -5851,9 +5838,9 @@ test "sparse compositional graph reduces repeated predicates across intervening 
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var first = try target.copyTerms(allocator, &source.effect, null, null);
+    var first = try target.copyTerms(allocator, &source.effect, null, null, null);
     defer first.deinit(allocator);
-    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect);
+    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
     defer second.deinit(allocator);
     try second.connectInput(&target, allocator, input, first.root(output));
     _ = try second.reduce(&target, allocator);
@@ -5924,7 +5911,7 @@ test "sparse compositional graph keeps producers before consumers after binding"
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 3), try copy.reduce(&target, allocator));
