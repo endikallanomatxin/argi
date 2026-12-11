@@ -7886,6 +7886,27 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try invalid_establishment.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     var acquired_and_released = try acquired.then(allocator, &release);
     defer acquired_and_released.deinit(allocator);
+    // Reuse a vacant backing coordinate while keeping the old observation.
+    // The address and backing validity can agree across these lifetimes.
+    var reacquired_receipt = try acquired_and_released.then(allocator, &acquisitions[1]);
+    defer reacquired_receipt.deinit(allocator);
+    var reused = try reacquired_receipt.then(allocator, &establishment);
+    defer reused.deinit(allocator);
+    try std.testing.expectEqual(.normal, try reused.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expect(outputs[3].boolean);
+    try std.testing.expectEqualDeep(outputs[9], outputs[10]);
+    try std.testing.expect(!std.meta.eql(outputs[2], outputs[11]));
+
+    var stale_after_reuse = try reused.thenAccessInstructions(allocator, &.{observe});
+    defer stale_after_reuse.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale_after_reuse.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+
+    var recaptured = try reused.then(allocator, &capture);
+    defer recaptured.deinit(allocator);
+    var live_after_reuse = try recaptured.thenAccessInstructions(allocator, &.{observe});
+    defer live_after_reuse.deinit(allocator);
+    try std.testing.expectEqual(.normal, try live_after_reuse.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+
     const iterations = [_]*const EffectSummary{ &acquisitions[0], &acquired_and_released };
     var closure = try EffectSummary.closeLoop(allocator, &ports, &iterations, &.{&identity});
     defer closure.deinit(allocator);
