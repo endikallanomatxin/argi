@@ -38,11 +38,13 @@ pub const ReducedRelocations = struct {
         returned: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
         aggregate_ports: []const FlowPublication.Port = &.{},
+        exact_leaf_storage: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 
         fn deinit(self: *Snapshots, allocator: std.mem.Allocator) void {
             self.coordinates.deinit(allocator);
             self.returned.deinit(allocator);
             self.virtual_descriptors.deinit(allocator);
+            self.exact_leaf_storage.deinit(allocator);
         }
     };
 
@@ -442,6 +444,22 @@ pub const ReducedRelocations = struct {
             }
 
             snapshots.aggregate_ports = value_ports.items;
+            for (value_ports.items[public_count - input_count ..]) |leaf| {
+                if (leaf.property.kind != .reference_origin or leaf.projections.len == 0) continue;
+                const binding = graph.binding(leaf.binding);
+                if (binding.mutability != .constant) continue;
+                var source = binding.initialization orelse continue;
+                for (leaf.projections) |projection| {
+                    source = literalField(graph, source, projection) catch break;
+                } else {
+                    const address = graph.node(source).content;
+                    if (address != .address_of) continue;
+                    const place = graph.node(address.address_of).content;
+                    if (place != .binding_use) continue;
+                    const region = lexicalBindingRegion(&snapshots, place.binding_use) orelse continue;
+                    try snapshots.exact_leaf_storage.put(allocator, leaf.property.region, region);
+                }
+            }
 
             // Resolve immutable returned loans to storage independently of
             // the result's observation coordinate. Values still flow through
@@ -1795,7 +1813,12 @@ pub const ReducedRelocations = struct {
                     break :projected path.items;
                 };
                 const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, operand, projections, owner_move);
-                try copyObservation(allocator, leaf.property.region, reference, operations);
+                if (snapshots.exact_leaf_storage.get(leaf.property.region)) |region| {
+                    if (region != reference.region) return error.UnsupportedBody;
+                    // The origin remains a private entry symbol. If this
+                    // aggregate escapes, boundary projection rejects that root.
+                    try emitObservationCopy(allocator, leaf.property.region, reference, operations);
+                } else try copyObservation(allocator, leaf.property.region, reference, operations);
             }
         }
 
@@ -1828,6 +1851,10 @@ pub const ReducedRelocations = struct {
 
         fn copyObservation(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             if (Property.isLexicalRegion(reference.region)) return error.UnsupportedBody;
+            return emitObservationCopy(allocator, region, reference, operations);
+        }
+
+        fn emitObservationCopy(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const sources: [3]Property = .{
                 .{ .region = reference.region, .kind = .reference_origin },
                 reference.observation,
@@ -1872,7 +1899,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
-            return resolveReferenceValue(graph, allocator, boundary, &.{}, snapshots, expression, fields, false);
+            return resolveReferenceValue(graph, allocator, boundary, snapshots.aggregate_ports, snapshots, expression, fields, false);
         }
 
         fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_move: bool) !ReferenceOperand {
@@ -1925,7 +1952,15 @@ pub const ReducedRelocations = struct {
                                 else
                                     suffix[index - reverse.items.len];
                                 if (!projection.eql(expected)) break;
-                            } else return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
+                            } else {
+                                if (snapshots.exact_leaf_storage.get(port.property.region)) |region| {
+                                    return .{
+                                        .region = region,
+                                        .observation = .{ .region = port.property.region, .kind = .generation_snapshot },
+                                    };
+                                }
+                                return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
+                            }
                         }
                     }
                     if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;

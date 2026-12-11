@@ -3236,6 +3236,42 @@ test "production compositional safety rejects a retargeted lexical reference slo
     });
 }
 
+test "production compositional safety transports a local borrow in a record argument" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Record := (.reference: &Int32)
+        \\read := (.input: Record) -> (.result: Int32) { result = input.reference& }
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "lexical_record_reference",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    source: Int32 = 42
+            \\    record: Record = (.reference = &source)
+            \\    status_code = read(record)
+            \\}
+        }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "escaping_lexical_record_reference",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\forward := (.input: Record) -> (.result: Record) { result = input }
+            \\escape := () -> (.result: Record) {
+            \\    source: Int32 = 42
+            \\    record: Record = (.reference = &source)
+            \\    result = forward(record)
+            \\}
+            \\main := () -> (.status_code: Int32) {
+            \\    escaped := escape()
+            \\    status_code = read(escaped)
+            \\}
+        }},
+        .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
+    });
+}
+
 test "production compositional safety publishes individually written record fields" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
