@@ -1783,28 +1783,18 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn selectStorage(
-        builder: *Builder,
-        allocator: std.mem.Allocator,
-        location: Id,
+    const StorageSelection = struct {
         selection: union(enum) { read: Property.Kind, initialize: u32 },
         versions: StorageVersions,
         coordinates: *const Coordinates,
         missing: Id,
-        resolved: *std.AutoHashMapUnmanaged(Id, Id),
-    ) !Id {
-        const root = builder.followKnownDecision(location);
-        var pending: std.ArrayList(Id) = .empty;
-        defer pending.deinit(allocator);
-        try pending.append(allocator, root);
-        while (pending.items.len != 0) {
-            const id = pending.items[pending.items.len - 1];
-            if (resolved.contains(id)) {
-                _ = pending.pop();
-                continue;
-            }
-            const node = builder.effect.nodes.items[@intFromEnum(id)];
-            const value = switch (node) {
+
+        fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            const selection = self.selection;
+            const versions = self.versions;
+            const coordinates = self.coordinates;
+            const missing = self.missing;
+            return switch (node) {
                 .input, .storage_identity => |port| value: {
                     const origin = builder.effect.ports[port];
                     if (origin.kind != .reference_origin or
@@ -1832,6 +1822,30 @@ pub const EffectSummary = struct {
                         },
                     }
                 },
+                else => missing,
+            };
+        }
+    };
+
+    fn mapDecisionLeaves(
+        builder: *Builder,
+        allocator: std.mem.Allocator,
+        term: Id,
+        transform: anytype,
+        resolved: *std.AutoHashMapUnmanaged(Id, Id),
+    ) !Id {
+        const root = builder.followKnownDecision(term);
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, root);
+        while (pending.items.len != 0) {
+            const id = pending.items[pending.items.len - 1];
+            if (resolved.contains(id)) {
+                _ = pending.pop();
+                continue;
+            }
+            const node = builder.effect.nodes.items[@intFromEnum(id)];
+            const value = switch (node) {
                 .select => |decision| value: {
                     var cell = decision;
                     const selected = builder.followKnownDecision(decision.value);
@@ -1847,7 +1861,7 @@ pub const EffectSummary = struct {
                     const choice = try builder.intern(allocator, .{ .select = cell });
                     break :value try builder.reduceDecisionRoot(allocator, choice);
                 },
-                else => missing,
+                else => try transform.map(builder, allocator, node),
             };
             try resolved.put(allocator, id, value);
             _ = pending.pop();
@@ -1891,7 +1905,7 @@ pub const EffectSummary = struct {
             const absent = try builder.intern(allocator, .absent_observation);
             for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ validation.backing, validation.temporal }) |kind, diagnostic| {
                 const temporal = kind == .generation;
-                const value = try selectStorage(&builder, allocator, versions.at(origin), .{ .read = kind }, versions, coordinates, if (temporal) absent else .no, &resolved);
+                const value = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = if (temporal) absent else .no }, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{
                     .operand = value,
@@ -1914,7 +1928,7 @@ pub const EffectSummary = struct {
             };
             for (requirements) |requirement| {
                 const diagnostic = requirement.diagnostic orelse continue;
-                const value = try selectStorage(&builder, allocator, versions.at(origin), .{ .read = requirement.kind }, versions, coordinates, .no, &resolved);
+                const value = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = .no }, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = true, .origin = diagnostic }))
                     return builder.sealTerminal(allocator);
@@ -1923,7 +1937,7 @@ pub const EffectSummary = struct {
         for (self.ports, 0..) |property, port| {
             const value = versions.at(port);
             const output = if (initialize and property.kind == .occupancy) updated: {
-                const selected = try selectStorage(&builder, allocator, versions.at(origin), .{ .initialize = @intCast(port) }, versions, coordinates, value, &resolved);
+                const selected = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .initialize = @intCast(port) }, .versions = versions, .coordinates = coordinates, .missing = value }, &resolved);
                 resolved.clearRetainingCapacity();
                 break :updated selected;
             } else value;
@@ -1968,7 +1982,9 @@ pub const EffectSummary = struct {
         }
 
         const history_term = copied.root(self.outputs.items[history_port]);
-        const aged = try ageHistory(&builder, allocator, history_term);
+        var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+        defer resolved.deinit(allocator);
+        const aged = try mapDecisionLeaves(&builder, allocator, history_term, AgeHistory{}, &resolved);
         const vacant = try builder.intern(allocator, .vacant_custody);
         for (self.outputs.items, 0..) |output, port| {
             const value = if (port == history_port) aged else if (port == recent_port) vacant else copied.root(output);
@@ -1979,42 +1995,12 @@ pub const EffectSummary = struct {
         self.* = updated;
     }
 
-    fn ageHistory(builder: *Builder, allocator: std.mem.Allocator, history: Id) !Id {
-        const root = builder.followKnownDecision(history);
-        var pending: std.ArrayList(Id) = .empty;
-        defer pending.deinit(allocator);
-        var results: std.AutoHashMapUnmanaged(Id, Id) = .empty;
-        defer results.deinit(allocator);
-        try pending.append(allocator, root);
-        while (pending.items.len != 0) {
-            const id = pending.items[pending.items.len - 1];
-            if (results.contains(id)) {
-                _ = pending.pop();
-                continue;
-            }
-            const value = switch (builder.effect.nodes.items[@intFromEnum(id)]) {
-                .historical_custody => |count| try builder.intern(allocator, .{ .historical_custody = count.ageOwner() }),
-                .select => |decision| selected: {
-                    var aged = decision;
-                    const yes = builder.followKnownDecision(decision.value);
-                    const no = builder.followKnownDecision(decision.fallback);
-                    aged.value = results.get(yes) orelse {
-                        try pending.append(allocator, yes);
-                        continue;
-                    };
-                    aged.fallback = results.get(no) orelse {
-                        try pending.append(allocator, no);
-                        continue;
-                    };
-                    break :selected try builder.intern(allocator, .{ .select = aged });
-                },
-                else => return error.UnsupportedProjection,
-            };
-            try results.put(allocator, id, value);
-            _ = pending.pop();
+    const AgeHistory = struct {
+        fn map(_: AgeHistory, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            if (node != .historical_custody) return error.UnsupportedProjection;
+            return builder.intern(allocator, .{ .historical_custody = node.historical_custody.ageOwner() });
         }
-        return results.get(root).?;
-    }
+    };
 
     fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
         var current = self.share();
