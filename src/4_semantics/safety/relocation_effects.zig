@@ -1465,6 +1465,8 @@ pub const ReducedRelocations = struct {
                     .acquisition_receipt => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
                     }),
+                    .custody => if (Property.isLexicalRegion(property.region))
+                        try entry_operations.append(allocator, clearStorageCustody(property.region)),
                     .value_occupied => try entry_operations.append(allocator, booleanWrite(property, false)),
                     .value_custody => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_custody } },

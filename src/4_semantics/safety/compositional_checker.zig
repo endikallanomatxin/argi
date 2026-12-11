@@ -68,7 +68,7 @@ pub const Checker = struct {
                     try self.diagnostics.add(location, .semantic, "compositional safety cannot prove that a local value is initialized", .{});
                     return error.Reported;
                 }
-                if (err == error.OutstandingHistoricalCustody) {
+                if (err == error.OutstandingCustody or err == error.OutstandingHistoricalCustody) {
                     const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                     try self.diagnostics.add(location, .semantic, "storage may still have outstanding destruction obligations at this boundary", .{});
                     return error.Reported;

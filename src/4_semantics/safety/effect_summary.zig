@@ -2300,11 +2300,11 @@ pub const EffectSummary = struct {
                 defer pending.deinit(allocator);
                 if (effect.has_normal_exit) {
                     for (effect.outputs.items, 0..) |output, index| {
-                        // Forwarding leaves an outstanding receipt at the
-                        // boundary unless the graph proves its absence.
-                        if ((effect.ports[index].kind == .acquisition_receipt and !effect.exitHasNoReceipt(index)) or
-                            (effect.ports[index].kind == .historical_custody and !effect.exitHasNoHistoricalCustody(index)))
-                            retained.set(index);
+                        // Unchanged ordinary input custody is framed in
+                        // the caller; a receipt or partition is linear even
+                        // when its property is forwarded untouched.
+                        const kind = effect.ports[index].kind;
+                        if (!kind.isCustody() and effect.outstandingDisposition(index) != null) retained.set(index);
                         if (effect.exitForwardsEntry(index)) continue;
                         retained.set(index);
                         try pending.append(allocator, output);
@@ -2578,10 +2578,9 @@ pub const EffectSummary = struct {
             for (self.ports, 0..) |property, port| {
                 const omitted = port >= public_count or
                     (if (selection) |binding| binding[port] == discarded_result else false);
-                if (omitted and property.kind == .acquisition_receipt and !self.exitHasNoReceipt(port))
-                    return error.OutstandingAcquisitionReceipt;
-                if (omitted and property.kind == .historical_custody and !self.exitHasNoHistoricalCustody(port))
-                    return error.OutstandingHistoricalCustody;
+                if (!omitted or !property.kind.requiresDisposition()) continue;
+                if (selection != null and port < input_count and property.kind.isCustody() and self.exitForwardsEntry(port)) continue;
+                if (self.outstandingDisposition(port)) |err| return err;
             }
         }
         var pending: std.ArrayList(Id) = .empty;
@@ -3332,6 +3331,22 @@ pub const EffectSummary = struct {
             if (operand == .input and operand.input == input) return true;
         }
         return false;
+    }
+
+    fn outstandingDisposition(self: *const EffectSummary, port: usize) ?error{
+        OutstandingCustody,
+        OutstandingHistoricalCustody,
+        OutstandingAcquisitionReceipt,
+    } {
+        return switch (self.ports[port].kind) {
+            .custody, .value_custody => if (self.nodes.items[@intFromEnum(self.outputs.items[port])] == .vacant_custody)
+                null
+            else
+                error.OutstandingCustody,
+            .historical_custody => if (self.exitHasNoHistoricalCustody(port)) null else error.OutstandingHistoricalCustody,
+            .acquisition_receipt => if (self.exitHasNoReceipt(port)) null else error.OutstandingAcquisitionReceipt,
+            else => null,
+        };
     }
 
     fn exitHasNoHistoricalCustody(self: *const EffectSummary, port: usize) bool {
@@ -7741,6 +7756,9 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Value{ .custody = null }, outputs[1]);
     try std.testing.expect(!outputs[3].boolean and !outputs[4].boolean);
     try std.testing.expect(!outputs[5].boolean and !outputs[6].boolean);
+    try std.testing.expectError(error.OutstandingCustody, effect.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
+    var retired_projection = try retired.checkLocalProjection(allocator, 0, ports.len, &.{}, null);
+    defer retired_projection.deinit(allocator);
     var capture_after_release = try retired.then(allocator, &capture);
     defer capture_after_release.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = unavailable }, try capture_after_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
