@@ -1069,7 +1069,12 @@ pub const ReducedRelocations = struct {
                                         instruction.diagnostic = try recordDiagnostic(allocator, &sites, statement, @intFromEnum(diagnostic));
                                     }
                                 }
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = recipe.storage[0..recipe.len] };
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                for (operands) |operand|
+                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &operations);
+                                try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             if (storeOperand(graph, statement)) |store| {
@@ -1108,6 +1113,7 @@ pub const ReducedRelocations = struct {
                                 const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
+                                try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, pointer_site, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_generation_step, reference.generationCheck());
                                 if (store.selection) |selection| {
@@ -2321,7 +2327,7 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
             const storage = StorageOperand.fromPlace(graph, try peelFields(graph, expression, null));
             if (storage == .indirect)
                 try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, expression, sites, operations);
@@ -2337,6 +2343,7 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
+            try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
             const region = reference.region;
             try requireLiveObservation(allocator, reference, site, sites, operations);
