@@ -756,20 +756,45 @@ pub const ReducedRelocations = struct {
                             const owner = ownerPorts(region);
                             const publication = try self.cleanupPublication(cleanup);
                             if (publication) |callee| {
-                                var retire_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                    .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
-                                    .{ .operation = .{ .property = .{ .target = owner[1], .action = .{ .set = false } } } },
-                                } };
-                                var retire = try identity.publishOnInterface(allocator, &retire_stream);
-                                defer retire.deinit(allocator);
                                 if (callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity) {
-                                    try row.transitions.append(allocator, .{ .effect = retire.share(), .target = edge.destination });
+                                    const operations = clearOwner(owner, false);
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &operations };
+                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                    row.transitions.appendAssumeCapacity(.{
+                                        .effect = try identity.publishOnInterface(allocator, &stream),
+                                        .target = edge.destination,
+                                    });
                                     continue;
                                 }
                                 const start = cleanup_receivers.get(binding) orelse return error.UnsupportedCleanup;
                                 const receiver_ports = ports.items[start..][0..cleanup_receiver_ports];
-                                var prefix = try bindCleanupReceiver(allocator, &identity, owner, receiver_ports);
+                                const receiver = receiver_ports[0].region;
+                                // Materialize the consuming argument in lexical storage.
+                                // Only normal returns reach the storage retirement below.
+                                const open = [_]effect_instruction.Instruction{guardInstruction(owner[1], true)} ++
+                                    startLexicalStorage(receiver, true) ++ [_]effect_instruction.Instruction{
+                                    .{ .operation = .{ .property = .{
+                                        .target = .{ .region = receiver, .kind = .generation_snapshot },
+                                        .source = .{ .region = receiver, .kind = .generation },
+                                        .action = .copy,
+                                    } } },
+                                } ++ moveCustody(owner, .{
+                                    .{ .region = receiver, .kind = .custody },
+                                    .{ .region = receiver, .kind = .occupancy },
+                                });
+                                var open_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &open };
+                                var prefix = try identity.publishOnInterface(allocator, &open_stream);
                                 defer prefix.deinit(allocator);
+                                const close = [_]effect_instruction.Instruction{
+                                    clearStorageCustody(receiver),
+                                    booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
+                                    booleanWrite(.{ .region = receiver, .kind = .backing_valid }, false),
+                                    booleanWrite(.{ .region = receiver, .kind = .read_authority }, false),
+                                    booleanWrite(.{ .region = receiver, .kind = .authority }, false),
+                                };
+                                var close_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &close };
+                                var retire = try identity.publishOnInterface(allocator, &close_stream);
+                                defer retire.deinit(allocator);
                                 var mapping: [cleanup_receiver_ports]u32 = undefined;
                                 for (callee.inputs, &mapping) |formal, *slot| {
                                     slot.* = for (receiver_ports, 0..) |actual, offset| {
@@ -1458,17 +1483,6 @@ pub const ReducedRelocations = struct {
                 booleanWrite(.{ .region = region, .kind = .read_authority }, true),
                 booleanWrite(.{ .region = region, .kind = .backing_valid }, true),
             };
-        }
-
-        fn bindCleanupReceiver(allocator: std.mem.Allocator, identity: *const EffectSummary, owner: [2]Property, receiver: []const Property) !EffectSummary {
-            const region = receiver[0].region;
-            const instructions_ = [_]effect_instruction.Instruction{guardInstruction(owner[1], true)} ++ startLexicalStorage(region, true) ++ [_]effect_instruction.Instruction{
-                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .generation_snapshot }, .source = .{ .region = region, .kind = .generation }, .action = .copy } } },
-                .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .source = owner[0], .action = .copy } } },
-                booleanWrite(.{ .region = region, .kind = .occupancy }, true),
-            };
-            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &instructions_ };
-            return identity.publishOnInterface(allocator, &instructions);
         }
 
         fn clearStorageCustody(region: u32) effect_instruction.Instruction {
