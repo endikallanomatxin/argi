@@ -33,13 +33,14 @@ pub const Property = struct {
         variant_tag,
         generation,
         generation_snapshot,
+        acquisition_receipt,
         reference_origin,
         custody,
         value_custody,
         value_occupied,
 
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and !self.isCustody() and self != .reference_origin;
+            return !self.isGeneration() and self != .acquisition_receipt and !self.isCustody() and self != .reference_origin;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -47,7 +48,7 @@ pub const Property = struct {
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
-            return !self.isControl() and self != .generation_snapshot and self != .backing_valid and self != .reference_origin and self != .value_custody and self != .value_occupied;
+            return !self.isControl() and self != .generation_snapshot and self != .acquisition_receipt and self != .backing_valid and self != .reference_origin and self != .value_custody and self != .value_occupied;
         }
 
         pub fn isCustody(self: Kind) bool {
@@ -60,7 +61,8 @@ pub const Property = struct {
 
         fn canCompareIdentity(self: Kind, other: Kind) bool {
             return (self.isGeneration() and other.isGeneration()) or
-                (self == .reference_origin and other == .reference_origin);
+                (self == .reference_origin and other == .reference_origin) or
+                (self == .acquisition_receipt and other == .acquisition_receipt);
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
@@ -113,7 +115,7 @@ pub const Instruction = struct {
             switch (self.action) {
                 .require_same => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
-                .fresh => if (target != .generation or source != .generation) return error.InvalidProperty,
+                .fresh => if (target != source or (target != .generation and target != .acquisition_receipt)) return error.InvalidProperty,
                 .copy => if (!target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,

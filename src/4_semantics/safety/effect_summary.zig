@@ -2324,7 +2324,7 @@ pub const EffectSummary = struct {
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
                 .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
-                .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
+                .generation => if (!formal.kind.isGeneration() and formal.kind != .acquisition_receipt) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
             if (formal.kind.isControl()) continue;
@@ -5931,4 +5931,38 @@ test "compositional lexical storage stays private while its violations survive p
     try std.testing.expectEqualDeep(&[_]Property{external}, effect.ports);
     var output: [1]bool = undefined;
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = diagnostic }, effect.execute(&.{0}, &[_]bool{true}, &output, 1));
+}
+
+test "compositional acquisition receipts remain distinct from storage generations" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const copied: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    const ports = [_]Property{ receipt, copied, generation };
+
+    var acquire: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = receipt, .action = .fresh } },
+    }} };
+    var issued = try EffectSummary.publishInstructions(allocator, &ports, &acquire);
+    defer issued.deinit(allocator);
+    var copy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .copy } },
+    }} };
+    var forwarded = try EffectSummary.publishInstructions(allocator, &ports, &copy);
+    defer forwarded.deinit(allocator);
+    var composed = try issued.then(allocator, &forwarded);
+    defer composed.deinit(allocator);
+
+    const prior: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior, prior, prior }, &output, 1));
+    try std.testing.expectEqualDeep(output[0], output[1]);
+    try std.testing.expect(!std.meta.eql(prior, output[0]));
+    try std.testing.expectEqualDeep(prior, output[2]);
+
+    var counterfeit: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = generation, .source = receipt, .action = .copy } },
+    }} };
+    try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &counterfeit));
+    try std.testing.expectError(error.InvalidInterface, issued.rebind(allocator, &ports, &.{ 2, 1, 0 }));
 }
