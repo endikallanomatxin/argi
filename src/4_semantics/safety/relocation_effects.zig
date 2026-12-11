@@ -206,6 +206,13 @@ pub const ReducedRelocations = struct {
             var field_nodes = body_nodes.keyIterator();
             while (field_nodes.next()) |site| {
                 const node = graph.node(site.*);
+                if (node.content == .binding_declaration) {
+                    const ty = graph.binding(node.content.binding_declaration).ty;
+                    // Local aggregates use the same origin ports as returned
+                    // values, even when the function itself returns a scalar.
+                    transports_reference = transports_reference or
+                        (value_shape.describe(graph, ty) == .record and referenceResult(graph, ty));
+                }
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
                     if (call.callee_value == null)
@@ -1098,7 +1105,10 @@ pub const ReducedRelocations = struct {
                                     return error.UnsupportedBody;
                                 const pointee = pointer.pointer.child;
                                 if (assignment.projection) |projection| {
-                                    if (!value_shape.isPlainValue(graph, pointee) and !plainRecordFields(graph, pointee))
+                                    // Only the selected storage is written. Other
+                                    // fields may carry loans or custody when their
+                                    // layout is independent of this projection.
+                                    if (projection == .field and !recordHasIndependentFields(graph, pointee))
                                         return error.UnsupportedBody;
                                     const projected = value_shape.projectedType(graph, pointee, projection) orelse return error.UnsupportedBody;
                                     if (!value_shape.isPlainValue(graph, projected)) return error.UnsupportedBody;

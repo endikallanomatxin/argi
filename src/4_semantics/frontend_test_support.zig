@@ -3303,6 +3303,29 @@ test "production compositional safety transports a local borrow in a record argu
     });
 }
 
+test "production compositional safety writes plain fields of borrowed records with references" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "borrowed_record_plain_field_store",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Record := (.reference: &Int32, .number: Int32)
+        \\edit := (.destination: $&Record) -> () { destination&.number = 42 }
+        \\number := (.source: &Record) -> (.result: Int32) { result = source&.number }
+        \\run := (.source: &Int32) -> (.result: Int32) {
+        \\    record :: Record = (.reference = source, .number = 0)
+        \\    edit($&record)
+        \\    result = number(&record)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    source: Int32 = 7
+        \\    status_code = run(&source)
+        \\}
+        }},
+    }, .{}));
+}
+
 test "production compositional safety publishes individually written record fields" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
