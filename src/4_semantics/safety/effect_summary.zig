@@ -389,7 +389,8 @@ pub const EffectSummary = struct {
                     check.other = other;
                     if (!try self.seenIdentityCheck(allocator, check))
                         try self.appendCheck(allocator, check);
-                    _ = try self.identity_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
+                    if (check.expected)
+                        _ = try self.identity_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
                     return true;
                 }
             }
@@ -1298,6 +1299,15 @@ pub const EffectSummary = struct {
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
                 },
+                .require_receipt => {
+                    const absent = try builder.intern(allocator, .absent_receipt);
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = false,
+                        .origin = instruction.diagnostic,
+                        .other = absent,
+                    })) return builder.sealTerminal(allocator);
+                },
                 .require_same => {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const other = coordinates.get(operation.other.?) orelse return error.InvalidInterface;
@@ -2061,7 +2071,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_same => {},
+                .require, .require_same, .require_receipt => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -2532,6 +2542,7 @@ pub const EffectSummary = struct {
                 .acquisition_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
+            if (value == .acquisition_receipt and value.acquisition_receipt.invocation == invocation) return error.InvalidInterface;
             if (formal.kind.isControl()) continue;
             const binding = try bindings.getOrPut(allocator, formal.region);
             if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
@@ -2561,7 +2572,7 @@ pub const EffectSummary = struct {
         for (self.checks.items) |check| {
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
             const passed = if (check.other) |other|
-                std.meta.eql(operand, self.valueAt(other, mapping, input, invocation, overlap))
+                std.meta.eql(operand, self.valueAt(other, mapping, input, invocation, overlap)) == check.expected
             else
                 operand.boolean == check.expected;
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
@@ -2804,7 +2815,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_same => @enumFromInt(self.operations.items.len),
+                .require, .require_same, .require_receipt => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -6495,4 +6506,26 @@ test "compositional acquisition closure preserves consecutive resource identitie
         observed[retained] = true;
     }
     try std.testing.expectEqual([_]bool{ true, true, true }, observed);
+}
+
+test "compositional receipt consumption requires availability on each use" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, receipt, .require_receipt);
+    block.operations.items[0].diagnostic = @enumFromInt(17);
+    try block.emit(allocator, receipt, .clear_receipt);
+    var consume = try EffectSummary.publish(allocator, &block, &.{receipt});
+    defer consume.deinit(allocator);
+    var twice = try consume.then(allocator, &consume);
+    defer twice.deinit(allocator);
+
+    const available: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } };
+    var output: [1]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(.normal, try consume.executeChecked(allocator, &.{0}, &.{available}, &output, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[0]);
+    const missing: EffectSummary.Outcome = .{ .failure = @enumFromInt(17) };
+    try std.testing.expectEqualDeep(missing, try consume.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
+    try std.testing.expectEqualDeep(missing, try twice.executeChecked(allocator, &.{0}, &.{available}, &output, 1));
 }
