@@ -1751,7 +1751,7 @@ pub const EffectSummary = struct {
             var returning: [2]usize = undefined;
             var count: usize = 0;
             for (self.effects.items, 0..) |effect, index| {
-                if (!effect.has_normal_exit) continue;
+                if (!effect.has_normal_exit or effect.checks.items.len == 0) continue;
                 if (count == returning.len) return;
                 returning[count] = index;
                 count += 1;
@@ -1759,7 +1759,6 @@ pub const EffectSummary = struct {
             if (count != returning.len) return;
             const first = &self.effects.items[returning[0]];
             const second = &self.effects.items[returning[1]];
-            if (first.checks.items.len == 0 or second.checks.items.len == 0) return;
             const common = commonEntryChecks(first, second);
             if (common == @min(first.checks.items.len, second.checks.items.len)) return;
             const a = first.checks.items[common];
@@ -2261,6 +2260,7 @@ pub const EffectSummary = struct {
                 try closure.appendDistinct(allocator, &index, next);
             }
         }
+        try closure.reduceAlternatives(allocator);
         return closure;
     }
 
@@ -4410,6 +4410,45 @@ test "sparse compositional graph removes covered failures while preserving diver
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
         const expected: EffectSummary.Outcome = if (len == 1) .disabled else .normal;
         try std.testing.expectEqualDeep(expected, effect.execute(&.{0}, &[_]bool{true}, &output, 0));
+    }
+}
+
+test "sparse compositional graph factors returning iterations alongside identity" {
+    const allocator = std.testing.allocator;
+    const flag: Property = .{ .region = 0, .kind = .control };
+    const stored: Property = .{ .region = 1, .kind = .local_control };
+    const ports = [_]Property{ flag, stored };
+    var arms: [2]EffectSummary = undefined;
+    var initialized: usize = 0;
+    defer for (arms[0..initialized]) |*arm| arm.deinit(allocator);
+    for ([_]bool{ false, true }, &arms) |value, *arm| {
+        var block: InstructionList = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, flag, .{ .require = value });
+        try block.emit(allocator, stored, .{ .set = value });
+        arm.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        initialized += 1;
+    }
+    var closure = try EffectSummary.closeIterations(allocator, &ports, &.{ &arms[0], &arms[1] });
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+    // Identity and each enabled update must survive.
+    for ([_]bool{ false, true }) |value| {
+        var saw_identity = false;
+        var saw_update = false;
+        for (closure.effects.items) |*effect| {
+            var output: [2]bool = undefined;
+            switch (effect.execute(&.{ 0, 1 }, &[_]bool{ value, !value }, &output, 0)) {
+                .disabled => {},
+                .failure => return error.UnexpectedDiagnostic,
+                .normal => {
+                    try std.testing.expectEqual(value, output[0]);
+                    saw_identity = saw_identity or output[1] != value;
+                    saw_update = saw_update or output[1] == value;
+                },
+            }
+        }
+        try std.testing.expect(saw_identity and saw_update);
     }
 }
 
