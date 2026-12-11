@@ -1048,8 +1048,7 @@ pub const ReducedRelocations = struct {
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, path.input_index);
-                                        const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
-                                        try requireLiveObservation(allocator, reference, statement, .read, &sites, &reads);
+                                        _ = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
                                     }
                                     for (accesses) |access| {
                                         if (access.mode != .read or access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
@@ -1173,8 +1172,7 @@ pub const ReducedRelocations = struct {
                                             .virtualize => |id| direct: {
                                                 const descriptor = graph.virtualizes.items[@intFromEnum(id)];
                                                 try self.verifyVirtualDescriptor(descriptor);
-                                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, descriptor.value, &.{});
-                                                try requireLiveObservation(allocator, reference, initializer, .read, &sites, &operations);
+                                                const reference = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, descriptor.value, initializer, .observe, &sites, &operations);
                                                 break :direct reference.observation;
                                             },
                                             .binding_use => |source| copied: {
@@ -2392,7 +2390,7 @@ pub const ReducedRelocations = struct {
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
         }
 
-        const StorageAccess = enum { read, write };
+        const StorageAccess = enum { observe, read, write };
 
         // Resolve the observation together with the obligations needed to
         // reach it. Authority and occupancy belong to the subsequent effect:
@@ -2411,7 +2409,7 @@ pub const ReducedRelocations = struct {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = switch (mode) {
                 .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer),
-                .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
+                .observe, .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
             };
             try requireLiveObservation(allocator, reference, site, mode, sites, operations);
             return reference;
@@ -2463,8 +2461,8 @@ pub const ReducedRelocations = struct {
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const region = reference.region;
-            try appendAccessCheck(allocator, sites, operations, site, if (mode == .read) DiagnosticSite.read_backing_step else DiagnosticSite.write_backing_step, semantics.requireLiveBacking(region));
-            try appendAccessCheck(allocator, sites, operations, site, if (mode == .read) DiagnosticSite.read_generation_step else DiagnosticSite.write_generation_step, reference.generationCheck());
+            try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
+            try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step, reference.generationCheck());
         }
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {
