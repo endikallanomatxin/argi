@@ -1299,6 +1299,14 @@ pub const EffectSummary = struct {
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
                 },
+                .move_receipt => {
+                    const source = coordinates.get(operation.operand()) orelse return error.InvalidInterface;
+                    if (source == port) continue;
+                    const value = try builder.read(allocator, source, ports);
+                    const absent = try builder.intern(allocator, .absent_receipt);
+                    try builder.write(allocator, source, property.kind, absent);
+                    try builder.write(allocator, port, property.kind, value);
+                },
                 .require_receipt, .consume_receipt => {
                     const absent = try builder.intern(allocator, .absent_receipt);
                     if (!try builder.recordCheck(allocator, .{
@@ -6454,8 +6462,12 @@ test "compositional acquisition receipts remain distinct from storage generation
     var issued = try EffectSummary.publishInstructions(allocator, &ports, &acquire);
     defer issued.deinit(allocator);
     var copy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .move_receipt } },
+    }} };
+    var duplicate: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .copy } },
     }} };
+    try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &duplicate));
     var forwarded = try EffectSummary.publishInstructions(allocator, &ports, &copy);
     defer forwarded.deinit(allocator);
     var composed = try issued.then(allocator, &forwarded);
@@ -6465,8 +6477,9 @@ test "compositional acquisition receipts remain distinct from storage generation
     const prior_receipt: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } };
     var output: [ports.len]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, prior_receipt, prior }, &output, 1));
-    try std.testing.expectEqualDeep(output[0], output[1]);
-    try std.testing.expect(!std.meta.eql(prior_receipt, output[0]));
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[0]);
+    try std.testing.expect(output[1] == .acquisition_receipt);
+    try std.testing.expect(!std.meta.eql(prior_receipt, output[1]));
     try std.testing.expectEqualDeep(prior, output[2]);
     try std.testing.expectError(error.InvalidInterface, composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior, prior_receipt, prior }, &output, 1));
 
@@ -6494,7 +6507,7 @@ test "compositional acquisition closure preserves consecutive resource identitie
     const ports = [_]Property{ current, previous };
     var block: InstructionList = .{};
     defer block.deinit(allocator);
-    try block.emitFrom(allocator, previous, current, .copy);
+    try block.emitFrom(allocator, previous, current, .move_receipt);
     try block.emit(allocator, current, .fresh);
     var acquire = try EffectSummary.publish(allocator, &block, &ports);
     defer acquire.deinit(allocator);
