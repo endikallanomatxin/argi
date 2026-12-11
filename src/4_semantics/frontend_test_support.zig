@@ -1258,6 +1258,12 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    _require_storage_capability(.address = _trusted_acquisition_subaddress(.base = address, .address = address).result)
         \\    abort
         \\}
+        \\test_pack_subaddress := (.ffi: $&ForeignFunctionInterface) -> (.result: Errable#(AcquiredStorage, (..out_of_memory))) {
+        \\    address :: UIntNative
+        \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { result = ..error(.reason = ..out_of_memory); return }
+        \\    result = ..ok(._address = _trusted_acquisition_subaddress(.base = address, .address = address).result, ._size = 8, ._alignment = 8)
+        \\}
         \\test_failed_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -1275,6 +1281,16 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\main := () -> () {
         \\    ffi ::= ForeignFunctionInterface()
         \\    test_deferred_acquisition(.ffi = $&ffi)
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "publish_acquisition_subaddress",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    owner ::= test_pack_subaddress(.ffi = $&ffi)
+        \\    abort
         \\}
         }},
     });

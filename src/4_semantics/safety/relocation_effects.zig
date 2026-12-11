@@ -2382,7 +2382,7 @@ pub const ReducedRelocations = struct {
             ports: *std.ArrayList(Property),
             values: *std.ArrayList(FlowPublication.Port),
         ) anyerror!void {
-            const node = graph.node(value);
+            const node = graph.node(try acquisitionBase(graph, value));
             switch (node.content) {
                 .binding_use => |source| {
                     if (acquisitions.contains(source))
@@ -2438,7 +2438,7 @@ pub const ReducedRelocations = struct {
                             value = choice.choice_literal.payload orelse break :source null;
                         } else value = literalField(graph, value, projection) catch break :source null;
                     }
-                    const node = graph.node(value).content;
+                    const node = graph.node(try acquisitionBase(graph, value)).content;
                     if (node != .binding_use) break :source null;
                     const acquisition = acquisitions.get(node.binding_use) orelse break :source null;
                     break :source acquisition.receipt;
@@ -2947,10 +2947,14 @@ pub const ReducedRelocations = struct {
             return arguments;
         }
 
-        fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
+        fn acquisitionBase(graph: *const Graph.GlobalSemanticGraph, operand: Site) !Site {
             var selected = operand;
             while (try subaddressArguments(graph, selected)) |arguments| selected = arguments[0].value;
-            const base = try peelFields(graph, selected, .{ .allocator = allocator, .reverse = path });
+            return selected;
+        }
+
+        fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
+            const base = try peelFields(graph, try acquisitionBase(graph, operand), .{ .allocator = allocator, .reverse = path });
             const root = graph.node(base).content;
             if (root != .binding_use) return null;
             std.mem.reverse(Projection, path.items);
