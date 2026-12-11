@@ -280,11 +280,9 @@ pub const ReducedRelocations = struct {
                 const demand = (try storageCapabilityOperand(graph, site.*, .boundary)) orelse continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
-                const root = graph.node(try peelFields(graph, demand, .{ .allocator = allocator, .reverse = &path })).content;
-                if (root != .binding_use or std.mem.indexOfScalar(Graph.GlobalBindingId, input, root.binding_use) == null)
-                    continue;
-                std.mem.reverse(Projection, path.items);
-                try appendReceiptPort(allocator, paths.allocator(), root.binding_use, path.items, &next_region, &ports, &boundary);
+                const binding = (try capabilityPlace(graph, allocator, demand, &path)) orelse continue;
+                if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) == null) continue;
+                try appendReceiptPort(allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
             }
             const input_count = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
@@ -1086,18 +1084,12 @@ pub const ReducedRelocations = struct {
                             }
                             const node = graph.node(statement).content;
                             if (try storageCapabilityOperand(graph, statement, .require)) |demand| {
-                                var path: std.ArrayList(Projection) = .empty;
-                                defer path.deinit(allocator);
-                                const root = graph.node(try peelFields(graph, demand, .{ .allocator = allocator, .reverse = &path })).content;
-                                if (root != .binding_use) return error.UnsupportedAcquisition;
-                                std.mem.reverse(Projection, path.items);
-                                const receipt = findValuePort(value_ports.items, root.binding_use, path.items, .acquisition_receipt) orelse
-                                    findValuePort(boundary.items, root.binding_use, path.items, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+                                const receipt = try resolveCapability(graph, allocator, demand, &acquisitions, boundary.items, value_ports.items);
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try self.requirePlainValue(allocator, graph, demand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                 try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_required_step, .{
-                                    .target = receipt.property,
+                                    .target = receipt,
                                     .action = .{ .require_receipt = true },
                                 });
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -2816,6 +2808,33 @@ pub const ReducedRelocations = struct {
                     value_shape.containsObservation(graph, shape.reference.child))
                     try traversed.put(allocator, node.binding_use, {});
             }
+        }
+
+        fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
+            const base = try peelFields(graph, operand, .{ .allocator = allocator, .reverse = path });
+            const root = graph.node(base).content;
+            if (root != .binding_use) return null;
+            std.mem.reverse(Projection, path.items);
+            return root.binding_use;
+        }
+
+        fn resolveCapability(
+            graph: *const Graph.GlobalSemanticGraph,
+            allocator: std.mem.Allocator,
+            operand: Site,
+            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
+            inputs: []const FlowPublication.Port,
+            values: []const FlowPublication.Port,
+        ) !Property {
+            var path: std.ArrayList(Projection) = .empty;
+            defer path.deinit(allocator);
+            const binding = (try capabilityPlace(graph, allocator, operand, &path)) orelse return error.UnsupportedAcquisition;
+            if (path.items.len == 0) {
+                if (acquisitions.get(binding)) |acquisition| return acquisition.receipt;
+            }
+            const port = findValuePort(values, binding, path.items, .acquisition_receipt) orelse
+                findValuePort(inputs, binding, path.items, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+            return port.property;
         }
 
         fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site, mode: enum { boundary, require }) !?Site {
