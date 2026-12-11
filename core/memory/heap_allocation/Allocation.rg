@@ -109,6 +109,9 @@ establish_allocation := (
     ).allocation
     allocation._release_size = storage._size
     allocation._storage_alignment = storage._alignment
+    -- Establishment has consumed the receipt. Hand the remaining value
+    -- to lexical cleanup after its authenticated bounds have been read.
+    spent_storage ::= ~storage
 }
 
 implement Deinit#(Allocation) (
