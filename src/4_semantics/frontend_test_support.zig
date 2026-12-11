@@ -3261,6 +3261,21 @@ test "production compositional safety binds known Virtual receiver effects" {
         }},
     });
     _ = try environment.check(.{
+        .name = "virtual_receiver_through_calls",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\forward := (.handle: Virtual#(Editor)) -> (.result: Virtual#(Editor)) {
+            \\    copy := handle
+            \\    result = copy
+            \\}
+            \\main := () -> () {
+            \\    cell :: Cell = (.number = 1)
+            \\    editor := Virtual#(Editor)($&cell)
+            \\    first := forward(.handle = editor).result
+            \\    second := forward(.handle = first).result
+            \\}
+        }},
+    });
+    _ = try environment.check(.{
         .name = "known_virtual_receiver_is_uninitialized",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
             \\main := () -> (.status_code: Int32) {

@@ -215,6 +215,7 @@ pub const ReducedRelocations = struct {
                         (shape == .record and referenceResult(graph, ty)) or
                         (wholeOwnerResult(graph, ty) and value_shape.containsObservation(graph, ty));
                 }
+                if (node.content == .virtualize) transports_reference = true;
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
                     if (call.callee_value == null)
@@ -243,7 +244,7 @@ pub const ReducedRelocations = struct {
                 if (traversed.contains(binding) and shape == .reference and value_shape.describe(graph, shape.reference.child) == .record) {
                     try appendValuePorts(graph, allocator, paths.allocator(), binding, shape.reference.child, &next_region, &ports, &boundary, .pointee);
                 }
-                if (!owner and value_shape.describe(graph, ty) != .record) continue;
+                if (!owner and shape != .record and shape != .virtual) continue;
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
             }
 
@@ -439,7 +440,10 @@ pub const ReducedRelocations = struct {
                         if (!snapshots.coordinates.contains(local)) {
                             const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
                             try snapshots.coordinates.put(allocator, local, region);
-                            try ports.append(allocator, snapshot(&snapshots, local, region));
+                            for (referencePorts(region)) |property| {
+                                try ports.append(allocator, property);
+                                try value_ports.append(allocator, .{ .binding = local, .property = property });
+                            }
                         }
                         continue;
                     }
@@ -1255,24 +1259,16 @@ pub const ReducedRelocations = struct {
                                     if (value_shape.describe(graph, graph.binding(local).ty) == .virtual) {
                                         var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                         defer operations.deinit(allocator);
-                                        const observation = switch (captured) {
+                                        const reference = switch (captured) {
                                             .virtualize => |id| direct: {
                                                 const descriptor = graph.virtualizes.items[@intFromEnum(id)];
                                                 try self.verifyVirtualDescriptor(descriptor);
-                                                const reference = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, descriptor.value, initializer, .observe, &sites, &operations);
-                                                break :direct reference.observation;
+                                                break :direct try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, descriptor.value, initializer, .observe, &sites, &operations);
                                             },
-                                            .binding_use => |source| copied: {
-                                                _ = try virtualDescriptor(graph, allocator, &snapshots, source);
-                                                break :copied snapshot(&snapshots, source, region);
-                                            },
+                                            .binding_use => try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{}),
                                             else => return error.UnsupportedVirtual,
                                         };
-                                        try operations.append(allocator, .{ .operation = .{ .property = .{
-                                            .target = snapshot(&snapshots, local, region),
-                                            .source = observation,
-                                            .action = .copy,
-                                        } } });
+                                        try copyObservation(allocator, region, reference, &operations);
                                         var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                         break :blk try identity.publishOnInterface(allocator, &instructions);
                                     }
@@ -1793,7 +1789,7 @@ pub const ReducedRelocations = struct {
             const value = value_shape.Value.fromType(graph, ty);
             if (value.requires_custody) return false;
             return switch (value.shape) {
-                .reference => true,
+                .reference, .virtual => true,
                 .record => |fields| recordMembersTransportable(graph, ty, fields),
                 else => value_shape.isPlainValue(graph, ty),
             };
@@ -1840,7 +1836,7 @@ pub const ReducedRelocations = struct {
                     const plain = side == .result and !self.whole_owner and path.len != 0 and valueFact(self.graph, leaf_ty) != null;
                     // A moved handle carries its captured receiver evidence.
                     // Dispatch still requires a resolved descriptor or contract.
-                    if (shape != .reference and !(self.whole_owner and shape == .virtual) and !plain) return false;
+                    if (shape != .reference and shape != .virtual and !plain) return false;
                     const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                     self.next_region.* += 1;
                     const projections = if (side == .pointee) projected: {
@@ -1855,11 +1851,13 @@ pub const ReducedRelocations = struct {
                         try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = property, .projections = projections });
                         return false;
                     }
-                    const properties = if (side == .result) referencePorts(region) else semantics.regionPorts(region) ++ [3]Property{
+                    const observation = referencePorts(region);
+                    const referent = semantics.regionPorts(region) ++ [3]Property{
                         .{ .region = region, .kind = .generation_snapshot },
                         .{ .region = region, .kind = .read_authority },
                         .{ .region = region, .kind = .backing_valid },
                     };
+                    const properties: []const Property = if (side == .result or shape == .virtual) &observation else &referent;
                     for (properties) |property| {
                         try self.ports.append(self.allocator, property);
                         try self.boundary.append(self.allocator, .{
@@ -2067,7 +2065,7 @@ pub const ReducedRelocations = struct {
                 .binding_use => |binding| {
                     if (!owner_move and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
 
-                    for ([_][]const FlowPublication.Port{ boundary, snapshots.aggregate_ports }, [_]Property.Kind{ .generation, .reference_origin }) |candidates, kind| {
+                    for ([_][]const FlowPublication.Port{ boundary, boundary, snapshots.aggregate_ports }, [_]Property.Kind{ .generation, .reference_origin, .reference_origin }) |candidates, kind| {
                         for (candidates) |port| {
                             if (port.property.kind != kind or port.binding != binding or port.projections.len != reverse.items.len + suffix.len) continue;
                             for (port.projections, 0..) |projection, index| {
