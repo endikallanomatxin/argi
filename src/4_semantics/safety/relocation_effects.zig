@@ -214,9 +214,7 @@ pub const ReducedRelocations = struct {
                 if (node.content != .struct_field_access) continue;
                 const shape = value_shape.describe(graph, node.ty orelse continue);
                 if (shape != .reference) continue;
-                var receiver = node.content;
-                while (receiver == .struct_field_access)
-                    receiver = graph.node(receiver.struct_field_access.value).content;
+                const receiver = graph.node(try peelFields(graph, site.*, null)).content;
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;
                 if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
@@ -1879,12 +1877,8 @@ pub const ReducedRelocations = struct {
                     try reverse.append(allocator, .dereference);
                     current = load.pointer;
                 },
-                .struct_field_access => |field| {
-                    const base = graph.node(field.value).content;
-                    const direct_result = base == .function_call and field.field_index == 0 and
-                        graph.function(base.function_call.callee).output.len == 1;
-                    if (!direct_result) try reverse.append(allocator, .{ .field = field.field_index });
-                    current = field.value;
+                .struct_field_access => {
+                    current = try peelFields(graph, current, .{ .allocator = allocator, .reverse = &reverse });
                 },
                 .function_call => |call| {
                     if (reverse.items.len != 0 or suffix.len != 0 or call.callee_value != null) return error.UnsupportedBody;
@@ -2171,7 +2165,8 @@ pub const ReducedRelocations = struct {
                         // occupancy is sufficient to read its plain field.
                         var path: std.ArrayList(Projection) = .empty;
                         defer path.deinit(allocator);
-                        const base = try collectFields(allocator, graph, site, &path);
+                        const base = graph.node(try peelFields(graph, site, .{ .allocator = allocator, .reverse = &path })).content;
+                        std.mem.reverse(Projection, path.items);
                         if (base == .binding_use) {
                             if (findValuePort(snapshots.aggregate_ports, base.binding_use, path.items, .local_control)) |port| {
                                 try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(port.property.region, port.property.kind));
@@ -2240,9 +2235,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            var receiver = graph.node(expression).content;
-            while (receiver == .struct_field_access)
-                receiver = graph.node(receiver.struct_field_access.value).content;
+            const receiver = graph.node(try peelFields(graph, expression, null)).content;
             if (receiver == .dereference)
                 try requireStorageRead(allocator, graph, boundary, snapshots, receiver.dereference.pointer, expression, sites, operations);
         }
@@ -2291,9 +2284,7 @@ pub const ReducedRelocations = struct {
         fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
-                var place = graph.node(graph.node(base).content.address_of).content;
-                while (place == .struct_field_access)
-                    place = graph.node(place.struct_field_access.value).content;
+                const place = graph.node(try peelFields(graph, graph.node(base).content.address_of, null)).content;
                 if (place != .dereference) break;
                 const ty = graph.node(base).ty orelse return error.UnsupportedBody;
                 const shape = value_shape.describe(graph, ty);
@@ -2651,21 +2642,35 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn collectFields(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, base: Site, path: *std.ArrayList(Projection)) !Graph.Node.Content {
-            var node = graph.node(base).content;
-            while (node == .struct_field_access) {
-                try path.append(allocator, .{ .field = node.struct_field_access.field_index });
-                node = graph.node(node.struct_field_access.value).content;
+        const ProjectionBuffer = struct {
+            allocator: std.mem.Allocator,
+            reverse: *std.ArrayList(Projection),
+        };
+
+        // Resolve structural selections up to the next value or storage
+        // traversal. A single-result call's output envelope is not a field of
+        // the transported value.
+        fn peelFields(graph: *const Graph.GlobalSemanticGraph, site: Site, capture: ?ProjectionBuffer) !Site {
+            var current = site;
+            while (graph.node(current).content == .struct_field_access) {
+                const field = graph.node(current).content.struct_field_access;
+                current = field.value;
+                if (capture) |path| {
+                    const base = graph.node(current).content;
+                    if (base == .function_call and field.field_index == 0 and
+                        graph.function(base.function_call.callee).output.len == 1) continue;
+                    try path.reverse.append(path.allocator, .{ .field = field.field_index });
+                }
             }
-            std.mem.reverse(Projection, path.items);
-            return node;
+            return current;
         }
 
         fn fieldWrite(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, base: Site, field_index: u32, ty: Graph.GlobalTypeId, value: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) !?ValueWrite {
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
             try path.append(allocator, .{ .field = field_index });
-            const root = try collectFields(allocator, graph, base, &path);
+            const root = graph.node(try peelFields(graph, base, .{ .allocator = allocator, .reverse = &path })).content;
+            std.mem.reverse(Projection, path.items);
             if (root != .binding_use) return null;
             const binding = root.binding_use;
             if (!locals.contains(binding)) return null;
