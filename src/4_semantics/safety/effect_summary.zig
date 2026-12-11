@@ -1941,6 +1941,31 @@ pub const EffectSummary = struct {
         }
     };
 
+    fn selectedStorageRegion(ports: []const Property, coordinates: *const Coordinates, node: Node) ?u32 {
+        const port = switch (node) {
+            .input, .storage_identity => |port| port,
+            else => return null,
+        };
+        const origin = ports[port];
+        if (origin.kind != .reference_origin or
+            !coordinates.contains(.{ .region = origin.region, .kind = .generation })) return null;
+        return origin.region;
+    }
+
+    /// Resolve a singleton from the reaching observation, independently of
+    /// the expression that produced it. Conditional and opaque targets
+    /// require symbolic composition instead of a coordinate substitution.
+    pub fn selectedStorage(self: *const EffectSummary, origin: Property) !?u32 {
+        if (origin.kind != .reference_origin) return error.InvalidProperty;
+        if (!self.has_normal_exit) return null;
+        const owner = self.interface_owner orelse return error.InvalidInterface;
+        if (owner.coordinates == null)
+            owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
+        const coordinates = &owner.coordinates.?;
+        const port = coordinates.get(origin) orelse return error.InvalidInterface;
+        return selectedStorageRegion(self.ports, coordinates, self.nodes.items[@intFromEnum(self.outputs.items[port])]);
+    }
+
     const StorageSelection = struct {
         selection: union(enum) { read: Property.Kind, initialize: u32 },
         versions: StorageVersions,
@@ -1952,36 +1977,29 @@ pub const EffectSummary = struct {
             const versions = self.versions;
             const coordinates = self.coordinates;
             const missing = self.missing;
-            return switch (node) {
-                .input, .storage_identity => |port| value: {
-                    const origin = builder.effect.ports[port];
-                    if (origin.kind != .reference_origin or
-                        !coordinates.contains(.{ .region = origin.region, .kind = .generation })) break :value missing;
-                    const kind = switch (selection) {
-                        .read => |property| property,
-                        .initialize => .occupancy,
-                    };
-                    const cell = coordinates.get(.{ .region = origin.region, .kind = kind }) orelse return error.InvalidInterface;
-                    switch (selection) {
-                        .read => break :value versions.at(cell),
-                        .initialize => |destination| {
-                            if (cell == destination) break :value .yes;
-                            const overlaps = builder.known_alias.get(
-                                builder.effect.ports[destination].region,
-                                origin.region,
-                            );
-                            if (overlaps) |same| break :value if (same) .yes else missing;
-                            break :value try builder.intern(allocator, .{ .select = .{
-                                .read = destination,
-                                .write = cell,
-                                .value = .yes,
-                                .fallback = missing,
-                            } });
-                        },
-                    }
-                },
-                else => missing,
+            const region = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return missing;
+            const kind = switch (selection) {
+                .read => |property| property,
+                .initialize => .occupancy,
             };
+            const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
+            switch (selection) {
+                .read => return versions.at(cell),
+                .initialize => |destination| {
+                    if (cell == destination) return .yes;
+                    const overlaps = builder.known_alias.get(
+                        builder.effect.ports[destination].region,
+                        region,
+                    );
+                    if (overlaps) |same| return if (same) .yes else missing;
+                    return try builder.intern(allocator, .{ .select = .{
+                        .read = destination,
+                        .write = cell,
+                        .value = .yes,
+                        .fallback = missing,
+                    } });
+                },
+            }
         }
     };
 
@@ -7773,6 +7791,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
 
     var caller = try projected.effects.items[0].composeCall(allocator, &caller_ports, &binding, null, null, 9, null);
     defer caller.deinit(allocator);
+    try std.testing.expectEqual(@as(?u32, 10), try caller.selectedStorage(caller_ports[binding[10]]));
     var caller_access = access;
     caller_access.operation.access_observation.origin = caller_ports[binding[10]];
     caller_access.operation.access_observation.use.read.validation.generation = caller_ports[binding[11]];
