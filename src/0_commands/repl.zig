@@ -846,7 +846,7 @@ test "REPL resource prelude releases failed source and backend allocations" {
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             const proof = candidate.checked.?;
-            var lowering = try @import("../5_codegen/bytecode/lower.zig").Lower.init(code.allocator(), proof.graph, .{ .session = catalogue, .scratch_allocator = scratch.allocator(), .proofs = &proof.bodies });
+            var lowering = try @import("../5_codegen/bytecode/lower.zig").Lower.init(code.allocator(), proof.graph, .{ .session = catalogue, .scratch_allocator = scratch.allocator() });
             lowering.annotations = &proof.annotations;
             lowering.diagnostics = messages;
             const executable = try lowering.compile(candidate.entry.?);
