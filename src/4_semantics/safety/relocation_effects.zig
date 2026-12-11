@@ -308,6 +308,24 @@ pub const ReducedRelocations = struct {
                     try value_ports.append(allocator, .{ .binding = result, .property = property });
                 }
             }
+            // The producer can assign into a local declared before a
+            // branch. Its outcome and receipt follow the destination slot.
+            var acquisition_sources: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure) = .empty;
+            defer acquisition_sources.deinit(allocator);
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const statement = graph.node(block.action.statement).content;
+                const binding = switch (statement) {
+                    .binding_declaration => |binding| binding,
+                    .assignment => |assignment| assignment.binding,
+                    else => continue,
+                };
+                const value = if (statement == .assignment) statement.assignment.value else graph.binding(binding).initialization orelse continue;
+                const producer = nativeAcquisition(graph, value) orelse continue;
+                const entry = try acquisition_sources.getOrPut(allocator, binding);
+                if (entry.found_existing and entry.value_ptr.* != producer.failure) return error.UnsupportedAcquisition;
+                entry.value_ptr.* = producer.failure;
+            }
             // Publish receipt leaves that are reachable from native results
             // through a structural constructor. This follows value paths,
             // independent of the nominal type or spelling of the fields.
@@ -320,7 +338,7 @@ pub const ReducedRelocations = struct {
                 if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
-                try discoverReceiptLeaves(graph, allocator, paths.allocator(), statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
+                try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
                 try self.appendCallReceiptPorts(paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
             }
             const public_count = ports.items.len;
@@ -408,17 +426,16 @@ pub const ReducedRelocations = struct {
                     }
                     continue;
                 }
-                if (binding.initialization) |initializer| {
-                    if (nativeAcquisition(graph, initializer)) |producer| {
-                        const local = node.binding_declaration;
-                        if (addressed.contains(local) or reassigned.contains(local))
-                            return error.UnsupportedAcquisition;
+                if (acquisition_sources.get(node.binding_declaration)) |failure| {
+                    const local = node.binding_declaration;
+                    if (addressed.contains(local)) return error.UnsupportedAcquisition;
+                    if (!acquisitions.contains(local)) {
                         const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
                         next_region += 1;
                         const acquisition: Acquisition = .{
                             .outcome = .{ .region = region, .kind = .local_control },
                             .receipt = .{ .region = region, .kind = .acquisition_receipt },
-                            .failure = producer.failure,
+                            .failure = failure,
                         };
                         try acquisitions.put(allocator, local, acquisition);
                         try ports.appendSlice(allocator, &.{ acquisition.outcome, acquisition.receipt });
@@ -586,17 +603,32 @@ pub const ReducedRelocations = struct {
                         const result_index = projection.index;
                         if (write) |update| if (update.binding) |binding| {
                             if (acquisitions.get(binding)) |acquisition| {
-                                const producer = nativeAcquisition(graph, site) orelse return error.UnsupportedAcquisition;
-                                const callee = graph.function(producer.call.callee);
-                                const arguments = try selectedCallArguments(graph, producer.call.input, callee.input);
+                                const producer = nativeAcquisition(graph, site);
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                for (arguments) |argument|
-                                    try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                if (producer) |native| {
+                                    const callee = graph.function(native.call.callee);
+                                    const arguments = try selectedCallArguments(graph, native.call.input, callee.input);
+                                    for (arguments) |argument|
+                                        try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                } else {
+                                    const value = graph.node(site).content;
+                                    if (value != .int_literal or value.int_literal != acquisition.failure.sentinel(graph.target.stdTarget()))
+                                        return error.UnsupportedAcquisition;
+                                    try appendAccessCheck(allocator, &sites, &operations, site, DiagnosticSite.receipt_vacancy_step, .{
+                                        .target = acquisition.receipt,
+                                        .action = .{ .require_receipt = false },
+                                    });
+                                    try operations.append(allocator, booleanWrite(acquisition.outcome, false));
+                                }
                                 try operations.append(allocator, booleanWrite(ports.items[update.target], true));
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 var evaluated = try identity.publishOnInterface(allocator, &stream);
                                 defer evaluated.deinit(allocator);
+                                if (producer == null) {
+                                    try row.transitions.append(allocator, .{ .effect = evaluated.share(), .target = edge.destination });
+                                    continue;
+                                }
                                 const diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
                                 var effects = try identity.acquireOnInterface(allocator, acquisition.outcome, acquisition.receipt, diagnostic);
                                 defer for (&effects) |*effect| effect.deinit(allocator);
@@ -2324,6 +2356,7 @@ pub const ReducedRelocations = struct {
             graph: *const Graph.GlobalSemanticGraph,
             allocator: std.mem.Allocator,
             paths: std.mem.Allocator,
+            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure),
             value: Site,
             binding: Graph.GlobalBindingId,
             path: *std.ArrayList(Projection),
@@ -2334,8 +2367,7 @@ pub const ReducedRelocations = struct {
             const node = graph.node(value);
             switch (node.content) {
                 .binding_use => |source| {
-                    const initializer = graph.binding(source).initialization orelse return;
-                    if (nativeAcquisition(graph, initializer) != null)
+                    if (acquisitions.contains(source))
                         try appendReceiptPort(allocator, paths, binding, path.items, next_region, ports, values);
                 },
                 .struct_value_literal => {
@@ -2347,7 +2379,7 @@ pub const ReducedRelocations = struct {
                         const child = literalField(graph, value, projection) catch continue;
                         try path.append(allocator, projection);
                         defer _ = path.pop();
-                        try discoverReceiptLeaves(graph, allocator, paths, child, binding, path, next_region, ports, values);
+                        try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, next_region, ports, values);
                     }
                 },
                 .choice_literal => |choice| {
@@ -2357,7 +2389,7 @@ pub const ReducedRelocations = struct {
                     if (variant < variants.start or variant - variants.start >= variants.len) return error.InvalidInterface;
                     try path.append(allocator, .{ .variant = variant - variants.start });
                     defer _ = path.pop();
-                    try discoverReceiptLeaves(graph, allocator, paths, child, binding, path, next_region, ports, values);
+                    try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, next_region, ports, values);
                 },
                 else => {},
             }

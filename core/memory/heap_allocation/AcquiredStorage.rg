@@ -62,7 +62,7 @@ acquire_heap_storage := (
     if zeroed {
         address = _acquire_zeroed_c_heap(.alignment = physical_alignment, .size = physical_size, .ffi = ffi).address
     } else {
-        address = aligned_alloc(.alignment = physical_alignment, .size = physical_size, .ffi = ffi).address
+        address = _aligned_alloc(.alignment = physical_alignment, .size = physical_size, .ffi = ffi).address
     }
 
     if address == 0 {
