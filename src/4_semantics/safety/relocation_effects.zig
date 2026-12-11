@@ -277,6 +277,17 @@ pub const ReducedRelocations = struct {
                 }
             }
 
+            var receipt_nodes = body_nodes.keyIterator();
+            while (receipt_nodes.next()) |site| {
+                const demand = (try storageCapabilityOperand(graph, site.*)) orelse continue;
+                var path: std.ArrayList(Projection) = .empty;
+                defer path.deinit(allocator);
+                const root = graph.node(try peelFields(graph, demand, .{ .allocator = allocator, .reverse = &path })).content;
+                if (root != .binding_use or std.mem.indexOfScalar(Graph.GlobalBindingId, input, root.binding_use) == null)
+                    continue;
+                std.mem.reverse(Projection, path.items);
+                try appendReceiptPort(allocator, paths.allocator(), root.binding_use, path.items, &next_region, &ports, &boundary);
+            }
             const input_count = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer locals.deinit(allocator);
@@ -712,6 +723,15 @@ pub const ReducedRelocations = struct {
                                         return error.UnsupportedBody;
                                     continue;
                                 }
+                                if (formal.property.kind == .acquisition_receipt) {
+                                    const moved = try moveBinding(graph, argument);
+                                    const actual = findValuePort(value_ports.items, moved, formal.projections, .acquisition_receipt) orelse
+                                        findValuePort(boundary.items, moved, formal.projections, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+                                    slot.* = for (ports.items, 0..) |property, coordinate| {
+                                        if (std.meta.eql(property, actual.property)) break @intCast(coordinate);
+                                    } else return error.InvalidInterface;
+                                    continue;
+                                }
                                 if (formal.property.kind != .control) {
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal);
                                     slot.* = try referenceCoordinate(ports.items, reference, formal.property.kind);
@@ -1102,6 +1122,24 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
+                            if (try storageCapabilityOperand(graph, statement)) |demand| {
+                                var path: std.ArrayList(Projection) = .empty;
+                                defer path.deinit(allocator);
+                                const root = graph.node(try peelFields(graph, demand, .{ .allocator = allocator, .reverse = &path })).content;
+                                if (root != .binding_use) return error.UnsupportedAcquisition;
+                                std.mem.reverse(Projection, path.items);
+                                const receipt = findValuePort(value_ports.items, root.binding_use, path.items, .acquisition_receipt) orelse
+                                    findValuePort(boundary.items, root.binding_use, path.items, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                try self.requirePlainValue(allocator, graph, demand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_required_step, .{
+                                    .target = receipt.property,
+                                    .action = .{ .require_receipt = true },
+                                });
+                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                break :blk try identity.publishOnInterface(allocator, &stream);
+                            }
                             const primitive_call = if (node == .binding_declaration) result: {
                                 const initializer = graph.binding(node.binding_declaration).initialization orelse break :result null;
                                 break :result checkedObservationCall(graph, callProjection(graph, initializer).site);
@@ -2874,6 +2912,23 @@ pub const ReducedRelocations = struct {
                     value_shape.containsObservation(graph, shape.reference.child))
                     try traversed.put(allocator, node.binding_use, {});
             }
+        }
+
+        fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Site {
+            const node = graph.node(site).content;
+            if (node != .function_call or node.function_call.callee_value != null) return null;
+            const call = node.function_call;
+            const function = graph.function(call.callee);
+            const registry = @import("../primitives/registry.zig");
+            const transfer = registry.forPrimitive(function.safety_primitive);
+            const ordinal = transfer.requires_storage_input orelse return null;
+            if (transfer.value != .empty or transfer.input != .none or transfer.opaque_state != .none or
+                transfer.consumes_storage_input != null or transfer.required_live_inputs.len != 0 or function.output.len != 0 or
+                (registry.memoryAccesses(function.safety_primitive) orelse return error.UnsupportedAcquisition).len != 0)
+                return error.UnsupportedAcquisition;
+            const arguments = try selectedCallArguments(graph, call.input, function.input);
+            const formals = graph.fields.items[function.input.start..][0..function.input.len];
+            return try primitiveArgument(graph, formals, arguments, ordinal);
         }
 
         const AcquisitionFailure = @import("../primitives/schema.zig").AcquisitionFailure;
