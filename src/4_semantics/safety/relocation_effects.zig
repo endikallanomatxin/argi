@@ -644,7 +644,7 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = graph.node(argument).content;
                                     const reference = if (operand == .move_value and wholeOwnerResult(graph, graph.binding(formal.binding).ty))
-                                        try resolveReferenceValue(graph, allocator, boundary.items, &.{}, &snapshots, operand.move_value, formal.projections, true)
+                                        try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, operand.move_value, formal.projections, true)
                                     else
                                         try resolveReference(graph, allocator, boundary.items, &snapshots, argument, formal.projections);
                                     slot.* = try referenceCoordinate(ports.items, reference, formal.property.kind);
@@ -1831,7 +1831,7 @@ pub const ReducedRelocations = struct {
                     try path.appendSlice(allocator, leaf.projections);
                     break :projected path.items;
                 };
-                const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, operand, projections, owner_move);
+                const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, operand, projections, owner_move);
                 if (snapshots.observation_storage.get(leaf.property.region)) |region| {
                     if (region != reference.region) return error.UnsupportedBody;
                     // The origin remains a private entry symbol. If this
@@ -1863,7 +1863,7 @@ pub const ReducedRelocations = struct {
                 const value = payload orelse return error.InvalidInterface;
                 const node = graph.node(value).content;
                 const moved = node == .move_value;
-                const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, if (moved) node.move_value else value, leaf.projections[1..], moved);
+                const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) node.move_value else value, leaf.projections[1..], moved);
                 try copyObservation(allocator, leaf.property.region, reference, operations);
             }
         }
@@ -1939,10 +1939,10 @@ pub const ReducedRelocations = struct {
         }
 
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
-            return resolveReferenceValue(graph, allocator, boundary, snapshots.aggregate_ports, snapshots, expression, fields, false);
+            return resolveReferenceValue(graph, allocator, boundary, snapshots, expression, fields, false);
         }
 
-        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_move: bool) !ReferenceOperand {
+        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_move: bool) !ReferenceOperand {
             var reverse: std.ArrayList(Projection) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
@@ -1978,7 +1978,7 @@ pub const ReducedRelocations = struct {
                 .binding_use => |binding| {
                     if (!owner_move and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
 
-                    for ([_][]const FlowPublication.Port{ boundary, values }, [_]Property.Kind{ .generation, .reference_origin }) |candidates, kind| {
+                    for ([_][]const FlowPublication.Port{ boundary, snapshots.aggregate_ports }, [_]Property.Kind{ .generation, .reference_origin }) |candidates, kind| {
                         for (candidates) |port| {
                             if (port.property.kind != kind or port.binding != binding or port.projections.len != reverse.items.len + suffix.len) continue;
                             for (port.projections, 0..) |projection, index| {
@@ -2010,7 +2010,7 @@ pub const ReducedRelocations = struct {
                             if (declaration.initialization) |initializer| {
                                 const node = graph.node(initializer).content;
                                 if (node == .struct_field_access) {
-                                    const reference = try resolveReferenceValue(graph, allocator, boundary, values, snapshots, initializer, &.{}, false);
+                                    const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, initializer, &.{}, false);
                                     return .{ .region = reference.region, .observation = snapshot(snapshots, binding, reference.region) };
                                 }
                                 if (node == .address_of) {

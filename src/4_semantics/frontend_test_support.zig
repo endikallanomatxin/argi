@@ -3010,8 +3010,11 @@ test "production compositional safety composes cleanup of a receiver with borrow
     ;
     const suffix =
         \\)
+        \\forward := (.owner: Owner) -> (.result: Owner) { result = ~owner }
         \\drop := (.source: &Int32) -> () {
         \\    owner: Owner = (.number = 7, .borrow = source)
+        \\    first := forward(~owner)
+        \\    second := forward(~first)
         \\}
         \\main := () -> (.status_code: Int32) {
         \\    source: Int32 = 42
