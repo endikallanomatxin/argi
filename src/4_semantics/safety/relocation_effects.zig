@@ -29,6 +29,7 @@ pub const ReducedRelocations = struct {
         pub const write_backing_step = std.math.maxInt(u32) - 12;
         pub const choice_payload_step = std.math.maxInt(u32) - 13;
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
+        pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
@@ -298,6 +299,20 @@ pub const ReducedRelocations = struct {
                     try ports.append(allocator, property);
                     try value_ports.append(allocator, .{ .binding = result, .property = property });
                 }
+            }
+            // Publish receipt leaves that are reachable from native results
+            // through a structural constructor. This follows value paths,
+            // independent of the nominal type or spelling of the fields.
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const statement = graph.node(block.action.statement).content;
+                if (statement != .assignment or std.mem.indexOfScalar(Graph.GlobalBindingId, results, statement.assignment.binding) == null)
+                    continue;
+                const binding = statement.assignment.binding;
+                if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
+                var path: std.ArrayList(Projection) = .empty;
+                defer path.deinit(allocator);
+                try discoverReceiptLeaves(graph, allocator, paths.allocator(), statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
             }
             const public_count = ports.items.len;
             var snapshots: Snapshots = .{};
@@ -951,20 +966,34 @@ pub const ReducedRelocations = struct {
                                         const destination = ownerPorts(target.region);
                                         var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                         defer operations.deinit(allocator);
+                                        var receipt_updates: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                        defer receipt_updates.deinit(allocator);
+                                        const transfers_receipt = try transferReceiptLeaves(graph, allocator, &acquisitions, value_ports.items, binding, update.operand, &sites, &receipt_updates);
                                         if (operand.choice_literal.payload) |payload| {
                                             const ty = graph.node(payload).ty orelse return error.UnsupportedBody;
                                             if (value_shape.containsCustody(graph, ty)) {
                                                 if (ownerVariants(graph, ty) != 0) return error.UnsupportedBody;
-                                                const from = try moveBinding(graph, payload);
-                                                const source = ownerPorts(ownerRegion(boundary.items, value_ports.items, from) orelse return error.UnsupportedBody);
-                                                try appendAccessCheck(allocator, &sites, &operations, payload, DiagnosticSite.move_occupancy_step, booleanCheck(source[1].region, .value_occupied));
-                                                try operations.appendSlice(allocator, &moveCustody(source, destination));
+                                                if (transfers_receipt and ownerRecordLiteral(graph, ty, payload)) {
+                                                    const literal = graph.node(payload).content.struct_value_literal;
+                                                    for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
+                                                        try self.lowerArgument(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                                    try operations.appendSlice(allocator, &.{
+                                                        .{ .operation = .{ .property = .{ .target = destination[0], .action = .acquire_custody } } },
+                                                        booleanWrite(destination[1], true),
+                                                    });
+                                                } else {
+                                                    const from = try moveBinding(graph, payload);
+                                                    const source = ownerPorts(ownerRegion(boundary.items, value_ports.items, from) orelse return error.UnsupportedBody);
+                                                    try appendAccessCheck(allocator, &sites, &operations, payload, DiagnosticSite.move_occupancy_step, booleanCheck(source[1].region, .value_occupied));
+                                                    try operations.appendSlice(allocator, &moveCustody(source, destination));
+                                                }
                                             } else {
                                                 if (value_shape.describe(graph, ty) != .reference)
                                                     try self.requirePlainValue(allocator, graph, payload, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                                 try operations.appendSlice(allocator, &clearOwner(destination, true));
                                             }
                                         } else try operations.appendSlice(allocator, &clearOwner(destination, true));
+                                        try operations.appendSlice(allocator, receipt_updates.items);
                                         try writeChoiceObservations(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, variant, operand.choice_literal.payload, &operations);
                                         for (0..variants.len) |tag_index| {
                                             const tag = ownerTag(boundary.items, value_ports.items, binding, @intCast(tag_index)) orelse return error.UnsupportedBody;
@@ -1421,6 +1450,10 @@ pub const ReducedRelocations = struct {
                     }),
                     else => {},
                 }
+            }
+            for (ports.items[input_count..public_count]) |property| {
+                if (property.kind == .acquisition_receipt)
+                    try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_receipt } } });
             }
             var entry_stream: effect_instruction.Instruction.Cursor = .{ .remaining = entry_operations.items };
             var entry_effect = try identity.publishOnInterface(allocator, &entry_stream);
@@ -2251,6 +2284,100 @@ pub const ReducedRelocations = struct {
         fn usesInitializationOnly(graph: *const Graph.GlobalSemanticGraph, site: Site) bool {
             const ty = graph.node(site).ty orelse return false;
             return valueFact(graph, ty) == .initialization;
+        }
+
+        fn discoverReceiptLeaves(
+            graph: *const Graph.GlobalSemanticGraph,
+            allocator: std.mem.Allocator,
+            paths: std.mem.Allocator,
+            value: Site,
+            binding: Graph.GlobalBindingId,
+            path: *std.ArrayList(Projection),
+            next_region: *usize,
+            ports: *std.ArrayList(Property),
+            values: *std.ArrayList(FlowPublication.Port),
+        ) anyerror!void {
+            const node = graph.node(value);
+            switch (node.content) {
+                .binding_use => |source| {
+                    const initializer = graph.binding(source).initialization orelse return;
+                    if (nativeAcquisition(graph, initializer) == null or findValuePort(values.items, binding, path.items, .acquisition_receipt) != null)
+                        return;
+                    const region = std.math.cast(u31, next_region.*) orelse return error.GraphTooLarge;
+                    next_region.* += 1;
+                    const property: Property = .{ .region = region, .kind = .acquisition_receipt };
+                    try ports.append(allocator, property);
+                    try values.append(allocator, .{ .binding = binding, .property = property, .projections = try paths.dupe(Projection, path.items) });
+                },
+                .struct_value_literal => {
+                    const ty = node.ty orelse return;
+                    const shape = value_shape.describe(graph, ty);
+                    if (shape != .record) return;
+                    for (0..shape.record.len) |index| {
+                        const projection: Projection = .{ .field = @intCast(index) };
+                        const child = literalField(graph, value, projection) catch continue;
+                        try path.append(allocator, projection);
+                        defer _ = path.pop();
+                        try discoverReceiptLeaves(graph, allocator, paths, child, binding, path, next_region, ports, values);
+                    }
+                },
+                .choice_literal => |choice| {
+                    const child = choice.payload orelse return;
+                    const variants = @import("../global/types.zig").variants(graph, choice.choice_type) orelse return;
+                    const variant = @intFromEnum(choice.variant);
+                    if (variant < variants.start or variant - variants.start >= variants.len) return error.InvalidInterface;
+                    try path.append(allocator, .{ .variant = variant - variants.start });
+                    defer _ = path.pop();
+                    try discoverReceiptLeaves(graph, allocator, paths, child, binding, path, next_region, ports, values);
+                },
+                else => {},
+            }
+        }
+
+        fn transferReceiptLeaves(
+            graph: *const Graph.GlobalSemanticGraph,
+            allocator: std.mem.Allocator,
+            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
+            ports: []const FlowPublication.Port,
+            binding: Graph.GlobalBindingId,
+            root: Site,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !bool {
+            var transferred = false;
+            for (ports) |port| {
+                if (port.binding != binding or port.property.kind != .acquisition_receipt) continue;
+                const diagnostic = try recordDiagnostic(allocator, sites, root, DiagnosticSite.receipt_vacancy_step);
+                const source: ?Property = source: {
+                    var value = root;
+                    for (port.projections) |projection| {
+                        if (projection == .variant) {
+                            const choice = graph.node(value).content;
+                            if (choice != .choice_literal) break :source null;
+                            const variants = @import("../global/types.zig").variants(graph, choice.choice_literal.choice_type) orelse return error.InvalidInterface;
+                            if (@intFromEnum(choice.choice_literal.variant) != variants.start + projection.variant) break :source null;
+                            value = choice.choice_literal.payload orelse break :source null;
+                        } else value = literalField(graph, value, projection) catch break :source null;
+                    }
+                    const node = graph.node(value).content;
+                    if (node != .binding_use) break :source null;
+                    const acquisition = acquisitions.get(node.binding_use) orelse break :source null;
+                    break :source acquisition.receipt;
+                };
+                if (source) |receipt| {
+                    try operations.append(allocator, .{ .operation = .{ .property = .{
+                        .target = receipt,
+                        .action = .{ .require_receipt = true },
+                    } }, .diagnostic = try recordDiagnostic(allocator, sites, root, DiagnosticSite.receipt_required_step) });
+                    transferred = true;
+                }
+                try operations.append(allocator, .{ .operation = .{ .property = .{
+                    .target = port.property,
+                    .source = source,
+                    .action = if (source != null) .move_receipt else .{ .require_receipt = false },
+                } }, .diagnostic = diagnostic });
+            }
+            return transferred;
         }
 
         fn literalField(graph: *const Graph.GlobalSemanticGraph, site: Site, projection: Projection) !Site {
