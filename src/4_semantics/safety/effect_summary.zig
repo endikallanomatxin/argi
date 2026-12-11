@@ -174,6 +174,33 @@ pub const EffectSummary = struct {
             }
         };
 
+        fn init(allocator: std.mem.Allocator, ports: []const Property, interface: ?*const EffectSummary) !Builder {
+            var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, interface) };
+            errdefer builder.effect.deinit(allocator);
+            try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+            return builder;
+        }
+
+        // A successful seal transfers the effect arrays to their publication.
+        fn deinitScratch(self: *Builder, allocator: std.mem.Allocator) void {
+            self.interned.deinit(allocator);
+            self.uses.deinit(allocator);
+            self.passed.deinit(allocator);
+            self.known_alias.deinit(allocator);
+            self.identity_equality.deinit(allocator);
+            self.checked_identities.deinit(allocator);
+            self.checked_predicates.deinit(allocator);
+            self.check_hashes.deinit(allocator);
+            self.writes.deinit(allocator);
+        }
+
+        fn importPrefix(self: *Builder, allocator: std.mem.Allocator, prefix: *const EffectSummary) !struct { terms: TermCopy, passes: bool } {
+            var terms = try self.copyTerms(allocator, prefix, null, null, null, null);
+            errdefer terms.deinit(allocator);
+            _ = try terms.reduce(self, allocator);
+            return .{ .terms = terms, .passes = try terms.recordChecks(self, allocator, prefix) };
+        }
+
         fn enqueueUnreferenced(self: *Builder, id: Id) void {
             const uses = &self.uses.items[@intFromEnum(id)];
             uses.dead_next = self.unreferenced;
@@ -1259,18 +1286,9 @@ pub const EffectSummary = struct {
     }
 
     fn publishStream(allocator: std.mem.Allocator, ports: []const Property, interface: ?*const EffectSummary, instructions: anytype) !EffectSummary {
-        var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, interface) };
+        var builder = try Builder.init(allocator, ports, interface);
         errdefer builder.effect.deinit(allocator);
-        defer builder.interned.deinit(allocator);
-        defer builder.uses.deinit(allocator);
-        defer builder.passed.deinit(allocator);
-        defer builder.known_alias.deinit(allocator);
-        defer builder.identity_equality.deinit(allocator);
-        defer builder.checked_identities.deinit(allocator);
-        defer builder.checked_predicates.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
-        defer builder.writes.deinit(allocator);
-        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        defer builder.deinitScratch(allocator);
         var scratch: Coordinates = .empty;
         defer scratch.deinit(allocator);
         const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
@@ -1612,24 +1630,17 @@ pub const EffectSummary = struct {
     };
 
     fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, result_receipts: ?ResultReceiptCheck) !EffectSummary {
-        var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
+        var builder = try Builder.init(allocator, ports, prefix);
         errdefer builder.effect.deinit(allocator);
-        defer builder.interned.deinit(allocator);
-        defer builder.uses.deinit(allocator);
-        defer builder.passed.deinit(allocator);
-        defer builder.known_alias.deinit(allocator);
-        defer builder.identity_equality.deinit(allocator);
-        defer builder.checked_identities.deinit(allocator);
-        defer builder.checked_predicates.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
-        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        defer builder.deinitScratch(allocator);
         var prior: Builder.TermCopy = undefined;
-        if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null, null, null);
-        defer if (prefix != null) prior.deinit(allocator);
+        var has_prior = false;
+        defer if (has_prior) prior.deinit(allocator);
         if (prefix) |effect| {
-            _ = try prior.reduce(&builder, allocator);
-            if (!try prior.recordChecks(&builder, allocator, effect))
-                return builder.sealTerminal(allocator);
+            const imported_prefix = try builder.importPrefix(allocator, effect);
+            prior = imported_prefix.terms;
+            has_prior = true;
+            if (!imported_prefix.passes) return builder.sealTerminal(allocator);
             if (!effect.has_normal_exit) {
                 builder.effect.has_normal_exit = false;
                 return builder.seal(allocator);
@@ -1872,27 +1883,19 @@ pub const EffectSummary = struct {
     fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit }) !EffectSummary {
         if (!self.has_normal_exit) return self.share();
 
-        var builder: Builder = .{ .effect = try initWithInterface(allocator, self.ports, self) };
+        var builder = try Builder.init(allocator, self.ports, self);
         errdefer builder.effect.deinit(allocator);
-        defer builder.interned.deinit(allocator);
-        defer builder.uses.deinit(allocator);
-        defer builder.passed.deinit(allocator);
-        defer builder.known_alias.deinit(allocator);
-        defer builder.identity_equality.deinit(allocator);
-        defer builder.checked_identities.deinit(allocator);
-        defer builder.checked_predicates.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
-        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        var copied = try builder.copyTerms(allocator, self, null, null, null, null);
+        defer builder.deinitScratch(allocator);
+        var imported = try builder.importPrefix(allocator, self);
+        const copied = &imported.terms;
         defer copied.deinit(allocator);
-        _ = try copied.reduce(&builder, allocator);
-        if (!try copied.recordChecks(&builder, allocator, self)) return builder.sealTerminal(allocator);
+        if (!imported.passes) return builder.sealTerminal(allocator);
 
         const owner = builder.effect.interface_owner.?;
         if (owner.coordinates == null)
             owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
         const coordinates = &owner.coordinates.?;
-        const versions: StorageVersions = .{ .exits = self.outputs.items, .copy = &copied };
+        const versions: StorageVersions = .{ .exits = self.outputs.items, .copy = copied };
         const origin = coordinates.get(access.origin) orelse return error.InvalidInterface;
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
@@ -1960,21 +1963,13 @@ pub const EffectSummary = struct {
         if (!try self.exitProvesFreshCustody(allocator, recent_port, null))
             return error.UnsupportedProjection;
 
-        var builder: Builder = .{ .effect = try initWithInterface(allocator, self.ports, self) };
+        var builder = try Builder.init(allocator, self.ports, self);
         errdefer builder.effect.deinit(allocator);
-        defer builder.interned.deinit(allocator);
-        defer builder.uses.deinit(allocator);
-        defer builder.passed.deinit(allocator);
-        defer builder.known_alias.deinit(allocator);
-        defer builder.identity_equality.deinit(allocator);
-        defer builder.checked_identities.deinit(allocator);
-        defer builder.checked_predicates.deinit(allocator);
-        defer builder.check_hashes.deinit(allocator);
-        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-        var copied = try builder.copyTerms(allocator, self, null, null, null, null);
+        defer builder.deinitScratch(allocator);
+        var imported = try builder.importPrefix(allocator, self);
+        const copied = &imported.terms;
         defer copied.deinit(allocator);
-        _ = try copied.reduce(&builder, allocator);
-        if (!try copied.recordChecks(&builder, allocator, self)) {
+        if (!imported.passes) {
             const terminal = try builder.sealTerminal(allocator);
             self.deinit(allocator);
             self.* = terminal;
@@ -2258,11 +2253,9 @@ pub const EffectSummary = struct {
                     if (check.other != null and !check.expected) return;
             }
 
-            var builder: Builder = .{ .effect = try initWithInterface(allocator, first.ports, first) };
+            var builder = try Builder.init(allocator, first.ports, first);
             errdefer builder.effect.deinit(allocator);
-            defer builder.interned.deinit(allocator);
-            defer builder.uses.deinit(allocator);
-            try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+            defer builder.deinitScratch(allocator);
             const yes_effect = if (a.expected) first else second;
             const no_effect = if (a.expected) second else first;
             var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null);
