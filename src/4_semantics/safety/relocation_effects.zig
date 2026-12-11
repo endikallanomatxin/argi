@@ -277,7 +277,7 @@ pub const ReducedRelocations = struct {
 
             var receipt_nodes = body_nodes.keyIterator();
             while (receipt_nodes.next()) |site| {
-                const demand = (try storageCapabilityOperand(graph, site.*)) orelse continue;
+                const demand = (try storageCapabilityOperand(graph, site.*, .boundary)) orelse continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 const root = graph.node(try peelFields(graph, demand, .{ .allocator = allocator, .reverse = &path })).content;
@@ -1085,7 +1085,7 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
-                            if (try storageCapabilityOperand(graph, statement)) |demand| {
+                            if (try storageCapabilityOperand(graph, statement, .require)) |demand| {
                                 var path: std.ArrayList(Projection) = .empty;
                                 defer path.deinit(allocator);
                                 const root = graph.node(try peelFields(graph, demand, .{ .allocator = allocator, .reverse = &path })).content;
@@ -2818,17 +2818,22 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Site {
+        fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site, mode: enum { boundary, require }) !?Site {
             const node = graph.node(site).content;
             if (node != .function_call or node.function_call.callee_value != null) return null;
             const call = node.function_call;
             const function = graph.function(call.callee);
             const registry = @import("../primitives/registry.zig");
             const transfer = registry.forPrimitive(function.safety_primitive);
-            const ordinal = transfer.requires_storage_input orelse return null;
-            if (transfer.value != .empty or transfer.input != .none or transfer.opaque_state != .none or
+            const ordinal = switch (mode) {
+                .boundary => transfer.requires_storage_input orelse transfer.consumes_storage_input orelse return null,
+                .require => transfer.requires_storage_input orelse return null,
+            };
+            // Interface discovery records which input carries the receipt.
+            // Lowering remains responsible for all effects of the primitive.
+            if (mode == .require and (transfer.value != .empty or transfer.input != .none or transfer.opaque_state != .none or
                 transfer.consumes_storage_input != null or transfer.required_live_inputs.len != 0 or function.output.len != 0 or
-                (registry.memoryAccesses(function.safety_primitive) orelse return error.UnsupportedAcquisition).len != 0)
+                (registry.memoryAccesses(function.safety_primitive) orelse return error.UnsupportedAcquisition).len != 0))
                 return error.UnsupportedAcquisition;
             const arguments = try selectedCallArguments(graph, call.input, function.input);
             const formals = graph.fields.items[function.input.start..][0..function.input.len];

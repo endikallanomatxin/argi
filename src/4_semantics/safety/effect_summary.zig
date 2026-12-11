@@ -7421,6 +7421,7 @@ test "compositional receipt results require a vacant caller destination" {
 test "compositional storage establishment consumes one receipt and leaves bytes vacant" {
     const allocator = std.testing.allocator;
     const receipt: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const outcome: Property = .{ .region = 1, .kind = .local_control };
     const ports = [_]Property{
         receipt,
         .{ .region = 0, .kind = .custody },
@@ -7430,6 +7431,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .region = 0, .kind = .authority },
         .{ .region = 0, .kind = .read_authority },
         .{ .region = 0, .kind = .acquisition_origin },
+        outcome,
     };
     const missing: DiagnosticId = @enumFromInt(17);
     const occupied: DiagnosticId = @enumFromInt(18);
@@ -7439,7 +7441,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     }} };
     var effect = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
     defer effect.deinit(allocator);
-    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0, 1 };
     const previous: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
     var inputs = [_]EffectSummary.Value{
         .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } },
@@ -7450,6 +7452,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .boolean = false },
         .{ .boolean = false },
         .absent_receipt,
+        .{ .boolean = false },
     };
     var outputs: [ports.len]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
@@ -7474,6 +7477,27 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     var repeated = try effect.then(allocator, &effect);
     defer repeated.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try repeated.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    var identity = try EffectSummary.publishIdentity(allocator, &ports);
+    defer identity.deinit(allocator);
+    var acquisitions = try identity.acquireOnInterface(allocator, outcome, receipt, @enumFromInt(19));
+    defer for (&acquisitions) |*acquisition| acquisition.deinit(allocator);
+
+    const receipt_input = inputs[0];
+    inputs[0] = .absent_receipt;
+    var acquired = try acquisitions[1].then(allocator, &effect);
+    defer acquired.deinit(allocator);
+    try std.testing.expectEqual(.normal, try acquired.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expect(outputs[8].boolean);
+    try std.testing.expect(outputs[7] == .acquisition_receipt);
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, outputs[0]);
+
+    try std.testing.expectEqual(.normal, try acquisitions[0].executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expectEqualDeep(&inputs, &outputs);
+
+    var invalid_establishment = try acquisitions[0].then(allocator, &effect);
+    defer invalid_establishment.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try invalid_establishment.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    inputs[0] = receipt_input;
     inputs[3] = .{ .boolean = true };
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 }
