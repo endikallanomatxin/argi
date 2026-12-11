@@ -655,11 +655,7 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 if (formal.property.kind != .control) {
-                                    const operand = graph.node(argument).content;
-                                    const reference = if (operand == .move_value and wholeOwnerResult(graph, graph.binding(formal.binding).ty))
-                                        try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, operand.move_value, formal.projections, true)
-                                    else
-                                        try resolveReference(graph, allocator, boundary.items, &snapshots, argument, formal.projections);
+                                    const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal);
                                     slot.* = try referenceCoordinate(ports.items, reference, formal.property.kind);
                                     continue;
                                 }
@@ -1942,25 +1938,24 @@ pub const ReducedRelocations = struct {
                 const controls = try allocator.alloc(?bool, callee.inputs.len);
                 defer allocator.free(controls);
                 @memset(controls, null);
-                for (callee.inputs, controls) |formal, *control| {
-                    if (formal.property.kind != .control or formal.projections.len != 0) continue;
-                    const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
-                    const operand = graph.node(argument).content;
-                    if (operand == .bool_literal) control.* = operand.bool_literal;
-                }
                 const entries = try allocator.alloc(u32, callee.inputs.len);
                 defer allocator.free(entries);
                 const Key = struct { reference: ReferenceOperand, kind: Property.Kind };
                 var representatives: std.AutoHashMapUnmanaged(Key, u32) = .empty;
                 defer representatives.deinit(allocator);
-                for (callee.inputs, entries, 0..) |formal, *entry, index| {
+                for (callee.inputs, entries, controls, 0..) |formal, *entry, *control, index| {
                     entry.* = @intCast(index);
                     switch (formal.property.kind) {
-                        .reference_origin, .generation_snapshot, .backing_valid => {},
+                        .control, .reference_origin, .generation_snapshot, .backing_valid => {},
                         else => continue,
                     }
                     const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
-                    const reference = resolveReference(graph, allocator, boundary, snapshots, argument, formal.projections) catch |err| switch (err) {
+                    if (formal.property.kind == .control) {
+                        const operand = graph.node(argument).content;
+                        if (formal.projections.len == 0 and operand == .bool_literal) control.* = operand.bool_literal;
+                        continue;
+                    }
+                    const reference = resolveArgumentReference(graph, allocator, boundary, snapshots, argument, formal) catch |err| switch (err) {
                         error.UnsupportedBody => continue,
                         else => return err,
                     };
@@ -1973,10 +1968,16 @@ pub const ReducedRelocations = struct {
                 break :known (try callee.exactReferenceSourceWithControls(result, path, &query)) orelse return null;
             };
             const argument = namedArgument(graph, arguments, graph.binding(source.binding).name) catch return null;
-            return resolveReference(graph, self.lowering.allocator, boundary, snapshots, argument, source.projections) catch |err| switch (err) {
+            return resolveArgumentReference(graph, self.lowering.allocator, boundary, snapshots, argument, source) catch |err| switch (err) {
                 error.UnsupportedBody => null,
                 else => err,
             };
+        }
+
+        fn resolveArgumentReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, argument: Site, formal: FlowPublication.Port) !ReferenceOperand {
+            const operand = graph.node(argument).content;
+            const moved = operand == .move_value and wholeOwnerResult(graph, graph.binding(formal.binding).ty);
+            return resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) operand.move_value else argument, formal.projections, moved);
         }
 
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
