@@ -1372,25 +1372,35 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, origin, .acquisition_origin, try builder.read(allocator, receipt, ports));
                     try builder.write(allocator, receipt, .acquisition_receipt, try builder.intern(allocator, .absent_receipt));
                     try builder.write(allocator, custody, .custody, try builder.freshIdentity(allocator, .fresh_custody));
-                    const version = try builder.fresh(allocator);
-                    try builder.write(allocator, generation, .generation, version);
-                    if (storage.observation) |observed| {
-                        const backing_origin = coordinates.get(.{ .region = region, .kind = .reference_origin }) orelse return error.InvalidInterface;
-                        const observed_origin = coordinates.get(.{ .region = observed, .kind = .reference_origin }) orelse return error.InvalidInterface;
-                        const observed_version = coordinates.get(.{ .region = observed, .kind = .generation_snapshot }) orelse return error.InvalidInterface;
-                        const observed_backing = coordinates.get(.{ .region = observed, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                        // The coordinate names the backing. The snapshot
-                        // distinguishes separate lifetimes at that coordinate.
+                    try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
+                    if (coordinates.get(.{ .region = region, .kind = .reference_origin })) |backing_origin| {
                         const identity = try builder.intern(allocator, .{ .storage_identity = backing_origin });
                         try builder.write(allocator, backing_origin, .reference_origin, identity);
-                        try builder.write(allocator, observed_origin, .reference_origin, identity);
-                        try builder.write(allocator, observed_version, .generation_snapshot, version);
-                        try builder.write(allocator, observed_backing, .backing_valid, .yes);
                     }
                     try builder.write(allocator, backing, .backing_valid, .yes);
                     try builder.write(allocator, occupancy, .occupancy, .no);
                     try builder.write(allocator, authority, .authority, .yes);
                     try builder.write(allocator, read_authority, .read_authority, .yes);
+                    continue;
+                },
+                .capture_storage => |capture| {
+                    const source = capture.storage;
+                    const destination = capture.observation;
+                    const source_backing = coordinates.get(.{ .region = source, .kind = .backing_valid }) orelse return error.InvalidInterface;
+                    const origin = coordinates.get(.{ .region = source, .kind = .reference_origin }) orelse return error.InvalidInterface;
+                    const version = coordinates.get(.{ .region = source, .kind = .generation }) orelse return error.InvalidInterface;
+                    const observed_origin = coordinates.get(.{ .region = destination, .kind = .reference_origin }) orelse return error.InvalidInterface;
+                    const observed_version = coordinates.get(.{ .region = destination, .kind = .generation_snapshot }) orelse return error.InvalidInterface;
+                    const observed_backing = coordinates.get(.{ .region = destination, .kind = .backing_valid }) orelse return error.InvalidInterface;
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, source_backing, ports),
+                        .expected = true,
+                        .origin = instruction.diagnostic,
+                    })) return builder.sealTerminal(allocator);
+                    const identity = try builder.intern(allocator, .{ .storage_identity = origin });
+                    try builder.write(allocator, observed_origin, .reference_origin, identity);
+                    try builder.write(allocator, observed_version, .generation_snapshot, try builder.read(allocator, version, ports));
+                    try builder.write(allocator, observed_backing, .backing_valid, .yes);
                     continue;
                 },
                 .retire_storage => |region| {
@@ -7572,10 +7582,19 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     const missing: DiagnosticId = @enumFromInt(17);
     const occupied: DiagnosticId = @enumFromInt(18);
     var instructions: elementary.Instruction.Cursor = .{ .remaining = &.{.{
-        .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = occupied, .observation = 2 } },
+        .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = occupied } },
         .diagnostic = missing,
     }} };
-    var effect = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
+    var establishment = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
+    defer establishment.deinit(allocator);
+    const unavailable: DiagnosticId = @enumFromInt(23);
+    var capture_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .capture_storage = .{ .storage = 0, .observation = 2 } },
+        .diagnostic = unavailable,
+    }} };
+    var capture = try EffectSummary.publishInstructions(allocator, &ports, &capture_stream);
+    defer capture.deinit(allocator);
+    var effect = try establishment.then(allocator, &capture);
     defer effect.deinit(allocator);
     const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 2, 2 };
     const previous: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
@@ -7595,6 +7614,9 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .boolean = false },
     };
     var outputs: [ports.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = unavailable }, try capture.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expectEqual(.normal, try establishment.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_observation, outputs[10]);
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, outputs[0]);
     try std.testing.expect(outputs[1].custody != null);
@@ -7719,6 +7741,9 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Value{ .custody = null }, outputs[1]);
     try std.testing.expect(!outputs[3].boolean and !outputs[4].boolean);
     try std.testing.expect(!outputs[5].boolean and !outputs[6].boolean);
+    var capture_after_release = try retired.then(allocator, &capture);
+    defer capture_after_release.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = unavailable }, try capture_after_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     var after_release = try retired.thenAccessInstructions(allocator, &.{access});
     defer after_release.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try after_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));

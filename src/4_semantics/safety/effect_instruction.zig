@@ -197,9 +197,12 @@ pub const Instruction = struct {
             receipt: Property,
             region: u32,
             vacant: DiagnosticId,
-            /// The observation may reside in a different value from the
-            /// backing storage whose generation it captures.
-            observation: ?u32 = null,
+        },
+        /// Snapshot a known storage position without reading its contents.
+        /// The observation can travel independently of the storage custody.
+        capture_storage: struct {
+            storage: u32,
+            observation: u32,
         },
         /// Commit a release after its implementation and access obligations
         /// have been checked. The selected storage must still have custody.
