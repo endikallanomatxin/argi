@@ -1236,6 +1236,17 @@ pub const ReducedRelocations = struct {
                                             defer operations.deinit(allocator);
                                             try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .value_occupied));
                                             try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                            std.mem.reverse(Projection, path.items);
+                                            for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
+                                                for (layout) |leaf| {
+                                                    if (leaf.binding != binding or leaf.property.kind != .acquisition_receipt) continue;
+                                                    if (!try receiptWriteMayOverlap(graph, graph.binding(binding).ty, path.items, leaf.projections)) continue;
+                                                    try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_vacancy_step, .{
+                                                        .target = leaf.property,
+                                                        .action = .{ .require_receipt = false },
+                                                    });
+                                                }
+                                            }
                                             // Bytes of an initialized plain field
                                             // carry no independent safety state.
                                             var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -2156,6 +2167,16 @@ pub const ReducedRelocations = struct {
             };
             for (referencePorts(region), sources) |destination, origin|
                 try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = origin, .action = .copy } } });
+        }
+
+        fn receiptWriteMayOverlap(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, write: []const Projection, receipt: []const Projection) !bool {
+            var parent = ty;
+            for (write[0..@min(write.len, receipt.len)], receipt[0..@min(write.len, receipt.len)]) |left, right| {
+                if (left != .field or right != .field or !recordHasIndependentFields(graph, parent)) return true;
+                if (left.field != right.field) return false;
+                parent = value_shape.projectedType(graph, parent, left) orelse return error.UnsupportedAcquisition;
+            }
+            return true;
         }
 
         fn findValuePort(values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, path: []const Projection, kind: Property.Kind) ?FlowPublication.Port {
