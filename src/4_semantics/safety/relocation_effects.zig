@@ -2240,13 +2240,13 @@ pub const ReducedRelocations = struct {
                         switch (base) {
                             .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
                             .binding_use => |binding| {
-                                // By-value inputs enter fully initialized.
-                                // Moving a tracked owner can revoke that
-                                // fact, so check the owner's current slot.
-                                if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) == null) {
-                                    try pending.append(allocator, field.value);
-                                } else if (ownerRegion(boundary, &.{}, binding)) |region| {
+                                // The same whole-slot fact applies to a
+                                // by-value owner whether it came from an
+                                // input, a constructor, or a previous move.
+                                if (ownerRegion(boundary, snapshots.aggregate_ports, binding)) |region| {
                                     try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .value_occupied));
+                                } else if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) == null) {
+                                    try pending.append(allocator, field.value);
                                 } else if (value_shape.containsCustody(graph, graph.binding(binding).ty)) {
                                     return error.UnsupportedBody;
                                 }

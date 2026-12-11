@@ -2976,6 +2976,30 @@ test "production compositional safety creates and moves lexical owners" {
     });
 }
 
+test "production compositional safety checks local owner field occupancy" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () {}
+        \\)
+        \\main := () -> (.status_code: Int32) {
+        \\    original: Owner = (.number = 42)
+        \\    moved ::= ~original
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "read_initialized_local_owner_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = moved.number\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "read_moved_local_owner_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = original.number\n}" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
 test "production compositional safety rejects cleanup outside the owned receiver" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
