@@ -7685,3 +7685,23 @@ test "compositional historical custody aging remains parametric across calls" {
         try std.testing.expectEqualDeep(count.ageOwner().ageOwner(), output[1].historical_custody);
     }
 }
+
+test "compositional historical custody updates only its partition" {
+    const allocator = std.testing.allocator;
+    const left: Property = .{ .region = 1, .kind = .historical_custody };
+    const right: Property = .{ .region = 2, .kind = .historical_custody };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    const one: elementary.HistoricalCustody = .{ .one = true };
+    const multiple: elementary.HistoricalCustody = .{ .multiple = true };
+    try block.emit(allocator, left, .{ .set_historical_custody = one });
+    var callee = try EffectSummary.publish(allocator, &block, &.{left});
+    defer callee.deinit(allocator);
+    var rebound = try callee.rebind(allocator, &.{ left, right }, &.{0});
+    defer rebound.deinit(allocator);
+    const inputs = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .historical_custody = multiple } };
+    var outputs: [inputs.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try rebound.executeChecked(allocator, &.{ 0, 0 }, &inputs, &outputs, 1));
+    try std.testing.expectEqualDeep(one, outputs[0].historical_custody);
+    try std.testing.expectEqualDeep(multiple, outputs[1].historical_custody);
+}

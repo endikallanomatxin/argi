@@ -50,7 +50,22 @@ pub const Property = struct {
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
-            return !self.isControl() and self != .generation_snapshot and self != .acquisition_receipt and self != .backing_valid and self != .reference_origin and self != .value_custody and self != .value_occupied;
+            // Counts belong to an explicit partition. Aliasing between its
+            // members and another partition cannot overwrite either count.
+            return switch (self) {
+                .control,
+                .local_control,
+                .variant_tag,
+                .generation_snapshot,
+                .acquisition_receipt,
+                .backing_valid,
+                .reference_origin,
+                .value_custody,
+                .value_occupied,
+                .historical_custody,
+                => false,
+                else => true,
+            };
         }
 
         /// Dropping an interface result with a linear obligation needs an
