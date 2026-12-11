@@ -3115,7 +3115,9 @@ test "production compositional safety binds known Virtual receiver effects" {
             \\    cell :: Cell = (.number = 1)
             \\    editor := Virtual#(Editor)($&cell)
             \\    write($&editor, 0)
-            \\    status_code = read(&editor)
+            \\    copy :: Virtual#(Editor) = editor
+            \\    second := copy
+            \\    status_code = read(&second)
             \\}
         }},
     });
@@ -3125,7 +3127,9 @@ test "production compositional safety binds known Virtual receiver effects" {
             \\main := () -> (.status_code: Int32) {
             \\    cell :: Cell
             \\    editor := Virtual#(Editor)($&cell)
-            \\    status_code = read(&editor)
+            \\    copy :: Virtual#(Editor) = editor
+            \\    second := copy
+            \\    status_code = read(&second)
             \\}
         }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
