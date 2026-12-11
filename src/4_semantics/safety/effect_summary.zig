@@ -1681,7 +1681,8 @@ pub const EffectSummary = struct {
                         try pending.append(allocator, output);
                     }
                 }
-                try effect.walkEntryDependencies(allocator, &pending, Mark{ .retained = retained });
+                var live = try effect.walkEntryDependencies(allocator, &pending, Mark{ .retained = retained });
+                live.deinit(allocator);
             }
         }
 
@@ -1937,38 +1938,28 @@ pub const EffectSummary = struct {
     };
 
     fn liveTermsForBinding(self: *const EffectSummary, allocator: std.mem.Allocator, binding: []const u32) !std.DynamicBitSetUnmanaged {
-        var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.nodes.items.len);
-        for (self.checks.items) |check| {
-            live.set(@intFromEnum(check.operand));
-            if (check.other) |other| live.set(@intFromEnum(other));
+        const IgnorePorts = struct {
+            fn visit(_: @This(), _: u32) !void {}
+        };
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        try self.appendOutputRoots(allocator, &pending, self.outputs.items.len, &.{}, binding);
+        return self.walkEntryDependencies(allocator, &pending, IgnorePorts{});
+    }
+
+    fn appendOutputRoots(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), count: usize, framed: []const bool, selection: ?[]const u32) !void {
+        if (!self.has_normal_exit) return;
+        for (self.outputs.items[0..count], 0..) |output, index| {
+            if (index < framed.len and framed[index]) continue;
+            if (selection) |binding| if (binding[index] == discarded_result) continue;
+            try pending.append(allocator, output);
         }
-        for (self.outputs.items, 0..) |output, port| {
-            if (binding[port] != discarded_result) live.set(@intFromEnum(output));
-        }
-        // Producers precede their consumers in a published graph.
-        var index = self.nodes.items.len;
-        while (index > 2) {
-            index -= 1;
-            if (!live.isSet(index)) continue;
-            const node = self.nodes.items[index];
-            if (node == .select) {
-                live.set(@intFromEnum(node.select.value));
-                live.set(@intFromEnum(node.select.fallback));
-            }
-        }
-        return live;
     }
 
     fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !void {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
-        if (self.has_normal_exit) {
-            for (self.outputs.items[0..public_count], 0..) |output, index| {
-                if (index < framed_outputs.len and framed_outputs[index]) continue;
-                if (selection) |binding| if (binding[index] == discarded_result) continue;
-                try pending.append(allocator, output);
-            }
-        }
+        try self.appendOutputRoots(allocator, &pending, public_count, framed_outputs, selection);
         const Validate = struct {
             input_count: usize,
             selection: ?[]const u32,
@@ -1980,16 +1971,17 @@ pub const EffectSummary = struct {
                 }
             }
         };
-        try self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .selection = selection });
+        var live = try self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .selection = selection });
+        live.deinit(allocator);
     }
 
-    fn walkEntryDependencies(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), visitor: anytype) !void {
+    fn walkEntryDependencies(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), visitor: anytype) !std.DynamicBitSetUnmanaged {
         for (self.checks.items) |check| {
             try pending.append(allocator, check.operand);
             if (check.other) |other| try pending.append(allocator, other);
         }
         var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.nodes.items.len);
-        defer seen.deinit(allocator);
+        errdefer seen.deinit(allocator);
         while (pending.pop()) |id| {
             const index = @intFromEnum(id);
             if (seen.isSet(index)) continue;
@@ -2005,6 +1997,7 @@ pub const EffectSummary = struct {
                 .constant, .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
             }
         }
+        return seen;
     }
 
     fn hashNode(node: Node, hashes: []const u64, ports: []const Property) u64 {
