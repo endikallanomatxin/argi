@@ -405,6 +405,7 @@ pub const ReducedRelocations = struct {
                     const call = graph.node(callProjection(graph, value).site).content;
                     break :tracked (owner and (expression == .move_value or expression == .choice_literal or
                         ownerRecordLiteral(graph, binding.ty, value))) or
+                        (borrowed_record and expression == .struct_value_literal) or
                         ((referenceResult(graph, binding.ty) or owner) and !captures_copy and
                             (call == .function_call or call == .virtual_call));
                 } else owner;
@@ -1898,23 +1899,14 @@ pub const ReducedRelocations = struct {
                     if (reverse.items.len != 0 or suffix.len != 0 or call.callee_value != null) return error.UnsupportedBody;
                     current = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
                 },
-                .struct_value_literal => |record| {
-                    if (record.assumed_fields.len != 0) return error.UnsupportedBody;
+                .struct_value_literal => {
                     const projection = reverse.pop() orelse index: {
                         if (suffix.len == 0) return error.UnsupportedBody;
                         const first = suffix[0];
                         suffix = suffix[1..];
                         break :index first;
                     };
-                    if (projection != .field) return error.UnsupportedBody;
-                    const index = projection.field;
-                    const ty = graph.node(current).ty orelse return error.UnsupportedBody;
-                    const shape = value_shape.describe(graph, ty);
-                    if (shape != .record or index >= shape.record.len) return error.UnsupportedBody;
-                    const name = graph.text(graph.fields.items[shape.record.start + index].name);
-                    current = for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field| {
-                        if (std.mem.eql(u8, name, graph.text(field.name))) break field.value;
-                    } else return error.UnsupportedBody;
+                    current = try literalField(graph, current, projection);
                 },
                 .binding_use => |binding| {
                     if (!owner_move and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
@@ -2068,6 +2060,17 @@ pub const ReducedRelocations = struct {
             return valueFact(graph, ty) == .initialization;
         }
 
+        fn literalField(graph: *const Graph.GlobalSemanticGraph, site: Site, projection: Projection) !Site {
+            const node = graph.node(site);
+            if (node.content != .struct_value_literal or projection != .field) return error.UnsupportedBody;
+            const literal = node.content.struct_value_literal;
+            if (literal.assumed_fields.len != 0) return error.UnsupportedBody;
+            const shape = value_shape.describe(graph, node.ty orelse return error.UnsupportedBody);
+            if (shape != .record or projection.field >= shape.record.len) return error.UnsupportedBody;
+            const name = graph.fields.items[shape.record.start + projection.field].name;
+            return namedArgument(graph, graph.value_fields.items[literal.fields.start..][0..literal.fields.len], name);
+        }
+
         fn requireProjectedPlainValue(
             self: *Publisher,
             allocator: std.mem.Allocator,
@@ -2093,12 +2096,7 @@ pub const ReducedRelocations = struct {
                     try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.read_occupancy_step, booleanCheck(value.property.region, value.property.kind));
                     return;
                 }
-                if (node.content != .struct_value_literal or remaining[0] != .field) return error.UnsupportedBody;
-                const shape = value_shape.describe(graph, node.ty orelse return error.UnsupportedBody);
-                if (shape != .record or remaining[0].field >= shape.record.len) return error.UnsupportedBody;
-                const name = graph.fields.items[shape.record.start + remaining[0].field].name;
-                const literal = node.content.struct_value_literal.fields;
-                current = try namedArgument(graph, graph.value_fields.items[literal.start..][0..literal.len], name);
+                current = try literalField(graph, current, remaining[0]);
                 remaining = remaining[1..];
             }
             try self.requirePlainValue(allocator, graph, current, inputs, boundary, snapshots, locals, ports, sites, operations);

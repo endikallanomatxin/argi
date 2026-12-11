@@ -3264,6 +3264,14 @@ test "production compositional safety publishes individually written record fiel
         .name = "record_result_field_initialization",
         .files = &.{.{ .path = "main.rg", .code = initialized }},
     }, .{}));
+    const bundled = prefix ++ "\n" ++
+        \\    intermediate: Envelope = (.inner = (.borrow = source, .number = 0))
+        \\    result = intermediate
+    ++ "\n" ++ suffix;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "record_result_from_local_aggregate",
+        .files = &.{.{ .path = "main.rg", .code = bundled }},
+    }, .{}));
     _ = try environment.check(.{
         .name = "record_result_field_missing_on_one_branch",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    if number < 0 { result.inner.number = number }\n" ++ suffix }},
