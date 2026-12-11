@@ -723,7 +723,7 @@ pub const EffectSummary = struct {
 
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged) !TermCopy {
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, first_receipt_result: ?usize) !TermCopy {
             const start = self.effect.nodes.items.len;
             const source_count = source.nodes.items.len;
             const copied_count = if (live) |roots|
@@ -748,8 +748,17 @@ pub const EffectSummary = struct {
                 var node = original;
                 var changed = false;
                 switch (node) {
-                    .input => |*port| if (binding) |coordinates| {
-                        port.* = coordinates[port.*];
+                    .input => |port| {
+                        if (first_receipt_result) |first| {
+                            if (port >= first and source.ports[port].kind == .acquisition_receipt) {
+                                // A result slot belongs to the callee until return.
+                                // Its caller destination is checked at publication.
+                                node = .absent_receipt;
+                            }
+                        }
+                        if (node == .input) {
+                            if (binding) |coordinates| node.input = coordinates[port];
+                        }
                     },
                     .select => |*select| {
                         select.value = copy.root(select.value);
@@ -1557,7 +1566,7 @@ pub const EffectSummary = struct {
         defer builder.check_hashes.deinit(allocator);
         try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
         var prior: Builder.TermCopy = undefined;
-        if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null, null);
+        if (prefix) |effect| prior = try builder.copyTerms(allocator, effect, null, null, null, null);
         defer if (prefix != null) prior.deinit(allocator);
         if (prefix) |effect| {
             _ = try prior.reduce(&builder, allocator);
@@ -1568,7 +1577,7 @@ pub const EffectSummary = struct {
                 return builder.seal(allocator);
             }
         }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live);
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, if (result_receipts) |results| results.input_count else null);
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
@@ -2104,10 +2113,10 @@ pub const EffectSummary = struct {
             try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
             const yes_effect = if (a.expected) first else second;
             const no_effect = if (a.expected) second else first;
-            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null);
+            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null);
             defer yes.deinit(allocator);
             _ = try yes.reduce(&builder, allocator);
-            var no = try builder.copyTerms(allocator, no_effect, null, null, null);
+            var no = try builder.copyTerms(allocator, no_effect, null, null, null, null);
             defer no.deinit(allocator);
             _ = try no.reduce(&builder, allocator);
             for (yes_effect.checks.items[0..common]) |check| {
@@ -6188,7 +6197,7 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, prior_generation);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -6219,7 +6228,7 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -6247,7 +6256,7 @@ test "sparse compositional graph reduces copied alias and control predicates aft
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null, null);
     defer copy.deinit(allocator);
     try copy.connectEntries(&target, allocator, null, null);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -6287,7 +6296,7 @@ test "sparse compositional graph checks a copied caller control before publishin
     defer target.interned.deinit(allocator);
     defer target.passed.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, caller.nodes.items);
-    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller, null);
+    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller, null, null);
     defer copy.deinit(allocator);
     _ = try copy.reduce(&target, allocator);
     try std.testing.expect(!try copy.recordChecks(&target, allocator, &callee.effect));
@@ -6313,9 +6322,9 @@ test "sparse compositional graph reduces repeated predicates across intervening 
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var first = try target.copyTerms(allocator, &source.effect, null, null, null);
+    var first = try target.copyTerms(allocator, &source.effect, null, null, null, null);
     defer first.deinit(allocator);
-    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
+    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
     defer second.deinit(allocator);
     try second.connectInput(&target, allocator, input, first.root(output));
     _ = try second.reduce(&target, allocator);
@@ -6386,7 +6395,7 @@ test "sparse compositional graph keeps producers before consumers after binding"
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 3), try copy.reduce(&target, allocator));
@@ -7190,7 +7199,6 @@ test "compositional receipt results require a vacant caller destination" {
     const ports = [_]Property{receipt};
     var block: InstructionList = .{};
     defer block.deinit(allocator);
-    try block.emit(allocator, receipt, .clear_receipt);
     try block.emit(allocator, receipt, .fresh);
     var callee = try EffectSummary.publish(allocator, &block, &ports);
     defer callee.deinit(allocator);
