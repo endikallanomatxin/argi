@@ -1803,6 +1803,20 @@ pub const EffectSummary = struct {
             while (index.get(key)) |candidate| : (key.collision += 1) {
                 if (try self.effects.items[candidate].sameEffect(allocator, &owned)) return;
             }
+            // A trailing silent guard can only remove normal transitions.
+            // Compare all surviving roots together so the proof also preserves
+            // fresh-name correlations between earlier checks and outputs.
+            if (owned.has_normal_exit) {
+                var prefix = owned;
+                prefix.owner = null;
+                while (prefix.checks.items.len != 0 and prefix.checks.getLast().origin == null) {
+                    prefix.checks.items.len -= 1;
+                    var covering: EffectKey = .{ .hash = try prefix.hashRoots(allocator) };
+                    while (index.get(covering)) |candidate| : (covering.collision += 1) {
+                        if (try self.effects.items[candidate].sameEffect(allocator, &prefix)) return;
+                    }
+                }
+            }
             try self.effects.ensureUnusedCapacity(allocator, 1);
             try index.put(allocator, key, self.effects.items.len);
             self.effects.appendAssumeCapacity(owned.share());
@@ -1883,9 +1897,14 @@ pub const EffectSummary = struct {
     fn rootHash(self: *const EffectSummary) !u64 {
         const owner = self.owner.?;
         if (owner.hash) |cached| return cached;
+        const result = try self.hashRoots(owner.lifetime.allocator);
+        owner.hash = result;
+        return result;
+    }
+
+    fn hashRoots(self: *const EffectSummary, allocator: std.mem.Allocator) !u64 {
         var inline_hashes: [64]u64 = undefined;
         const count = self.nodes.items.len;
-        const allocator = owner.lifetime.allocator;
         const hashes = if (count <= inline_hashes.len) inline_hashes[0..count] else try allocator.alloc(u64, count);
         defer if (count > inline_hashes.len) allocator.free(hashes);
         for (self.nodes.items, 0..) |node, index|
@@ -1897,9 +1916,7 @@ pub const EffectSummary = struct {
         std.hash.autoHash(&hash, self.outputs.items.len);
         for (self.outputs.items) |output|
             std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
-        const result = hash.final();
-        owner.hash = result;
-        return result;
+        return hash.final();
     }
 
     // Frame a port only if no arm mentions it and no write can
@@ -5210,6 +5227,33 @@ test "sparse compositional graph factors complementary control exits" {
         defer bound.deinit(allocator);
         try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, bound.exitLeaf(0, &.{ 0, 1 }, null).?);
     }
+}
+
+test "sparse compositional graph subsumes a backedge with a stricter silent guard" {
+    const allocator = std.testing.allocator;
+    const flag: Property = .{ .region = 0, .kind = .local_control };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, flag, .{ .require = true });
+    try block.emit(allocator, flag, .{ .set = true });
+    var guarded = try EffectSummary.publishBlock(allocator, &block, &.{flag}, 0);
+    defer guarded.deinit(allocator);
+    const assignment: InstructionList = .{ .operations = .fromOwnedSlice(block.operations.items[1..]) };
+    var unconditional = try EffectSummary.publishBlock(allocator, &assignment, &.{flag}, null);
+    defer unconditional.deinit(allocator);
+
+    var closure = try EffectSummary.closeIterations(allocator, &.{flag}, &.{ &unconditional, &guarded });
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+
+    block.operations.items[0].diagnostic = @enumFromInt(17);
+    var checked = try EffectSummary.publishBlock(allocator, &block, &.{flag}, null);
+    defer checked.deinit(allocator);
+    var with_failure = try EffectSummary.closeIterations(allocator, &.{flag}, &.{ &unconditional, &checked });
+    defer with_failure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), with_failure.effects.items.len);
+    var output: [1]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), with_failure.effects.items[2].apply(&.{0}, &.{false}, &output));
 }
 
 test "sparse compositional graph factors independent decisions before the next join" {
