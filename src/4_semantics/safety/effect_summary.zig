@@ -2167,7 +2167,8 @@ pub const EffectSummary = struct {
                     for (effect.outputs.items, 0..) |output, index| {
                         // Forwarding leaves an outstanding receipt at the
                         // boundary unless the graph proves its absence.
-                        if (effect.ports[index].kind == .acquisition_receipt and !effect.exitHasNoReceipt(index))
+                        if ((effect.ports[index].kind == .acquisition_receipt and !effect.exitHasNoReceipt(index)) or
+                            (effect.ports[index].kind == .historical_custody and !effect.exitHasNoHistoricalCustody(index)))
                             retained.set(index);
                         if (effect.exitForwardsEntry(index)) continue;
                         retained.set(index);
@@ -2444,11 +2445,8 @@ pub const EffectSummary = struct {
                     (if (selection) |binding| binding[port] == discarded_result else false);
                 if (omitted and property.kind == .acquisition_receipt and !self.exitHasNoReceipt(port))
                     return error.OutstandingAcquisitionReceipt;
-                if (omitted and property.kind == .historical_custody) {
-                    const value = self.nodes.items[@intFromEnum(self.outputs.items[port])];
-                    if (value != .historical_custody or !elementary.HistoricalCustody.empty.covers(value.historical_custody))
-                        return error.OutstandingHistoricalCustody;
-                }
+                if (omitted and property.kind == .historical_custody and !self.exitHasNoHistoricalCustody(port))
+                    return error.OutstandingHistoricalCustody;
             }
         }
         var pending: std.ArrayList(Id) = .empty;
@@ -3185,6 +3183,11 @@ pub const EffectSummary = struct {
             if (operand == .input and operand.input == input) return true;
         }
         return false;
+    }
+
+    fn exitHasNoHistoricalCustody(self: *const EffectSummary, port: usize) bool {
+        const value = self.nodes.items[@intFromEnum(self.outputs.items[port])];
+        return value == .historical_custody and elementary.HistoricalCustody.empty.covers(value.historical_custody);
     }
 
     fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
@@ -7524,8 +7527,8 @@ test "compositional historical custody inclusion preserves other effects" {
 
 test "compositional historical custody reaches closure under aging" {
     const allocator = std.testing.allocator;
-    const history: Property = .{ .region = 1, .kind = .historical_custody };
-    const recent: Property = .{ .region = 1, .kind = .value_custody };
+    const history: Property = .{ .region = Property.lexicalRegion(1), .kind = .historical_custody };
+    const recent: Property = .{ .region = Property.lexicalRegion(1), .kind = .value_custody };
     const ports = [_]Property{ history, recent };
     var block: InstructionList = .{};
     defer block.deinit(allocator);
@@ -7547,6 +7550,11 @@ test "compositional historical custody reaches closure under aging" {
     var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &enter, &loop, &.{} }, 0, 2);
     defer closed.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), closed.effects.items.len);
+    try std.testing.expectError(error.OutstandingHistoricalCustody, closed.projectBoundary(allocator, &.{}, 0, &.{}));
+    var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
+    defer observed.deinit(allocator);
+    try closed.includeObservedPorts(allocator, &observed);
+    try std.testing.expect(observed.isSet(0));
     const counts = [_]elementary.HistoricalCustody{ .empty, .{ .one = true }, .{ .multiple = true } };
     for (closed.effects.items, counts) |*effect, expected| {
         try std.testing.expectEqualDeep(expected, effect.exitLeaf(0, &.{ 0, 0 }, null).?.historical_custody);
