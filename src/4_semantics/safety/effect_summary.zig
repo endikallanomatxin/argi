@@ -15,6 +15,7 @@ pub const EffectSummary = struct {
         constant: bool,
         input: u32,
         fresh: u32,
+        fresh_receipt: u32,
         fresh_custody: u32,
         vacant_custody,
         absent_observation,
@@ -310,7 +311,7 @@ pub const EffectSummary = struct {
             const left_node = self.effect.nodes.items[@intFromEnum(left)];
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
             if (left_node == .select or right_node == .select) return null;
-            if (left_node == .fresh or right_node == .fresh) return .no;
+            if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
             if (left_node == .input and right_node == .input and
                 self.effect.ports[left_node.input].kind.followsStorageAlias() and
                 self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
@@ -450,13 +451,13 @@ pub const EffectSummary = struct {
         }
 
         fn fresh(self: *Builder, allocator: std.mem.Allocator) !Id {
-            return self.freshIdentity(allocator, false);
+            return self.freshIdentity(allocator, .fresh);
         }
 
-        fn freshIdentity(self: *Builder, allocator: std.mem.Allocator, custody: bool) !Id {
+        fn freshIdentity(self: *Builder, allocator: std.mem.Allocator, comptime kind: enum { fresh, fresh_custody, fresh_receipt }) !Id {
             const name = self.next_fresh;
             self.next_fresh = std.math.add(u32, name, 1) catch return error.GraphTooLarge;
-            return self.intern(allocator, if (custody) .{ .fresh_custody = name } else .{ .fresh = name });
+            return self.intern(allocator, @unionInit(Node, @tagName(kind), name));
         }
 
         fn intern(self: *Builder, allocator: std.mem.Allocator, original: Node) !Id {
@@ -689,7 +690,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .fresh, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
+                    .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -747,7 +748,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .fresh, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
+                                    .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -756,7 +757,7 @@ pub const EffectSummary = struct {
                             (select.control and boundControl(select.read) != null) or
                             (!select.control and self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) != null);
                     },
-                    .fresh, .fresh_custody => |*name| {
+                    .fresh, .fresh_receipt, .fresh_custody => |*name| {
                         name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
                         const next = std.math.add(u32, name.*, 1) catch return error.GraphTooLarge;
                         self.next_fresh = @max(self.next_fresh, next);
@@ -1264,8 +1265,8 @@ pub const EffectSummary = struct {
                 .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
-                        .fresh => try builder.fresh(allocator),
-                        .acquire_custody => try builder.freshIdentity(allocator, true),
+                        .fresh => if (property.kind == .acquisition_receipt) try builder.freshIdentity(allocator, .fresh_receipt) else try builder.fresh(allocator),
+                        .acquire_custody => try builder.freshIdentity(allocator, .fresh_custody),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .clear_observation => switch (property.kind) {
                             .reference_origin, .generation_snapshot => try builder.intern(allocator, .absent_observation),
@@ -1550,7 +1551,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .fresh, .fresh_custody, .select, .vacant_custody, .absent_observation => false,
+            .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation => false,
         };
     }
 
@@ -1736,7 +1737,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .input, .constant, .vacant_custody, .absent_observation => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .select, .fresh, .fresh_custody => false,
+                .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -1980,7 +1981,7 @@ pub const EffectSummary = struct {
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
-                .constant, .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
+                .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => {},
             }
         }
         return seen;
@@ -1994,7 +1995,7 @@ pub const EffectSummary = struct {
             .constant => |value| std.hash.autoHash(&hash, value),
             .input => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
-            .fresh, .fresh_custody, .vacant_custody, .absent_observation => {},
+            .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => {},
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -2354,8 +2355,11 @@ pub const EffectSummary = struct {
                 .constant => |value| if (value != right.constant) return false,
                 .vacant_custody, .absent_observation => {},
                 .input => |port| if (port != right.input) return false,
-                .fresh, .fresh_custody => |name| {
-                    const right_name = if (right == .fresh) right.fresh else right.fresh_custody;
+                .fresh, .fresh_receipt, .fresh_custody => |name| {
+                    const right_name = switch (right) {
+                        .fresh, .fresh_receipt, .fresh_custody => |value| value,
+                        else => unreachable,
+                    };
                     const binding = try fresh_names.getOrPut(allocator, name);
                     if (binding.found_existing) {
                         if (binding.value_ptr.* != right_name) return false;
@@ -2390,7 +2394,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .fresh, .fresh_custody, .vacant_custody, .absent_observation => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -2420,6 +2424,7 @@ pub const EffectSummary = struct {
         reference_origin: u32,
         absent_observation,
         generation: struct { invocation: u64, name: u64 },
+        acquisition_receipt: struct { invocation: u64, name: u64 },
     };
 
     fn readEntry(input: anytype, port: u32, property: Property) Value {
@@ -2434,6 +2439,7 @@ pub const EffectSummary = struct {
             .absent_observation => .absent_observation,
             .input => |port| readEntry(input, port, self.ports[port]),
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
+            .fresh_receipt => |name| .{ .acquisition_receipt = .{ .invocation = invocation, .name = name } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
             .select => unreachable,
         };
@@ -2517,7 +2523,8 @@ pub const EffectSummary = struct {
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .reference_origin => if (formal.kind != .reference_origin) return error.InvalidInterface,
                 .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
-                .generation => if (!formal.kind.isGeneration() and formal.kind != .acquisition_receipt) return error.InvalidInterface,
+                .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
+                .acquisition_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
             if (formal.kind.isControl()) continue;
@@ -2701,6 +2708,7 @@ pub const EffectSummary = struct {
         entry: Property,
         boolean: bool,
         fresh: u32,
+        fresh_receipt: u32,
         fresh_custody: u32,
         vacant_custody,
         absent_observation,
@@ -2714,6 +2722,7 @@ pub const EffectSummary = struct {
             .input => |index| .{ .entry = self.ports[index] },
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
+            .fresh_receipt => |name| .{ .fresh_receipt = name },
             .fresh_custody => |name| .{ .fresh_custody = name },
             .vacant_custody => .vacant_custody,
             .absent_observation => .absent_observation,
@@ -6424,11 +6433,13 @@ test "compositional acquisition receipts remain distinct from storage generation
     defer composed.deinit(allocator);
 
     const prior: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const prior_receipt: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } };
     var output: [ports.len]EffectSummary.Value = undefined;
-    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior, prior, prior }, &output, 1));
+    try std.testing.expectEqual(.normal, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, prior_receipt, prior }, &output, 1));
     try std.testing.expectEqualDeep(output[0], output[1]);
-    try std.testing.expect(!std.meta.eql(prior, output[0]));
+    try std.testing.expect(!std.meta.eql(prior_receipt, output[0]));
     try std.testing.expectEqualDeep(prior, output[2]);
+    try std.testing.expectError(error.InvalidInterface, composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior, prior_receipt, prior }, &output, 1));
 
     var counterfeit: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = generation, .source = receipt, .action = .copy } },
