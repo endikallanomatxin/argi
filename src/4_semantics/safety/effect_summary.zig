@@ -2583,12 +2583,27 @@ pub const EffectSummary = struct {
     }
 
     fn resolveControlTerm(self: *const EffectSummary, root: Id, controls: []const ?bool) Node {
+        return self.resolveControlTermWithJoin(root, controls, true);
+    }
+
+    fn resolveControlTermWithJoin(self: *const EffectSummary, root: Id, controls: []const ?bool, join: bool) Node {
         var id = root;
         while (true) {
             const node = self.nodes.items[@intFromEnum(id)];
             if (node != .select or !node.select.control or node.select.read >= controls.len) return node;
-            const value = controls[node.select.read] orelse return node;
-            id = if (value) node.select.value else node.select.fallback;
+            if (controls[node.select.read]) |value| {
+                id = if (value) node.select.value else node.select.fallback;
+            } else {
+                // Both arms may reduce to the same entry after applying
+                // the known controls below this decision.
+                if (!join) return node;
+                const yes = self.resolveControlTermWithJoin(node.select.value, controls, false);
+                const no = self.resolveControlTermWithJoin(node.select.fallback, controls, false);
+                return switch (yes) {
+                    .input, .constant => if (std.meta.eql(yes, no)) yes else node,
+                    else => node,
+                };
+            }
         }
     }
 
@@ -4282,6 +4297,25 @@ test "sparse compositional graph composes a guarded loop closure with its exit" 
         try std.testing.expectEqual(should_fail, failure);
         try std.testing.expectEqual(!should_fail, normal);
     }
+}
+
+test "sparse compositional graph recognizes a uniform observation after binding controls" {
+    const nodes = [_]EffectSummary.Node{
+        .{ .constant = false },
+        .{ .constant = true },
+        .{ .input = 2 },
+        .{ .input = 3 },
+        .{ .select = .{ .control = true, .read = 1, .write = 1, .value = @enumFromInt(2), .fallback = @enumFromInt(3) } },
+        .{ .select = .{ .control = true, .read = 0, .write = 0, .value = @enumFromInt(4), .fallback = @enumFromInt(2) } },
+    };
+    var storage = nodes;
+    var outputs = [_]EffectSummary.Id{@enumFromInt(5)};
+    const effect: EffectSummary = .{
+        .nodes = .fromOwnedSlice(&storage),
+        .outputs = .fromOwnedSlice(&outputs),
+    };
+    try std.testing.expectEqual(@as(?u32, 2), effect.exitEntryCoordinateWithControls(0, &.{ null, true }));
+    try std.testing.expectEqual(null, effect.exitEntryCoordinateWithControls(0, &.{ null, false }));
 }
 
 test "sparse compositional graph composes correlated control alternatives" {
