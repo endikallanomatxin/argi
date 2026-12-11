@@ -315,20 +315,21 @@ pub const EffectSummary = struct {
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
-            if (left_node == .input and right_node == .input) {
-                const a = self.effect.ports[left_node.input];
-                const b = self.effect.ports[right_node.input];
-                // These ports name the storage of distinct frame slots.
-                // Transported origins are values in non-lexical ports.
-                if (a.kind == .reference_origin and b.kind == .reference_origin and
-                    Property.isLexicalRegion(a.region) and Property.isLexicalRegion(b.region))
-                    return .no;
-            }
+            if ((left_node == .absent_observation and self.isLexicalOrigin(right_node)) or
+                (right_node == .absent_observation and self.isLexicalOrigin(left_node))) return .no;
+            // Distinct lexical origin inputs name distinct frame slots.
+            if (self.isLexicalOrigin(left_node) and self.isLexicalOrigin(right_node)) return .no;
             if (left_node == .input and right_node == .input and
                 self.effect.ports[left_node.input].kind.followsStorageAlias() and
                 self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
                 self.known_alias.get(aliasRegion(self.effect.ports, left_node.input), aliasRegion(self.effect.ports, right_node.input)) == true) return .yes;
             return null;
+        }
+
+        fn isLexicalOrigin(self: *const Builder, node: Node) bool {
+            if (node != .input) return false;
+            const port = self.effect.ports[node.input];
+            return port.kind == .reference_origin and Property.isLexicalRegion(port.region);
         }
 
         fn reduceIdentityCheck(self: *Builder, allocator: std.mem.Allocator, left: Id, right: Id) !?Id {
@@ -1314,6 +1315,14 @@ pub const EffectSummary = struct {
                     };
                     try builder.write(allocator, port, property.kind, value);
                 },
+                .require_observation => {
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = false,
+                        .origin = instruction.diagnostic,
+                        .other = try builder.intern(allocator, .absent_observation),
+                    })) return builder.sealTerminal(allocator);
+                },
                 .require => |expected| {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const operand = try builder.read(allocator, port, ports);
@@ -1838,7 +1847,10 @@ pub const EffectSummary = struct {
                 .other = target.origin,
                 .action = .{ .require_identity = true },
             } } };
-            var stream: elementary.Instruction.Cursor = .{ .remaining = &.{comparison} };
+            var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+                comparison,
+                .{ .operation = .{ .property = .{ .target = origin, .action = .require_observation } }, .diagnostic = unresolved },
+            } };
             var matching = try self.publishOnInterface(allocator, &stream);
             defer matching.deinit(allocator);
             var guarded = try self.thenCompatible(allocator, &matching, null);
@@ -2343,7 +2355,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_identity, .require_receipt => {},
+                .require, .require_identity, .require_receipt, .require_observation => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -7082,11 +7094,13 @@ test "compositional origin dispatch checks current storage and rejects unknown t
         .{ .failure = @enumFromInt(0) },
         .{ .failure = @enumFromInt(17) },
     };
-    for (expected, 1..) |wanted, selected| {
+    for (0..4) |index| {
+        const selected = index + 1;
+        const wanted = expected[@min(index, 2)];
         const input = [_]EffectSummary.Value{
-            .{ .reference_origin = @intCast(selected) },
+            if (index == 3) .absent_observation else .{ .reference_origin = @intCast(selected) },
             generation,
-            .{ .reference_origin = 1 },
+            if (index == 3) .absent_observation else .{ .reference_origin = 1 },
             .{ .reference_origin = 2 },
             generation,
             generation,
