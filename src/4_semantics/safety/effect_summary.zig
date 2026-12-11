@@ -716,8 +716,8 @@ pub const EffectSummary = struct {
                 // retained root. Keep their translation slots without copying.
                 if (binding) |coordinates| {
                     const discarded = switch (node) {
-                        .input => |port| coordinates[port] == discarded_port,
-                        .select => |select| coordinates[select.read] == discarded_port or coordinates[select.write] == discarded_port,
+                        .input => |port| coordinates[port] == discarded_result,
+                        .select => |select| coordinates[select.read] == discarded_result or coordinates[select.write] == discarded_result,
                         else => false,
                     };
                     if (discarded) {
@@ -1319,8 +1319,6 @@ pub const EffectSummary = struct {
         return std.math.maxInt(u32) - @as(u32, @intFromBool(value));
     }
 
-    const discarded_port = std.math.maxInt(u32) - 2;
-
     fn boundControl(port: u32) ?Id {
         if (port == literalControlBinding(false)) return .no;
         if (port == literalControlBinding(true)) return .yes;
@@ -1362,10 +1360,22 @@ pub const EffectSummary = struct {
     }
 
     pub fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len);
+    }
+
+    pub const discarded_result = std.math.maxInt(u32) - 2;
+
+    pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize) !EffectSummary {
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, input_count);
+    }
+
+    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize) !EffectSummary {
         if (prefix) |effect| {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
-        if (binding.len != self.ports.len) return error.InvalidInterface;
+        if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
+        if (std.mem.indexOfScalar(u32, binding, discarded_result) != null)
+            try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
         if (self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
@@ -1385,7 +1395,12 @@ pub const EffectSummary = struct {
         }
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
-        for (self.ports, binding) |formal, index| {
+        for (self.ports, binding, 0..) |formal, index, ordinal| {
+            if (index == discarded_result) {
+                if (ordinal < input_count or formal.kind.followsStorageAlias() or formal.kind.isCustody())
+                    return error.ObservableInput;
+                continue;
+            }
             if (boundControl(index) != null) {
                 if (!formal.kind.isControl()) return error.InvalidInterface;
                 continue;
@@ -1468,7 +1483,7 @@ pub const EffectSummary = struct {
         var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
-            if (port == discarded_port or boundControl(port) != null) continue;
+            if (port == discarded_result or boundControl(port) != null) continue;
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
             if (ports[port].kind == .generation_snapshot) {
                 // Two formal observations can be copied from the same
@@ -1485,7 +1500,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
-                if (port == discarded_port or boundControl(port) != null or !ports[port].kind.followsStorageAlias()) continue;
+                if (port == discarded_result or boundControl(port) != null or !ports[port].kind.followsStorageAlias()) continue;
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 try changed.getPtr(ports[port].kind).append(allocator, port);
@@ -1669,14 +1684,6 @@ pub const EffectSummary = struct {
         /// Retain an ordered subset of the interface. An omitted port must
         /// be framed, and no retained output or check may depend on it.
         pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
-            return self.projectPorts(allocator, ports, null);
-        }
-
-        pub fn projectResults(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize) !Closure {
-            return self.projectPorts(allocator, ports, input_count);
-        }
-
-        fn projectPorts(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, result_start: ?usize) !Closure {
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             if (self.effects.items.len == 0) return result;
@@ -1688,30 +1695,19 @@ pub const EffectSummary = struct {
                 if (retained < ports.len and std.meta.eql(property, ports[retained])) {
                     coordinate.* = @intCast(retained);
                     retained += 1;
-                } else coordinate.* = discarded_port;
+                } else coordinate.* = discarded_result;
             }
             if (retained != ports.len) return error.InvalidInterface;
-            const input_count = result_start orelse source_ports.len;
-            if (input_count > source_ports.len) return error.InvalidInterface;
-            if (result_start != null) {
-                for (binding[0..input_count]) |coordinate| {
-                    if (coordinate == discarded_port) return error.InvalidInterface;
-                }
-                for (source_ports[input_count..], binding[input_count..]) |property, coordinate| {
-                    if (coordinate == discarded_port and (property.kind.followsStorageAlias() or property.kind.isCustody()))
-                        return error.ObservableInput;
-                }
-            }
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
                 if (effect.has_normal_exit) {
-                    for (binding[0..input_count], 0..) |coordinate, formal| {
-                        if (coordinate == discarded_port and !effect.exitForwardsEntry(formal)) return error.ObservableInput;
+                    for (binding, 0..) |coordinate, formal| {
+                        if (coordinate == discarded_result and !effect.exitForwardsEntry(formal)) return error.ObservableInput;
                     }
                 }
-                effect.checkLocalProjection(allocator, source_ports.len, input_count, &.{}, binding) catch |err| {
+                effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
                     if (err == error.UninitializedLocalValue) return error.ObservableInput;
                     return err;
                 };
@@ -1942,7 +1938,7 @@ pub const EffectSummary = struct {
         if (self.has_normal_exit) {
             for (self.outputs.items[0..public_count], 0..) |output, index| {
                 if (index < framed_outputs.len and framed_outputs[index]) continue;
-                if (selection) |binding| if (binding[index] == discarded_port) continue;
+                if (selection) |binding| if (binding[index] == discarded_result) continue;
                 try pending.append(allocator, output);
             }
         }
@@ -1953,7 +1949,7 @@ pub const EffectSummary = struct {
             fn visit(self_: @This(), port: u32) !void {
                 if (port >= self_.input_count) return error.UninitializedLocalValue;
                 if (self_.selection) |binding| {
-                    if (binding[port] == discarded_port) return error.UninitializedLocalValue;
+                    if (binding[port] == discarded_result) return error.UninitializedLocalValue;
                 }
             }
         };
@@ -6222,10 +6218,10 @@ test "sparse compositional graph projects only unobserved ports" {
 
     // The same write can be dropped when it belongs to a result, while
     // the check of an input is still required.
-    var discarded_result = try alternatives.projectResults(allocator, ports[0..3], 3);
+    var discarded_result = try effect.composeCall(allocator, ports[0..3], &.{ 0, 1, 2, EffectSummary.discarded_result }, null, null, 3);
     defer discarded_result.deinit(allocator);
-    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), discarded_result.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, false, false }, &output));
-    try std.testing.expectEqual(null, discarded_result.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, false, true }, &output));
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), discarded_result.apply(&.{ 0, 1, 2 }, &.{ false, false, false }, &output));
+    try std.testing.expectEqual(null, discarded_result.apply(&.{ 0, 1, 2 }, &.{ false, false, true }, &output));
     try std.testing.expectEqual([3]bool{ false, false, true }, output);
 }
 

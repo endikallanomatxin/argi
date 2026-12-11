@@ -612,26 +612,9 @@ pub const ReducedRelocations = struct {
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
                             } else null;
-                            var projected: ?EffectSummary.Closure = null;
-                            defer if (projected) |*closure| closure.deinit(allocator);
-                            var outputs: std.ArrayList(FlowPublication.Port) = .empty;
-                            defer outputs.deinit(allocator);
-                            for (callee.outputs) |port| {
-                                if (port.binding == selected_result) {
-                                    try outputs.append(allocator, port);
-                                } else if (port.property.kind.isCustody()) return error.UnsupportedBody;
-                            }
-                            if (outputs.items.len != callee.outputs.len and callee.effects.effects.items.len != 0) {
-                                const source_ports = callee.effects.effects.items[0].ports;
-                                var retained: std.ArrayList(Property) = .empty;
-                                defer retained.deinit(allocator);
-                                try retained.appendSlice(allocator, source_ports[0..callee.inputs.len]);
-                                for (outputs.items) |port| try retained.append(allocator, port.property);
-                                projected = try callee.effects.projectResults(allocator, retained.items, callee.inputs.len);
-                            }
-                            const alternatives = if (projected) |*closure| closure.effects.items else callee.effects.effects.items;
+                            const alternatives = callee.effects.effects.items;
                             const formal_inputs = callee.inputs;
-                            const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.items.len);
+                            const mapping = try allocator.alloc(u32, formal_inputs.len + callee.outputs.len);
                             defer allocator.free(mapping);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
                                 const formal_name = graph.binding(formal.binding).name;
@@ -700,7 +683,12 @@ pub const ReducedRelocations = struct {
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }
-                            for (outputs.items, mapping[formal_inputs.len..]) |formal, *slot| {
+                            for (callee.outputs, mapping[formal_inputs.len..]) |formal, *slot| {
+                                if (formal.binding != selected_result) {
+                                    if (formal.property.kind.isCustody()) return error.UnsupportedBody;
+                                    slot.* = EffectSummary.discarded_result;
+                                    continue;
+                                }
                                 const update = write.?;
                                 slot.* = blk: {
                                     if (update.kind == .reference or update.kind == .owner) {
@@ -750,10 +738,10 @@ pub const ReducedRelocations = struct {
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
-                                var bound = try alternative.composeBound(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
+                                var bound = try alternative.composeCall(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
-                                });
+                                }, formal_inputs.len);
                                 if (block.action == .condition) {
                                     var call_effect = bound;
                                     defer call_effect.deinit(allocator);
