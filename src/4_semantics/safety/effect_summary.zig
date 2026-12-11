@@ -2046,6 +2046,10 @@ pub const EffectSummary = struct {
                 defer pending.deinit(allocator);
                 if (effect.has_normal_exit) {
                     for (effect.outputs.items, 0..) |output, index| {
+                        // Forwarding leaves an outstanding receipt at the
+                        // boundary unless the graph proves its absence.
+                        if (effect.ports[index].kind == .acquisition_receipt and !effect.exitHasNoReceipt(index))
+                            retained.set(index);
                         if (effect.exitForwardsEntry(index)) continue;
                         retained.set(index);
                         try pending.append(allocator, output);
@@ -7151,6 +7155,16 @@ test "compositional boundary projection preserves linear receipts" {
     try effects.effects.ensureUnusedCapacity(allocator, 1);
     effects.effects.appendAssumeCapacity(try EffectSummary.publish(allocator, &block, &ports));
     try std.testing.expectError(error.OutstandingAcquisitionReceipt, effects.projectBoundary(allocator, &.{}, 0, &.{}));
+
+    var forwarding: EffectSummary.Closure = .{};
+    defer forwarding.deinit(allocator);
+    try forwarding.effects.ensureUnusedCapacity(allocator, 1);
+    forwarding.effects.appendAssumeCapacity(try EffectSummary.publishIdentity(allocator, &ports));
+    var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
+    defer observed.deinit(allocator);
+    try forwarding.includeObservedPorts(allocator, &observed);
+    try std.testing.expect(observed.isSet(0));
+    try std.testing.expectError(error.OutstandingAcquisitionReceipt, forwarding.projectUnusedInputs(allocator, &.{}));
 
     block.operations.clearRetainingCapacity();
     try block.emit(allocator, receipt, .consume_receipt);
