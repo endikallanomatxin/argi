@@ -1795,28 +1795,35 @@ pub const EffectSummary = struct {
             self.effects.shrinkRetainingCapacity(kept);
         }
 
-        fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
-            var owned = effect;
-            defer owned.deinit(allocator);
-            if (owned.alwaysDisabled()) return;
-            var key: EffectKey = .{ .hash = try owned.rootHash() };
+        /// Return the insertion key only when the union does not cover the
+        /// candidate. Hashes locate witnesses; root comparison proves inclusion.
+        fn uncoveredKey(self: *const Closure, allocator: std.mem.Allocator, index: *const EffectIndex, effect: *const EffectSummary) !?EffectKey {
+            if (effect.alwaysDisabled()) return null;
+            var key: EffectKey = .{ .hash = try effect.rootHash() };
             while (index.get(key)) |candidate| : (key.collision += 1) {
-                if (try self.effects.items[candidate].sameEffect(allocator, &owned)) return;
+                if (try self.effects.items[candidate].sameEffect(allocator, effect)) return null;
             }
             // A trailing silent guard can only remove normal transitions.
             // Compare all surviving roots together so the proof also preserves
             // fresh-name correlations between earlier checks and outputs.
-            if (owned.has_normal_exit) {
-                var prefix = owned;
+            if (effect.has_normal_exit) {
+                var prefix = effect.*;
                 prefix.owner = null;
                 while (prefix.checks.items.len != 0 and prefix.checks.getLast().origin == null) {
                     prefix.checks.items.len -= 1;
                     var covering: EffectKey = .{ .hash = try prefix.hashRoots(allocator) };
                     while (index.get(covering)) |candidate| : (covering.collision += 1) {
-                        if (try self.effects.items[candidate].sameEffect(allocator, &prefix)) return;
+                        if (try self.effects.items[candidate].sameEffect(allocator, &prefix)) return null;
                     }
                 }
             }
+            return key;
+        }
+
+        fn appendDistinct(self: *Closure, allocator: std.mem.Allocator, index: *EffectIndex, effect: EffectSummary) !void {
+            var owned = effect;
+            defer owned.deinit(allocator);
+            const key = try self.uncoveredKey(allocator, index, &owned) orelse return;
             try self.effects.ensureUnusedCapacity(allocator, 1);
             try index.put(allocator, key, self.effects.items.len);
             self.effects.appendAssumeCapacity(owned.share());
@@ -2145,14 +2152,18 @@ pub const EffectSummary = struct {
             if (effect.identity) break;
         } else return false;
 
-        for (effects) |effect| {
+        var union_: Closure = .{};
+        defer union_.deinit(allocator);
+        var index: EffectIndex = .empty;
+        defer index.deinit(allocator);
+        for (effects) |effect| try union_.appendDistinct(allocator, &index, effect.share());
+
+        for (union_.effects.items) |*effect| {
+            if (!effect.has_normal_exit) continue;
             for (arms) |arm| {
                 var next = try effect.then(allocator, arm);
                 defer next.deinit(allocator);
-                if (next.alwaysDisabled()) continue;
-                for (effects) |candidate| {
-                    if (try next.sameEffect(allocator, candidate)) break;
-                } else return false;
+                if (try union_.uncoveredKey(allocator, &index, &next) != null) return false;
             }
         }
         return true;
@@ -5245,10 +5256,13 @@ test "sparse compositional graph subsumes a backedge with a stricter silent guar
     var closure = try EffectSummary.closeIterations(allocator, &.{flag}, &.{ &unconditional, &guarded });
     defer closure.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), closure.effects.items.len);
+    const candidate = [_]*const EffectSummary{ &closure.effects.items[0], &closure.effects.items[1] };
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{ &unconditional, &guarded }, &candidate));
 
     block.operations.items[0].diagnostic = @enumFromInt(17);
     var checked = try EffectSummary.publishBlock(allocator, &block, &.{flag}, null);
     defer checked.deinit(allocator);
+    try std.testing.expect(!try EffectSummary.coversIterations(allocator, &.{ &unconditional, &checked }, &candidate));
     var with_failure = try EffectSummary.closeIterations(allocator, &.{flag}, &.{ &unconditional, &checked });
     defer with_failure.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), with_failure.effects.items.len);
