@@ -1669,6 +1669,11 @@ pub const EffectSummary = struct {
             const right = second.nodes.items[@intFromEnum(b.operand)];
             if (left != .input or right != .input or left.input != right.input or !first.ports[left.input].kind.isControl()) return;
 
+            for ([_]*const EffectSummary{ first, second }) |effect| {
+                for (effect.checks.items[common + 1 ..]) |check|
+                    if (check.other != null and !check.expected) return;
+            }
+
             var builder: Builder = .{ .effect = try initWithInterface(allocator, first.ports, first) };
             errdefer builder.effect.deinit(allocator);
             defer builder.interned.deinit(allocator);
@@ -1694,7 +1699,6 @@ pub const EffectSummary = struct {
                     const operand = branch.root(check.operand);
                     if (check.other) |other| {
                         // On the other branch compare a token with itself.
-                        if (!check.expected) return error.InvalidProperty;
                         const rhs = branch.root(other);
                         const left_value = if (value) operand else rhs;
                         const right_value = if (value) rhs else operand;
@@ -1999,6 +2003,26 @@ pub const EffectSummary = struct {
             if (edge.target >= edges.len or !sameInterface(ports, edge.effect.ports))
                 return error.InvalidInterface;
         };
+        // A block whose predecessors have all been processed can reduce
+        // its incoming alternatives before any successor sees them.
+        const incoming = try allocator.alloc(usize, edges.len);
+        defer allocator.free(incoming);
+        @memset(incoming, 0);
+        for (edges) |outgoing| for (outgoing) |edge| {
+            incoming[edge.target] += 1;
+        };
+        var order: std.ArrayList(usize) = .empty;
+        defer order.deinit(allocator);
+        for (incoming, 0..) |count, block|
+            if (count == 0) try order.append(allocator, block);
+        var ordered: usize = 0;
+        while (ordered < order.items.len) : (ordered += 1) {
+            for (edges[order.items[ordered]]) |edge| {
+                incoming[edge.target] -= 1;
+                if (incoming[edge.target] == 0) try order.append(allocator, edge.target);
+            }
+        }
+
         const Header = struct {
             effects: Closure = .{},
             index: EffectIndex = .empty,
@@ -2022,8 +2046,30 @@ pub const EffectSummary = struct {
         var work: std.ArrayList(Visit) = .empty;
         defer work.deinit(allocator);
         try headers[entry].effects.appendDistinct(allocator, &headers[entry].index, try publishIdentity(allocator, ports));
-        try work.append(allocator, .{ .block = entry, .alternative = 0 });
-        while (work.pop()) |visit| {
+        var cursor: usize = 0;
+        var solving_cycles = false;
+        while (true) {
+            const visit = work.pop() orelse schedule: {
+                if (cursor < order.items.len) {
+                    const block = order.items[cursor];
+                    cursor += 1;
+                    const effects = &headers[block].effects;
+                    try effects.factorComplementaryReturns(allocator);
+                    for (effects.effects.items, 0..) |_, alternative|
+                        try work.append(allocator, .{ .block = block, .alternative = alternative });
+                    continue;
+                }
+                if (!solving_cycles) {
+                    solving_cycles = true;
+                    for (headers, incoming, 0..) |header, count, block| {
+                        if (count == 0) continue;
+                        for (header.effects.effects.items, 0..) |_, alternative|
+                            try work.append(allocator, .{ .block = block, .alternative = alternative });
+                    }
+                    continue;
+                }
+                break :schedule null;
+            } orelse break;
             var prefix = headers[visit.block].effects.effects.items[visit.alternative].share();
             defer prefix.deinit(allocator);
             if (visit.block == exit) {
@@ -2048,7 +2094,7 @@ pub const EffectSummary = struct {
                 const target = &headers[edge.target];
                 const index = target.effects.effects.items.len;
                 try target.effects.appendDistinct(allocator, &target.index, next.share());
-                if (target.effects.effects.items.len != index)
+                if (solving_cycles and target.effects.effects.items.len != index)
                     try work.append(allocator, .{ .block = edge.target, .alternative = index });
             }
         }
@@ -5163,6 +5209,45 @@ test "sparse compositional graph factors complementary control exits" {
         var bound = try combined.rebind(allocator, &.{ storage, authority }, &.{ EffectSummary.literalControlBinding(value), 0, 1 });
         defer bound.deinit(allocator);
         try std.testing.expectEqualDeep(EffectSummary.ExitLeaf{ .boolean = value }, bound.exitLeaf(0, &.{ 0, 1 }, null).?);
+    }
+}
+
+test "sparse compositional graph factors independent decisions before the next join" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .control },
+        .{ .region = 1, .kind = .control },
+        .{ .region = 2, .kind = .occupancy },
+        .{ .region = 3, .kind = .occupancy },
+    };
+    var branches: [4]EffectSummary = undefined;
+    var initialized: usize = 0;
+    defer for (branches[0..initialized]) |*branch| branch.deinit(allocator);
+    for (&branches, 0..) |*branch, index| {
+        const decision = index / 2;
+        const value = index % 2 == 1;
+        var block: InstructionList = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, ports[decision], .{ .require = value });
+        try block.emit(allocator, ports[2 + decision], .{ .set = value });
+        branch.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        initialized += 1;
+    }
+    const Edge = EffectSummary.FlowEdge;
+    const edges = [_][]const Edge{
+        &.{ .{ .target = 1, .effect = &branches[0] }, .{ .target = 1, .effect = &branches[1] } },
+        &.{ .{ .target = 2, .effect = &branches[2] }, .{ .target = 2, .effect = &branches[3] } },
+        &.{},
+    };
+    var closure = try EffectSummary.closeFlow(allocator, &ports, &edges, 0, 2);
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+    for ([_]bool{ false, true }) |first| {
+        for ([_]bool{ false, true }) |second| {
+            var output: [4]bool = undefined;
+            try std.testing.expectEqual(null, closure.effects.items[0].apply(&.{ 0, 1, 2, 3 }, &.{ first, second, !first, !second }, &output));
+            try std.testing.expectEqual([4]bool{ first, second, first, second }, output);
+        }
     }
 }
 
