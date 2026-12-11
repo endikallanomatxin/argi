@@ -6202,6 +6202,36 @@ test "sparse compositional graph projects only unobserved ports" {
     try std.testing.expectEqual([3]bool{ false, true, true }, output);
 }
 
+test "sparse compositional graph keeps alias dependencies when projecting ports" {
+    const allocator = std.testing.allocator;
+    const left: Property = .{ .region = 0, .kind = .occupancy };
+    const unused: Property = .{ .region = 1, .kind = .local_control };
+    const right: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ left, unused, right };
+    const diagnostic: DiagnosticId = @enumFromInt(17);
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .require_separation = .{ .operands = .{ left, right }, .relation = .identity } },
+        .diagnostic = diagnostic,
+    }} };
+    var effect = try EffectSummary.publishInstructions(allocator, &ports, &stream);
+    defer effect.deinit(allocator);
+    const alternatives: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&effect)[0..1]) };
+
+    var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
+    defer observed.deinit(allocator);
+    try alternatives.includeObservedPorts(allocator, &observed);
+    try std.testing.expect(observed.isSet(0));
+    try std.testing.expect(!observed.isSet(1));
+    try std.testing.expect(observed.isSet(2));
+
+    try std.testing.expectError(error.ObservableInput, alternatives.projectUnusedInputs(allocator, &.{left}));
+    var projected = try alternatives.projectUnusedInputs(allocator, &.{ left, right });
+    defer projected.deinit(allocator);
+    var output: [2]bool = undefined;
+    try std.testing.expectEqual(@as(?DiagnosticId, diagnostic), projected.effects.items[0].apply(&.{ 0, 0 }, &.{ true, true }, &output));
+    try std.testing.expectEqual(null, projected.effects.items[0].apply(&.{ 0, 1 }, &.{ true, true }, &output));
+}
+
 test "compositional lexical storage stays private while its violations survive projection" {
     const allocator = std.testing.allocator;
     const external: Property = .{ .region = 0, .kind = .occupancy };
