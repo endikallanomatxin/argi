@@ -89,7 +89,7 @@ pub const Action = union(enum) {
     acquire_custody,
     clear_observation,
     clear_receipt,
-    require_receipt,
+    require_receipt: bool,
     consume_receipt,
     move_receipt,
     issue_receipt_if,

@@ -1337,7 +1337,12 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, port, property.kind, value);
                 },
                 .require_receipt, .consume_receipt => {
-                    if (!try builder.checkReceipt(allocator, port, true, instruction.diagnostic))
+                    const available = switch (operation.action) {
+                        .require_receipt => |expected| expected,
+                        .consume_receipt => true,
+                        else => unreachable,
+                    };
+                    if (!try builder.checkReceipt(allocator, port, available, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
                     if (operation.action == .consume_receipt)
                         try builder.write(allocator, port, property.kind, try builder.intern(allocator, .absent_receipt));
@@ -6666,6 +6671,41 @@ test "compositional acquisition issues a receipt only on success" {
         &output,
         1,
     ));
+}
+
+test "compositional receipt branches follow the transferred value" {
+    const allocator = std.testing.allocator;
+    const outcome: Property = .{ .region = 0, .kind = .control };
+    const source: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const destination: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const ports = [_]Property{ outcome, source, destination };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, source, outcome, .issue_receipt_if);
+    try block.emitFrom(allocator, destination, source, .move_receipt);
+    var producer = try EffectSummary.publish(allocator, &block, &ports);
+    defer producer.deinit(allocator);
+
+    for ([_]bool{ false, true }) |available| {
+        block.operations.clearRetainingCapacity();
+        try block.emit(allocator, destination, .{ .require_receipt = available });
+        if (available) try block.emit(allocator, destination, .consume_receipt);
+        var consumer = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        defer consumer.deinit(allocator);
+        var combined = try producer.then(allocator, &consumer);
+        defer combined.deinit(allocator);
+
+        for ([_]bool{ false, true }) |success| {
+            const inputs = [_]EffectSummary.Value{ .{ .boolean = success }, .absent_receipt, .absent_receipt };
+            var output: [3]EffectSummary.Value = undefined;
+            const expected: EffectSummary.Outcome = if (success == available) .normal else .disabled;
+            try std.testing.expectEqual(expected, try combined.executeChecked(allocator, &.{ 0, 1, 2 }, &inputs, &output, 1));
+            if (expected == .normal) {
+                try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[1]);
+                try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[2]);
+            }
+        }
+    }
 }
 
 test "compositional terminal effects retain only guards that reach diagnostics" {
