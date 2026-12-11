@@ -320,19 +320,12 @@ pub const ReducedRelocations = struct {
                 if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
                 if (allocationCall(graph, callProjection(graph, statement.assignment.value).site) != null) {
                     const backing = findValuePort(value_ports.items, binding, &allocation_backing_path, .reference_origin) orelse return error.UnsupportedAcquisition;
-                    for (semantics.regionPorts(backing.property.region) ++ [_]Property{
-                        .{ .region = backing.property.region, .kind = .read_authority },
-                        .{ .region = backing.property.region, .kind = .acquisition_origin },
-                    }) |property| {
-                        if (findValuePort(value_ports.items, binding, backing.projections, property.kind) != null) continue;
-                        try ports.append(allocator, property);
-                        try value_ports.append(allocator, .{ .binding = binding, .property = property, .projections = backing.projections });
-                    }
+                    try appendBackingPorts(allocator, binding, backing, &ports, &value_ports);
                 }
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 try discoverReceiptLeaves(graph, allocator, paths.allocator(), statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
-                try self.appendCallReceiptPorts(paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
+                try self.appendCallResourcePorts(paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
             }
             const public_count = ports.items.len;
             var snapshots: Snapshots = .{};
@@ -482,7 +475,7 @@ pub const ReducedRelocations = struct {
                             try appendOwnerPorts(allocator, node.binding_declaration, paths.allocator(), ownerVariants(graph, binding.ty), &next_region, &ports, &value_ports);
                         try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .result);
                         if (owner and initializer != null)
-                            try self.appendCallReceiptPorts(paths.allocator(), initializer.?, node.binding_declaration, &next_region, &ports, &value_ports);
+                            try self.appendCallResourcePorts(paths.allocator(), initializer.?, node.binding_declaration, &next_region, &ports, &value_ports);
                     }
                     continue;
                 }
@@ -779,9 +772,6 @@ pub const ReducedRelocations = struct {
                                     slot.* = EffectSummary.discarded_result;
                                     continue;
                                 }
-                                // Fresh backing needs a vacant caller
-                                // destination and its own published versions.
-                                if (formal.property.kind == .acquisition_origin) return error.UnsupportedAcquisition;
                                 const update = write.?;
                                 slot.* = blk: {
                                     if (update.kind == .reference or update.kind == .owner) {
@@ -829,7 +819,7 @@ pub const ReducedRelocations = struct {
                                 }
                             };
                             const receipt_vacancy = for (callee.outputs) |port| {
-                                if (port.property.kind == .acquisition_receipt)
+                                if (port.property.kind == .acquisition_receipt or port.property.kind == .acquisition_origin)
                                     break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
                             } else null;
                             for (alternatives) |*alternative| {
@@ -1526,11 +1516,13 @@ pub const ReducedRelocations = struct {
                     else => {},
                 }
             }
-            for (ports.items[input_count..public_count]) |property| {
+            for (ports.items[input_count..]) |property| {
                 if (property.kind == .acquisition_origin) {
                     try entry_operations.append(allocator, clearStorageCustody(property.region));
                     try entry_operations.append(allocator, booleanWrite(.{ .region = property.region, .kind = .backing_valid }, false));
                 }
+            }
+            for (ports.items[input_count..public_count]) |property| {
                 if (property.kind == .acquisition_receipt)
                     try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_receipt } } });
             }
@@ -2295,7 +2287,7 @@ pub const ReducedRelocations = struct {
             return valueFact(graph, ty) == .initialization;
         }
 
-        fn appendCallReceiptPorts(
+        fn appendCallResourcePorts(
             self: *Publisher,
             paths: std.mem.Allocator,
             value: Site,
@@ -2320,9 +2312,29 @@ pub const ReducedRelocations = struct {
             self.failure = previous_failure;
             if (projection.index >= callee.results.len) return;
             const selected = callee.results[projection.index];
+            const allocator = self.lowering.allocator;
             for (callee.outputs) |port| {
-                if (port.binding != selected or port.property.kind != .acquisition_receipt) continue;
-                try appendReceiptPort(self.lowering.allocator, paths, binding, port.projections, next_region, ports, values);
+                if (port.binding != selected) continue;
+                switch (port.property.kind) {
+                    .acquisition_receipt => try appendReceiptPort(allocator, paths, binding, port.projections, next_region, ports, values),
+                    .acquisition_origin => {
+                        const backing = findValuePort(values.items, binding, port.projections, .reference_origin) orelse return error.UnsupportedAcquisition;
+                        try appendBackingPorts(allocator, binding, backing, ports, values);
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        fn appendBackingPorts(allocator: std.mem.Allocator, binding: Graph.GlobalBindingId, backing: FlowPublication.Port, ports: *std.ArrayList(Property), values: *std.ArrayList(FlowPublication.Port)) !void {
+            const region = backing.property.region;
+            for (semantics.regionPorts(region) ++ [_]Property{
+                .{ .region = region, .kind = .read_authority },
+                .{ .region = region, .kind = .acquisition_origin },
+            }) |property| {
+                if (findValuePort(values.items, binding, backing.projections, property.kind) != null) continue;
+                try ports.append(allocator, property);
+                try values.append(allocator, .{ .binding = binding, .property = property, .projections = backing.projections });
             }
         }
 

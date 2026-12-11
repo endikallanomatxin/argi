@@ -1612,10 +1612,10 @@ pub const EffectSummary = struct {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
-        const has_receipt_results = for (self.ports[input_count..]) |property| {
-            if (property.kind == .acquisition_receipt) break true;
+        const has_linear_results = for (self.ports[input_count..]) |property| {
+            if (property.kind == .acquisition_receipt or property.kind == .acquisition_origin) break true;
         } else false;
-        if (!has_receipt_results and self.owner != null and self.ports.len == ports.len) positional: {
+        if (!has_linear_results and self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
             if (prefix) |prior| return prior.thenCompatible(allocator, self, diagnostics);
@@ -1681,22 +1681,22 @@ pub const EffectSummary = struct {
         // A terminal prefix or an identity suffix leaves the prefix intact.
         // Validate the substitution above before reusing its publication.
         if (prefix) |prior| {
-            if (prior.owner != null and (!prior.has_normal_exit or (self.identity and !has_receipt_results)))
+            if (prior.owner != null and (!prior.has_normal_exit or (self.identity and !has_linear_results)))
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_receipt_results) .{
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_linear_results) .{
             .input_count = input_count,
             .diagnostic = receipt_vacancy,
         } else null);
     }
 
-    const ResultReceiptCheck = struct {
+    const LinearResultCheck = struct {
         input_count: usize,
         diagnostic: ?DiagnosticId,
     };
 
-    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, result_receipts: ?ResultReceiptCheck) !EffectSummary {
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, linear_results: ?LinearResultCheck) !EffectSummary {
         var builder = try Builder.init(allocator, ports, prefix);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
@@ -1713,7 +1713,7 @@ pub const EffectSummary = struct {
                 return builder.seal(allocator);
             }
         }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, if (result_receipts) |results| results.input_count else null, if (has_prior) &prior else null);
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, if (linear_results) |results| results.input_count else null, if (has_prior) &prior else null);
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
@@ -1737,17 +1737,37 @@ pub const EffectSummary = struct {
             }
             return builder.seal(allocator);
         };
-        if (result_receipts) |results| {
+        if (linear_results) |results| {
             for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
-                if (formal.kind != .acquisition_receipt) continue;
+                if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) continue;
                 const origin = results.diagnostic orelse return error.MissingReceiptVacancyDiagnostic;
+                const kind = if (formal.kind == .acquisition_receipt) Property.Kind.acquisition_receipt else .custody;
+                const property: Property = .{ .region = ports[actual].region, .kind = kind };
+                const slot = if (kind == .acquisition_receipt) actual else for (ports, 0..) |candidate, index| {
+                    if (std.meta.eql(property, candidate)) break @as(u32, @intCast(index));
+                } else return error.InvalidInterface;
+                if (kind == .custody) {
+                    const backing = for (ports, 0..) |candidate, index| {
+                        if (candidate.region == property.region and candidate.kind == .backing_valid)
+                            break @as(u32, @intCast(index));
+                    } else return error.InvalidInterface;
+                    const valid = if (prefix) |effect|
+                        prior.root(effect.outputs.items[backing])
+                    else
+                        try builder.intern(allocator, .{ .input = backing });
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = valid,
+                        .expected = false,
+                        .origin = origin,
+                    })) return builder.sealTerminal(allocator);
+                }
                 const entry = if (prefix) |effect|
-                    prior.root(effect.outputs.items[actual])
+                    prior.root(effect.outputs.items[slot])
                 else
-                    try builder.intern(allocator, .{ .input = actual });
+                    try builder.intern(allocator, .{ .input = slot });
                 if (!try builder.recordCheck(allocator, .{
                     .operand = entry,
-                    .other = try builder.intern(allocator, .absent_receipt),
+                    .other = try builder.intern(allocator, if (kind == .acquisition_receipt) .absent_receipt else .vacant_custody),
                     .expected = true,
                     .origin = origin,
                 })) return builder.sealTerminal(allocator);
@@ -7623,6 +7643,22 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     defer caller_live.deinit(allocator);
     try std.testing.expectEqual(.normal, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 10 }, outputs[binding[10]]);
+    const result_vacancy: DiagnosticId = @enumFromInt(22);
+    const prepare_ops = [_]elementary.Instruction{
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_custody } } },
+        .{ .operation = .{ .property = .{ .target = ports[3], .action = .{ .set = false } } } },
+    };
+    var prepare_stream: elementary.Instruction.Cursor = .{ .remaining = &prepare_ops };
+    var prepare = try EffectSummary.publishInstructions(allocator, &ports, &prepare_stream);
+    defer prepare.deinit(allocator);
+    var internal = try prepare.then(allocator, &initialized);
+    defer internal.deinit(allocator);
+    var publishing_call = try internal.composeCall(allocator, &caller_ports, &binding, null, null, 7, result_vacancy);
+    defer publishing_call.deinit(allocator);
+    try std.testing.expectEqual(.normal, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
+    caller_input[binding[1]] = .{ .custody = 42 };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = result_vacancy }, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
+    caller_input[binding[1]] = .{ .custody = null };
     caller_input[binding[3]] = .{ .boolean = true };
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
 
