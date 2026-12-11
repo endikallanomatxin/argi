@@ -1744,12 +1744,21 @@ pub const EffectSummary = struct {
     /// Compute the selected property's reaching value by substituting the
     /// leaves of the location term. Only origins in that term are visited.
     /// A location with no storage version yields the supplied missing value.
+    const StorageVersions = struct {
+        exits: []const Id,
+        copy: *const Builder.TermCopy,
+
+        fn at(self: StorageVersions, port: usize) Id {
+            return self.copy.root(self.exits[port]);
+        }
+    };
+
     fn selectStorage(
         builder: *Builder,
         allocator: std.mem.Allocator,
         location: Id,
         selection: union(enum) { read: Property.Kind, initialize: u32 },
-        versions: []const Id,
+        versions: StorageVersions,
         coordinates: *const Coordinates,
         missing: Id,
         resolved: *std.AutoHashMapUnmanaged(Id, Id),
@@ -1768,7 +1777,7 @@ pub const EffectSummary = struct {
                 };
                 const cell = coordinates.get(.{ .region = origin.region, .kind = kind }) orelse return error.InvalidInterface;
                 switch (selection) {
-                    .read => break :value versions[cell],
+                    .read => break :value versions.at(cell),
                     .initialize => |destination| {
                         if (cell == destination) break :value .yes;
                         const overlaps = builder.known_alias.get(
@@ -1797,7 +1806,7 @@ pub const EffectSummary = struct {
         return value;
     }
 
-    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, commit: bool) !EffectSummary {
+    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit }) !EffectSummary {
         if (!self.has_normal_exit) return self.share();
 
         var builder: Builder = .{ .effect = try initWithInterface(allocator, self.ports, self) };
@@ -1819,9 +1828,7 @@ pub const EffectSummary = struct {
         if (owner.coordinates == null)
             owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
         const coordinates = &owner.coordinates.?;
-        const versions = try allocator.alloc(Id, self.outputs.items.len);
-        defer allocator.free(versions);
-        for (versions, self.outputs.items) |*version, output| version.* = copied.root(output);
+        const versions: StorageVersions = .{ .exits = self.outputs.items, .copy = &copied };
         const origin = coordinates.get(access.origin) orelse return error.InvalidInterface;
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
@@ -1829,24 +1836,25 @@ pub const EffectSummary = struct {
             .read => |read| read.validation,
             .write => |write| write.validation,
         };
-        if (!commit) {
+        if (phase != .commit) {
             const captured = coordinates.get(validation.generation) orelse return error.InvalidInterface;
             const absent = try builder.intern(allocator, .absent_observation);
             for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ validation.backing, validation.temporal }) |kind, diagnostic| {
                 const temporal = kind == .generation;
-                const value = try selectStorage(&builder, allocator, versions[origin], .{ .read = kind }, versions, coordinates, if (temporal) absent else .no, &resolved);
+                const value = try selectStorage(&builder, allocator, versions.at(origin), .{ .read = kind }, versions, coordinates, if (temporal) absent else .no, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{
                     .operand = value,
-                    .other = if (temporal) versions[captured] else null,
+                    .other = if (temporal) versions.at(captured) else null,
                     .expected = true,
                     .origin = diagnostic,
                 })) return builder.sealTerminal(allocator);
             }
         }
 
+        const commit = phase != .validate and access.use == .write;
         const initialize = commit and access.use.write.projected_occupancy == null;
-        if (access.use == .read or commit) {
+        if (phase != .validate) {
             const authority: Property.Kind = if (commit) .authority else .read_authority;
             const authority_diagnostic = if (commit) access.use.write.authority else access.use.read.authority;
             const occupancy_diagnostic = if (commit) access.use.write.projected_occupancy else access.use.read.occupancy;
@@ -1856,15 +1864,16 @@ pub const EffectSummary = struct {
             };
             for (requirements) |requirement| {
                 const diagnostic = requirement.diagnostic orelse continue;
-                const value = try selectStorage(&builder, allocator, versions[origin], .{ .read = requirement.kind }, versions, coordinates, .no, &resolved);
+                const value = try selectStorage(&builder, allocator, versions.at(origin), .{ .read = requirement.kind }, versions, coordinates, .no, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = true, .origin = diagnostic }))
                     return builder.sealTerminal(allocator);
             }
         }
-        for (versions, self.ports, 0..) |value, property, port| {
+        for (self.ports, 0..) |property, port| {
+            const value = versions.at(port);
             const output = if (initialize and property.kind == .occupancy) updated: {
-                const selected = try selectStorage(&builder, allocator, versions[origin], .{ .initialize = @intCast(port) }, versions, coordinates, value, &resolved);
+                const selected = try selectStorage(&builder, allocator, versions.at(origin), .{ .initialize = @intCast(port) }, versions, coordinates, value, &resolved);
                 resolved.clearRetainingCapacity();
                 break :updated selected;
             } else value;
@@ -1882,10 +1891,11 @@ pub const EffectSummary = struct {
             if (instruction.operation != .access_observation) continue;
             try current.applyReadSegment(allocator, operations[start..position]);
             const access = instruction.operation.access_observation;
-            const checked = try current.thenObservationAccess(allocator, access, false);
+            const staged = access.use == .write and access.use.write.operands.len != 0;
+            const checked = try current.thenObservationAccess(allocator, access, if (staged) .validate else .complete);
             current.deinit(allocator);
             current = checked;
-            if (access.use == .write and current.has_normal_exit) {
+            if (staged and current.has_normal_exit) {
                 for (access.use.write.operands) |operand| switch (operand.operation) {
                     .property => |property| switch (property.action) {
                         .require, .require_identity, .require_receipt => {},
@@ -1896,7 +1906,7 @@ pub const EffectSummary = struct {
                 };
                 var evaluated = try current.thenAccessInstructions(allocator, access.use.write.operands);
                 defer evaluated.deinit(allocator);
-                const committed = try evaluated.thenObservationAccess(allocator, access, true);
+                const committed = try evaluated.thenObservationAccess(allocator, access, .commit);
                 current.deinit(allocator);
                 current = committed;
             }
