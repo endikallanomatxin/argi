@@ -1408,6 +1408,8 @@ pub const EffectSummary = struct {
         }
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
+        var receipt_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer receipt_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (index == discarded_result) {
                 if (ordinal < input_count or formal.kind.followsStorageAlias() or formal.kind.isCustody())
@@ -1426,6 +1428,13 @@ pub const EffectSummary = struct {
                 Property.isLexicalRegion(ports[index].region);
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
                 return error.InvalidInterface;
+            // Distinct linear slots cannot be instantiated from one
+            // authorization. Doing so could let two independent checks
+            // consume the same receipt before either observes the clear.
+            if (formal.kind == .acquisition_receipt) {
+                const slot = try receipt_slots.getOrPut(allocator, index);
+                if (slot.found_existing) return error.ConflictingReceiptBindings;
+            }
             if (formal.kind.isControl() or formal.kind == .generation_snapshot) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
@@ -6528,4 +6537,11 @@ test "compositional receipt consumption requires availability on each use" {
     const missing: EffectSummary.Outcome = .{ .failure = @enumFromInt(17) };
     try std.testing.expectEqualDeep(missing, try consume.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
     try std.testing.expectEqualDeep(missing, try twice.executeChecked(allocator, &.{0}, &.{available}, &output, 1));
+
+    const second: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    try block.emit(allocator, second, .require_receipt);
+    try block.emit(allocator, second, .clear_receipt);
+    var consume_both = try EffectSummary.publish(allocator, &block, &.{ receipt, second });
+    defer consume_both.deinit(allocator);
+    try std.testing.expectError(error.ConflictingReceiptBindings, consume_both.rebind(allocator, &.{receipt}, &.{ 0, 0 }));
 }
