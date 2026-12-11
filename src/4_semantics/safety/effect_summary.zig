@@ -1313,6 +1313,19 @@ pub const EffectSummary = struct {
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
                 },
+                .issue_receipt_if => {
+                    const success = coordinates.get(operation.operand()) orelse return error.InvalidInterface;
+                    if (!try builder.checkReceipt(allocator, port, false, instruction.diagnostic))
+                        return builder.sealTerminal(allocator);
+                    const value = try builder.intern(allocator, .{ .select = .{
+                        .control = true,
+                        .read = success,
+                        .write = success,
+                        .value = try builder.freshIdentity(allocator, .fresh_receipt),
+                        .fallback = try builder.intern(allocator, .absent_receipt),
+                    } });
+                    try builder.write(allocator, port, property.kind, value);
+                },
                 .move_receipt => {
                     const source = coordinates.get(operation.operand()) orelse return error.InvalidInterface;
                     if (source == port) continue;
@@ -6597,4 +6610,32 @@ test "compositional receipt consumption requires availability on each use" {
     try std.testing.expectError(error.ConflictingReceiptBindings, consume_both.executeChecked(allocator, &.{ 0, 1 }, &.{ available, available }, &two_outputs, 1));
     const distinct: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 2 } };
     try std.testing.expectEqual(.normal, try consume_both.executeChecked(allocator, &.{ 0, 1 }, &.{ available, distinct }, &two_outputs, 1));
+}
+
+test "compositional acquisition issues a receipt only on success" {
+    const allocator = std.testing.allocator;
+    const success: Property = .{ .region = 0, .kind = .control };
+    const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const ports = [_]Property{ success, receipt };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, receipt, success, .issue_receipt_if);
+    var issue = try EffectSummary.publish(allocator, &block, &ports);
+    defer issue.deinit(allocator);
+
+    block.operations.clearRetainingCapacity();
+    try block.emit(allocator, receipt, .consume_receipt);
+    var consume = try EffectSummary.publish(allocator, &block, &ports);
+    defer consume.deinit(allocator);
+    var composed = try issue.then(allocator, &consume);
+    defer composed.deinit(allocator);
+
+    for ([_]bool{ false, true }) |ok| {
+        var bound = try composed.rebind(allocator, &.{receipt}, &.{ EffectSummary.literalControlBinding(ok), 0 });
+        defer bound.deinit(allocator);
+        var output: [1]EffectSummary.Value = undefined;
+        const expected: EffectSummary.Outcome = if (ok) .normal else .{ .failure = @enumFromInt(0) };
+        try std.testing.expectEqualDeep(expected, try bound.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
+        if (ok) try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, output[0]);
+    }
 }

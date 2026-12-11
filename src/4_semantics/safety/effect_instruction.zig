@@ -92,6 +92,7 @@ pub const Action = union(enum) {
     require_receipt,
     consume_receipt,
     move_receipt,
+    issue_receipt_if,
     clear_custody,
     require_same,
 };
@@ -129,6 +130,7 @@ pub const Instruction = struct {
                 .copy => if (target == .acquisition_receipt or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
+                .issue_receipt_if => if (target != .acquisition_receipt or source != .control) return error.InvalidProperty,
                 .move_receipt => if (target != .acquisition_receipt or source != target) return error.InvalidProperty,
                 .clear_receipt, .require_receipt, .consume_receipt => if (source != target or target != .acquisition_receipt) return error.InvalidProperty,
                 .acquire_custody, .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
