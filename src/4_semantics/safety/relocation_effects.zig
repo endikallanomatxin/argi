@@ -521,7 +521,7 @@ pub const ReducedRelocations = struct {
             @memset(rows, .{});
             defer {
                 for (rows) |*row| {
-                    for (row.transitions.items) |*transition| transition.effect.deinit(allocator);
+                    for (row.transitions.items) |*transition| if (transition.effect) |*effect| effect.deinit(allocator);
                     row.transitions.deinit(allocator);
                 }
                 allocator.free(rows);
@@ -1065,7 +1065,7 @@ pub const ReducedRelocations = struct {
                                         .target = target,
                                         .action = .{ .set = bit },
                                     } } });
-                                    if (try appendAccessTransitions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions))
+                                    if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
                                         continue;
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -1231,7 +1231,7 @@ pub const ReducedRelocations = struct {
                                         } } });
                                     }
                                 }
-                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions))
+                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
                                     continue;
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -1435,8 +1435,12 @@ pub const ReducedRelocations = struct {
                 const lowered_edges = try edge_arena.allocator().alloc(EffectSummary.FlowEdge, row.transitions.items.len);
                 out.* = lowered_edges;
                 for (row.transitions.items, lowered_edges) |*transition, *edge| {
-                    edge.* = .{ .target = transition.target, .effect = &transition.effect, .accesses = transition.accesses };
-                    if (transition.effect.has_normal_exit)
+                    edge.* = .{
+                        .target = transition.target,
+                        .effect = if (transition.effect) |*effect| effect else null,
+                        .accesses = transition.accesses,
+                    };
+                    if (transition.effect == null or transition.effect.?.has_normal_exit)
                         try pending.append(allocator, transition.target);
                 }
             }
@@ -2558,7 +2562,7 @@ pub const ReducedRelocations = struct {
         }
 
         const Transition = struct {
-            effect: EffectSummary,
+            effect: ?EffectSummary = null,
             target: usize,
             accesses: []const effect_instruction.Instruction = &.{},
         };
@@ -2610,7 +2614,6 @@ pub const ReducedRelocations = struct {
         fn appendAccessTransitions(
             allocator: std.mem.Allocator,
             arena: std.mem.Allocator,
-            interface: *const EffectSummary,
             operations: []const effect_instruction.Instruction,
             destination: usize,
             transitions: *std.ArrayList(Transition),
@@ -2626,7 +2629,7 @@ pub const ReducedRelocations = struct {
                 }
             }
             try transitions.ensureUnusedCapacity(allocator, 1);
-            transitions.appendAssumeCapacity(.{ .effect = interface.share(), .target = destination, .accesses = accesses });
+            transitions.appendAssumeCapacity(.{ .target = destination, .accesses = accesses });
             return true;
         }
 

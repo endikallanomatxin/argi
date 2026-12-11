@@ -2514,7 +2514,7 @@ pub const EffectSummary = struct {
 
     pub const FlowEdge = struct {
         target: usize,
-        effect: *const EffectSummary,
+        effect: ?*const EffectSummary = null,
         accesses: []const elementary.Instruction = &.{},
     };
 
@@ -2526,8 +2526,11 @@ pub const EffectSummary = struct {
         // A flow has one immutable interface. Check each edge once,
         // before any symbolic alternative enters the worklist.
         for (edges) |outgoing| for (outgoing) |edge| {
-            if (edge.target >= edges.len or !sameInterface(ports, edge.effect.ports))
-                return error.InvalidInterface;
+            if (edge.target >= edges.len) return error.InvalidInterface;
+            if (edge.effect) |effect| {
+                if (edge.accesses.len != 0 or !sameInterface(ports, effect.ports))
+                    return error.InvalidInterface;
+            } else if (edge.accesses.len == 0) return error.InvalidInterface;
         };
         // A block whose predecessors have all been processed can reduce
         // its incoming alternatives before any successor sees them.
@@ -2603,11 +2606,10 @@ pub const EffectSummary = struct {
                 continue;
             }
             for (edges[visit.block]) |edge| {
-                if (prefix.excludesSuccessor(edge.effect)) continue;
-                var next = if (edge.accesses.len == 0)
-                    try prefix.thenCompatible(allocator, edge.effect, null)
-                else
-                    try prefix.thenAccessInstructions(allocator, edge.accesses);
+                var next = if (edge.effect) |effect| next: {
+                    if (prefix.excludesSuccessor(effect)) continue;
+                    break :next try prefix.thenCompatible(allocator, effect, null);
+                } else try prefix.thenAccessInstructions(allocator, edge.accesses);
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
                     try result.appendDistinct(allocator, &results, next.share());
@@ -2615,7 +2617,7 @@ pub const EffectSummary = struct {
                 }
                 // Earlier failures were already published at the edge
                 // that introduced them. A pure successor cannot add one.
-                if (edge.target != exit) for (if (edge.accesses.len == 0) edge.effect.checks.items else next.checks.items) |check| {
+                if (edge.target != exit) for (if (edge.effect) |effect| effect.checks.items else next.checks.items) |check| {
                     if (check.origin == null) continue;
                     try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
                     break;
@@ -7105,11 +7107,13 @@ test "compositional storage selection uses current versions and preserves the fr
     };
     const enter = [_]EffectSummary.FlowEdge{.{ .effect = &written, .target = 1 }};
     const loop = [_]EffectSummary.FlowEdge{
-        .{ .effect = &identity, .target = 1, .accesses = &iteration },
+        .{ .target = 1, .accesses = &iteration },
         .{ .effect = &identity, .target = 2 },
     };
     var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &enter, &loop, &.{} }, 0, 2);
     defer closed.deinit(allocator);
+    var diverging = try EffectSummary.closeFlow(allocator, &ports, &.{ &enter, loop[0..1], &.{} }, 0, 2);
+    defer diverging.deinit(allocator);
 
     const generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
     const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 };
@@ -7135,6 +7139,17 @@ test "compositional storage selection uses current versions and preserves the fr
             }
         }
         try std.testing.expectEqual(!takes_left, reached_temporal_failure);
+        reached_temporal_failure = false;
+        for (diverging.effects.items) |*effect| {
+            const outcome = try effect.executeChecked(allocator, &mapping, &input, &output, 1);
+            try std.testing.expect(outcome != .normal);
+            if (outcome == .failure) {
+                try std.testing.expectEqual(validation.temporal, outcome.failure);
+                reached_temporal_failure = true;
+            }
+        }
+        try std.testing.expectEqual(!takes_left, reached_temporal_failure);
+
         try std.testing.expectEqualDeep(expected, try stale.executeChecked(allocator, &mapping, &input, &output, 1));
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try unknown.executeChecked(allocator, &mapping, &input, &output, 1));
     }
