@@ -2566,6 +2566,7 @@ pub const EffectSummary = struct {
     pub const ControlledTerms = struct {
         allocator: std.mem.Allocator,
         controls: []const ?bool,
+        equivalent_entries: []const u32 = &.{},
         pending: std.ArrayList(Id) = .empty,
         seen: std.AutoHashMapUnmanaged(Id, void) = .empty,
 
@@ -2580,7 +2581,9 @@ pub const EffectSummary = struct {
             try self.pending.append(self.allocator, root);
             var representative: ?Node = null;
             while (self.pending.pop()) |id| {
-                const node = effect.nodes.items[@intFromEnum(id)];
+                var node = effect.nodes.items[@intFromEnum(id)];
+                if (node == .input and node.input < self.equivalent_entries.len)
+                    node.input = self.equivalent_entries[node.input];
                 switch (node) {
                     .select => |select| {
                         if (!select.control) return null;
@@ -4337,6 +4340,8 @@ test "sparse compositional graph recognizes a uniform observation after binding 
     try std.testing.expectEqual(@as(?u32, 2), try query.exitEntry(&effect, 0));
     query.controls = &.{ null, false };
     try std.testing.expectEqual(null, try query.exitEntry(&effect, 0));
+    query.equivalent_entries = &.{ 0, 1, 2, 2 };
+    try std.testing.expectEqual(@as(?u32, 2), try query.exitEntry(&effect, 0));
 }
 
 test "sparse compositional graph composes correlated control alternatives" {

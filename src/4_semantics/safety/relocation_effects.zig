@@ -1948,7 +1948,27 @@ pub const ReducedRelocations = struct {
                     const operand = graph.node(argument).content;
                     if (operand == .bool_literal) control.* = operand.bool_literal;
                 }
-                var query: EffectSummary.ControlledTerms = .{ .allocator = allocator, .controls = controls };
+                const entries = try allocator.alloc(u32, callee.inputs.len);
+                defer allocator.free(entries);
+                const Key = struct { reference: ReferenceOperand, kind: Property.Kind };
+                var representatives: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+                defer representatives.deinit(allocator);
+                for (callee.inputs, entries, 0..) |formal, *entry, index| {
+                    entry.* = @intCast(index);
+                    switch (formal.property.kind) {
+                        .reference_origin, .generation_snapshot, .backing_valid => {},
+                        else => continue,
+                    }
+                    const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
+                    const reference = resolveReference(graph, allocator, boundary, snapshots, argument, formal.projections) catch |err| switch (err) {
+                        error.UnsupportedBody => continue,
+                        else => return err,
+                    };
+                    const binding = try representatives.getOrPut(allocator, .{ .reference = reference, .kind = formal.property.kind });
+                    if (!binding.found_existing) binding.value_ptr.* = entry.*;
+                    entry.* = binding.value_ptr.*;
+                }
+                var query: EffectSummary.ControlledTerms = .{ .allocator = allocator, .controls = controls, .equivalent_entries = entries };
                 defer query.deinit();
                 break :known (try callee.exactReferenceSourceWithControls(result, path, &query)) orelse return null;
             };
