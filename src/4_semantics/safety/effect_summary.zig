@@ -1658,6 +1658,55 @@ pub const EffectSummary = struct {
     const EffectKey = struct { hash: u64, collision: usize = 0 };
     const EffectIndex = std.AutoHashMapUnmanaged(EffectKey, usize);
 
+    pub const OriginTarget = struct {
+        origin: Property,
+        effect: *const EffectSummary,
+    };
+
+    /// Dispatch an effect using the value of an observation's origin. A
+    /// target list may be incomplete. An origin outside the list reaches
+    /// the unresolved diagnostic instead of silently disabling the access.
+    pub fn dispatchOrigin(
+        self: *const EffectSummary,
+        allocator: std.mem.Allocator,
+        origin: Property,
+        targets: []const OriginTarget,
+        unresolved: DiagnosticId,
+    ) !Closure {
+        if (origin.kind != .reference_origin) return error.InvalidProperty;
+        var result: Closure = .{};
+        errdefer result.deinit(allocator);
+        var index: EffectIndex = .empty;
+        defer index.deinit(allocator);
+        var fallback: std.ArrayList(elementary.Instruction) = .empty;
+        defer fallback.deinit(allocator);
+        for (targets) |target| {
+            try self.checkInterface(target.effect);
+            if (target.origin.kind != .reference_origin) return error.InvalidProperty;
+            var comparison: elementary.Instruction = .{ .operation = .{ .property = .{
+                .target = origin,
+                .other = target.origin,
+                .action = .{ .require_identity = true },
+            } } };
+            var stream: elementary.Instruction.Cursor = .{ .remaining = &.{comparison} };
+            var matching = try self.publishOnInterface(allocator, &stream);
+            defer matching.deinit(allocator);
+            var guarded = try self.thenCompatible(allocator, &matching, null);
+            defer guarded.deinit(allocator);
+            try result.appendDistinct(allocator, &index, try guarded.thenCompatible(allocator, target.effect, null));
+
+            comparison.operation.property.action = .{ .require_identity = false };
+            try fallback.append(allocator, comparison);
+        }
+        try fallback.append(allocator, .{ .operation = .stop, .diagnostic = unresolved });
+        var stream: elementary.Instruction.Cursor = .{ .remaining = fallback.items };
+        var missing = try self.publishOnInterface(allocator, &stream);
+        defer missing.deinit(allocator);
+        try result.appendDistinct(allocator, &index, try self.thenCompatible(allocator, &missing, null));
+        try result.reduceAlternatives(allocator);
+        return result;
+    }
+
     pub const Closure = struct {
         effects: std.ArrayList(EffectSummary) = .empty,
 
@@ -6837,5 +6886,63 @@ test "compositional acquisitions re-evaluate their result after consumption" {
     const occupied = [_]EffectSummary.Value{ .{ .boolean = false }, .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } } };
     for (&acquisitions) |*effect| {
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try effect.executeChecked(allocator, &.{ 0, 1 }, &occupied, &output, 1));
+    }
+}
+
+test "compositional origin dispatch checks current storage and rejects unknown targets" {
+    const allocator = std.testing.allocator;
+    const origin: Property = .{ .region = 0, .kind = .reference_origin };
+    const observed: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const left: Property = .{ .region = 1, .kind = .reference_origin };
+    const right: Property = .{ .region = 2, .kind = .reference_origin };
+    const left_generation: Property = .{ .region = 1, .kind = .generation };
+    const right_generation: Property = .{ .region = 2, .kind = .generation };
+    const ports = [_]Property{ origin, observed, left, right, left_generation, right_generation };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, right_generation, .fresh);
+    var prefix = try EffectSummary.publish(allocator, &block, &ports);
+    defer prefix.deinit(allocator);
+    var checks: [2]EffectSummary = undefined;
+    var count: usize = 0;
+    defer for (checks[0..count]) |*effect| effect.deinit(allocator);
+    for ([_]Property{ left_generation, right_generation }, &checks) |current, *effect| {
+        block.operations.clearRetainingCapacity();
+        try block.emitOperands(allocator, current, current, observed, .{ .require_identity = true });
+        effect.* = try EffectSummary.publish(allocator, &block, &ports);
+        count += 1;
+    }
+    const targets = [_]EffectSummary.OriginTarget{
+        .{ .origin = left, .effect = &checks[0] },
+        .{ .origin = right, .effect = &checks[1] },
+    };
+    var dispatch = try prefix.dispatchOrigin(allocator, origin, &targets, @enumFromInt(17));
+    defer dispatch.deinit(allocator);
+
+    const generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    const expected = [_]EffectSummary.Outcome{
+        .normal,
+        .{ .failure = @enumFromInt(0) },
+        .{ .failure = @enumFromInt(17) },
+    };
+    for (expected, 1..) |wanted, selected| {
+        const input = [_]EffectSummary.Value{
+            .{ .reference_origin = @intCast(selected) },
+            generation,
+            .{ .reference_origin = 1 },
+            .{ .reference_origin = 2 },
+            generation,
+            generation,
+        };
+        var seen = false;
+        for (dispatch.effects.items) |*effect| {
+            var output: [ports.len]EffectSummary.Value = undefined;
+            const actual = try effect.executeChecked(allocator, &.{ 0, 0, 1, 2, 1, 2 }, &input, &output, 1);
+            if (actual == .disabled) continue;
+            try std.testing.expect(!seen);
+            try std.testing.expectEqualDeep(wanted, actual);
+            seen = true;
+        }
+        try std.testing.expect(seen);
     }
 }
