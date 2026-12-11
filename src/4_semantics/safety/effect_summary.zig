@@ -1304,6 +1304,12 @@ pub const EffectSummary = struct {
                     if (source == port) continue;
                     const value = try builder.read(allocator, source, ports);
                     const absent = try builder.intern(allocator, .absent_receipt);
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = true,
+                        .origin = instruction.diagnostic,
+                        .other = absent,
+                    })) return builder.sealTerminal(allocator);
                     try builder.write(allocator, source, property.kind, absent);
                     try builder.write(allocator, port, property.kind, value);
                 },
@@ -2845,7 +2851,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_same, .require_receipt, .consume_receipt => @enumFromInt(self.operations.items.len),
+                .require, .require_same, .require_receipt, .consume_receipt, .move_receipt => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -6475,6 +6481,7 @@ test "compositional acquisition receipts remain distinct from storage generation
     try std.testing.expectError(error.ObservableInput, issued.composeCall(allocator, ports[1..], &.{ EffectSummary.discarded_result, 0, 1 }, null, null, 0));
     var copy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .move_receipt } },
+        .diagnostic = @enumFromInt(17),
     }} };
     var duplicate: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .copy } },
@@ -6493,6 +6500,8 @@ test "compositional acquisition receipts remain distinct from storage generation
     try std.testing.expect(output[1] == .acquisition_receipt);
     try std.testing.expect(!std.meta.eql(prior_receipt, output[1]));
     try std.testing.expectEqualDeep(prior, output[2]);
+    const occupied: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 2 } };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(17) }, try composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior_receipt, occupied, prior }, &output, 1));
     try std.testing.expectError(error.InvalidInterface, composed.executeChecked(allocator, &.{ 0, 1, 0 }, &.{ prior, prior_receipt, prior }, &output, 1));
 
     var counterfeit: elementary.Instruction.Cursor = .{ .remaining = &.{.{
@@ -6526,6 +6535,7 @@ test "compositional acquisition closure preserves consecutive resource identitie
     const ports = [_]Property{ current, previous };
     var block: InstructionList = .{};
     defer block.deinit(allocator);
+    try block.emit(allocator, previous, .clear_receipt);
     try block.emitFrom(allocator, previous, current, .move_receipt);
     try block.emit(allocator, current, .fresh);
     var acquire = try EffectSummary.publish(allocator, &block, &ports);
