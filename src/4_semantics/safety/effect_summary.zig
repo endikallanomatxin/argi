@@ -315,6 +315,15 @@ pub const EffectSummary = struct {
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
+            if (left_node == .input and right_node == .input) {
+                const a = self.effect.ports[left_node.input];
+                const b = self.effect.ports[right_node.input];
+                // These ports name the storage of distinct frame slots.
+                // Transported origins are values in non-lexical ports.
+                if (a.kind == .reference_origin and b.kind == .reference_origin and
+                    Property.isLexicalRegion(a.region) and Property.isLexicalRegion(b.region))
+                    return .no;
+            }
             if (left_node == .input and right_node == .input and
                 self.effect.ports[left_node.input].kind.followsStorageAlias() and
                 self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
@@ -1239,6 +1248,7 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
+                .read_observation => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -1657,6 +1667,87 @@ pub const EffectSummary = struct {
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
     const EffectIndex = std.AutoHashMapUnmanaged(EffectKey, usize);
+
+    pub fn publishObservationReads(
+        interface: *const EffectSummary,
+        allocator: std.mem.Allocator,
+        operations: []const elementary.Instruction,
+    ) !?Closure {
+        for (operations) |instruction| {
+            if (instruction.operation == .read_observation) break;
+        } else return null;
+
+        var prefixes: Closure = .{};
+        errdefer prefixes.deinit(allocator);
+        try prefixes.effects.ensureUnusedCapacity(allocator, 1);
+        prefixes.effects.appendAssumeCapacity(interface.share());
+        var start: usize = 0;
+        for (operations, 0..) |instruction, position| {
+            if (instruction.operation != .read_observation) continue;
+            try appendObservationSegment(allocator, interface, &prefixes, operations[start..position]);
+            const read = instruction.operation.read_observation;
+            var checks: std.ArrayList(EffectSummary) = .empty;
+            defer {
+                for (checks.items) |*check| check.deinit(allocator);
+                checks.deinit(allocator);
+            }
+            var origins: std.ArrayList(Property) = .empty;
+            defer origins.deinit(allocator);
+            for (interface.ports) |origin| {
+                if (origin.kind != .reference_origin) continue;
+                const generation: Property = .{ .region = origin.region, .kind = .generation };
+                for (interface.ports) |property| {
+                    if (std.meta.eql(property, generation)) break;
+                } else continue;
+                const requirements = [_]elementary.Instruction{
+                    .{ .operation = .{ .property = readRequirement(origin.region, .backing_valid) }, .diagnostic = read.backing },
+                    .{ .operation = .{ .property = .{ .target = generation, .other = read.generation, .action = .{ .require_identity = true } } }, .diagnostic = read.temporal },
+                    .{ .operation = .{ .property = readRequirement(origin.region, .read_authority) }, .diagnostic = read.authority },
+                    .{ .operation = .{ .property = readRequirement(origin.region, .occupancy) }, .diagnostic = read.occupancy },
+                };
+                try origins.append(allocator, origin);
+                try checks.ensureUnusedCapacity(allocator, 1);
+                var stream: elementary.Instruction.Cursor = .{ .remaining = &requirements };
+                checks.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
+            }
+            const targets = try allocator.alloc(EffectSummary.OriginTarget, origins.items.len);
+            defer allocator.free(targets);
+            for (targets, origins.items, checks.items) |*target, origin, *check|
+                target.* = .{ .origin = origin, .effect = check };
+            var selected: EffectSummary.Closure = .{};
+            errdefer selected.deinit(allocator);
+            for (prefixes.effects.items) |*prefix| {
+                var choices = try prefix.dispatchOrigin(allocator, read.origin, targets, read.unresolved);
+                defer choices.deinit(allocator);
+                try selected.effects.ensureUnusedCapacity(allocator, choices.effects.items.len);
+                for (choices.effects.items) |*effect| selected.effects.appendAssumeCapacity(effect.share());
+            }
+            prefixes.deinit(allocator);
+            prefixes = selected;
+            start = position + 1;
+        }
+        try appendObservationSegment(allocator, interface, &prefixes, operations[start..]);
+        return prefixes;
+    }
+
+    fn appendObservationSegment(
+        allocator: std.mem.Allocator,
+        interface: *const EffectSummary,
+        prefixes: *EffectSummary.Closure,
+        operations: []const elementary.Instruction,
+    ) !void {
+        if (operations.len == 0) return;
+        var stream: elementary.Instruction.Cursor = .{ .remaining = operations };
+        var suffix = try interface.publishOnInterface(allocator, &stream);
+        defer suffix.deinit(allocator);
+        const next = try prefixes.then(allocator, &.{&suffix});
+        prefixes.deinit(allocator);
+        prefixes.* = next;
+    }
+
+    fn readRequirement(region: u32, kind: Property.Kind) elementary.Instruction.PropertyOperation {
+        return .{ .target = .{ .region = region, .kind = kind }, .action = .{ .require = true } };
+    }
 
     pub const OriginTarget = struct {
         origin: Property,
@@ -2657,6 +2748,8 @@ pub const EffectSummary = struct {
         defer storage.deinit(allocator);
         var receipts: std.AutoHashMapUnmanaged(Value.Receipt, void) = .empty;
         defer receipts.deinit(allocator);
+        var lexical_origins: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer lexical_origins.deinit(allocator);
         for (self.ports, mapping, input) |formal, actual, value| {
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
@@ -2666,6 +2759,11 @@ pub const EffectSummary = struct {
                 .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
                 .acquisition_receipt => if (formal.kind != .acquisition_receipt) return error.InvalidInterface,
+            }
+            if (formal.kind == .reference_origin and Property.isLexicalRegion(formal.region)) {
+                if (value != .reference_origin) return error.InvalidInterface;
+                const origin = try lexical_origins.getOrPut(allocator, value.reference_origin);
+                if (origin.found_existing) return error.InvalidInterface;
             }
             if (value == .generation and value.generation.invocation == invocation) return error.InvalidInterface;
             if (value == .acquisition_receipt) {

@@ -3186,6 +3186,26 @@ test "production compositional safety reads the selected storage of a returned o
         .name = "selected_returned_record_reference",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, true)\n" ++ suffix }},
     }, .{}));
+    const dynamic_reader = definitions ++ "\n" ++
+        \\read_selected := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Int32) {
+        \\    selected := relay(left, right, flag)
+        \\    result = selected.reference&
+        \\}
+    ;
+    const dynamic_main = dynamic_reader ++ "\n" ++
+        \\main := () -> (.status_code: Int32) {
+        \\    left: Int32 = 42
+        \\    right :: Int32
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "symbolic_origin_read",
+        .files = &.{.{ .path = "main.rg", .code = dynamic_main ++ "\n    status_code = read_selected(&left, &right, true)\n}\n" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "symbolic_origin_read_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = dynamic_main ++ "\n    status_code = read_selected(&left, &right, false)\n}\n" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
     const probe = definitions ++ "\n" ++
         \\probe := (.flag: Bool) -> (.status_code: Int32) {
     ;

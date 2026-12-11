@@ -143,6 +143,15 @@ pub const Instruction = struct {
     operation: union(enum) {
         property: PropertyOperation,
         stop,
+        read_observation: struct {
+            origin: Property,
+            generation: Property,
+            unresolved: DiagnosticId,
+            backing: DiagnosticId,
+            temporal: DiagnosticId,
+            authority: DiagnosticId,
+            occupancy: DiagnosticId,
+        },
         require_separation: struct {
             operands: [2]Property,
             relation: @import("place.zig").StorageRelation,

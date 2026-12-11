@@ -503,7 +503,6 @@ pub const ReducedRelocations = struct {
                 try appendStoragePorts(allocator, &ports, region);
             }
 
-            const Transition = struct { effect: EffectSummary, target: usize };
             const Row = struct {
                 transitions: std.ArrayList(Transition) = .empty,
             };
@@ -1006,6 +1005,14 @@ pub const ReducedRelocations = struct {
                                         .target = target,
                                         .action = .{ .set = bit },
                                     } } });
+                                    if (try identity.publishObservationReads(allocator, operations.items)) |alternatives| {
+                                        var effects = alternatives;
+                                        defer effects.deinit(allocator);
+                                        try row.transitions.ensureUnusedCapacity(allocator, effects.effects.items.len);
+                                        for (effects.effects.items) |*effect|
+                                            row.transitions.appendAssumeCapacity(.{ .effect = effect.share(), .target = edge.destination });
+                                        continue;
+                                    }
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
                                 }
@@ -2372,6 +2379,8 @@ pub const ReducedRelocations = struct {
                 try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, expression, sites, operations);
         }
 
+        const Transition = struct { effect: EffectSummary, target: usize };
+
         fn requireStorageRead(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
@@ -2382,7 +2391,23 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            const reference = try resolveStorageAccess(allocator, graph, boundary, snapshots, pointer, site, .read, sites, operations);
+            try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
+            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
+            if (reference.bundle_region) |bundle| {
+                if (!snapshots.observation_storage.contains(bundle)) {
+                    try operations.append(allocator, .{ .operation = .{ .read_observation = .{
+                        .origin = .{ .region = bundle, .kind = .reference_origin },
+                        .generation = reference.observation,
+                        .unresolved = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step),
+                        .backing = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step),
+                        .temporal = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_generation_step),
+                        .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
+                        .occupancy = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step),
+                    } } });
+                    return;
+                }
+            }
+            try requireLiveObservation(allocator, reference, site, .read, sites, operations);
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
