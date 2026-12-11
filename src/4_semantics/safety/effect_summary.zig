@@ -1602,7 +1602,7 @@ pub const EffectSummary = struct {
                     try result.appendDistinct(allocator, &index, effect);
                 }
             }
-            try result.discardCoveredFailures(allocator);
+            try result.reduceAlternatives(allocator);
             return result;
         }
 
@@ -1637,7 +1637,7 @@ pub const EffectSummary = struct {
                 try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs, null);
                 try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
             }
-            try result.discardCoveredFailures(allocator);
+            try result.reduceAlternatives(allocator);
             return result;
         }
 
@@ -1698,7 +1698,7 @@ pub const EffectSummary = struct {
                 };
                 try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}));
             }
-            try result.discardCoveredFailures(allocator);
+            try result.reduceAlternatives(allocator);
             return result;
         }
 
@@ -1720,6 +1720,11 @@ pub const EffectSummary = struct {
                 .input, .constant, .vacant_custody, .absent_observation => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
                 .select, .fresh, .fresh_custody => false,
             };
+        }
+
+        fn reduceAlternatives(self: *Closure, allocator: std.mem.Allocator) !void {
+            try self.discardCoveredFailures(allocator);
+            try self.factorComplementaryReturns(allocator);
         }
 
         /// Factor complementary returns while keeping each branch's
@@ -2171,7 +2176,7 @@ pub const EffectSummary = struct {
                     const block = order.items[cursor];
                     cursor += 1;
                     const effects = &headers[block].effects;
-                    try effects.factorComplementaryReturns(allocator);
+                    try effects.reduceAlternatives(allocator);
                     for (effects.effects.items, 0..) |_, alternative|
                         try work.append(allocator, .{ .block = block, .alternative = alternative });
                     continue;
@@ -2215,8 +2220,7 @@ pub const EffectSummary = struct {
                     try work.append(allocator, .{ .block = edge.target, .alternative = index });
             }
         }
-        try result.discardCoveredFailures(allocator);
-        try result.factorComplementaryReturns(allocator);
+        try result.reduceAlternatives(allocator);
         return result;
     }
 
@@ -4288,7 +4292,7 @@ test "sparse compositional graph composes correlated control alternatives" {
     const choice: EffectSummary.Closure = .{ .effects = .fromOwnedSlice(&branches) };
     var result = try choice.then(allocator, &.{ &successors[0], &successors[1] });
     defer result.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), result.effects.items.len);
+    try std.testing.expectEqual(@as(usize, 1), result.effects.items.len);
     for (0..4) |bits| {
         const input = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
         var outcomes: usize = 0;
