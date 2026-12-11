@@ -3000,6 +3000,36 @@ test "production compositional safety checks local owner field occupancy" {
     });
 }
 
+test "production compositional safety composes cleanup of a receiver with borrowed fields" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32, .borrow: &Int32)
+        \\implement Deinit#(Owner) (
+    ;
+    const suffix =
+        \\)
+        \\drop := (.source: &Int32) -> () {
+        \\    owner: Owner = (.number = 7, .borrow = source)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    source: Int32 = 42
+        \\    drop(&source)
+        \\    status_code = source
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "cleanup_preserves_borrowed_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    .deinit = (.self: $&Owner) -> () { self&.number = 0 }\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "cleanup_requires_borrowed_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    .deinit = (.self: $&Owner) -> () { self&.number = self&.borrow& }\n" ++ suffix }},
+        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects" },
+    });
+}
+
 test "production compositional safety rejects cleanup outside the owned receiver" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

@@ -210,8 +210,10 @@ pub const ReducedRelocations = struct {
                     const ty = graph.binding(node.content.binding_declaration).ty;
                     // Local aggregates use the same origin ports as returned
                     // values, even when the function itself returns a scalar.
+                    const shape = value_shape.describe(graph, ty);
                     transports_reference = transports_reference or
-                        (value_shape.describe(graph, ty) == .record and referenceResult(graph, ty));
+                        (shape == .record and referenceResult(graph, ty)) or
+                        (wholeOwnerResult(graph, ty) and value_shape.containsObservation(graph, ty));
                 }
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
@@ -498,7 +500,7 @@ pub const ReducedRelocations = struct {
                 const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
                 if (cleanup.storage != .binding) continue;
                 const binding = cleanup.storage.binding;
-                if (!plainRecordFields(graph, graph.binding(binding).ty)) continue;
+                if (ownerRegion(boundary.items, value_ports.items, binding) == null) continue;
                 const entry = try cleanup_receivers.getOrPut(allocator, binding);
                 if (entry.found_existing) continue;
                 entry.value_ptr.* = @intCast(ports.items.len);
@@ -781,7 +783,17 @@ pub const ReducedRelocations = struct {
                             const owner = ownerPorts(region);
                             const publication = try self.cleanupPublication(cleanup);
                             if (publication) |callee| {
-                                if (callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity) {
+                                var projected: ?EffectSummary.Closure = null;
+                                defer if (projected) |*effects| effects.deinit(allocator);
+                                if (callee.inputs.len > cleanup_receiver_ports and callee.effects.effects.items.len != 0) {
+                                    const retained = callee.effects.effects.items[0].ports[0..cleanup_receiver_ports];
+                                    projected = callee.effects.projectUnusedInputs(allocator, retained) catch |err| switch (err) {
+                                        error.ObservableInput => return error.UnsupportedCleanup,
+                                        else => return err,
+                                    };
+                                }
+                                const effects = if (projected) |*closure| closure.effects.items else callee.effects.effects.items;
+                                if (effects.len == 1 and effects[0].identity) {
                                     const operations = clearOwner(owner, false);
                                     var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &operations };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -821,14 +833,14 @@ pub const ReducedRelocations = struct {
                                 var retire = try identity.publishOnInterface(allocator, &close_stream);
                                 defer retire.deinit(allocator);
                                 var mapping: [cleanup_receiver_ports]u32 = undefined;
-                                for (callee.inputs, &mapping) |formal, *slot| {
+                                for (callee.inputs[0..cleanup_receiver_ports], &mapping) |formal, *slot| {
                                     slot.* = for (receiver_ports, 0..) |actual, offset| {
                                         if (actual.kind == formal.property.kind) break start + @as(u32, @intCast(offset));
                                     } else return error.UnsupportedCleanup;
                                 }
-                                try row.transitions.ensureUnusedCapacity(allocator, callee.effects.effects.items.len + 1);
+                                try row.transitions.ensureUnusedCapacity(allocator, effects.len + 1);
                                 var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = statement };
-                                for (callee.effects.effects.items) |*alternative| {
+                                for (effects) |*alternative| {
                                     var bound = try alternative.composeBound(allocator, ports.items, &mapping, &prefix, .{
                                         .context = &context,
                                         .resolve = CallDiagnostics.resolve,
@@ -1484,12 +1496,11 @@ pub const ReducedRelocations = struct {
             };
             const effects = publication.effects.effects.items;
             if (effects.len == 1 and effects[0].identity) return publication;
-            if (publication.outputs.len != 0 or publication.inputs.len != cleanup_receiver_ports) return null;
+            if (publication.outputs.len != 0 or publication.inputs.len < cleanup_receiver_ports) return null;
             const receiver = graph.binding_refs.items[function.input_bindings.start];
-            for (publication.inputs) |port| {
+            for (publication.inputs[0..cleanup_receiver_ports]) |port| {
                 if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return null;
             }
-            if (!plainRecordFields(graph, graph.binding(cleanup.storage.binding).ty)) return null;
             return publication;
         }
 
@@ -1528,14 +1539,6 @@ pub const ReducedRelocations = struct {
             if (literal != .struct_value_literal or literal.struct_value_literal.assumed_fields.len != 0) return false;
             const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
             return fields.len == literal.struct_value_literal.fields.len and recordMembersTransportable(graph, ty, fields);
-        }
-
-        fn plainRecordFields(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
-            if (!recordHasIndependentFields(graph, ty)) return false;
-            const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
-            for (graph.fields.items[fields.start..][0..fields.len]) |field|
-                if (!value_shape.isPlainValue(graph, field.ty)) return false;
-            return true;
         }
 
         fn wholeOwnerResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {

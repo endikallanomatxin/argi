@@ -1600,6 +1600,16 @@ pub const EffectSummary = struct {
         /// Frame entry observations stored in by-value argument fields.
         /// Checks keep seeing the local updates performed during the call.
         pub fn projectBoundary(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize, framed_outputs: []const bool) !Closure {
+            return self.project(allocator, ports, input_count, framed_outputs, false);
+        }
+
+        /// Remove trailing formal inputs that neither affect retained roots
+        /// nor change their own storage on any normal return.
+        pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
+            return self.project(allocator, ports, ports.len, &.{}, true);
+        }
+
+        fn project(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize, framed_outputs: []const bool, unused_inputs: bool) !Closure {
             for (framed_outputs, 0..) |framed, index| {
                 if (framed and (index >= input_count or index >= ports.len or ports[index].kind != .generation_snapshot))
                     return error.InvalidInterface;
@@ -1611,14 +1621,23 @@ pub const EffectSummary = struct {
             const public_count = ports.len;
             if (input_count > public_count or public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
                 return error.InvalidInterface;
-            for (source_ports[public_count..]) |property|
+            if (!unused_inputs) for (source_ports[public_count..]) |property| {
                 if (property.kind.followsStorageAlias() and !Property.isLexicalRegion(property.region))
                     return error.InvalidInterface;
+            };
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs);
+                if (unused_inputs and effect.has_normal_exit) {
+                    for (public_count..source_ports.len) |index_| {
+                        if (!effect.exitForwardsEntry(index_)) return error.ObservableInput;
+                    }
+                }
+                effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs) catch |err| {
+                    if (unused_inputs and err == error.UninitializedLocalValue) return error.ObservableInput;
+                    return err;
+                };
                 try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs));
             }
             try result.discardCoveredFailures(allocator);
