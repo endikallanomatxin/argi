@@ -621,34 +621,9 @@ pub const ReducedRelocations = struct {
                                     discarded = try callee.effects.projectLocals(allocator, entry_ports, entry_ports.len);
                                 }
                             }
-                            var alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
+                            const alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
                             const outputs = if (discarded != null) callee.outputs[0..0] else callee.outputs;
-                            var formal_inputs = callee.inputs;
-                            var narrowed: ?EffectSummary.Closure = null;
-                            defer if (narrowed) |*closure| closure.deinit(allocator);
-                            var retained_inputs: std.ArrayList(FlowPublication.Port) = .empty;
-                            defer retained_inputs.deinit(allocator);
-                            if (alternatives.len != 0) project: {
-                                for (formal_inputs) |formal| {
-                                    if (formal.projections.len != 0) break;
-                                } else break :project;
-                                const effects = if (discarded) |*closure| closure else &callee.effects;
-                                var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, formal_inputs.len + outputs.len);
-                                defer observed.deinit(allocator);
-                                try effects.includeObservedPorts(allocator, &observed);
-                                var retained_ports: std.ArrayList(Property) = .empty;
-                                defer retained_ports.deinit(allocator);
-                                for (formal_inputs, 0..) |formal, formal_index| {
-                                    if (formal.projections.len != 0 and !observed.isSet(formal_index)) continue;
-                                    try retained_inputs.append(allocator, formal);
-                                    try retained_ports.append(allocator, formal.property);
-                                }
-                                if (retained_inputs.items.len == formal_inputs.len) break :project;
-                                for (outputs) |formal| try retained_ports.append(allocator, formal.property);
-                                narrowed = try effects.projectUnusedInputs(allocator, retained_ports.items);
-                                formal_inputs = retained_inputs.items;
-                                alternatives = narrowed.?.effects.items;
-                            }
+                            const formal_inputs = callee.inputs;
                             const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.len);
                             defer allocator.free(mapping);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
@@ -809,16 +784,7 @@ pub const ReducedRelocations = struct {
                             const owner = ownerPorts(region);
                             const publication = try self.cleanupPublication(cleanup);
                             if (publication) |callee| {
-                                var projected: ?EffectSummary.Closure = null;
-                                defer if (projected) |*effects| effects.deinit(allocator);
-                                if (callee.inputs.len > cleanup_receiver_ports and callee.effects.effects.items.len != 0) {
-                                    const retained = callee.effects.effects.items[0].ports[0..cleanup_receiver_ports];
-                                    projected = callee.effects.projectUnusedInputs(allocator, retained) catch |err| switch (err) {
-                                        error.ObservableInput => return error.UnsupportedCleanup,
-                                        else => return err,
-                                    };
-                                }
-                                const effects = if (projected) |*closure| closure.effects.items else callee.effects.effects.items;
+                                const effects = callee.effects.effects.items;
                                 if (effects.len == 1 and effects[0].identity) {
                                     const operations = clearOwner(owner, false);
                                     var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &operations };
@@ -1427,6 +1393,32 @@ pub const ReducedRelocations = struct {
                 effects.deinit(allocator);
                 effects = projected;
             }
+            // Reduce the published boundary once, before any caller binds
+            // it. Structural projections are candidates; direct parameters
+            // and explicit results retain their interface coordinates.
+            if (effects.effects.items.len != 0) reduce: {
+                for (boundary.items) |port| {
+                    if (port.projections.len != 0) break;
+                } else break :reduce;
+                var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, public_count);
+                defer observed.deinit(allocator);
+                try effects.includeObservedPorts(allocator, &observed);
+                var retained: std.ArrayList(Property) = .empty;
+                defer retained.deinit(allocator);
+                var kept: usize = 0;
+                for (boundary.items, 0..) |port, coordinate| {
+                    if (port.projections.len != 0 and !observed.isSet(coordinate)) continue;
+                    try retained.append(allocator, port.property);
+                    boundary.items[kept] = port;
+                    kept += 1;
+                }
+                if (kept == boundary.items.len) break :reduce;
+                try retained.appendSlice(allocator, ports.items[input_count..public_count]);
+                const reduced = try effects.projectUnusedInputs(allocator, retained.items);
+                effects.deinit(allocator);
+                effects = reduced;
+                boundary.shrinkRetainingCapacity(kept);
+            }
             const inputs = try boundary.toOwnedSlice(allocator);
             errdefer allocator.free(inputs);
             const outputs = try allocator.dupe(FlowPublication.Port, value_ports.items[0 .. public_count - input_count]);
@@ -1522,7 +1514,7 @@ pub const ReducedRelocations = struct {
             };
             const effects = publication.effects.effects.items;
             if (effects.len == 1 and effects[0].identity) return publication;
-            if (publication.outputs.len != 0 or publication.inputs.len < cleanup_receiver_ports) return null;
+            if (publication.outputs.len != 0 or publication.inputs.len != cleanup_receiver_ports) return null;
             const receiver = graph.binding_refs.items[function.input_bindings.start];
             for (publication.inputs[0..cleanup_receiver_ports]) |port| {
                 if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return null;

@@ -3382,6 +3382,21 @@ test "production compositional safety writes plain fields of borrowed records wi
         \\    status_code = run(&source)
         \\}
         }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                for (graph.functions.items, 0..) |function, index| {
+                    if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "edit")) continue;
+                    const publication = try publisher.inferFlow(@enumFromInt(index));
+                    for (publication.inputs) |port| try std.testing.expectEqual(@as(usize, 0), port.projections.len);
+                    try std.testing.expectEqual(@as(usize, 1), publication.outputs.len);
+                    return;
+                }
+                return error.MissingEffectFunction;
+            }
+        }.check,
     }, .{}));
 }
 
