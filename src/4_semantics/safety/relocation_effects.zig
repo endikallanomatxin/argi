@@ -766,13 +766,17 @@ pub const ReducedRelocations = struct {
                                     starts_storage = try identity.publishOnInterface(allocator, &instructions);
                                 }
                             };
+                            const receipt_vacancy = for (callee.outputs) |port| {
+                                if (port.property.kind == .acquisition_receipt)
+                                    break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
+                            } else null;
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
                                 var bound = try alternative.composeCall(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
-                                }, formal_inputs.len);
+                                }, formal_inputs.len, receipt_vacancy);
                                 if (block.action == .condition) {
                                     var call_effect = bound;
                                     defer call_effect.deinit(allocator);

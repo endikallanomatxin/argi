@@ -1453,21 +1453,24 @@ pub const EffectSummary = struct {
     }
 
     pub fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len);
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len, null);
     }
 
     pub const discarded_result = std.math.maxInt(u32) - 2;
 
-    pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, input_count);
+    pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId) !EffectSummary {
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, input_count, receipt_vacancy);
     }
 
-    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize) !EffectSummary {
+    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId) !EffectSummary {
         if (prefix) |effect| {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
-        if (self.owner != null and self.ports.len == ports.len) positional: {
+        const has_receipt_results = for (self.ports[input_count..]) |property| {
+            if (property.kind == .acquisition_receipt) break true;
+        } else false;
+        if (!has_receipt_results and self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
             if (prefix) |prior| return prior.thenCompatible(allocator, self, diagnostics);
@@ -1527,14 +1530,22 @@ pub const EffectSummary = struct {
         // A terminal prefix or an identity suffix leaves the prefix intact.
         // Validate the substitution above before reusing its publication.
         if (prefix) |prior| {
-            if (prior.owner != null and (!prior.has_normal_exit or self.identity))
+            if (prior.owner != null and (!prior.has_normal_exit or (self.identity and !has_receipt_results)))
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live);
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_receipt_results) .{
+            .input_count = input_count,
+            .diagnostic = receipt_vacancy,
+        } else null);
     }
 
-    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged) !EffectSummary {
+    const ResultReceiptCheck = struct {
+        input_count: usize,
+        diagnostic: ?DiagnosticId,
+    };
+
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, result_receipts: ?ResultReceiptCheck) !EffectSummary {
         var builder: Builder = .{ .effect = try initWithInterface(allocator, ports, prefix) };
         errdefer builder.effect.deinit(allocator);
         defer builder.interned.deinit(allocator);
@@ -1581,6 +1592,22 @@ pub const EffectSummary = struct {
             }
             return builder.seal(allocator);
         };
+        if (result_receipts) |results| {
+            for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
+                if (formal.kind != .acquisition_receipt) continue;
+                const origin = results.diagnostic orelse return error.MissingReceiptVacancyDiagnostic;
+                const entry = if (prefix) |effect|
+                    prior.root(effect.outputs.items[actual])
+                else
+                    try builder.intern(allocator, .{ .input = actual });
+                if (!try builder.recordCheck(allocator, .{
+                    .operand = entry,
+                    .other = try builder.intern(allocator, .absent_receipt),
+                    .expected = true,
+                    .origin = origin,
+                })) return builder.sealTerminal(allocator);
+            }
+        }
         const exits = try allocator.alloc(?Id, ports.len);
         defer allocator.free(exits);
         @memset(exits, null);
@@ -1671,7 +1698,7 @@ pub const EffectSummary = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = !first.has_normal_exit;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        return second.composeTerms(allocator, first.ports, null, first, diagnostics, &.{}, null);
+        return second.composeTerms(allocator, first.ports, null, first, diagnostics, &.{}, null, null);
     }
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
@@ -1948,7 +1975,7 @@ pub const EffectSummary = struct {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
                 var live = try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs, null);
                 defer live.deinit(allocator);
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs, live));
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs, live, null));
             }
             try result.reduceAlternatives(allocator);
             return result;
@@ -2011,7 +2038,7 @@ pub const EffectSummary = struct {
                     return err;
                 };
                 defer live.deinit(allocator);
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}, live));
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}, live, null));
             }
             try result.reduceAlternatives(allocator);
             return result;
@@ -6705,7 +6732,7 @@ test "sparse compositional graph projects only unobserved ports" {
 
     // The same write can be dropped when it belongs to a result, while
     // the check of an input is still required.
-    var discarded_result = try effect.composeCall(allocator, ports[0..3], &.{ 0, 1, 2, EffectSummary.discarded_result }, null, null, 3);
+    var discarded_result = try effect.composeCall(allocator, ports[0..3], &.{ 0, 1, 2, EffectSummary.discarded_result }, null, null, 3, null);
     defer discarded_result.deinit(allocator);
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), discarded_result.apply(&.{ 0, 1, 2 }, &.{ false, false, false }, &output));
     try std.testing.expectEqual(null, discarded_result.apply(&.{ 0, 1, 2 }, &.{ false, false, true }, &output));
@@ -6789,7 +6816,7 @@ test "compositional acquisition receipts remain distinct from storage generation
     }} };
     var issued = try EffectSummary.publishInstructions(allocator, &ports, &acquire);
     defer issued.deinit(allocator);
-    try std.testing.expectError(error.ObservableInput, issued.composeCall(allocator, ports[1..], &.{ EffectSummary.discarded_result, 0, 1 }, null, null, 0));
+    try std.testing.expectError(error.ObservableInput, issued.composeCall(allocator, ports[1..], &.{ EffectSummary.discarded_result, 0, 1 }, null, null, 0, null));
     var copy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .move_receipt } },
         .diagnostic = @enumFromInt(17),
@@ -7155,4 +7182,29 @@ test "compositional boundary projection preserves linear receipts" {
     defer projected.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), projected.effects.items.len);
     try std.testing.expect(projected.effects.items[0].identity);
+}
+
+test "compositional receipt results require a vacant caller destination" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const ports = [_]Property{receipt};
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, receipt, .clear_receipt);
+    try block.emit(allocator, receipt, .fresh);
+    var callee = try EffectSummary.publish(allocator, &block, &ports);
+    defer callee.deinit(allocator);
+    const diagnostic: DiagnosticId = @enumFromInt(17);
+    var call = try callee.composeCall(allocator, &ports, &.{0}, null, null, 0, diagnostic);
+    defer call.deinit(allocator);
+
+    var output: [1]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try call.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
+    try std.testing.expect(output[0] == .acquisition_receipt);
+
+    const outstanding: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } };
+    try std.testing.expectEqualDeep(
+        EffectSummary.Outcome{ .failure = diagnostic },
+        try call.executeChecked(allocator, &.{0}, &.{outstanding}, &output, 1),
+    );
 }
