@@ -3058,6 +3058,10 @@ test "production compositional safety composes borrows of lexical storage" {
         \\read_value := (.source: &Int32) -> (.result: Int32) {
         \\    result = source&
         \\}
+        \\read_pair := (.source: &Int32) -> (.borrow: &Int32, .number: Int32) {
+        \\    borrow = source
+        \\    number = source&
+        \\}
         \\write_value := (.destination: $&Int32, .value: Int32) -> () {
         \\    destination& = value
         \\}
@@ -3066,7 +3070,7 @@ test "production compositional safety composes borrows of lexical storage" {
         \\    alias := $&value
         \\    observer := &value
     ;
-    const positive = prefix ++ "\n    write_value(.destination = alias, .value = 7)\n    status_code = read_value(observer)\n}";
+    const positive = prefix ++ "\n    write_value(.destination = alias, .value = 7)\n    status_code = read_pair(observer).number\n}";
     try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
         .name = "lexical_borrow_initialized_by_call",
         .files = &.{.{ .path = "main.rg", .code = positive }},

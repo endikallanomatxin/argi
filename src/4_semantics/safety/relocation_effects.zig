@@ -608,19 +608,30 @@ pub const ReducedRelocations = struct {
                                 break :result try identity.publishOnInterface(allocator, &instructions);
                             };
                             defer if (read_effect) |*effect| effect.deinit(allocator);
-                            var discarded: ?EffectSummary.Closure = null;
-                            defer if (discarded) |*closure| closure.deinit(allocator);
-                            if (write == null and callee.outputs.len != 0 and callee.effects.effects.items.len != 0) {
-                                for (callee.outputs) |port| {
-                                    if (port.property.kind.isCustody()) return error.UnsupportedBody;
-                                }
-                                const entry_ports = callee.effects.effects.items[0].ports[0..callee.inputs.len];
-                                discarded = try callee.effects.projectLocals(allocator, entry_ports, entry_ports.len);
+                            const selected_result = if (write != null) blk: {
+                                if (result_index >= callee.results.len) return error.UnsupportedBody;
+                                break :blk callee.results[result_index];
+                            } else null;
+                            var projected: ?EffectSummary.Closure = null;
+                            defer if (projected) |*closure| closure.deinit(allocator);
+                            var outputs: std.ArrayList(FlowPublication.Port) = .empty;
+                            defer outputs.deinit(allocator);
+                            for (callee.outputs) |port| {
+                                if (port.binding == selected_result) {
+                                    try outputs.append(allocator, port);
+                                } else if (port.property.kind.isCustody()) return error.UnsupportedBody;
                             }
-                            const alternatives = if (discarded) |*closure| closure.effects.items else callee.effects.effects.items;
-                            const outputs = if (discarded != null) callee.outputs[0..0] else callee.outputs;
+                            if (outputs.items.len != callee.outputs.len and callee.effects.effects.items.len != 0) {
+                                const source_ports = callee.effects.effects.items[0].ports;
+                                var retained: std.ArrayList(Property) = .empty;
+                                defer retained.deinit(allocator);
+                                try retained.appendSlice(allocator, source_ports[0..callee.inputs.len]);
+                                for (outputs.items) |port| try retained.append(allocator, port.property);
+                                projected = try callee.effects.projectResults(allocator, retained.items, callee.inputs.len);
+                            }
+                            const alternatives = if (projected) |*closure| closure.effects.items else callee.effects.effects.items;
                             const formal_inputs = callee.inputs;
-                            const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.len);
+                            const mapping = try allocator.alloc(u32, formal_inputs.len + outputs.items.len);
                             defer allocator.free(mapping);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
                                 const formal_name = graph.binding(formal.binding).name;
@@ -689,13 +700,9 @@ pub const ReducedRelocations = struct {
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }
-                            const selected_result = if (write != null) blk: {
-                                if (result_index >= callee.results.len) return error.UnsupportedBody;
-                                break :blk callee.results[result_index];
-                            } else null;
-                            for (outputs, mapping[formal_inputs.len..]) |formal, *slot| {
-                                const selected = if (formal.binding == selected_result) write else null;
-                                slot.* = if (selected) |update| blk: {
+                            for (outputs.items, mapping[formal_inputs.len..]) |formal, *slot| {
+                                const update = write.?;
+                                slot.* = blk: {
                                     if (update.kind == .reference or update.kind == .owner) {
                                         if ((ports.items[update.target].kind == .occupancy and Property.isLexicalRegion(ports.items[update.target].region)) and
                                             (statement_site == null or graph.node(statement_site.?).content != .binding_declaration))
@@ -719,10 +726,7 @@ pub const ReducedRelocations = struct {
                                     if ((target.kind != formal.property.kind and !initializes_storage) or formal.projections.len != 0)
                                         return error.UnsupportedBody;
                                     break :blk update.target;
-                                } else if (formal.property.kind.isControl())
-                                    EffectSummary.literalControlBinding(false)
-                                else
-                                    return error.UnsupportedBody;
+                                };
                             }
                             var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
                             var starts_storage: ?EffectSummary = null;

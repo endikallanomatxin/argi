@@ -1669,6 +1669,14 @@ pub const EffectSummary = struct {
         /// Retain an ordered subset of the interface. An omitted port must
         /// be framed, and no retained output or check may depend on it.
         pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
+            return self.projectPorts(allocator, ports, null);
+        }
+
+        pub fn projectResults(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize) !Closure {
+            return self.projectPorts(allocator, ports, input_count);
+        }
+
+        fn projectPorts(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, result_start: ?usize) !Closure {
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             if (self.effects.items.len == 0) return result;
@@ -1683,16 +1691,27 @@ pub const EffectSummary = struct {
                 } else coordinate.* = discarded_port;
             }
             if (retained != ports.len) return error.InvalidInterface;
+            const input_count = result_start orelse source_ports.len;
+            if (input_count > source_ports.len) return error.InvalidInterface;
+            if (result_start != null) {
+                for (binding[0..input_count]) |coordinate| {
+                    if (coordinate == discarded_port) return error.InvalidInterface;
+                }
+                for (source_ports[input_count..], binding[input_count..]) |property, coordinate| {
+                    if (coordinate == discarded_port and (property.kind.followsStorageAlias() or property.kind.isCustody()))
+                        return error.ObservableInput;
+                }
+            }
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
                 if (effect.has_normal_exit) {
-                    for (binding, 0..) |coordinate, formal| {
+                    for (binding[0..input_count], 0..) |coordinate, formal| {
                         if (coordinate == discarded_port and !effect.exitForwardsEntry(formal)) return error.ObservableInput;
                     }
                 }
-                effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
+                effect.checkLocalProjection(allocator, source_ports.len, input_count, &.{}, binding) catch |err| {
                     if (err == error.UninitializedLocalValue) return error.ObservableInput;
                     return err;
                 };
@@ -6200,6 +6219,14 @@ test "sparse compositional graph projects only unobserved ports" {
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), projected.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, false, false }, &output));
     try std.testing.expectEqual(null, projected.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, true, false }, &output));
     try std.testing.expectEqual([3]bool{ false, true, true }, output);
+
+    // The same write can be dropped when it belongs to a result, while
+    // the check of an input is still required.
+    var discarded_result = try alternatives.projectResults(allocator, ports[0..3], 3);
+    defer discarded_result.deinit(allocator);
+    try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(0)), discarded_result.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, false, false }, &output));
+    try std.testing.expectEqual(null, discarded_result.effects.items[0].apply(&.{ 0, 1, 2 }, &.{ false, false, true }, &output));
+    try std.testing.expectEqual([3]bool{ false, false, true }, output);
 }
 
 test "sparse compositional graph keeps alias dependencies when projecting ports" {
