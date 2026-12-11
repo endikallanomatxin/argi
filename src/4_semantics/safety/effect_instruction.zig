@@ -38,10 +38,11 @@ pub const Property = struct {
         reference_origin,
         custody,
         value_custody,
+        historical_custody,
         value_occupied,
 
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and self != .acquisition_receipt and self != .acquisition_origin and !self.isCustody() and self != .reference_origin;
+            return !self.isGeneration() and self != .acquisition_receipt and self != .acquisition_origin and !self.isCustody() and self != .historical_custody and self != .reference_origin;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -55,7 +56,7 @@ pub const Property = struct {
         /// Dropping an interface result with a linear obligation needs an
         /// explicit transfer or disposal, even for properties of local slots.
         pub fn requiresDisposition(self: Kind) bool {
-            return self.isCustody() or self == .acquisition_receipt;
+            return self.isCustody() or self == .acquisition_receipt or self == .historical_custody;
         }
 
         pub fn isCustody(self: Kind) bool {
@@ -74,6 +75,7 @@ pub const Property = struct {
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
+            if (self == .historical_custody or source == .historical_custody) return false;
             if (self == .variant_tag or source == .variant_tag) return self == source;
             if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
             return self == source or (self.isCustody() and source.isCustody()) or (self.isBoolean() and source.isBoolean()) or
@@ -81,6 +83,7 @@ pub const Property = struct {
         }
     };
 };
+pub const HistoricalCustody = @import("cyclic_custody.zig").Custody;
 pub const DiagnosticId = enum(u32) { _ };
 
 pub const Action = union(enum) {
@@ -97,6 +100,7 @@ pub const Action = union(enum) {
     move_receipt,
     issue_receipt_if,
     clear_custody,
+    set_historical_custody: HistoricalCustody,
     require_identity: bool,
 };
 
@@ -138,6 +142,7 @@ pub const Instruction = struct {
                 .move_receipt => if (target != .acquisition_receipt or source != target) return error.InvalidProperty,
                 .clear_receipt, .require_receipt, .consume_receipt => if (source != target or target != .acquisition_receipt) return error.InvalidProperty,
                 .acquire_custody, .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
+                .set_historical_custody => if (target != .historical_custody or source != target) return error.InvalidProperty,
                 .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
                 .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
             }
