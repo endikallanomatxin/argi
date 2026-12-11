@@ -1241,6 +1241,55 @@ test "safety preserves argument reads at registered range checks" {
     });
 }
 
+test "compositional safety checks deferred native acquisition outcomes" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const core_file = for (environment.core.items) |*file| {
+        if (std.mem.endsWith(u8, file.path, "/heap_allocation/AcquiredStorage.rg")) break file;
+    } else return error.MissingCoreAcquiredStorage;
+    const original = core_file.code;
+    const extended = try std.mem.concat(allocator, u8, &.{
+        original, "\n",
+        \\test_deferred_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    address :: UIntNative
+        \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    _require_storage_capability(.address = address)
+        \\    abort
+        \\}
+        \\test_failed_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    address :: UIntNative
+        \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address != 0 { abort }
+        \\    _require_storage_capability(.address = address)
+        \\}
+    });
+    defer allocator.free(extended);
+    core_file.code = extended;
+    defer core_file.code = original;
+
+    _ = try environment.check(.{
+        .name = "deferred_native_acquisition",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_deferred_acquisition(.ffi = $&ffi)
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "failed_deferred_native_acquisition",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_failed_acquisition(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt" },
+    });
+}
+
 test "compositional safety executes explicit byte extent checks" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
