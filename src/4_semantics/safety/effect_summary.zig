@@ -6447,3 +6447,35 @@ test "compositional acquisition receipts remain distinct from storage generation
     try std.testing.expectError(error.InvalidProperty, EffectSummary.publishInstructions(allocator, &ports, &counterfeit));
     try std.testing.expectError(error.InvalidInterface, issued.rebind(allocator, &ports, &.{ 2, 1, 0 }));
 }
+
+test "compositional acquisition closure preserves consecutive resource identities" {
+    const allocator = std.testing.allocator;
+    const current: Property = .{ .region = 0, .kind = .acquisition_receipt };
+    const previous: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const ports = [_]Property{ current, previous };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emitFrom(allocator, previous, current, .copy);
+    try block.emit(allocator, current, .fresh);
+    var acquire = try EffectSummary.publish(allocator, &block, &ports);
+    defer acquire.deinit(allocator);
+    var identity = try EffectSummary.publishIdentity(allocator, &ports);
+    defer identity.deinit(allocator);
+
+    var closed = try EffectSummary.closeLoop(allocator, &ports, &.{&acquire}, &.{&identity});
+    defer closed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closed.effects.items.len);
+    const candidates = [_]*const EffectSummary{ &closed.effects.items[0], &closed.effects.items[1], &closed.effects.items[2] };
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&acquire}, &candidates));
+
+    const entry: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } };
+    var observed: [3]bool = @splat(false);
+    for (closed.effects.items) |*effect| {
+        var output: [2]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 1 }, &.{ entry, entry }, &output, 1));
+        const retained: usize = if (std.meta.eql(output[0], entry)) 0 else if (std.meta.eql(output[1], entry)) 1 else 2;
+        if (retained != 0) try std.testing.expect(!std.meta.eql(output[0], output[1]));
+        observed[retained] = true;
+    }
+    try std.testing.expectEqual([_]bool{ true, true, true }, observed);
+}
