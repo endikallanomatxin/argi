@@ -169,6 +169,11 @@ pub const Instruction = struct {
     operation: union(enum) {
         property: PropertyOperation,
         stop,
+        establish_storage: struct {
+            receipt: Property,
+            region: u32,
+            vacant: DiagnosticId,
+        },
         access_observation: ObservationAccess,
         require_separation: struct {
             operands: [2]Property,

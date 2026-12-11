@@ -1258,6 +1258,39 @@ pub const EffectSummary = struct {
         while (try instructions.next(allocator)) |instruction| {
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
+                .establish_storage => |storage| {
+                    if (storage.receipt.kind != .acquisition_receipt) return error.InvalidProperty;
+                    const receipt = coordinates.get(storage.receipt) orelse return error.InvalidInterface;
+                    const region = storage.region;
+                    const custody = coordinates.get(.{ .region = region, .kind = .custody }) orelse return error.InvalidInterface;
+                    const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
+                    const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse return error.InvalidInterface;
+                    const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
+                    const authority = coordinates.get(.{ .region = region, .kind = .authority }) orelse return error.InvalidInterface;
+                    const read_authority = coordinates.get(.{ .region = region, .kind = .read_authority }) orelse return error.InvalidInterface;
+                    if (!try builder.checkReceipt(allocator, receipt, true, instruction.diagnostic))
+                        return builder.sealTerminal(allocator);
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, backing, ports),
+                        .expected = false,
+                        .origin = storage.vacant,
+                    })) return builder.sealTerminal(allocator);
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, custody, ports),
+                        .other = try builder.intern(allocator, .vacant_custody),
+                        .expected = true,
+                        .origin = storage.vacant,
+                    })) return builder.sealTerminal(allocator);
+
+                    try builder.write(allocator, receipt, .acquisition_receipt, try builder.intern(allocator, .absent_receipt));
+                    try builder.write(allocator, custody, .custody, try builder.freshIdentity(allocator, .fresh_custody));
+                    try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
+                    try builder.write(allocator, backing, .backing_valid, .yes);
+                    try builder.write(allocator, occupancy, .occupancy, .no);
+                    try builder.write(allocator, authority, .authority, .yes);
+                    try builder.write(allocator, read_authority, .read_authority, .yes);
+                    continue;
+                },
                 .access_observation => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
@@ -7215,4 +7248,51 @@ test "compositional receipt results require a vacant caller destination" {
         EffectSummary.Outcome{ .failure = diagnostic },
         try call.executeChecked(allocator, &.{0}, &.{outstanding}, &output, 1),
     );
+}
+
+test "compositional storage establishment consumes one receipt and leaves bytes vacant" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const ports = [_]Property{
+        receipt,
+        .{ .region = 0, .kind = .custody },
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 0, .kind = .authority },
+        .{ .region = 0, .kind = .read_authority },
+    };
+    const missing: DiagnosticId = @enumFromInt(17);
+    const occupied: DiagnosticId = @enumFromInt(18);
+    var instructions: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = occupied } },
+        .diagnostic = missing,
+    }} };
+    var effect = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
+    defer effect.deinit(allocator);
+    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0 };
+    const previous: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    var inputs = [_]EffectSummary.Value{
+        .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } },
+        .{ .custody = null },
+        previous,
+        .{ .boolean = false },
+        .{ .boolean = false },
+        .{ .boolean = false },
+        .{ .boolean = false },
+    };
+    var outputs: [ports.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Value.absent_receipt, outputs[0]);
+    try std.testing.expect(outputs[1].custody != null);
+    try std.testing.expect(!std.meta.eql(previous, outputs[2]));
+    try std.testing.expect(outputs[3].boolean);
+    try std.testing.expect(!outputs[4].boolean);
+    try std.testing.expect(outputs[5].boolean and outputs[6].boolean);
+
+    var repeated = try effect.then(allocator, &effect);
+    defer repeated.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try repeated.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    inputs[3] = .{ .boolean = true };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 }
