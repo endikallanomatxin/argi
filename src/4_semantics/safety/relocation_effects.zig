@@ -1091,7 +1091,14 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             if (storeOperand(graph, statement)) |store| {
-                                const pointer_site = switch (store.target) {
+                                var path: std.ArrayList(Projection) = .empty;
+                                defer path.deinit(allocator);
+                                if (store.selection) |selection| try path.append(allocator, selection.projection());
+                                const storage = switch (store.target) {
+                                    .indirect => store.target,
+                                    .direct => |target| StorageOperand.fromPlace(graph, try peelFields(graph, target, .{ .allocator = allocator, .reverse = &path })),
+                                };
+                                const pointer_site = switch (storage) {
                                     .indirect => |pointer| pointer,
                                     .direct => |target| direct: {
                                         // Whole-storage checks use the address
@@ -1105,17 +1112,16 @@ pub const ReducedRelocations = struct {
                                 const pointer = graph.semanticType(pointer_type);
                                 if (pointer != .pointer or pointer.pointer.mutability != .read_write)
                                     return error.UnsupportedBody;
-                                const pointee = pointer.pointer.child;
-                                if (store.selection) |selection| {
-                                    const projection = selection.projection();
-                                    // Only the selected storage is written. Other
-                                    // fields may carry loans or custody when their
-                                    // layout is independent of this projection.
-                                    if (projection == .field and !recordHasIndependentFields(graph, pointee))
+                                var selected_type = pointer.pointer.child;
+                                while (path.pop()) |projection| {
+                                    if (projection == .field and !recordHasIndependentFields(graph, selected_type))
                                         return error.UnsupportedBody;
-                                    const projected = value_shape.projectedType(graph, pointee, projection) orelse return error.UnsupportedBody;
-                                    if (!value_shape.isPlainValue(graph, projected)) return error.UnsupportedBody;
-                                } else if (valueFact(graph, pointee) == null) return error.UnsupportedBody;
+                                    selected_type = value_shape.projectedType(graph, selected_type, projection) orelse return error.UnsupportedBody;
+                                }
+                                const projected = store.selection != null;
+                                if (projected) {
+                                    if (!value_shape.isPlainValue(graph, selected_type)) return error.UnsupportedBody;
+                                } else if (valueFact(graph, selected_type) == null) return error.UnsupportedBody;
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
                                 const region = reference.region;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;

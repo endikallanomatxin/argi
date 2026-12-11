@@ -3373,15 +3373,16 @@ test "production compositional safety writes plain fields of borrowed records wi
     try std.testing.expectEqual(@as(i128, 43), try environment.execute(.{
         .name = "borrowed_record_plain_field_store",
         .files = &.{.{ .path = "main.rg", .code =
-        \\Record := (.reference: &Int32, .number: Int32)
+        \\Inner := (.reference: &Int32, .number: Int32)
+        \\Record := (.inner: Inner)
         \\edit := (.destination: $&Record) -> (.result: Int32) {
-        \\    unused := destination&.reference
-        \\    destination&.number = 42
+        \\    unused := destination&.inner.reference
+        \\    destination&.inner.number = 42
         \\    result = 1
         \\}
-        \\number := (.source: &Record) -> (.result: Int32) { result = source&.number }
+        \\number := (.source: &Record) -> (.result: Int32) { result = source&.inner.number }
         \\run := (.source: &Int32) -> (.result: Int32) {
-        \\    record :: Record = (.reference = source, .number = 0)
+        \\    record :: Record = (.inner = (.reference = source, .number = 0))
         \\    edited := edit($&record)
         \\    updated := number(&record)
         \\    result = updated + edited
