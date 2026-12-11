@@ -181,6 +181,10 @@ pub const Instruction = struct {
             vacant: DiagnosticId,
         },
         access_observation: ObservationAccess,
+        age_custody: struct {
+            recent: Property,
+            history: Property,
+        },
         require_separation: struct {
             operands: [2]Property,
             relation: @import("place.zig").StorageRelation,

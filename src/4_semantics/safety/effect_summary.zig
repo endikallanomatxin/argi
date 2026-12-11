@@ -1321,7 +1321,7 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, read_authority, .read_authority, .yes);
                     continue;
                 },
-                .access_observation => return error.UnsupportedBody,
+                .access_observation, .age_custody => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -1933,13 +1933,45 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    fn ageCustody(self: *EffectSummary, allocator: std.mem.Allocator, recent: Property, history: Property) !void {
+        if (!self.has_normal_exit) return;
+        if (recent.kind != .value_custody or history.kind != .historical_custody)
+            return error.InvalidProperty;
+        const owner = self.interface_owner orelse return error.InvalidInterface;
+        if (owner.coordinates == null)
+            owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
+        const coordinates = &owner.coordinates.?;
+        const recent_port = coordinates.get(recent) orelse return error.InvalidInterface;
+        const history_port = coordinates.get(history) orelse return error.InvalidInterface;
+        const previous = self.nodes.items[@intFromEnum(self.outputs.items[history_port])];
+        const singleton = self.nodes.items[@intFromEnum(self.outputs.items[recent_port])];
+        if (previous != .historical_custody or singleton != .fresh_custody)
+            return error.UnsupportedProjection;
+        try self.applyInstructionSegment(allocator, &.{
+            .{ .operation = .{ .property = .{
+                .target = history,
+                .action = .{ .set_historical_custody = previous.historical_custody.ageOwner() },
+            } } },
+            .{ .operation = .{ .property = .{ .target = recent, .action = .clear_custody } } },
+        });
+    }
+
     fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
         var current = self.share();
         defer current.deinit(allocator);
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
-            if (instruction.operation != .access_observation) continue;
-            try current.applyReadSegment(allocator, operations[start..position]);
+            switch (instruction.operation) {
+                .access_observation, .age_custody => {},
+                else => continue,
+            }
+            try current.applyInstructionSegment(allocator, operations[start..position]);
+            start = position + 1;
+            if (instruction.operation == .age_custody) {
+                const age = instruction.operation.age_custody;
+                try current.ageCustody(allocator, age.recent, age.history);
+                continue;
+            }
             const access = instruction.operation.access_observation;
             const staged = access.use == .write and access.use.write.operands.len != 0;
             const checked = try current.thenObservationAccess(allocator, access, if (staged) .validate else .complete);
@@ -1960,13 +1992,12 @@ pub const EffectSummary = struct {
                 current.deinit(allocator);
                 current = committed;
             }
-            start = position + 1;
         }
-        try current.applyReadSegment(allocator, operations[start..]);
+        try current.applyInstructionSegment(allocator, operations[start..]);
         return current.share();
     }
 
-    fn applyReadSegment(self: *EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) !void {
+    fn applyInstructionSegment(self: *EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) !void {
         if (operations.len == 0) return;
         var stream: elementary.Instruction.Cursor = .{ .remaining = operations };
         var suffix = try self.publishOnInterface(allocator, &stream);
@@ -7434,4 +7465,36 @@ test "compositional historical custody inclusion preserves other effects" {
     var checked = try EffectSummary.publish(allocator, &block, &ports);
     defer checked.deinit(allocator);
     try std.testing.expect((try closure.uncoveredKey(allocator, &index, &checked)) != null);
+}
+
+test "compositional historical custody reaches closure under aging" {
+    const allocator = std.testing.allocator;
+    const history: Property = .{ .region = 1, .kind = .historical_custody };
+    const recent: Property = .{ .region = 1, .kind = .value_custody };
+    const ports = [_]Property{ history, recent };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, history, .{ .set_historical_custody = .empty });
+    try block.emit(allocator, recent, .clear_custody);
+    var initial = try EffectSummary.publish(allocator, &block, &ports);
+    defer initial.deinit(allocator);
+    var identity = try EffectSummary.publishIdentity(allocator, &ports);
+    defer identity.deinit(allocator);
+    const iteration = [_]elementary.Instruction{
+        .{ .operation = .{ .property = .{ .target = recent, .action = .acquire_custody } } },
+        .{ .operation = .{ .age_custody = .{ .recent = recent, .history = history } } },
+    };
+    const enter = [_]EffectSummary.FlowEdge{.{ .effect = &initial, .target = 1 }};
+    const loop = [_]EffectSummary.FlowEdge{
+        .{ .target = 1, .accesses = &iteration },
+        .{ .target = 2, .effect = &identity },
+    };
+    var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &enter, &loop, &.{} }, 0, 2);
+    defer closed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closed.effects.items.len);
+    const counts = [_]elementary.HistoricalCustody{ .empty, .{ .one = true }, .{ .multiple = true } };
+    for (closed.effects.items, counts) |*effect, expected| {
+        try std.testing.expectEqualDeep(expected, effect.exitLeaf(0, &.{ 0, 0 }, null).?.historical_custody);
+        try std.testing.expectEqual(.vacant_custody, std.meta.activeTag(effect.exitLeaf(1, &.{ 0, 0 }, null).?));
+    }
 }
