@@ -2161,3 +2161,19 @@ and one additional traversal. The inclusion comparison must also cover every
 reachable safety violation. The production integration remains incomplete
 until memory versions and custody survive this comparison for a collection
 that allocates, moves, grows and discards storage on failure.
+
+The production flow now applies indirect accesses to the version reaching
+their edge. A location term consists of entry storage identities and the
+decisions selecting them. The reducer substitutes the reaching property at
+each leaf and reuses the same decisions in the check or update. A write
+keeps the previous value in branches where the destination is unchanged.
+Both operations share the existing effect DAG and publish a single effect
+per incoming effect. No list of candidate targets is constructed.
+
+This first representation reduces selections while closing a function.
+A leaf without an indexed storage version produces a failed backing
+obligation. Keeping an unresolved location and its memory version across a
+call requires a published load or update term. Allocation partitions and
+the cyclic inclusion check remain separate implementation work. The
+current version vector is the existing positional interface and may
+still require visiting all outputs to publish an update.

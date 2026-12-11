@@ -1102,7 +1102,7 @@ pub const ReducedRelocations = struct {
                                         .target = target,
                                         .action = .{ .set = bit },
                                     } } });
-                                    if (try appendAccessTransitions(allocator, &identity, operations.items, edge.destination, &row.transitions))
+                                    if (try appendAccessTransitions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions))
                                         continue;
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -1231,7 +1231,7 @@ pub const ReducedRelocations = struct {
                                 defer operations.deinit(allocator);
                                 try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, pointer_site, &sites, &operations);
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
-                                const origin = unresolvedOrigin(&snapshots, reference);
+                                const origin = reference.originProperty();
                                 const region = reference.region;
                                 if (origin == null)
                                     try requireLiveObservation(allocator, reference, statement, .write, &sites, &operations);
@@ -1246,7 +1246,6 @@ pub const ReducedRelocations = struct {
                                     const validation = try observationValidation(allocator, reference, statement, .write, &sites);
                                     try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                                         .origin = property,
-                                        .unresolved = validation.backing,
                                         .use = .{ .write = .{
                                             .validation = validation,
                                             .operands = operands.items,
@@ -1269,7 +1268,7 @@ pub const ReducedRelocations = struct {
                                         } } });
                                     }
                                 }
-                                if (try appendAccessTransitions(allocator, &identity, operations.items, edge.destination, &row.transitions))
+                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions))
                                     continue;
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -1473,7 +1472,7 @@ pub const ReducedRelocations = struct {
                 const lowered_edges = try edge_arena.allocator().alloc(EffectSummary.FlowEdge, row.transitions.items.len);
                 out.* = lowered_edges;
                 for (row.transitions.items, lowered_edges) |*transition, *edge| {
-                    edge.* = .{ .target = transition.target, .effect = &transition.effect };
+                    edge.* = .{ .target = transition.target, .effect = &transition.effect, .accesses = transition.accesses };
                     if (transition.effect.has_normal_exit)
                         try pending.append(allocator, transition.target);
                 }
@@ -1961,6 +1960,11 @@ pub const ReducedRelocations = struct {
             // A transported observation retains its own origin and backing
             // values independently of any known destination of a dereference.
             bundle_region: ?u32 = null,
+
+            fn originProperty(self: ReferenceOperand) ?Property {
+                const bundle = self.bundle_region orelse return null;
+                return .{ .region = bundle, .kind = .reference_origin };
+            }
 
             fn generationCheck(self: ReferenceOperand) effect_instruction.Instruction.PropertyOperation {
                 return semantics.requireObservedGeneration(self.region, self.observation);
@@ -2662,7 +2666,11 @@ pub const ReducedRelocations = struct {
                 try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, expression, sites, operations);
         }
 
-        const Transition = struct { effect: EffectSummary, target: usize };
+        const Transition = struct {
+            effect: EffectSummary,
+            target: usize,
+            accesses: []const effect_instruction.Instruction = &.{},
+        };
 
         fn requireStorageRead(
             allocator: std.mem.Allocator,
@@ -2676,11 +2684,10 @@ pub const ReducedRelocations = struct {
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
-            if (unresolvedOrigin(snapshots, reference)) |origin| {
+            if (reference.originProperty()) |origin| {
                 const validation = try observationValidation(allocator, reference, site, .read, sites);
                 try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                     .origin = origin,
-                    .unresolved = validation.backing,
                     .use = .{ .read = .{
                         .validation = validation,
                         .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
@@ -2693,12 +2700,6 @@ pub const ReducedRelocations = struct {
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
-        }
-
-        fn unresolvedOrigin(snapshots: *const Snapshots, reference: ReferenceOperand) ?Property {
-            const bundle = reference.bundle_region orelse return null;
-            if (snapshots.observation_storage.contains(bundle)) return null;
-            return .{ .region = bundle, .kind = .reference_origin };
         }
 
         fn observationValidation(
@@ -2717,16 +2718,24 @@ pub const ReducedRelocations = struct {
 
         fn appendAccessTransitions(
             allocator: std.mem.Allocator,
+            arena: std.mem.Allocator,
             interface: *const EffectSummary,
             operations: []const effect_instruction.Instruction,
             destination: usize,
             transitions: *std.ArrayList(Transition),
         ) !bool {
-            var effects = (try interface.publishObservationAccesses(allocator, operations)) orelse return false;
-            defer effects.deinit(allocator);
-            try transitions.ensureUnusedCapacity(allocator, effects.effects.items.len);
-            for (effects.effects.items) |*effect|
-                transitions.appendAssumeCapacity(.{ .effect = effect.share(), .target = destination });
+            for (operations) |instruction| {
+                if (instruction.operation == .access_observation) break;
+            } else return false;
+            const accesses = try arena.dupe(effect_instruction.Instruction, operations);
+            for (accesses) |*instruction| {
+                if (instruction.operation == .access_observation and instruction.operation.access_observation.use == .write) {
+                    const write = &instruction.operation.access_observation.use.write;
+                    write.operands = try arena.dupe(effect_instruction.Instruction, write.operands);
+                }
+            }
+            try transitions.ensureUnusedCapacity(allocator, 1);
+            transitions.appendAssumeCapacity(.{ .effect = interface.share(), .target = destination, .accesses = accesses });
             return true;
         }
 

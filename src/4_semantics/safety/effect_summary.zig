@@ -1361,14 +1361,6 @@ pub const EffectSummary = struct {
                     };
                     try builder.write(allocator, port, property.kind, value);
                 },
-                .require_observation => {
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, port, ports),
-                        .expected = false,
-                        .origin = instruction.diagnostic,
-                        .other = try builder.intern(allocator, .absent_observation),
-                    })) return builder.sealTerminal(allocator);
-                },
                 .require => |expected| {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const operand = try builder.read(allocator, port, ports);
@@ -1750,196 +1742,179 @@ pub const EffectSummary = struct {
     const EffectKey = struct { hash: u64, collision: usize = 0 };
     const EffectIndex = std.AutoHashMapUnmanaged(EffectKey, usize);
 
-    pub fn publishObservationAccesses(
-        interface: *const EffectSummary,
+    /// Compute the selected property's reaching value by substituting the
+    /// leaves of the location term. Only origins in that term are visited.
+    /// A location with no storage version yields the supplied missing value.
+    fn selectStorage(
+        builder: *Builder,
         allocator: std.mem.Allocator,
-        operations: []const elementary.Instruction,
-    ) anyerror!?Closure {
-        for (operations) |instruction| {
-            if (instruction.operation == .access_observation) break;
-        } else return null;
+        location: Id,
+        selection: union(enum) { read: Property.Kind, initialize: u32 },
+        versions: []const Id,
+        coordinates: *const Coordinates,
+        missing: Id,
+        resolved: *std.AutoHashMapUnmanaged(Id, Id),
+    ) anyerror!Id {
+        const root = builder.followKnownDecision(location);
+        if (resolved.get(root)) |value| return value;
+        const node = builder.effect.nodes.items[@intFromEnum(root)];
+        const value = switch (node) {
+            .input => |port| value: {
+                const origin = builder.effect.ports[port];
+                if (origin.kind != .reference_origin or
+                    !coordinates.contains(.{ .region = origin.region, .kind = .generation })) break :value missing;
+                const kind = switch (selection) {
+                    .read => |property| property,
+                    .initialize => .occupancy,
+                };
+                const cell = coordinates.get(.{ .region = origin.region, .kind = kind }) orelse return error.InvalidInterface;
+                switch (selection) {
+                    .read => break :value versions[cell],
+                    .initialize => |destination| {
+                        if (cell == destination) break :value .yes;
+                        const overlaps = builder.known_alias.get(
+                            builder.effect.ports[destination].region,
+                            origin.region,
+                        );
+                        if (overlaps) |same| break :value if (same) .yes else missing;
+                        break :value try builder.intern(allocator, .{ .select = .{
+                            .read = destination,
+                            .write = cell,
+                            .value = .yes,
+                            .fallback = missing,
+                        } });
+                    },
+                }
+            },
+            .select => |decision| value: {
+                var cell = decision;
+                cell.value = try selectStorage(builder, allocator, decision.value, selection, versions, coordinates, missing, resolved);
+                cell.fallback = try selectStorage(builder, allocator, decision.fallback, selection, versions, coordinates, missing, resolved);
+                break :value try builder.intern(allocator, .{ .select = cell });
+            },
+            else => missing,
+        };
+        try resolved.put(allocator, root, value);
+        return value;
+    }
 
-        var prefixes: Closure = .{};
-        errdefer prefixes.deinit(allocator);
-        try prefixes.effects.ensureUnusedCapacity(allocator, 1);
-        prefixes.effects.appendAssumeCapacity(interface.share());
+    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, commit: bool) !EffectSummary {
+        if (!self.has_normal_exit) return self.share();
+
+        var builder: Builder = .{ .effect = try initWithInterface(allocator, self.ports, self) };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        defer builder.uses.deinit(allocator);
+        defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
+        defer builder.identity_equality.deinit(allocator);
+        defer builder.checked_identities.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        var copied = try builder.copyTerms(allocator, self, null, null, null, null);
+        defer copied.deinit(allocator);
+        _ = try copied.reduce(&builder, allocator);
+        if (!try copied.recordChecks(&builder, allocator, self)) return builder.sealTerminal(allocator);
+
+        const owner = builder.effect.interface_owner.?;
+        if (owner.coordinates == null)
+            owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
+        const coordinates = &owner.coordinates.?;
+        const versions = try allocator.alloc(Id, self.outputs.items.len);
+        defer allocator.free(versions);
+        for (versions, self.outputs.items) |*version, output| version.* = copied.root(output);
+        const origin = coordinates.get(access.origin) orelse return error.InvalidInterface;
+        var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+        defer resolved.deinit(allocator);
+        const validation = switch (access.use) {
+            .read => |read| read.validation,
+            .write => |write| write.validation,
+        };
+        if (!commit) {
+            const captured = coordinates.get(validation.generation) orelse return error.InvalidInterface;
+            const absent = try builder.intern(allocator, .absent_observation);
+            for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ validation.backing, validation.temporal }) |kind, diagnostic| {
+                const temporal = kind == .generation;
+                const value = try selectStorage(&builder, allocator, versions[origin], .{ .read = kind }, versions, coordinates, if (temporal) absent else .no, &resolved);
+                resolved.clearRetainingCapacity();
+                if (!try builder.recordCheck(allocator, .{
+                    .operand = value,
+                    .other = if (temporal) versions[captured] else null,
+                    .expected = true,
+                    .origin = diagnostic,
+                })) return builder.sealTerminal(allocator);
+            }
+        }
+
+        const initialize = commit and access.use.write.projected_occupancy == null;
+        if (access.use == .read or commit) {
+            const authority: Property.Kind = if (commit) .authority else .read_authority;
+            const authority_diagnostic = if (commit) access.use.write.authority else access.use.read.authority;
+            const occupancy_diagnostic = if (commit) access.use.write.projected_occupancy else access.use.read.occupancy;
+            const requirements = [_]struct { kind: Property.Kind, diagnostic: ?DiagnosticId }{
+                .{ .kind = authority, .diagnostic = authority_diagnostic },
+                .{ .kind = .occupancy, .diagnostic = occupancy_diagnostic },
+            };
+            for (requirements) |requirement| {
+                const diagnostic = requirement.diagnostic orelse continue;
+                const value = try selectStorage(&builder, allocator, versions[origin], .{ .read = requirement.kind }, versions, coordinates, .no, &resolved);
+                resolved.clearRetainingCapacity();
+                if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = true, .origin = diagnostic }))
+                    return builder.sealTerminal(allocator);
+            }
+        }
+        for (versions, self.ports, 0..) |value, property, port| {
+            const output = if (initialize and property.kind == .occupancy) updated: {
+                const selected = try selectStorage(&builder, allocator, versions[origin], .{ .initialize = @intCast(port) }, versions, coordinates, value, &resolved);
+                resolved.clearRetainingCapacity();
+                break :updated selected;
+            } else value;
+            try builder.appendOutput(allocator, output);
+        }
+        builder.effect.checks_only = self.checks_only and !initialize;
+        return builder.seal(allocator);
+    }
+
+    fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
+        var current = self.share();
+        defer current.deinit(allocator);
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
             if (instruction.operation != .access_observation) continue;
-            try appendObservationSegment(allocator, interface, &prefixes, operations[start..position]);
+            try current.applyReadSegment(allocator, operations[start..position]);
             const access = instruction.operation.access_observation;
-            var operands: Closure = .{};
-            defer operands.deinit(allocator);
-            if (access.use == .write and access.use.write.operands.len != 0) {
-                if (try interface.publishObservationAccesses(allocator, access.use.write.operands)) |effects| {
-                    operands = effects;
-                } else {
-                    try operands.effects.ensureUnusedCapacity(allocator, 1);
-                    var stream: elementary.Instruction.Cursor = .{ .remaining = access.use.write.operands };
-                    operands.effects.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
-                }
-            }
-            var checks: std.ArrayList(EffectSummary) = .empty;
-            defer {
-                for (checks.items) |*check| check.deinit(allocator);
-                checks.deinit(allocator);
-            }
-            var origins: std.ArrayList(Property) = .empty;
-            defer origins.deinit(allocator);
-            for (interface.ports) |origin| {
-                if (origin.kind != .reference_origin) continue;
-                const generation: Property = .{ .region = origin.region, .kind = .generation };
-                for (interface.ports) |property| {
-                    if (std.meta.eql(property, generation)) break;
-                } else continue;
-                var requirements: [4]elementary.Instruction = undefined;
-                const count = switch (access.use) {
-                    .read => |read| count: {
-                        const checked = observationValidation(&requirements, generation, read.validation);
-                        requirements[checked] = observationRequirement(origin.region, .read_authority, read.authority);
-                        requirements[checked + 1] = observationRequirement(origin.region, .occupancy, read.occupancy);
-                        break :count checked + 2;
+            const checked = try current.thenObservationAccess(allocator, access, false);
+            current.deinit(allocator);
+            current = checked;
+            if (access.use == .write and current.has_normal_exit) {
+                for (access.use.write.operands) |operand| switch (operand.operation) {
+                    .property => |property| switch (property.action) {
+                        .require, .require_identity, .require_receipt => {},
+                        else => return error.UnsupportedProjection,
                     },
-                    .write => |write| count: {
-                        requirements[2] = observationRequirement(origin.region, .authority, write.authority);
-                        requirements[3] = if (write.projected_occupancy) |diagnostic|
-                            observationRequirement(origin.region, .occupancy, diagnostic)
-                        else
-                            .{ .operation = .{ .property = .{
-                                .target = .{ .region = origin.region, .kind = .occupancy },
-                                .action = .{ .set = true },
-                            } } };
-                        _ = observationValidation(&requirements, generation, write.validation);
-                        break :count 4;
-                    },
+                    .access_observation => |nested| if (nested.use != .read) return error.UnsupportedProjection,
+                    else => return error.UnsupportedProjection,
                 };
-                if (access.use == .write and access.use.write.operands.len != 0) {
-                    var before: elementary.Instruction.Cursor = .{ .remaining = requirements[0..2] };
-                    var validated = try interface.publishOnInterface(allocator, &before);
-                    defer validated.deinit(allocator);
-                    var after: elementary.Instruction.Cursor = .{ .remaining = requirements[2..count] };
-                    var updated = try interface.publishOnInterface(allocator, &after);
-                    defer updated.deinit(allocator);
-                    for (operands.effects.items) |*effect| {
-                        var prefix = try validated.then(allocator, effect);
-                        defer prefix.deinit(allocator);
-                        try origins.append(allocator, origin);
-                        try checks.ensureUnusedCapacity(allocator, 1);
-                        checks.appendAssumeCapacity(try prefix.then(allocator, &updated));
-                    }
-                } else {
-                    var stream: elementary.Instruction.Cursor = .{ .remaining = requirements[0..count] };
-                    try origins.append(allocator, origin);
-                    try checks.ensureUnusedCapacity(allocator, 1);
-                    checks.appendAssumeCapacity(try interface.publishOnInterface(allocator, &stream));
-                }
+                var evaluated = try current.thenAccessInstructions(allocator, access.use.write.operands);
+                defer evaluated.deinit(allocator);
+                const committed = try evaluated.thenObservationAccess(allocator, access, true);
+                current.deinit(allocator);
+                current = committed;
             }
-            const targets = try allocator.alloc(EffectSummary.OriginTarget, origins.items.len);
-            defer allocator.free(targets);
-            for (targets, origins.items, checks.items) |*target, origin, *check|
-                target.* = .{ .origin = origin, .effect = check };
-            var selected: EffectSummary.Closure = .{};
-            errdefer selected.deinit(allocator);
-            for (prefixes.effects.items) |*prefix| {
-                var choices = try prefix.dispatchOrigin(allocator, access.origin, targets, access.unresolved);
-                defer choices.deinit(allocator);
-                try selected.effects.ensureUnusedCapacity(allocator, choices.effects.items.len);
-                for (choices.effects.items) |*effect| selected.effects.appendAssumeCapacity(effect.share());
-            }
-            prefixes.deinit(allocator);
-            prefixes = selected;
             start = position + 1;
         }
-        try appendObservationSegment(allocator, interface, &prefixes, operations[start..]);
-        return prefixes;
+        try current.applyReadSegment(allocator, operations[start..]);
+        return current.share();
     }
 
-    fn appendObservationSegment(
-        allocator: std.mem.Allocator,
-        interface: *const EffectSummary,
-        prefixes: *EffectSummary.Closure,
-        operations: []const elementary.Instruction,
-    ) !void {
+    fn applyReadSegment(self: *EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) !void {
         if (operations.len == 0) return;
         var stream: elementary.Instruction.Cursor = .{ .remaining = operations };
-        var suffix = try interface.publishOnInterface(allocator, &stream);
+        var suffix = try self.publishOnInterface(allocator, &stream);
         defer suffix.deinit(allocator);
-        const next = try prefixes.then(allocator, &.{&suffix});
-        prefixes.deinit(allocator);
-        prefixes.* = next;
-    }
-
-    fn observationRequirement(region: u32, kind: Property.Kind, diagnostic: DiagnosticId) elementary.Instruction {
-        return .{ .operation = .{ .property = .{
-            .target = .{ .region = region, .kind = kind },
-            .action = .{ .require = true },
-        } }, .diagnostic = diagnostic };
-    }
-
-    fn observationValidation(
-        instructions: []elementary.Instruction,
-        generation: Property,
-        validation: elementary.Instruction.ObservationAccess.Validation,
-    ) usize {
-        instructions[0] = observationRequirement(generation.region, .backing_valid, validation.backing);
-        instructions[1] = .{ .operation = .{ .property = .{
-            .target = generation,
-            .other = validation.generation,
-            .action = .{ .require_identity = true },
-        } }, .diagnostic = validation.temporal };
-        return 2;
-    }
-
-    pub const OriginTarget = struct {
-        origin: Property,
-        effect: *const EffectSummary,
-    };
-
-    /// Dispatch an effect using the value of an observation's origin. A
-    /// target list may be incomplete. An origin outside the list reaches
-    /// the unresolved diagnostic instead of silently disabling the access.
-    pub fn dispatchOrigin(
-        self: *const EffectSummary,
-        allocator: std.mem.Allocator,
-        origin: Property,
-        targets: []const OriginTarget,
-        unresolved: DiagnosticId,
-    ) !Closure {
-        if (origin.kind != .reference_origin) return error.InvalidProperty;
-        var result: Closure = .{};
-        errdefer result.deinit(allocator);
-        var index: EffectIndex = .empty;
-        defer index.deinit(allocator);
-        var fallback: std.ArrayList(elementary.Instruction) = .empty;
-        defer fallback.deinit(allocator);
-        for (targets) |target| {
-            try self.checkInterface(target.effect);
-            if (target.origin.kind != .reference_origin) return error.InvalidProperty;
-            var comparison: elementary.Instruction = .{ .operation = .{ .property = .{
-                .target = origin,
-                .other = target.origin,
-                .action = .{ .require_identity = true },
-            } } };
-            var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
-                comparison,
-                .{ .operation = .{ .property = .{ .target = origin, .action = .require_observation } }, .diagnostic = unresolved },
-            } };
-            var matching = try self.publishOnInterface(allocator, &stream);
-            defer matching.deinit(allocator);
-            var guarded = try self.thenCompatible(allocator, &matching, null);
-            defer guarded.deinit(allocator);
-            try result.appendDistinct(allocator, &index, try guarded.thenCompatible(allocator, target.effect, null));
-
-            comparison.operation.property.action = .{ .require_identity = false };
-            try fallback.append(allocator, comparison);
-        }
-        try fallback.append(allocator, .{ .operation = .stop, .diagnostic = unresolved });
-        var stream: elementary.Instruction.Cursor = .{ .remaining = fallback.items };
-        var missing = try self.publishOnInterface(allocator, &stream);
-        defer missing.deinit(allocator);
-        try result.appendDistinct(allocator, &index, try self.thenCompatible(allocator, &missing, null));
-        try result.reduceAlternatives(allocator);
-        return result;
+        const next = try self.thenCompatible(allocator, &suffix, null);
+        self.deinit(allocator);
+        self.* = next;
     }
 
     pub const Closure = struct {
@@ -2436,7 +2411,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_identity, .require_receipt, .require_observation => {},
+                .require, .require_identity, .require_receipt => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -2511,6 +2486,7 @@ pub const EffectSummary = struct {
     pub const FlowEdge = struct {
         target: usize,
         effect: *const EffectSummary,
+        accesses: []const elementary.Instruction = &.{},
     };
 
     /// Publish all returning effects and reachable failures of a graph.
@@ -2599,7 +2575,10 @@ pub const EffectSummary = struct {
             }
             for (edges[visit.block]) |edge| {
                 if (prefix.excludesSuccessor(edge.effect)) continue;
-                var next = try prefix.thenCompatible(allocator, edge.effect, null);
+                var next = if (edge.accesses.len == 0)
+                    try prefix.thenCompatible(allocator, edge.effect, null)
+                else
+                    try prefix.thenAccessInstructions(allocator, edge.accesses);
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
                     try result.appendDistinct(allocator, &results, next.share());
@@ -2607,7 +2586,7 @@ pub const EffectSummary = struct {
                 }
                 // Earlier failures were already published at the edge
                 // that introduced them. A pure successor cannot add one.
-                if (edge.target != exit) for (edge.effect.checks.items) |check| {
+                if (edge.target != exit) for (if (edge.accesses.len == 0) edge.effect.checks.items else next.checks.items) |check| {
                     if (check.origin == null) continue;
                     try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
                     break;
@@ -7146,63 +7125,82 @@ test "compositional acquisitions re-evaluate their result after consumption" {
     }
 }
 
-test "compositional origin dispatch checks current storage and rejects unknown targets" {
+test "compositional storage selection uses current versions and preserves the frame" {
     const allocator = std.testing.allocator;
     const origin: Property = .{ .region = 0, .kind = .reference_origin };
     const observed: Property = .{ .region = 0, .kind = .generation_snapshot };
+    const flag: Property = .{ .region = 0, .kind = .control };
     const left: Property = .{ .region = 1, .kind = .reference_origin };
     const right: Property = .{ .region = 2, .kind = .reference_origin };
     const left_generation: Property = .{ .region = 1, .kind = .generation };
     const right_generation: Property = .{ .region = 2, .kind = .generation };
-    const ports = [_]Property{ origin, observed, left, right, left_generation, right_generation };
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, right_generation, .fresh);
-    var prefix = try EffectSummary.publish(allocator, &block, &ports);
-    defer prefix.deinit(allocator);
-    var checks: [2]EffectSummary = undefined;
+    const ports = [_]Property{
+        origin,                                   observed,                                 flag,                                 left,                                 right,                                     left_generation,                           right_generation,
+        .{ .region = 1, .kind = .backing_valid }, .{ .region = 2, .kind = .backing_valid }, .{ .region = 1, .kind = .authority }, .{ .region = 2, .kind = .authority }, .{ .region = 1, .kind = .read_authority }, .{ .region = 2, .kind = .read_authority }, .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+    };
+    var arms: [2]EffectSummary = undefined;
     var count: usize = 0;
-    defer for (checks[0..count]) |*effect| effect.deinit(allocator);
-    for ([_]Property{ left_generation, right_generation }, &checks) |current, *effect| {
-        block.operations.clearRetainingCapacity();
-        try block.emitOperands(allocator, current, current, observed, .{ .require_identity = true });
-        effect.* = try EffectSummary.publish(allocator, &block, &ports);
+    defer for (arms[0..count]) |*effect| effect.deinit(allocator);
+    for ([_]bool{ false, true }, &arms) |takes_left, *effect| {
+        var block: InstructionList = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, flag, .{ .require = takes_left });
+        try block.emitFrom(allocator, origin, if (takes_left) left else right, .copy);
+        try block.emitFrom(allocator, observed, if (takes_left) left_generation else right_generation, .copy);
+        effect.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
         count += 1;
     }
-    const targets = [_]EffectSummary.OriginTarget{
-        .{ .origin = left, .effect = &checks[0] },
-        .{ .origin = right, .effect = &checks[1] },
+    const branches = [_]EffectSummary.FlowEdge{
+        .{ .target = 1, .effect = &arms[0] },
+        .{ .target = 1, .effect = &arms[1] },
     };
-    var dispatch = try prefix.dispatchOrigin(allocator, origin, &targets, @enumFromInt(17));
-    defer dispatch.deinit(allocator);
+    var selection = try EffectSummary.closeFlow(allocator, &ports, &.{ &branches, &.{} }, 0, 1);
+    defer selection.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), selection.effects.items.len);
+    const chosen = &selection.effects.items[0];
+    const validation: elementary.Instruction.ObservationAccess.Validation = .{
+        .generation = observed,
+        .backing = @enumFromInt(17),
+        .temporal = @enumFromInt(18),
+    };
+    const write: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .origin = origin,
+        .use = .{ .write = .{ .validation = validation, .operands = &.{}, .authority = @enumFromInt(19), .projected_occupancy = null } },
+    } } };
+    const read: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .origin = origin,
+        .use = .{ .read = .{ .validation = validation, .authority = @enumFromInt(19), .occupancy = @enumFromInt(20) } },
+    } } };
+    var written = try chosen.thenAccessInstructions(allocator, &.{ write, read });
+    defer written.deinit(allocator);
+    var stale = try written.thenAccessInstructions(allocator, &.{
+        .{ .operation = .{ .property = .{ .target = right_generation, .action = .fresh } } },
+        read,
+    });
+    defer stale.deinit(allocator);
+    var identity = try EffectSummary.publishIdentity(allocator, &ports);
+    defer identity.deinit(allocator);
+    var unknown = try identity.thenAccessInstructions(allocator, &.{read});
+    defer unknown.deinit(allocator);
 
     const generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
-    const expected = [_]EffectSummary.Outcome{
-        .normal,
-        .{ .failure = @enumFromInt(0) },
-        .{ .failure = @enumFromInt(17) },
-    };
-    for (0..4) |index| {
-        const selected = index + 1;
-        const wanted = expected[@min(index, 2)];
+    const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 };
+    for ([_]bool{ false, true }) |takes_left| {
         const input = [_]EffectSummary.Value{
-            if (index == 3) .absent_observation else .{ .reference_origin = @intCast(selected) },
-            generation,
-            if (index == 3) .absent_observation else .{ .reference_origin = 1 },
-            .{ .reference_origin = 2 },
-            generation,
-            generation,
+            .absent_observation,        generation,                 .{ .boolean = takes_left },
+            .{ .reference_origin = 1 }, .{ .reference_origin = 2 }, generation,
+            generation,                 .{ .boolean = true },       .{ .boolean = true },
+            .{ .boolean = true },       .{ .boolean = true },       .{ .boolean = true },
+            .{ .boolean = true },       .{ .boolean = false },      .{ .boolean = false },
         };
-        var seen = false;
-        for (dispatch.effects.items) |*effect| {
-            var output: [ports.len]EffectSummary.Value = undefined;
-            const actual = try effect.executeChecked(allocator, &.{ 0, 0, 1, 2, 1, 2 }, &input, &output, 1);
-            if (actual == .disabled) continue;
-            try std.testing.expect(!seen);
-            try std.testing.expectEqualDeep(wanted, actual);
-            seen = true;
-        }
-        try std.testing.expect(seen);
+        var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(.normal, try written.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqual(takes_left, output[13].boolean);
+        try std.testing.expectEqual(!takes_left, output[14].boolean);
+        const expected: EffectSummary.Outcome = if (takes_left) .normal else .{ .failure = validation.temporal };
+        try std.testing.expectEqualDeep(expected, try stale.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try unknown.executeChecked(allocator, &mapping, &input, &output, 1));
     }
 }
 
