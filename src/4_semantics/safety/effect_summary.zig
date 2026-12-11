@@ -1960,9 +1960,6 @@ pub const EffectSummary = struct {
         const coordinates = &owner.coordinates.?;
         const recent_port = coordinates.get(recent) orelse return error.InvalidInterface;
         const history_port = coordinates.get(history) orelse return error.InvalidInterface;
-        if (!try self.exitProvesFreshCustody(allocator, recent_port, null))
-            return error.UnsupportedProjection;
-
         var builder = try Builder.init(allocator, self.ports, self);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
@@ -1980,9 +1977,15 @@ pub const EffectSummary = struct {
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
         const aged = try mapDecisionLeaves(&builder, allocator, history_term, AgeHistory{}, &resolved);
+        resolved.clearRetainingCapacity();
+        const recent_term = copied.root(self.outputs.items[recent_port]);
+        const updated_history = try mapDecisionLeaves(&builder, allocator, recent_term, AgeRecent{
+            .unchanged = history_term,
+            .aged = aged,
+        }, &resolved);
         const vacant = try builder.intern(allocator, .vacant_custody);
         for (self.outputs.items, 0..) |output, port| {
-            const value = if (port == history_port) aged else if (port == recent_port) vacant else copied.root(output);
+            const value = if (port == history_port) updated_history else if (port == recent_port) vacant else copied.root(output);
             try builder.appendOutput(allocator, value);
         }
         const updated = try builder.seal(allocator);
@@ -1994,6 +1997,19 @@ pub const EffectSummary = struct {
         fn map(_: AgeHistory, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             if (node != .historical_custody) return error.UnsupportedProjection;
             return builder.intern(allocator, .{ .historical_custody = node.historical_custody.ageOwner() });
+        }
+    };
+
+    const AgeRecent = struct {
+        unchanged: Id,
+        aged: Id,
+
+        fn map(self: AgeRecent, _: *Builder, _: std.mem.Allocator, node: Node) !Id {
+            return switch (node) {
+                .vacant_custody => self.unchanged,
+                .fresh_custody => self.aged,
+                else => error.UnsupportedProjection,
+            };
         }
     };
 
@@ -7552,7 +7568,7 @@ test "compositional historical custody ages under the original decision" {
         defer block.deinit(allocator);
         try block.emit(allocator, flag, .{ .require = populated });
         try block.emit(allocator, history, .{ .set_historical_custody = if (populated) .{ .one = true } else .empty });
-        try block.emit(allocator, recent, .acquire_custody);
+        try block.emit(allocator, recent, if (populated) .acquire_custody else .clear_custody);
         effect.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
         ready += 1;
     }
@@ -7569,7 +7585,7 @@ test "compositional historical custody ages under the original decision" {
         const input = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .custody = null }, .{ .boolean = populated } };
         var output: [ports.len]EffectSummary.Value = undefined;
         try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 0, 1 }, &input, &output, 1));
-        try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .one = !populated, .multiple = populated }, output[0].historical_custody);
+        try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .zero = !populated, .multiple = populated }, output[0].historical_custody);
         try std.testing.expectEqual(@as(?u128, null), output[1].custody);
     }
 }
