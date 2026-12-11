@@ -1420,9 +1420,13 @@ pub const EffectSummary = struct {
                     // Keep the storage coordinate and historical provenance.
                     // Ending the lifetime does not dispose of the contents.
                     if (vacant) |value| {
-                        try builder.write(allocator, permission, .custody, value);
                         const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
-                        try builder.write(allocator, occupancy, .occupancy, .no);
+                        if (!try builder.recordCheck(allocator, .{
+                            .operand = try builder.read(allocator, occupancy, ports),
+                            .expected = false,
+                            .origin = instruction.diagnostic,
+                        })) return builder.sealTerminal(allocator);
+                        try builder.write(allocator, permission, .custody, value);
                     }
                     for ([_]Property.Kind{ .backing_valid, .authority, .read_authority }) |kind| {
                         const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
@@ -7789,7 +7793,10 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     }} };
     var release = try EffectSummary.publishInstructions(allocator, &ports, &release_stream);
     defer release.deinit(allocator);
-    var retired = try initialized.then(allocator, &release);
+    var occupied_release = try initialized.then(allocator, &release);
+    defer occupied_release.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = release_error }, try occupied_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    var retired = try effect.then(allocator, &release);
     defer retired.deinit(allocator);
     try std.testing.expectEqual(.normal, try retired.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value{ .custody = null }, outputs[1]);
@@ -7813,7 +7820,9 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     var ended_observation = try ended.thenAccessInstructions(allocator, &.{observe});
     defer ended_observation.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try ended_observation.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
-    var disposed = try ended.then(allocator, &release);
+    var end_empty = try effect.then(allocator, &end);
+    defer end_empty.deinit(allocator);
+    var disposed = try end_empty.then(allocator, &release);
     defer disposed.deinit(allocator);
     try std.testing.expectEqual(.normal, try disposed.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     try std.testing.expect(outputs[1].custody == null and !outputs[4].boolean);

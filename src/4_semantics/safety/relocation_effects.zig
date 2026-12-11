@@ -874,10 +874,15 @@ pub const ReducedRelocations = struct {
                                 var open_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &open };
                                 var prefix = try identity.publishOnInterface(allocator, &open_stream);
                                 defer prefix.deinit(allocator);
-                                var close_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
-                                    .operation = .{ .retire_storage = receiver },
-                                    .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
-                                }} };
+                                // The selected destructor has disposed of the
+                                // value before the backing can be retired.
+                                var close_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                    booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
+                                    .{
+                                        .operation = .{ .retire_storage = receiver },
+                                        .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                    },
+                                } };
                                 var retire = try identity.publishOnInterface(allocator, &close_stream);
                                 defer retire.deinit(allocator);
                                 var mapping: [cleanup_receiver_ports]u32 = undefined;
