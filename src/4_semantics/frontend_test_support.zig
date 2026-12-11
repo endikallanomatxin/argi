@@ -1282,6 +1282,13 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    _require_storage_capability(.address = address)
         \\    abort
         \\}
+        \\test_overwrite_receipt := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    address :: UIntNative
+        \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    address = 0
+        \\    abort
+        \\}
         \\test_failed_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -1330,6 +1337,16 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\}
         }},
         .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "_require_storage_capability(.address = address)" },
+    });
+    _ = try environment.check(.{
+        .name = "overwrite_live_receipt",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_overwrite_receipt(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "cannot overwrite an outstanding storage acquisition receipt" },
     });
 }
 
