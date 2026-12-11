@@ -2184,3 +2184,11 @@ transport the captured values and local projection rejects any surviving
 dependency on a lexical entry. Calls that still require positional storage
 bindings can reject a transported reference until their bindings consume
 location terms.
+
+Historical custody has a finite powerset of outstanding counts: zero, one,
+and at least two. Aging a live recent owner adds one to the historical
+count. Consuming a verified selection from a partition with at least two
+owners leaves either one or at least two. An empty alternative contributes
+a possible violation. Only an effect that proves disposal of every owner
+can set a partition to empty unconditionally. These counts carry no
+information about generation equality or referent identity.

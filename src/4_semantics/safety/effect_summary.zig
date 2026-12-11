@@ -7312,3 +7312,7 @@ test "compositional check indexing preserves distinct producers" {
     second.expected = true;
     try std.testing.expectEqual(@as(?bool, false), try builder.previousIdentityCheck(allocator, second));
 }
+
+test {
+    _ = @import("cyclic_custody.zig");
+}
