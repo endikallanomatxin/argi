@@ -2521,6 +2521,12 @@ pub const ReducedRelocations = struct {
                 const node = graph.node(site);
                 const ty = node.ty orelse return error.UnsupportedBody;
                 if (valueFact(graph, ty) == null) return error.UnsupportedBody;
+                // A checked subaddress evaluates both scalar operands. Its
+                // receipt is resolved separately from the original base.
+                if (try subaddressArguments(graph, site)) |arguments| {
+                    try pending.appendSlice(allocator, &.{ arguments[1].value, arguments[0].value });
+                    continue;
+                }
                 switch (node.content) {
                     .int_literal, .float_literal, .bool_literal, .char_literal => {},
                     .binding_use => |binding| {
@@ -2929,8 +2935,22 @@ pub const ReducedRelocations = struct {
             }
         }
 
+        fn subaddressArguments(graph: *const Graph.GlobalSemanticGraph, operand: Site) !?[]const Graph.ValueField {
+            const projection = callProjection(graph, operand);
+            const node = graph.node(projection.site).content;
+            if (projection.index != 0 or node != .function_call or node.function_call.callee_value != null) return null;
+            const call = node.function_call;
+            const function = graph.function(call.callee);
+            if (function.safety_primitive != .acquisition_subaddress) return null;
+            const arguments = try selectedCallArguments(graph, call.input, function.input);
+            if (arguments.len != 2 or function.output.len != 1) return error.InvalidInterface;
+            return arguments;
+        }
+
         fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
-            const base = try peelFields(graph, operand, .{ .allocator = allocator, .reverse = path });
+            var selected = operand;
+            while (try subaddressArguments(graph, selected)) |arguments| selected = arguments[0].value;
+            const base = try peelFields(graph, selected, .{ .allocator = allocator, .reverse = path });
             const root = graph.node(base).content;
             if (root != .binding_use) return null;
             std.mem.reverse(Projection, path.items);

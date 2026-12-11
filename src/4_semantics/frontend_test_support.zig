@@ -1255,14 +1255,14 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
-        \\    _require_storage_capability(.address = address)
+        \\    _require_storage_capability(.address = _trusted_acquisition_subaddress(.base = address, .address = address).result)
         \\    abort
         \\}
         \\test_failed_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address != 0 { abort }
-        \\    _require_storage_capability(.address = address)
+        \\    _require_storage_capability(.address = _trusted_acquisition_subaddress(.base = address, .address = address).result)
         \\}
     });
     defer allocator.free(extended);
