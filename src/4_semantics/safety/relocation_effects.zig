@@ -513,11 +513,11 @@ pub const ReducedRelocations = struct {
                     };
                     const write: ?ValueWrite = switch (block.action) {
                         .statement => |site| if (block.prepared_move) |prepared| replacement: {
-                            var commit = valueWrite(graph, site, &locals, ports.items, value_ports.items) orelse return error.UnsupportedReplacement;
+                            var commit = (try valueWrite(allocator, graph, site, &locals, ports.items, value_ports.items)) orelse return error.UnsupportedReplacement;
                             if (commit.kind != .owner) return error.UnsupportedReplacement;
                             commit.operand = prepared;
                             break :replacement commit;
-                        } else valueWrite(graph, site, &locals, ports.items, value_ports.items),
+                        } else try valueWrite(allocator, graph, site, &locals, ports.items, value_ports.items),
                         .switch_value => |id| captureWrite(&captured_results, graph.switches.items[@intFromEnum(id)].expression, .choice_tag),
                         .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
@@ -905,7 +905,7 @@ pub const ReducedRelocations = struct {
                                     defer operations.deinit(allocator);
                                     if (update.field) |field| {
                                         const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, update.operand, &.{});
-                                        const leaf = findValuePort(value_ports.items, binding, &.{field}, .reference_origin) orelse return error.UnsupportedBody;
+                                        const leaf = findValuePort(value_ports.items, binding, field, .reference_origin) orelse return error.UnsupportedBody;
                                         try copyObservation(allocator, leaf.property.region, reference, &operations);
                                     } else {
                                         const ty = graph.binding(binding).ty;
@@ -2127,16 +2127,15 @@ pub const ReducedRelocations = struct {
                         // Field selection reads storage without loading or
                         // copying the enclosing value. Whole-storage
                         // occupancy is sufficient to read its plain field.
-                        const immediate = graph.node(field.value).content;
-                        if (immediate == .binding_use) {
-                            if (findValuePort(snapshots.aggregate_ports, immediate.binding_use, &.{.{ .field = field.field_index }}, .local_control)) |port| {
+                        var path: std.ArrayList(Projection) = .empty;
+                        defer path.deinit(allocator);
+                        const base = try collectFields(allocator, graph, site, &path);
+                        if (base == .binding_use) {
+                            if (findValuePort(snapshots.aggregate_ports, base.binding_use, path.items, .local_control)) |port| {
                                 try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(port.property.region, port.property.kind));
                                 continue;
                             }
                         }
-                        var base = graph.node(field.value).content;
-                        while (base == .struct_field_access)
-                            base = graph.node(base.struct_field_access.value).content;
                         switch (base) {
                             .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
                             .binding_use => |binding| {
@@ -2540,7 +2539,7 @@ pub const ReducedRelocations = struct {
                 .{ .site = site };
         }
 
-        const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact, binding: ?Graph.GlobalBindingId = null, field: ?Projection = null };
+        const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact, binding: ?Graph.GlobalBindingId = null, field: ?[]const Projection = null };
 
         fn captureWrite(captures: *const std.AutoHashMapUnmanaged(Site, u32), operand: Site, kind: ValueFact) ?ValueWrite {
             return .{ .target = captures.get(operand) orelse return null, .operand = operand, .kind = kind };
@@ -2552,7 +2551,7 @@ pub const ReducedRelocations = struct {
             return valueFact(graph, ty).?;
         }
 
-        fn valueWrite(graph: *const Graph.GlobalSemanticGraph, site: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) ?ValueWrite {
+        fn valueWrite(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, site: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) !?ValueWrite {
             return switch (graph.node(site).content) {
                 .binding_declaration => |binding| .{
                     .target = locals.get(binding) orelse return null,
@@ -2569,7 +2568,7 @@ pub const ReducedRelocations = struct {
                 .struct_field_store => |store| field: {
                     const address = graph.node(store.struct_ptr).content;
                     if (address != .address_of) return null;
-                    break :field fieldWrite(graph, address.address_of, store.field_index, store.field_type, store.value, locals, ports, values);
+                    break :field try fieldWrite(allocator, graph, address.address_of, store.field_index, store.field_type, store.value, locals, ports, values);
                 },
                 .pointer_assignment => |store| field: {
                     const address = graph.node(store.pointer).content;
@@ -2577,32 +2576,44 @@ pub const ReducedRelocations = struct {
                     const place = graph.node(address.address_of);
                     if (place.content != .struct_field_access) return null;
                     const field = place.content.struct_field_access;
-                    break :field fieldWrite(graph, field.value, field.field_index, place.ty orelse return null, store.value, locals, ports, values);
+                    break :field try fieldWrite(allocator, graph, field.value, field.field_index, place.ty orelse return null, store.value, locals, ports, values);
                 },
                 else => null,
             };
         }
 
-        fn fieldWrite(graph: *const Graph.GlobalSemanticGraph, base: Site, field_index: u32, ty: Graph.GlobalTypeId, value: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) ?ValueWrite {
-            const target = graph.node(base).content;
-            if (target != .binding_use) return null;
-            const binding = target.binding_use;
+        fn collectFields(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, base: Site, path: *std.ArrayList(Projection)) !Graph.Node.Content {
+            var node = graph.node(base).content;
+            while (node == .struct_field_access) {
+                try path.append(allocator, .{ .field = node.struct_field_access.field_index });
+                node = graph.node(node.struct_field_access.value).content;
+            }
+            std.mem.reverse(Projection, path.items);
+            return node;
+        }
+
+        fn fieldWrite(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, base: Site, field_index: u32, ty: Graph.GlobalTypeId, value: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) !?ValueWrite {
+            var path: std.ArrayList(Projection) = .empty;
+            defer path.deinit(allocator);
+            try path.append(allocator, .{ .field = field_index });
+            const root = try collectFields(allocator, graph, base, &path);
+            if (root != .binding_use) return null;
+            const binding = root.binding_use;
             if (!locals.contains(binding)) return null;
-            const projection: Projection = .{ .field = field_index };
             const kind: ValueFact = if (value_shape.describe(graph, ty) == .reference)
                 .reference
             else if (valueFact(graph, ty) == .initialization)
                 .initialization
             else
                 return null;
-            const property = findValuePort(values, binding, &.{projection}, if (kind == .reference) .reference_origin else .local_control) orelse return null;
+            const property = findValuePort(values, binding, path.items, if (kind == .reference) .reference_origin else .local_control) orelse return null;
             for (ports, 0..) |port, coordinate| {
                 if (std.meta.eql(port, property.property)) return .{
                     .target = @intCast(coordinate),
                     .operand = value,
                     .kind = kind,
                     .binding = binding,
-                    .field = projection,
+                    .field = property.projections,
                 };
             }
             return null;

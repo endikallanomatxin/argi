@@ -3241,11 +3241,12 @@ test "production compositional safety publishes individually written record fiel
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     const prefix =
-        \\Envelope := (.borrow: &Int32, .number: Int32)
+        \\Inner := (.borrow: &Int32, .number: Int32)
+        \\Envelope := (.inner: Inner)
         \\identity := (.value: Int32) -> (.result: Int32) { result = value }
-        \\read_value := (.source: &Envelope) -> (.result: Int32) { result = source&.number }
+        \\read_value := (.source: &Envelope) -> (.result: Int32) { result = source&.inner.number }
         \\package := (.source: &Int32, .number: Int32) -> (.result: Envelope) {
-        \\    result.borrow = source
+        \\    result.inner.borrow = source
     ;
     const suffix =
         \\}
@@ -3256,8 +3257,8 @@ test "production compositional safety publishes individually written record fiel
         \\}
     ;
     const initialized = prefix ++ "\n" ++
-        \\    result.number = identity(number)
-        \\    if result.number < 0 { result.number = 0 }
+        \\    result.inner.number = identity(number)
+        \\    if result.inner.number < 0 { result.inner.number = 0 }
     ++ "\n" ++ suffix;
     try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
         .name = "record_result_field_initialization",
@@ -3265,7 +3266,7 @@ test "production compositional safety publishes individually written record fiel
     }, .{}));
     _ = try environment.check(.{
         .name = "record_result_field_missing_on_one_branch",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    if number < 0 { result.number = number }\n" ++ suffix }},
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    if number < 0 { result.inner.number = number }\n" ++ suffix }},
         .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
     });
 }
