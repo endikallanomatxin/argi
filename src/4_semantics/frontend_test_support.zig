@@ -3167,3 +3167,46 @@ test "production compositional safety preserves preparation order for owner repl
         .diagnostic = .{ .message = "cannot move a value from an empty slot" },
     });
 }
+
+test "production compositional safety composes audited scalar foreign calls" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const audited =
+        \\_absolute(.value: Int32) -> (.result: Int32): CFunction(.symbol = "abs") where { no_access() }
+        \\invoke := (.ffi: $&ForeignFunctionInterface) -> (.result: Int32) {
+        \\    assume ffi
+        \\    result = _absolute(0)
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "composed_audited_foreign_call",
+        .files = &.{.{ .path = "main.rg", .code = audited ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    storage ::= ForeignFunctionInterface()
+            \\    status_code = invoke(.ffi = $&storage)
+            \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "foreign_call_requires_initialized_capability",
+        .files = &.{.{ .path = "main.rg", .code = audited ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    storage :: ForeignFunctionInterface
+            \\    status_code = invoke(.ffi = $&storage)
+            \\}
+        }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "foreign_call_requires_access_contract",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\_absolute(.value: Int32) -> (.result: Int32): CFunction(.symbol = "abs")
+        \\main := () -> (.status_code: Int32) {
+        \\    storage ::= ForeignFunctionInterface()
+        \\    status_code = _absolute(.value = 0, .ffi = $&storage)
+        \\}
+        }},
+        .diagnostic = .{ .message = "does not yet support this foreign signature or access contract" },
+    });
+}

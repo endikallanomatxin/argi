@@ -51,7 +51,7 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -60,6 +60,7 @@ pub const ReducedRelocations = struct {
             error.UnsupportedCleanup => error.UnsupportedCleanup,
             error.UnsupportedReplacement => error.UnsupportedReplacement,
             error.UnsupportedVirtual => error.UnsupportedVirtual,
+            error.UnsupportedForeign => error.UnsupportedForeign,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -137,6 +138,7 @@ pub const ReducedRelocations = struct {
                 return error.UnsupportedBody;
             const input = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
+            if (signature.flags.is_c_abi) return self.foreignFlow(signature, input, results);
             var transports_reference = false;
             for (results) |result| {
                 const ty = graph.binding(result).ty;
@@ -465,7 +467,7 @@ pub const ReducedRelocations = struct {
                         const result_index = projection.index;
                         if (try resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
-                            const arguments = try relocation.completedArguments(graph, invocation.input);
+                            const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
                             if (invocation.capture) |capture|
@@ -599,7 +601,10 @@ pub const ReducedRelocations = struct {
                                         }
                                         return error.UnsupportedBody;
                                     }
-                                    if (ports.items[update.target].kind != formal.property.kind or formal.projections.len != 0)
+                                    const target = ports.items[update.target];
+                                    const initializes_storage = update.kind == .initialization and formal.property.kind == .local_control and
+                                        target.kind == .occupancy and Property.isLexicalRegion(target.region);
+                                    if ((target.kind != formal.property.kind and !initializes_storage) or formal.projections.len != 0)
                                         return error.UnsupportedBody;
                                     break :blk update.target;
                                 } else if (formal.property.kind.isControl())
@@ -608,9 +613,23 @@ pub const ReducedRelocations = struct {
                                     return error.UnsupportedBody;
                             }
                             var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
+                            var starts_storage: ?EffectSummary = null;
+                            defer if (starts_storage) |*start| start.deinit(allocator);
+                            if (write) |update| if (statement_site) |statement| {
+                                const target = ports.items[update.target];
+                                const declaration = graph.node(statement).content;
+                                if (target.kind == .occupancy and Property.isLexicalRegion(target.region) and declaration == .binding_declaration) {
+                                    const writable = graph.binding(declaration.binding_declaration).mutability != .constant;
+                                    const operations = startLexicalStorage(target.region, writable) ++ [_]effect_instruction.Instruction{
+                                        clearStorageCustody(target.region),
+                                    };
+                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &operations };
+                                    starts_storage = try identity.publishOnInterface(allocator, &instructions);
+                                }
+                            };
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                const bound = try alternative.composeBound(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
+                                var bound = try alternative.composeBound(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
                                 });
@@ -623,7 +642,13 @@ pub const ReducedRelocations = struct {
                                     row.transitions.appendAssumeCapacity(.{ .effect = guarded, .target = edge.destination });
                                     continue;
                                 }
-                                row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
+                                if (starts_storage) |*start| {
+                                    defer bound.deinit(allocator);
+                                    const initialized = try bound.then(allocator, start);
+                                    row.transitions.appendAssumeCapacity(.{ .effect = initialized, .target = edge.destination });
+                                } else {
+                                    row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
+                                }
                             }
                             continue;
                         }
@@ -777,10 +802,7 @@ pub const ReducedRelocations = struct {
                                     if (statement_node == .binding_declaration and Property.isLexicalRegion(target.region) and target.kind == .occupancy) {
                                         const binding = graph.binding(statement_node.binding_declaration);
                                         try operations.appendSlice(allocator, &startLexicalStorage(target.region, binding.mutability != .constant));
-                                        try operations.append(allocator, .{ .operation = .{ .property = .{
-                                            .target = .{ .region = target.region, .kind = .custody },
-                                            .action = .clear_custody,
-                                        } } });
+                                        try operations.append(allocator, clearStorageCustody(target.region));
                                     }
                                     const bit = if (update.kind == .choice_tag)
                                         try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
@@ -917,7 +939,7 @@ pub const ReducedRelocations = struct {
                                     if (graph.binding(local).initialization != null) return error.UnsupportedBody;
                                     var stream = startLexicalStorage(region, graph.binding(local).mutability != .constant) ++ [_]effect_instruction.Instruction{
                                         booleanWrite(.{ .region = region, .kind = .occupancy }, false),
-                                        .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .action = .clear_custody } } },
+                                        clearStorageCustody(region),
                                     };
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &stream };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
@@ -1124,6 +1146,67 @@ pub const ReducedRelocations = struct {
             };
         }
 
+        fn foreignFlow(self: *Publisher, signature: Graph.Function, input: []const Graph.GlobalBindingId, results: []const Graph.GlobalBindingId) !FlowPublication {
+            const graph = self.lowering.graph;
+            const allocator = self.lowering.allocator;
+            if (signature.body != null or signature.flags.has_declared_body or signature.flags.is_c_function_pointer or
+                signature.flags.is_once or !signature.flags.has_foreign_capability or input.len == 0)
+                return error.UnsupportedForeign;
+            const access = signature.declared_access orelse return error.UnsupportedForeign;
+            if (access.len != 0) return error.UnsupportedForeign;
+            for (input[0 .. input.len - 1]) |binding| {
+                if (!foreignScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
+            }
+            for (results) |binding| {
+                if (!foreignScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
+            }
+
+            var ports: std.ArrayList(Property) = .empty;
+            defer ports.deinit(allocator);
+            try appendStoragePorts(allocator, &ports, 0);
+            const inputs = try allocator.alloc(FlowPublication.Port, ports.items.len);
+            errdefer allocator.free(inputs);
+            for (inputs, ports.items) |*port, property|
+                port.* = .{ .binding = input[input.len - 1], .property = property };
+            const outputs = try allocator.alloc(FlowPublication.Port, results.len);
+            errdefer allocator.free(outputs);
+
+            var sites: std.ArrayList(DiagnosticSite) = .empty;
+            defer sites.deinit(allocator);
+            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+            defer operations.deinit(allocator);
+            const source: ReferenceOperand = .{ .region = 0, .observation = .{ .region = 0, .kind = .generation_snapshot } };
+            try requireLiveObservation(allocator, source, null, &sites, &operations);
+            try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(0, .occupancy));
+            try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.write_authority_step, booleanCheck(0, .authority));
+            for (results, outputs) |binding, *port| {
+                const property: Property = .{ .region = @intFromEnum(binding), .kind = .local_control };
+                port.* = .{ .binding = binding, .property = property };
+                try ports.append(allocator, property);
+                try operations.append(allocator, booleanWrite(property, true));
+            }
+            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+            var effect = try EffectSummary.publishInstructions(allocator, ports.items, &instructions);
+            errdefer effect.deinit(allocator);
+            var effects: EffectSummary.Closure = .{};
+            try effects.effects.ensureUnusedCapacity(allocator, 1);
+            errdefer effects.effects.deinit(allocator);
+            const diagnostic_sites = try sites.toOwnedSlice(allocator);
+            effects.effects.appendAssumeCapacity(effect);
+            return .{
+                .effects = effects,
+                .diagnostic_sites = diagnostic_sites,
+                .inputs = inputs,
+                .paths = .init(allocator),
+                .results = results,
+                .outputs = outputs,
+            };
+        }
+
+        fn foreignScalar(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
+            return value_shape.describe(graph, ty) == .scalar and valueFact(graph, ty) == .initialization;
+        }
+
         const cleanup_receiver_ports = semantics.properties_per_region + 3;
 
         fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit) !?*const FlowPublication {
@@ -1182,6 +1265,10 @@ pub const ReducedRelocations = struct {
             };
             var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &instructions_ };
             return identity.publishOnInterface(allocator, &instructions);
+        }
+
+        fn clearStorageCustody(region: u32) effect_instruction.Instruction {
+            return .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .action = .clear_custody } } };
         }
 
         fn booleanWrite(property: Property, value: bool) effect_instruction.Instruction {
@@ -1886,7 +1973,7 @@ pub const ReducedRelocations = struct {
         fn requireLiveObservation(
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
-            site: Site,
+            site: ?Site,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
@@ -1978,6 +2065,22 @@ pub const ReducedRelocations = struct {
             return error.UnsupportedBody;
         }
 
+        fn selectedCallArguments(graph: *const Graph.GlobalSemanticGraph, input: Site, signature: Graph.FieldRange) ![]const Graph.ValueField {
+            const node = graph.node(input).content;
+            if (node != .struct_value_literal) return error.UnsupportedBody;
+            const literal = node.struct_value_literal;
+            if (literal.fields.len != signature.len) return error.UnsupportedBody;
+            const arguments = graph.value_fields.items[literal.fields.start..][0..literal.fields.len];
+            // Lexical candidates are metadata. Check that the selected
+            // fields already cover the complete signature used by codegen.
+            const fields = graph.fields.items[signature.start..][0..signature.len];
+            for (fields, arguments) |field, argument| {
+                if (!std.mem.eql(u8, graph.text(field.name), graph.text(argument.name)))
+                    return error.UnsupportedBody;
+            }
+            return arguments;
+        }
+
         fn namedArgument(graph: *const Graph.GlobalSemanticGraph, arguments: []const Graph.ValueField, formal_name: Graph.StringRange) !Site {
             const name = graph.text(formal_name);
             for (arguments) |argument| {
@@ -1994,7 +2097,7 @@ pub const ReducedRelocations = struct {
             allocator: std.mem.Allocator,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
-            site: Site,
+            site: ?Site,
             step: u32,
             operation: effect_instruction.Instruction.PropertyOperation,
         ) !void {

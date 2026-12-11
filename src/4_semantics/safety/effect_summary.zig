@@ -1370,7 +1370,10 @@ pub const EffectSummary = struct {
             if (Property.isLexicalRegion(formal.region) and !std.meta.eql(formal, ports[index]))
                 return error.InvalidInterface;
             const actual = ports[index].kind;
-            if (formal.kind != actual and !(formal.kind == .control and actual == .local_control)) return error.InvalidInterface;
+            const binds_initialization = formal.kind == .local_control and actual == .occupancy and
+                Property.isLexicalRegion(ports[index].region);
+            if (formal.kind != actual and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
+                return error.InvalidInterface;
             if (formal.kind.isControl() or formal.kind == .generation_snapshot) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;

@@ -46,14 +46,15 @@ pub const Checker = struct {
         var functions = unit.values.keyIterator();
         while (functions.next()) |id| {
             const function = self.graph.function(id.*);
-            if (function.flags.is_c_abi or function.flags.is_isolated_callback or function.flags.is_comptime_host_entry)
+            if ((function.flags.is_c_abi and function.flags.has_declared_body) or function.flags.is_c_function_pointer or
+                function.flags.is_isolated_callback or function.flags.is_comptime_host_entry)
                 return self.reject(self.graph.declaration(function.declaration).source, "external or isolated execution boundaries");
         }
         for (roots) |id| {
             try self.cancellation.check();
             const function = self.graph.function(id);
             const source = self.graph.declaration(function.declaration).source;
-            if (function.input.len != 0 or function.safety_primitive != .none)
+            if (function.input.len != 0 or function.safety_primitive != .none or function.flags.is_c_abi)
                 return self.reject(source, "external entry arguments or primitive entries");
             const publication = self.publisher.inferFlow(id) catch |err| {
                 const failed = self.graph.function(self.publisher.failed_function orelse id);
@@ -69,6 +70,7 @@ pub const Checker = struct {
                     error.UnsupportedCleanup => "the reachable cleanup effects",
                     error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                     error.UnsupportedVirtual => "this Virtual dispatch or contract",
+                    error.UnsupportedForeign => "this foreign signature or access contract",
                     error.UnsupportedResultType => "this function's result type",
                     error.RecursiveEffect => "recursive function effects",
                 });
