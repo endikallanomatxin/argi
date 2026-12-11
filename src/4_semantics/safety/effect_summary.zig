@@ -378,6 +378,8 @@ pub const EffectSummary = struct {
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
             if (left_node == .select or right_node == .select) return null;
             if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
+            if ((left_node == .fresh_custody and right_node == .vacant_custody) or
+                (right_node == .fresh_custody and left_node == .vacant_custody)) return .no;
             if ((left_node == .absent_observation and right_node == .storage_identity) or
                 (right_node == .absent_observation and left_node == .storage_identity)) return .no;
             if (left_node == .storage_identity and right_node == .storage_identity) {

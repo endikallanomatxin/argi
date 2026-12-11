@@ -32,6 +32,7 @@ pub const ReducedRelocations = struct {
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
+        pub const cleanup_retirement_step = std.math.maxInt(u32) - 25;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
 
@@ -873,14 +874,10 @@ pub const ReducedRelocations = struct {
                                 var open_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &open };
                                 var prefix = try identity.publishOnInterface(allocator, &open_stream);
                                 defer prefix.deinit(allocator);
-                                const close = [_]effect_instruction.Instruction{
-                                    clearStorageCustody(receiver),
-                                    booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
-                                    booleanWrite(.{ .region = receiver, .kind = .backing_valid }, false),
-                                    booleanWrite(.{ .region = receiver, .kind = .read_authority }, false),
-                                    booleanWrite(.{ .region = receiver, .kind = .authority }, false),
-                                };
-                                var close_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &close };
+                                var close_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
+                                    .operation = .{ .retire_storage = receiver },
+                                    .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                }} };
                                 var retire = try identity.publishOnInterface(allocator, &close_stream);
                                 defer retire.deinit(allocator);
                                 var mapping: [cleanup_receiver_ports]u32 = undefined;
