@@ -24,6 +24,20 @@ pub const EffectSummary = struct {
         absent_observation,
         absent_receipt,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
+
+        fn operands(node: Node) [2]?Id {
+            return switch (node) {
+                .select => |select| .{ select.value, select.fallback },
+                else => .{ null, null },
+            };
+        }
+
+        fn operandPtr(node: *Node, operand: u1) *Id {
+            return switch (node.*) {
+                .select => |*select| if (operand == 0) &select.value else &select.fallback,
+                else => unreachable,
+            };
+        }
     };
     fn aliasKey(read: u32, write: u32) u64 {
         const high: u64 = @max(read, write);
@@ -585,17 +599,17 @@ pub const EffectSummary = struct {
             @memset(self.uses.items[previous_len..], .{});
             const id: Id = @enumFromInt(index);
             self.enqueueUnreferenced(id);
-            if (node == .select) {
-                self.connect(node.select.value, Edge.of(id, 0));
-                self.connect(node.select.fallback, Edge.of(id, 1));
-                _ = self.refreshPredicates(id, predicateKey(self.effect.ports, node.select));
+            for (node.operands(), 0..) |maybe_producer, slot| {
+                if (maybe_producer) |producer| self.connect(producer, Edge.of(id, @intCast(slot)));
             }
+            if (node == .select)
+                _ = self.refreshPredicates(id, predicateKey(self.effect.ports, node.select));
             return id;
         }
 
         fn replaceOperand(self: *Builder, edge: Edge, producer: Id) void {
-            const select = &self.effect.nodes.items[@intFromEnum(edge.consumer())].select;
-            const operand = if (@intFromEnum(edge) & 1 == 0) &select.value else &select.fallback;
+            const node = &self.effect.nodes.items[@intFromEnum(edge.consumer())];
+            const operand = node.operandPtr(@truncate(@intFromEnum(edge)));
             if (operand.* == producer) return;
             self.disconnect(operand.*, edge);
             operand.* = producer;
@@ -709,17 +723,20 @@ pub const EffectSummary = struct {
                 var visited: usize = 0;
                 while (self.dirty.pop()) |id| {
                     visited += 1;
-                    const select = builder.effect.nodes.items[@intFromEnum(id)].select;
-                    const known = if (select.control)
-                        if (boundControl(select.read)) |literal| literal == .yes else null
-                    else
-                        builder.known_alias.relation(aliasRegion(builder.effect.ports, select.read), aliasRegion(builder.effect.ports, select.write), select.relation);
-                    if (known) |holds| {
-                        try self.redirect(builder, allocator, id, if (holds) select.value else select.fallback);
-                    } else {
-                        try self.indexTerm(builder, allocator, id, true);
-                        builder.uses.items[@intFromEnum(id)].pending_binding = false;
+                    const node = builder.effect.nodes.items[@intFromEnum(id)];
+                    if (node == .select) {
+                        const select = node.select;
+                        const known = if (select.control)
+                            if (boundControl(select.read)) |literal| literal == .yes else null
+                        else
+                            builder.known_alias.relation(aliasRegion(builder.effect.ports, select.read), aliasRegion(builder.effect.ports, select.write), select.relation);
+                        if (known) |holds| {
+                            try self.redirect(builder, allocator, id, if (holds) select.value else select.fallback);
+                            continue;
+                        }
                     }
+                    try self.indexTerm(builder, allocator, id, true);
+                    builder.uses.items[@intFromEnum(id)].pending_binding = false;
                 }
                 return visited;
             }
@@ -727,9 +744,11 @@ pub const EffectSummary = struct {
 
         fn stageCopiedTerm(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, node: Node, connects: bool, changed: bool, normalize: bool) !Id {
             const id = try self.appendTerm(allocator, node);
-            const pending = changed or connects or (node == .select and
-                (self.uses.items[@intFromEnum(node.select.value)].pending_binding or
-                    self.uses.items[@intFromEnum(node.select.fallback)].pending_binding));
+            const pending = changed or connects or for (node.operands()) |maybe_producer| {
+                if (maybe_producer) |producer| {
+                    if (self.uses.items[@intFromEnum(producer)].pending_binding) break true;
+                }
+            } else false;
             self.uses.items[@intFromEnum(id)].pending_binding = pending;
             if (connects) {
                 try copy.inputs.append(allocator, id);
@@ -804,6 +823,10 @@ pub const EffectSummary = struct {
                     }
                 }
                 var node = original;
+                for (node.operands(), 0..) |maybe_producer, slot| {
+                    if (maybe_producer) |producer|
+                        node.operandPtr(@intCast(slot)).* = copy.root(producer);
+                }
                 var changed = false;
                 switch (node) {
                     .aged_history => |*age| {
@@ -833,8 +856,6 @@ pub const EffectSummary = struct {
                         }
                     },
                     .select => |*select| {
-                        select.value = copy.root(select.value);
-                        select.fallback = copy.root(select.fallback);
                         const before = predicateKey(source.ports, select.*);
                         if (binding) |coordinates| {
                             select.read = coordinates[select.read];
@@ -994,10 +1015,9 @@ pub const EffectSummary = struct {
             std.debug.assert(self.uses.items[index].empty());
             self.dequeueUnreferenced(@enumFromInt(index));
             const node = self.effect.nodes.items[index];
-            if (node == .select) {
-                const consumer: Id = @enumFromInt(index);
-                self.disconnect(node.select.value, Edge.of(consumer, 0));
-                self.disconnect(node.select.fallback, Edge.of(consumer, 1));
+            for (node.operands(), 0..) |maybe_producer, slot| {
+                if (maybe_producer) |producer|
+                    self.disconnect(producer, Edge.of(@enumFromInt(index), @intCast(slot)));
             }
         }
 
@@ -1037,9 +1057,9 @@ pub const EffectSummary = struct {
                 const uses = &self.uses.items[old];
                 if (uses.empty()) continue;
                 var node = original;
-                if (node == .select) {
-                    node.select.value = self.packedId(node.select.value);
-                    node.select.fallback = self.packedId(node.select.fallback);
+                for (node.operands(), 0..) |maybe_producer, slot| {
+                    if (maybe_producer) |producer|
+                        node.operandPtr(@intCast(slot)).* = self.packedId(producer);
                 }
                 nodes[live_len] = node;
                 uses.roots = @intCast(live_len);
@@ -2587,7 +2607,11 @@ pub const EffectSummary = struct {
             const index = @intFromEnum(id);
             if (seen.isSet(index)) continue;
             seen.set(index);
-            switch (self.nodes.items[index]) {
+            const node = self.nodes.items[index];
+            for (node.operands()) |maybe_producer| {
+                if (maybe_producer) |producer| try pending.append(allocator, producer);
+            }
+            switch (node) {
                 .input => |port| try visitor.visit(port, .entry_value),
                 .storage_identity => |port| try visitor.visit(port, .storage_identity),
                 .aged_history => |age| try visitor.visit(age.port, .entry_value),
@@ -2595,8 +2619,6 @@ pub const EffectSummary = struct {
                     const dependency: BoundaryDependency = if (select.control) .entry_value else .storage_identity;
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
-                    try pending.append(allocator, select.value);
-                    try pending.append(allocator, select.fallback);
                 },
                 .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => {},
             }
