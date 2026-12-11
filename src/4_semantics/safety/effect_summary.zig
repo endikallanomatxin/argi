@@ -1943,17 +1943,77 @@ pub const EffectSummary = struct {
         const coordinates = &owner.coordinates.?;
         const recent_port = coordinates.get(recent) orelse return error.InvalidInterface;
         const history_port = coordinates.get(history) orelse return error.InvalidInterface;
-        const previous = self.nodes.items[@intFromEnum(self.outputs.items[history_port])];
-        const singleton = self.nodes.items[@intFromEnum(self.outputs.items[recent_port])];
-        if (previous != .historical_custody or singleton != .fresh_custody)
+        if (!try self.exitProvesFreshCustody(allocator, recent_port, null))
             return error.UnsupportedProjection;
-        try self.applyInstructionSegment(allocator, &.{
-            .{ .operation = .{ .property = .{
-                .target = history,
-                .action = .{ .set_historical_custody = previous.historical_custody.ageOwner() },
-            } } },
-            .{ .operation = .{ .property = .{ .target = recent, .action = .clear_custody } } },
-        });
+
+        var builder: Builder = .{ .effect = try initWithInterface(allocator, self.ports, self) };
+        errdefer builder.effect.deinit(allocator);
+        defer builder.interned.deinit(allocator);
+        defer builder.uses.deinit(allocator);
+        defer builder.passed.deinit(allocator);
+        defer builder.known_alias.deinit(allocator);
+        defer builder.identity_equality.deinit(allocator);
+        defer builder.checked_identities.deinit(allocator);
+        defer builder.checked_predicates.deinit(allocator);
+        defer builder.check_hashes.deinit(allocator);
+        try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+        var copied = try builder.copyTerms(allocator, self, null, null, null, null);
+        defer copied.deinit(allocator);
+        _ = try copied.reduce(&builder, allocator);
+        if (!try copied.recordChecks(&builder, allocator, self)) {
+            const terminal = try builder.sealTerminal(allocator);
+            self.deinit(allocator);
+            self.* = terminal;
+            return;
+        }
+
+        const history_term = copied.root(self.outputs.items[history_port]);
+        const aged = try ageHistory(&builder, allocator, history_term);
+        const vacant = try builder.intern(allocator, .vacant_custody);
+        for (self.outputs.items, 0..) |output, port| {
+            const value = if (port == history_port) aged else if (port == recent_port) vacant else copied.root(output);
+            try builder.appendOutput(allocator, value);
+        }
+        const updated = try builder.seal(allocator);
+        self.deinit(allocator);
+        self.* = updated;
+    }
+
+    fn ageHistory(builder: *Builder, allocator: std.mem.Allocator, history: Id) !Id {
+        const root = builder.followKnownDecision(history);
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        var results: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+        defer results.deinit(allocator);
+        try pending.append(allocator, root);
+        while (pending.items.len != 0) {
+            const id = pending.items[pending.items.len - 1];
+            if (results.contains(id)) {
+                _ = pending.pop();
+                continue;
+            }
+            const value = switch (builder.effect.nodes.items[@intFromEnum(id)]) {
+                .historical_custody => |count| try builder.intern(allocator, .{ .historical_custody = count.ageOwner() }),
+                .select => |decision| selected: {
+                    var aged = decision;
+                    const yes = builder.followKnownDecision(decision.value);
+                    const no = builder.followKnownDecision(decision.fallback);
+                    aged.value = results.get(yes) orelse {
+                        try pending.append(allocator, yes);
+                        continue;
+                    };
+                    aged.fallback = results.get(no) orelse {
+                        try pending.append(allocator, no);
+                        continue;
+                    };
+                    break :selected try builder.intern(allocator, .{ .select = aged });
+                },
+                else => return error.UnsupportedProjection,
+            };
+            try results.put(allocator, id, value);
+            _ = pending.pop();
+        }
+        return results.get(root).?;
     }
 
     fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
@@ -7496,5 +7556,41 @@ test "compositional historical custody reaches closure under aging" {
     for (closed.effects.items, counts) |*effect, expected| {
         try std.testing.expectEqualDeep(expected, effect.exitLeaf(0, &.{ 0, 0 }, null).?.historical_custody);
         try std.testing.expectEqual(.vacant_custody, std.meta.activeTag(effect.exitLeaf(1, &.{ 0, 0 }, null).?));
+    }
+}
+
+test "compositional historical custody ages under the original decision" {
+    const allocator = std.testing.allocator;
+    const history: Property = .{ .region = 1, .kind = .historical_custody };
+    const recent: Property = .{ .region = 1, .kind = .value_custody };
+    const flag: Property = .{ .region = 2, .kind = .control };
+    const ports = [_]Property{ history, recent, flag };
+    var branches: [2]EffectSummary = undefined;
+    var ready: usize = 0;
+    defer for (branches[0..ready]) |*effect| effect.deinit(allocator);
+    for ([_]bool{ false, true }, &branches) |populated, *effect| {
+        var block: InstructionList = .{};
+        defer block.deinit(allocator);
+        try block.emit(allocator, flag, .{ .require = populated });
+        try block.emit(allocator, history, .{ .set_historical_custody = if (populated) .{ .one = true } else .empty });
+        try block.emit(allocator, recent, .acquire_custody);
+        effect.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
+        ready += 1;
+    }
+    const edges = [_]EffectSummary.FlowEdge{
+        .{ .effect = &branches[0], .target = 1 },
+        .{ .effect = &branches[1], .target = 1 },
+    };
+    var joined = try EffectSummary.closeFlow(allocator, &ports, &.{ &edges, &.{} }, 0, 1);
+    defer joined.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), joined.effects.items.len);
+    const effect = &joined.effects.items[0];
+    try effect.ageCustody(allocator, recent, history);
+    for ([_]bool{ false, true }) |populated| {
+        const input = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .custody = null }, .{ .boolean = populated } };
+        var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 0, 1 }, &input, &output, 1));
+        try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .one = !populated, .multiple = populated }, output[0].historical_custody);
+        try std.testing.expectEqual(@as(?u128, null), output[1].custody);
     }
 }
