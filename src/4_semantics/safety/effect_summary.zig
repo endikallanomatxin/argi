@@ -1395,10 +1395,6 @@ pub const EffectSummary = struct {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
         if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
-        var live: ?std.DynamicBitSetUnmanaged = null;
-        defer if (live) |*roots| roots.deinit(allocator);
-        if (std.mem.indexOfScalar(u32, binding, discarded_result) != null)
-            live = try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
         if (self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
@@ -1450,6 +1446,11 @@ pub const EffectSummary = struct {
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
         }
+
+        var live: ?std.DynamicBitSetUnmanaged = null;
+        defer if (live) |*roots| roots.deinit(allocator);
+        if (std.mem.indexOfScalar(u32, binding, discarded_result) != null)
+            live = try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
 
         // A terminal prefix or an identity suffix leaves the prefix intact.
         // Validate the substitution above before reusing its publication.
