@@ -15,6 +15,7 @@ pub const EffectSummary = struct {
         constant: bool,
         input: u32,
         storage_identity: u32,
+        aged_history: struct { port: u32, steps: u2 },
         fresh: u32,
         fresh_receipt: u32,
         fresh_custody: u32,
@@ -195,7 +196,7 @@ pub const EffectSummary = struct {
         }
 
         fn importPrefix(self: *Builder, allocator: std.mem.Allocator, prefix: *const EffectSummary) !struct { terms: TermCopy, passes: bool } {
-            var terms = try self.copyTerms(allocator, prefix, null, null, null, null);
+            var terms = try self.copyTerms(allocator, prefix, null, null, null, null, null);
             errdefer terms.deinit(allocator);
             _ = try terms.reduce(self, allocator);
             return .{ .terms = terms, .passes = try terms.recordChecks(self, allocator, prefix) };
@@ -649,7 +650,8 @@ pub const EffectSummary = struct {
 
             fn connectEntries(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, caller: ?*const EffectSummary, prior: ?*const TermCopy) !void {
                 for (self.inputs.items) |input| {
-                    const port = builder.effect.nodes.items[@intFromEnum(input)].input;
+                    const node = builder.effect.nodes.items[@intFromEnum(input)];
+                    const port = node.input;
                     const producer = boundControl(port) orelse if (caller) |summary|
                         prior.?.root(summary.outputs.items[port])
                     else
@@ -762,7 +764,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .aged_history, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -772,7 +774,7 @@ pub const EffectSummary = struct {
 
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, first_receipt_result: ?usize) !TermCopy {
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, first_receipt_result: ?usize, prior: ?*const TermCopy) !TermCopy {
             const start = self.effect.nodes.items.len;
             const source_count = source.nodes.items.len;
             const copied_count = if (live) |roots|
@@ -797,6 +799,17 @@ pub const EffectSummary = struct {
                 var node = original;
                 var changed = false;
                 switch (node) {
+                    .aged_history => |*age| {
+                        if (binding) |coordinates| age.port = coordinates[age.port];
+                        if (prefix) |caller| {
+                            const entry = prior.?.root(caller.outputs.items[age.port]);
+                            var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+                            defer resolved.deinit(allocator);
+                            const value = try mapDecisionLeaves(self, allocator, entry, AgeHistory{ .steps = age.steps }, &resolved);
+                            copy.translation.appendAssumeCapacity(value);
+                            continue;
+                        }
+                    },
                     .storage_identity => |*port| if (binding) |coordinates| {
                         port.* = coordinates[port.*];
                     },
@@ -832,7 +845,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .aged_history, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1646,7 +1659,7 @@ pub const EffectSummary = struct {
                 return builder.seal(allocator);
             }
         }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, if (result_receipts) |results| results.input_count else null);
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, if (result_receipts) |results| results.input_count else null, if (has_prior) &prior else null);
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
@@ -1760,7 +1773,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => false,
+            .aged_history, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -1993,10 +2006,27 @@ pub const EffectSummary = struct {
         self.* = updated;
     }
 
+    fn ageCount(input: elementary.HistoricalCustody, steps: u2) elementary.HistoricalCustody {
+        const aged = input.ageOwner();
+        return if (steps == 1) aged else aged.ageOwner();
+    }
+
     const AgeHistory = struct {
-        fn map(_: AgeHistory, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
-            if (node != .historical_custody) return error.UnsupportedProjection;
-            return builder.intern(allocator, .{ .historical_custody = node.historical_custody.ageOwner() });
+        steps: u2 = 1,
+
+        fn map(self: AgeHistory, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            return switch (node) {
+                .historical_custody => |count| builder.intern(allocator, .{ .historical_custody = ageCount(count, self.steps) }),
+                .input => |port| if (builder.effect.ports[port].kind == .historical_custody)
+                    builder.intern(allocator, .{ .aged_history = .{ .port = port, .steps = self.steps } })
+                else
+                    error.InvalidProperty,
+                .aged_history => |age| builder.intern(allocator, .{ .aged_history = .{
+                    .port = age.port,
+                    .steps = @min(2, age.steps +| self.steps),
+                } }),
+                else => error.UnsupportedProjection,
+            };
         }
     };
 
@@ -2232,7 +2262,7 @@ pub const EffectSummary = struct {
         fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
-                .input, .storage_identity, .constant, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .input, .storage_identity, .aged_history, .constant, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
                 .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
@@ -2275,10 +2305,10 @@ pub const EffectSummary = struct {
             defer builder.deinitScratch(allocator);
             const yes_effect = if (a.expected) first else second;
             const no_effect = if (a.expected) second else first;
-            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null);
+            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null, null);
             defer yes.deinit(allocator);
             _ = try yes.reduce(&builder, allocator);
-            var no = try builder.copyTerms(allocator, no_effect, null, null, null, null);
+            var no = try builder.copyTerms(allocator, no_effect, null, null, null, null, null);
             defer no.deinit(allocator);
             _ = try no.reduce(&builder, allocator);
             for (yes_effect.checks.items[0..common]) |check| {
@@ -2479,6 +2509,7 @@ pub const EffectSummary = struct {
             seen.set(index);
             switch (self.nodes.items[index]) {
                 .input, .storage_identity => |port| try visitor.visit(port),
+                .aged_history => |age| try visitor.visit(age.port),
                 .select => |select| {
                     try visitor.visit(select.read);
                     try visitor.visit(select.write);
@@ -2498,6 +2529,7 @@ pub const EffectSummary = struct {
         switch (node) {
             .constant => |value| std.hash.autoHash(&hash, value),
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
+            .aged_history => |age| std.hash.autoHash(&hash, age),
             // The exact comparison checks the identity relation.
             // Candidate counts share a bucket so inclusion can find them.
             .historical_custody => {},
@@ -2876,6 +2908,7 @@ pub const EffectSummary = struct {
                 },
                 .input => |port| if (port != right.input) return false,
                 .storage_identity => |port| if (port != right.storage_identity) return false,
+                .aged_history => |age| if (!std.meta.eql(age, right.aged_history)) return false,
                 .fresh, .fresh_receipt, .fresh_custody => |name| {
                     const right_name = switch (right) {
                         .fresh, .fresh_receipt, .fresh_custody => |value| value,
@@ -2915,7 +2948,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .aged_history, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -2966,6 +2999,7 @@ pub const EffectSummary = struct {
             .absent_receipt => .absent_receipt,
             .input => |port| readEntry(input, port, self.ports[port]),
             .storage_identity => |port| .{ .reference_origin = mapping[port] },
+            .aged_history => |age| .{ .historical_custody = ageCount(readEntry(input, age.port, self.ports[age.port]).historical_custody, age.steps) },
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_receipt => |name| .{ .acquisition_receipt = .{ .invocation = invocation, .name = name } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
@@ -3219,6 +3253,7 @@ pub const EffectSummary = struct {
         return switch (self.resolveLeafWithInput(self.outputs.items[port], mapping, overlap, null) orelse return null) {
             .input => |index| .{ .entry = self.ports[index] },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
+            .aged_history => null,
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },
@@ -6294,7 +6329,7 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, prior_generation);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -6325,7 +6360,7 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -6353,7 +6388,7 @@ test "sparse compositional graph reduces copied alias and control predicates aft
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null, null, null);
     defer copy.deinit(allocator);
     try copy.connectEntries(&target, allocator, null, null);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -6393,7 +6428,7 @@ test "sparse compositional graph checks a copied caller control before publishin
     defer target.interned.deinit(allocator);
     defer target.passed.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, caller.nodes.items);
-    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller, null, null);
+    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller, null, null, null);
     defer copy.deinit(allocator);
     _ = try copy.reduce(&target, allocator);
     try std.testing.expect(!try copy.recordChecks(&target, allocator, &callee.effect));
@@ -6419,9 +6454,9 @@ test "sparse compositional graph reduces repeated predicates across intervening 
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var first = try target.copyTerms(allocator, &source.effect, null, null, null, null);
+    var first = try target.copyTerms(allocator, &source.effect, null, null, null, null, null);
     defer first.deinit(allocator);
-    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
+    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
     defer second.deinit(allocator);
     try second.connectInput(&target, allocator, input, first.root(output));
     _ = try second.reduce(&target, allocator);
@@ -6492,7 +6527,7 @@ test "sparse compositional graph keeps producers before consumers after binding"
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 3), try copy.reduce(&target, allocator));
@@ -7595,5 +7630,36 @@ test "compositional historical custody ages under the original decision" {
         try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 0, 1 }, &input, &output, 1));
         try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .zero = !populated, .multiple = populated }, output[0].historical_custody);
         try std.testing.expectEqual(@as(?u128, null), output[1].custody);
+    }
+}
+
+test "compositional historical custody aging remains parametric across calls" {
+    const allocator = std.testing.allocator;
+    const history: Property = .{ .region = 1, .kind = .historical_custody };
+    const recent: Property = .{ .region = 1, .kind = .value_custody };
+    const ports = [_]Property{ history, recent };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, recent, .acquire_custody);
+    var body = try EffectSummary.publish(allocator, &block, &ports);
+    defer body.deinit(allocator);
+    try body.ageCustody(allocator, recent, history);
+    var twice = try body.then(allocator, &body);
+    defer twice.deinit(allocator);
+    var thrice = try twice.then(allocator, &body);
+    defer thrice.deinit(allocator);
+    try std.testing.expect(try twice.sameEffect(allocator, &thrice));
+    var closure = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
+    defer closure.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), closure.effects.items.len);
+    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&body}, &.{
+        &closure.effects.items[0], &closure.effects.items[1], &closure.effects.items[2],
+    }));
+    for (0..8) |bits| {
+        const count: elementary.HistoricalCustody = @bitCast(@as(u3, @intCast(bits)));
+        const input = [_]EffectSummary.Value{ .{ .historical_custody = count }, .{ .custody = null } };
+        var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(.normal, try twice.executeChecked(allocator, &.{ 0, 0 }, &input, &output, 1));
+        try std.testing.expectEqualDeep(count.ageOwner().ageOwner(), output[0].historical_custody);
     }
 }
