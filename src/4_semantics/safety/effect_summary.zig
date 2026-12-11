@@ -1369,11 +1369,13 @@ pub const EffectSummary = struct {
                     const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
                     if (!try builder.checkReceipt(allocator, receipt, true, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, backing, ports),
-                        .expected = false,
-                        .origin = storage.vacant,
-                    })) return builder.sealTerminal(allocator);
+                    for ([_]u32{ backing, occupancy }) |slot| {
+                        if (!try builder.recordCheck(allocator, .{
+                            .operand = try builder.read(allocator, slot, ports),
+                            .expected = false,
+                            .origin = storage.vacant,
+                        })) return builder.sealTerminal(allocator);
+                    }
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, custody, ports),
                         .other = try builder.intern(allocator, .vacant_custody),
@@ -1804,21 +1806,21 @@ pub const EffectSummary = struct {
                 const slot = if (kind == .acquisition_receipt) actual else for (ports, 0..) |candidate, index| {
                     if (std.meta.eql(property, candidate)) break @as(u32, @intCast(index));
                 } else return error.InvalidInterface;
-                if (kind == .custody) {
-                    const backing = for (ports, 0..) |candidate, index| {
-                        if (candidate.region == property.region and candidate.kind == .backing_valid)
+                if (kind == .custody) for ([_]Property.Kind{ .backing_valid, .occupancy }) |required| {
+                    const coordinate = for (ports, 0..) |candidate, index| {
+                        if (candidate.region == property.region and candidate.kind == required)
                             break @as(u32, @intCast(index));
                     } else return error.InvalidInterface;
                     const valid = if (prefix) |effect|
-                        prior.root(effect.outputs.items[backing])
+                        prior.root(effect.outputs.items[coordinate])
                     else
-                        try builder.intern(allocator, .{ .input = backing });
+                        try builder.intern(allocator, .{ .input = coordinate });
                     if (!try builder.recordCheck(allocator, .{
                         .operand = valid,
                         .expected = false,
                         .origin = origin,
                     })) return builder.sealTerminal(allocator);
-                }
+                };
                 const entry = if (prefix) |effect|
                     prior.root(effect.outputs.items[slot])
                 else
@@ -7768,6 +7770,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     const prepare_ops = [_]elementary.Instruction{
         .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_custody } } },
         .{ .operation = .{ .property = .{ .target = ports[3], .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = ports[4], .action = .{ .set = false } } } },
     };
     var prepare_stream: elementary.Instruction.Cursor = .{ .remaining = &prepare_ops };
     var prepare = try EffectSummary.publishInstructions(allocator, &ports, &prepare_stream);
@@ -7780,6 +7783,9 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     caller_input[binding[1]] = .{ .custody = 42 };
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = result_vacancy }, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
     caller_input[binding[1]] = .{ .custody = null };
+    caller_input[binding[4]] = .{ .boolean = true };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = result_vacancy }, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
+    caller_input[binding[4]] = .{ .boolean = false };
     caller_input[binding[3]] = .{ .boolean = true };
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
 
@@ -7889,6 +7895,9 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expect(try EffectSummary.coversIterations(allocator, &iterations, exits.items));
 
     inputs[0] = receipt_input;
+    inputs[4] = .{ .boolean = true };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    inputs[4] = .{ .boolean = false };
     inputs[3] = .{ .boolean = true };
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 }
