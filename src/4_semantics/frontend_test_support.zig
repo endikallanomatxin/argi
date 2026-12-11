@@ -3239,6 +3239,7 @@ test "production compositional safety publishes individually written record fiel
     const prefix =
         \\Envelope := (.borrow: &Int32, .number: Int32)
         \\identity := (.value: Int32) -> (.result: Int32) { result = value }
+        \\read_value := (.source: &Envelope) -> (.result: Int32) { result = source&.number }
         \\package := (.source: &Int32, .number: Int32) -> (.result: Envelope) {
         \\    result.borrow = source
     ;
@@ -3247,7 +3248,7 @@ test "production compositional safety publishes individually written record fiel
         \\main := () -> (.status_code: Int32) {
         \\    source: Int32 = 42
         \\    envelope := package(&source, -1)
-        \\    status_code = envelope.number
+        \\    status_code = read_value(&envelope)
         \\}
     ;
     const initialized = prefix ++ "\n" ++

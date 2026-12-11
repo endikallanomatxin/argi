@@ -17,6 +17,11 @@ pub const Property = struct {
         return region & lexical_bit != 0;
     }
 
+    pub fn lexicalOrdinal(region: u32) u31 {
+        std.debug.assert(isLexicalRegion(region));
+        return @truncate(region);
+    }
+
     pub const Kind = enum {
         occupancy,
         authority,

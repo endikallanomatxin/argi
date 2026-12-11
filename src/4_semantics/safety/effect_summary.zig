@@ -2362,6 +2362,20 @@ pub const EffectSummary = struct {
         return (self.exitEntryCoordinate(port) orelse return false) == port;
     }
 
+    pub fn exitPreservesEntryIdentity(self: *const EffectSummary, port: usize) bool {
+        const coordinate = self.exitEntryCoordinate(port) orelse return false;
+        if (coordinate == port) return true;
+        for (self.checks.items) |check| {
+            const other = check.other orelse continue;
+            const left = self.nodes.items[@intFromEnum(check.operand)];
+            const right = self.nodes.items[@intFromEnum(other)];
+            if (!check.expected or left != .input or right != .input) continue;
+            if ((left.input == port and right.input == coordinate) or
+                (right.input == port and left.input == coordinate)) return true;
+        }
+        return false;
+    }
+
     pub fn exitPreservesEntryControl(self: *const EffectSummary, output: usize, input: usize) bool {
         if (self.exitEntryCoordinate(output)) |entry| return entry == input;
         if (!self.has_normal_exit or !self.ports[input].kind.isControl()) return false;
