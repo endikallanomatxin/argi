@@ -2239,7 +2239,7 @@ pub const EffectSummary = struct {
             const Mark = struct {
                 retained: *std.DynamicBitSetUnmanaged,
 
-                fn visit(self_: @This(), port: u32) !void {
+                fn visit(self_: @This(), port: u32, _: BoundaryDependency) !void {
                     self_.retained.set(port);
                 }
             };
@@ -2538,17 +2538,23 @@ pub const EffectSummary = struct {
         try self.appendOutputRoots(allocator, &pending, public_count, framed_outputs, selection);
         const Validate = struct {
             input_count: usize,
+            public_count: usize,
             selection: ?[]const u32,
 
-            fn visit(self_: @This(), port: u32) !void {
-                if (port >= self_.input_count) return error.UninitializedLocalValue;
+            fn visit(self_: @This(), port: u32, dependency: BoundaryDependency) !void {
+                // A storage identity names a boundary coordinate; it does
+                // not read the previous value occupying that coordinate.
+                const end = if (dependency == .storage_identity) self_.public_count else self_.input_count;
+                if (port >= end) return error.UninitializedLocalValue;
                 if (self_.selection) |binding| {
                     if (binding[port] == discarded_result) return error.UninitializedLocalValue;
                 }
             }
         };
-        return self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .selection = selection });
+        return self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .public_count = public_count, .selection = selection });
     }
+
+    const BoundaryDependency = enum { entry_value, storage_identity };
 
     fn walkEntryDependencies(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), visitor: anytype) !std.DynamicBitSetUnmanaged {
         for (self.checks.items) |check| {
@@ -2562,11 +2568,12 @@ pub const EffectSummary = struct {
             if (seen.isSet(index)) continue;
             seen.set(index);
             switch (self.nodes.items[index]) {
-                .input, .storage_identity => |port| try visitor.visit(port),
-                .aged_history => |age| try visitor.visit(age.port),
+                .input => |port| try visitor.visit(port, .entry_value),
+                .storage_identity => |port| try visitor.visit(port, .storage_identity),
+                .aged_history => |age| try visitor.visit(age.port, .entry_value),
                 .select => |select| {
-                    try visitor.visit(select.read);
-                    try visitor.visit(select.write);
+                    try visitor.visit(select.read, .entry_value);
+                    try visitor.visit(select.write, .entry_value);
                     try pending.append(allocator, select.value);
                     try pending.append(allocator, select.fallback);
                 },
@@ -7597,7 +7604,16 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         caller_mapping[actual] = mapping[port] + 10;
         caller_input[actual] = inputs[port];
     }
-    var caller = try initialized.composeCall(allocator, &caller_ports, &binding, null, null, 1, null);
+    var publication = EffectSummary.Closure{};
+    defer publication.deinit(allocator);
+    try publication.effects.ensureUnusedCapacity(allocator, 1);
+    publication.effects.appendAssumeCapacity(initialized.share());
+    // The backing identity and observation are results. Projection must
+    // retain their connection without treating it as an entry value.
+    var projected = try publication.projectBoundary(allocator, &ports, 9, &.{});
+    defer projected.deinit(allocator);
+
+    var caller = try projected.effects.items[0].composeCall(allocator, &caller_ports, &binding, null, null, 9, null);
     defer caller.deinit(allocator);
     var caller_access = access;
     caller_access.operation.access_observation.origin = caller_ports[binding[10]];
@@ -7696,6 +7712,12 @@ test "compositional lexical storage identity comes from its position" {
     try block.emitFrom(allocator, result, storage, .copy);
     var effect = try EffectSummary.publish(allocator, &block, &ports);
     defer effect.deinit(allocator);
+
+    var closure = EffectSummary.Closure{};
+    defer closure.deinit(allocator);
+    try closure.effects.ensureUnusedCapacity(allocator, 1);
+    closure.effects.appendAssumeCapacity(effect.share());
+    try std.testing.expectError(error.UninitializedLocalValue, closure.projectBoundary(allocator, &.{result}, 0, &.{}));
 
     var output: [2]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 7 }, &.{ .absent_observation, .absent_observation }, &output, 1));
