@@ -2276,7 +2276,7 @@ pub const EffectSummary = struct {
             if (effect.alwaysDisabled()) return null;
             var key: EffectKey = .{ .hash = try effect.rootHash() };
             while (index.get(key)) |candidate| : (key.collision += 1) {
-                if (try self.effects.items[candidate].sameEffect(allocator, effect)) return null;
+                if (try self.effects.items[candidate].compareEffect(allocator, effect, .inclusion)) return null;
             }
             // A trailing silent guard can only remove normal transitions.
             // Compare all surviving roots together so the proof also preserves
@@ -2288,7 +2288,7 @@ pub const EffectSummary = struct {
                     prefix.checks.items.len -= 1;
                     var covering: EffectKey = .{ .hash = try prefix.hashRoots(allocator) };
                     while (index.get(covering)) |candidate| : (covering.collision += 1) {
-                        if (try self.effects.items[candidate].sameEffect(allocator, &prefix)) return null;
+                        if (try self.effects.items[candidate].compareEffect(allocator, &prefix, .inclusion)) return null;
                     }
                 }
             }
@@ -2383,7 +2383,8 @@ pub const EffectSummary = struct {
             .constant => |value| std.hash.autoHash(&hash, value),
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
-            .historical_custody => |count| std.hash.autoHash(&hash, count),
+            // Candidate counts share a bucket so inclusion can find them.
+            .historical_custody => {},
             .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
@@ -2693,6 +2694,10 @@ pub const EffectSummary = struct {
     // Structural equivalence of the published roots proves equality of
     // transitions and first diagnostics for every admissible entry.
     fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
+        return self.compareEffect(allocator, other, .equality);
+    }
+
+    fn compareEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, mode: enum { equality, inclusion }) !bool {
         if (self.owner != null and self.owner == other.owner) return true;
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
@@ -2732,7 +2737,10 @@ pub const EffectSummary = struct {
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
                 .vacant_custody, .absent_observation, .absent_receipt => {},
-                .historical_custody => |count| if (!std.meta.eql(count, right.historical_custody)) return false,
+                .historical_custody => |count| {
+                    if (!count.covers(right.historical_custody)) return false;
+                    if (mode == .equality and !right.historical_custody.covers(count)) return false;
+                },
                 .input => |port| if (port != right.input) return false,
                 .storage_identity => |port| if (port != right.storage_identity) return false,
                 .fresh, .fresh_receipt, .fresh_custody => |name| {
@@ -7346,4 +7354,31 @@ test "compositional historical custody survives graph publication" {
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{0}, &inputs, &outputs, 1));
     try std.testing.expectEqualDeep(count, outputs[0].historical_custody);
     try std.testing.expectError(error.OutstandingHistoricalCustody, effect.checkLocalProjection(allocator, 0, 0, &.{}, null));
+}
+
+test "compositional historical custody inclusion preserves other effects" {
+    const allocator = std.testing.allocator;
+    const history: Property = .{ .region = 1, .kind = .historical_custody };
+    const flag: Property = .{ .region = 2, .kind = .occupancy };
+    const ports = [_]Property{ history, flag };
+    var closure: EffectSummary.Closure = .{};
+    defer closure.deinit(allocator);
+    var index: EffectSummary.EffectIndex = .empty;
+    defer index.deinit(allocator);
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, history, .{ .set_historical_custody = .{ .one = true, .multiple = true } });
+    try closure.appendDistinct(allocator, &index, try EffectSummary.publish(allocator, &block, &ports));
+
+    block.operations.clearRetainingCapacity();
+    try block.emit(allocator, history, .{ .set_historical_custody = .{ .one = true } });
+    var narrow = try EffectSummary.publish(allocator, &block, &ports);
+    defer narrow.deinit(allocator);
+    try std.testing.expect(!try closure.effects.items[0].sameEffect(allocator, &narrow));
+    try std.testing.expectEqual(null, try closure.uncoveredKey(allocator, &index, &narrow));
+
+    try block.emit(allocator, flag, .{ .require = true });
+    var checked = try EffectSummary.publish(allocator, &block, &ports);
+    defer checked.deinit(allocator);
+    try std.testing.expect((try closure.uncoveredKey(allocator, &index, &checked)) != null);
 }
