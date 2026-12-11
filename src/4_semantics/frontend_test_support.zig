@@ -3184,7 +3184,8 @@ test "production compositional safety composes audited scalar foreign calls" {
         .files = &.{.{ .path = "main.rg", .code = audited ++ "\n" ++
             \\main := () -> (.status_code: Int32) {
             \\    storage ::= ForeignFunctionInterface()
-            \\    status_code = invoke(.ffi = $&storage)
+            \\    assume ffi ::= $&storage
+            \\    status_code = invoke()
             \\}
         }},
     });
@@ -3208,5 +3209,25 @@ test "production compositional safety composes audited scalar foreign calls" {
         \\}
         }},
         .diagnostic = .{ .message = "does not yet support this foreign signature or access contract" },
+    });
+}
+
+test "production compositional safety rejects a retargeted lexical reference slot" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "retargeted_lexical_reference",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\read_value := (.source: &Int32) -> (.result: Int32) { result = source& }
+        \\main := () -> (.status_code: Int32) {
+        \\    first: Int32 = 0
+        \\    second :: Int32
+        \\    alias :: &Int32 = &first
+        \\    alias = &second
+        \\    status_code = read_value(alias)
+        \\}
+        }},
+        .diagnostic = .{ .message = "does not yet support the effects in this function body", .marker = "alias :: &Int32" },
     });
 }

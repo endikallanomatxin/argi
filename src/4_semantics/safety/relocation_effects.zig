@@ -72,11 +72,16 @@ pub const ReducedRelocations = struct {
         lowering: relocation.RelocationSummaries,
         cache: Cache = .empty,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
-        failed_function: ?Graph.GlobalFunctionId = null,
+        failure: ?LoweringFailure = null,
+
+        pub const LoweringFailure = struct {
+            function: Graph.GlobalFunctionId,
+            site: ?Site = null,
+        };
 
         const FlowEntry = union(enum) {
             pending,
-            unsupported: UnsupportedFlow,
+            unsupported: struct { reason: UnsupportedFlow, failure: LoweringFailure },
             published: *FlowPublication,
         };
 
@@ -109,9 +114,13 @@ pub const ReducedRelocations = struct {
         }
 
         pub fn inferFlow(self: *Publisher, function: Graph.GlobalFunctionId) !*const FlowPublication {
+            self.failure = null;
             if (self.flows.get(function)) |entry| return switch (entry) {
                 .pending => error.RecursiveEffect,
-                .unsupported => |reason| reason,
+                .unsupported => |failure| cached: {
+                    self.failure = failure.failure;
+                    break :cached failure.reason;
+                },
                 .published => |publication| publication,
             };
             const allocator = self.lowering.allocator;
@@ -122,8 +131,10 @@ pub const ReducedRelocations = struct {
             const publication = try allocator.create(FlowPublication);
             errdefer allocator.destroy(publication);
             publication.* = self.compileFlow(function) catch |err| {
-                if (self.failed_function == null) self.failed_function = function;
-                if (unsupportedFlow(err)) |reason| self.flows.getPtr(function).?.* = .{ .unsupported = reason };
+                if (self.failure == null) self.failure = .{ .function = function };
+                if (unsupportedFlow(err)) |reason| {
+                    self.flows.getPtr(function).?.* = .{ .unsupported = .{ .reason = reason, .failure = self.failure.? } };
+                }
                 return err;
             };
             self.flows.getPtr(function).?.* = .{ .published = publication };
@@ -254,14 +265,21 @@ pub const ReducedRelocations = struct {
             defer snapshots.deinit(allocator);
             var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
             defer addressed.deinit(allocator);
+            var reassigned: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
+            defer reassigned.deinit(allocator);
             var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
             defer body_nodes.deinit();
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
-                if (node != .address_of) continue;
-                const target = graph.node(node.address_of).content;
-                if (target == .binding_use) try addressed.put(allocator, target.binding_use, {});
+                switch (node) {
+                    .address_of => |target| {
+                        const place = graph.node(target).content;
+                        if (place == .binding_use) try addressed.put(allocator, place.binding_use, {});
+                    },
+                    .assignment => |assignment| try reassigned.put(allocator, assignment.binding, {}),
+                    else => {},
+                }
             }
             var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
             defer captured_results.deinit(allocator);
@@ -326,7 +344,11 @@ pub const ReducedRelocations = struct {
                         continue;
                     }
                 }
-                const captures_copy = binding.mutability == .constant and
+                // A reference slot with no writes or address uses retains
+                // its declaration-time observation even if declared mutable.
+                const stable_slot = binding.mutability == .constant or
+                    (!addressed.contains(node.binding_declaration) and !reassigned.contains(node.binding_declaration));
+                const captures_copy = stable_slot and
                     (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = wholeOwnerResult(graph, binding.ty);
                 const tracks_initializer = if (initializer) |value|
@@ -345,7 +367,7 @@ pub const ReducedRelocations = struct {
                     continue;
                 }
                 if (value_shape.describe(graph, binding.ty) == .reference and
-                    binding.mutability == .constant and !binding.deferred_initialization and binding.initialization != null)
+                    stable_slot and !binding.deferred_initialization and binding.initialization != null)
                 {
                     const local = node.binding_declaration;
                     if (!snapshots.coordinates.contains(local)) {
@@ -450,6 +472,16 @@ pub const ReducedRelocations = struct {
                 const successors = flow.edges(index, &buffer);
                 for (successors) |edge| {
                     const statement_site = if (block.action == .statement) block.action.statement else null;
+                    errdefer if (self.failure == null) {
+                        const site = switch (block.action) {
+                            .statement => |statement| statement,
+                            .condition => |condition| condition.expression,
+                            .switch_value => |selection| graph.switches.items[@intFromEnum(selection)].expression,
+                            .switch_case => |case| graph.switches.items[@intFromEnum(case.selection)].expression,
+                            else => null,
+                        };
+                        self.failure = .{ .function = function, .site = site };
+                    };
                     const write: ?ValueWrite = switch (block.action) {
                         .statement => |site| if (block.prepared_move) |prepared| replacement: {
                             var commit = valueWrite(graph, site, &locals) orelse return error.UnsupportedReplacement;
@@ -1217,10 +1249,10 @@ pub const ReducedRelocations = struct {
             if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
             const arguments = relocation.completedArguments(graph, cleanup.input.?) catch return null;
             if (arguments.len != 1) return null;
-            const prior_failure = self.failed_function;
+            const prior_failure = self.failure;
             const publication = self.inferFlow(callee) catch |err| {
                 if (unsupportedFlow(err) != null) {
-                    self.failed_function = prior_failure;
+                    self.failure = prior_failure;
                     return null;
                 }
                 return err;
@@ -1565,10 +1597,10 @@ pub const ReducedRelocations = struct {
             if (node != .function_call or node.function_call.callee_value != null) return null;
             const call = node.function_call;
             if (graph.function(call.callee).safety_primitive != .none) return null;
-            const prior_failure = self.failed_function;
+            const prior_failure = self.failure;
             const callee = self.inferFlow(call.callee) catch |err| {
                 if (unsupportedFlow(err) != null) {
-                    self.failed_function = prior_failure;
+                    self.failure = prior_failure;
                     return null;
                 }
                 return err;
@@ -1657,7 +1689,7 @@ pub const ReducedRelocations = struct {
                             return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
                         }
                         const declaration = graph.binding(origin);
-                        if (declaration.mutability == .constant and !declaration.deferred_initialization) {
+                        if (snapshots.coordinates.contains(origin)) {
                             if (declaration.initialization) |initializer| {
                                 const node = graph.node(initializer).content;
                                 if (node == .address_of) {
@@ -1670,7 +1702,7 @@ pub const ReducedRelocations = struct {
                                 }
                             }
                         }
-                        origin = try referenceAliasBinding(graph, origin);
+                        origin = try referenceAliasBinding(graph, snapshots, origin);
                         for (boundary) |port| {
                             if (port.binding == origin and port.projections.len == 0 and port.property.kind == .generation)
                                 return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
@@ -1703,11 +1735,11 @@ pub const ReducedRelocations = struct {
             return relocation.forwardedBinding(graph, operand) catch null;
         }
 
-        fn referenceAliasBinding(graph: *const Graph.GlobalSemanticGraph, binding: Graph.GlobalBindingId) !Graph.GlobalBindingId {
-            const declaration = graph.binding(binding);
-            if (declaration.mutability == .constant and !declaration.deferred_initialization) {
-                if (declaration.initialization) |value| {
-                    if (referenceCopyBinding(graph, value)) |source| return source;
+        fn referenceAliasBinding(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, binding: Graph.GlobalBindingId) !Graph.GlobalBindingId {
+            if (snapshots.coordinates.contains(binding)) {
+                if (graph.binding(binding).initialization) |initializer| {
+                    if (referenceCopyBinding(graph, initializer)) |source| return source;
+                    return relocation.forwardedBinding(graph, initializer);
                 }
             }
             return relocation.aliasInitializer(graph, binding);

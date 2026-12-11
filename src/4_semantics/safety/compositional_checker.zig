@@ -57,8 +57,12 @@ pub const Checker = struct {
             if (function.input.len != 0 or function.safety_primitive != .none or function.flags.is_c_abi)
                 return self.reject(source, "external entry arguments or primitive entries");
             const publication = self.publisher.inferFlow(id) catch |err| {
-                const failed = self.graph.function(self.publisher.failed_function orelse id);
-                const failure_source = self.graph.declaration(failed.declaration).source;
+                const failure: Reduced.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
+                const failed = self.graph.function(failure.function);
+                const failure_source = if (failure.site) |site|
+                    self.graph.node(site).source
+                else
+                    self.graph.declaration(failed.declaration).source;
                 if (err == error.UninitializedLocalValue) {
                     const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                     try self.diagnostics.add(location, .semantic, "compositional safety cannot prove that a local value is initialized", .{});
