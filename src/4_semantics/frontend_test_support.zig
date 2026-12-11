@@ -3231,3 +3231,36 @@ test "production compositional safety rejects a retargeted lexical reference slo
         .diagnostic = .{ .message = "does not yet support the effects in this function body", .marker = "alias :: &Int32" },
     });
 }
+
+test "production compositional safety publishes individually written record fields" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Envelope := (.borrow: &Int32, .number: Int32)
+        \\identity := (.value: Int32) -> (.result: Int32) { result = value }
+        \\package := (.source: &Int32, .number: Int32) -> (.result: Envelope) {
+        \\    result.borrow = source
+    ;
+    const suffix =
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    source: Int32 = 42
+        \\    envelope := package(&source, -1)
+        \\    status_code = envelope.number
+        \\}
+    ;
+    const initialized = prefix ++ "\n" ++
+        \\    result.number = identity(number)
+        \\    if result.number < 0 { result.number = 0 }
+    ++ "\n" ++ suffix;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "record_result_field_initialization",
+        .files = &.{.{ .path = "main.rg", .code = initialized }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "record_result_field_missing_on_one_branch",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    if number < 0 { result.number = number }\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
+    });
+}
