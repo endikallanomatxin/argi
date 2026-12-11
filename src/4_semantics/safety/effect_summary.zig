@@ -7122,6 +7122,18 @@ test "compositional storage selection uses current versions and preserves the fr
     var unknown = try identity.thenAccessInstructions(allocator, &.{read});
     defer unknown.deinit(allocator);
 
+    const iteration = [_]elementary.Instruction{
+        read,
+        .{ .operation = .{ .property = .{ .target = right_generation, .action = .fresh } } },
+    };
+    const enter = [_]EffectSummary.FlowEdge{.{ .effect = &written, .target = 1 }};
+    const loop = [_]EffectSummary.FlowEdge{
+        .{ .effect = &identity, .target = 1, .accesses = &iteration },
+        .{ .effect = &identity, .target = 2 },
+    };
+    var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &enter, &loop, &.{} }, 0, 2);
+    defer closed.deinit(allocator);
+
     const generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
     const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 };
     for ([_]bool{ false, true }) |takes_left| {
@@ -7137,6 +7149,15 @@ test "compositional storage selection uses current versions and preserves the fr
         try std.testing.expectEqual(takes_left, output[13].boolean);
         try std.testing.expectEqual(!takes_left, output[14].boolean);
         const expected: EffectSummary.Outcome = if (takes_left) .normal else .{ .failure = validation.temporal };
+        var reached_temporal_failure = false;
+        for (closed.effects.items) |*effect| {
+            const outcome = try effect.executeChecked(allocator, &mapping, &input, &output, 1);
+            if (outcome == .failure) {
+                try std.testing.expectEqual(validation.temporal, outcome.failure);
+                reached_temporal_failure = true;
+            }
+        }
+        try std.testing.expectEqual(!takes_left, reached_temporal_failure);
         try std.testing.expectEqualDeep(expected, try stale.executeChecked(allocator, &mapping, &input, &output, 1));
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try unknown.executeChecked(allocator, &mapping, &input, &output, 1));
     }
