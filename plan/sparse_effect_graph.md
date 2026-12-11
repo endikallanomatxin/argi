@@ -2126,3 +2126,38 @@ test the cycle abstraction. The next vertical validation requires
 transporting acquisition receipts across the native result boundary and
 discharging them when storage is established or released. Preserve
 distinct outcomes for failed and successful acquisitions.
+
+## Indirect storage and cyclic boundaries
+
+An observation carries a storage identity and an observed generation. Copying
+the value preserves both, including any selection that produced them. An
+access consumes the captured observation and the current storage state. The
+storage identity selects the current generation, initialization and authority;
+the observation does not supply these current properties. An unknown target
+still requires proof of the access obligations for every possible destination.
+
+The next representation change is to put storage selections at the graph
+boundary alongside value terms. A selection of storage is a value of the
+graph, with its own use edges. Loading a property through a selection must
+retain a dependency on the current memory version. A store through that same
+selection changes the reaching value for overlapping locations. An earlier
+load keeps its original memory version. Reduction can distribute a load over
+a known conditional location or forward a matching write without discarding
+the guard or the observed generation. Conditional writes may replace the
+selected singleton's value and must preserve the frame for the other branch.
+
+At a cyclic boundary, only allocation roles and the abstract storage
+partitions reachable from the boundary can contribute new identities.
+Instantiation within a cycle must resolve those roles to that finite
+interface. A recent singleton permits replacement. A summary partition
+permits an update that also retains the old possibilities for the other
+instances. Its custody state must distinguish at least zero, one and multiple
+possible outstanding obligations. A valid observation of an older resource
+can be obtained through a verified selection of a currently live owned slot;
+the partition identity alone grants neither freshness nor access.
+
+For a cyclic candidate, the check is inclusion of both the initial transition
+and one additional traversal. The inclusion comparison must also cover every
+reachable safety violation. The production integration remains incomplete
+until memory versions and custody survive this comparison for a collection
+that allocates, moves, grows and discards storage on failure.

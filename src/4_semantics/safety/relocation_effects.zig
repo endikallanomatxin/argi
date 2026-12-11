@@ -1807,6 +1807,9 @@ pub const ReducedRelocations = struct {
         const ReferenceOperand = struct {
             region: u32,
             observation: Property,
+            // A transported observation retains its own origin and backing
+            // values independently of any known destination of a dereference.
+            bundle_region: ?u32 = null,
 
             fn generationCheck(self: ReferenceOperand) effect_instruction.Instruction.PropertyOperation {
                 return semantics.requireObservedGeneration(self.region, self.observation);
@@ -1878,11 +1881,14 @@ pub const ReducedRelocations = struct {
         }
 
         fn emitObservationCopy(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            const sources: [3]Property = .{
-                .{ .region = reference.region, .kind = .reference_origin },
-                reference.observation,
-                .{ .region = reference.region, .kind = .backing_valid },
-            };
+            const sources: [3]Property = if (reference.bundle_region) |bundle|
+                referencePorts(bundle)
+            else
+                .{
+                    .{ .region = reference.region, .kind = .reference_origin },
+                    reference.observation,
+                    .{ .region = reference.region, .kind = .backing_valid },
+                };
             for (referencePorts(region), sources) |destination, origin|
                 try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = origin, .action = .copy } } });
         }
@@ -2029,12 +2035,11 @@ pub const ReducedRelocations = struct {
                                     suffix[index - reverse.items.len];
                                 if (!projection.eql(expected)) break;
                             } else {
-                                if (snapshots.observation_storage.get(port.property.region)) |region| {
-                                    return .{
-                                        .region = region,
-                                        .observation = .{ .region = port.property.region, .kind = .generation_snapshot },
-                                    };
-                                }
+                                if (kind == .reference_origin) return .{
+                                    .region = snapshots.observation_storage.get(port.property.region) orelse port.property.region,
+                                    .observation = .{ .region = port.property.region, .kind = .generation_snapshot },
+                                    .bundle_region = port.property.region,
+                                };
                                 return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
                             }
                         }

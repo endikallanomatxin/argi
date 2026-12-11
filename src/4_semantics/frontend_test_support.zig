@@ -3178,7 +3178,8 @@ test "production compositional safety reads the selected storage of a returned o
         \\    vacant :: Int32
     ;
     const suffix =
-        \\    status_code = selected.reference&
+        \\    copied: Record = (.reference = selected.reference)
+        \\    status_code = copied.reference&
         \\}
     ;
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
@@ -3192,7 +3193,7 @@ test "production compositional safety reads the selected storage of a returned o
         \\}
         \\main := () -> (.status_code: Int32) { status_code = probe(false) }
     ;
-    const read_selected = "\n    selected := relay(&value, &value, flag)\n    status_code = selected.reference&\n";
+    const read_selected = "\n    selected := relay(&value, &value, flag)\n    copied: Record = (.reference = selected.reference)\n    status_code = copied.reference&\n";
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "aliased_returned_record_reference",
         .files = &.{.{ .path = "main.rg", .code = probe ++ "\n    value: Int32 = 42" ++ read_selected ++ entry }},
