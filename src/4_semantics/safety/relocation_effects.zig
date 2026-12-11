@@ -29,6 +29,7 @@ pub const ReducedRelocations = struct {
         pub const write_backing_step = std.math.maxInt(u32) - 12;
         pub const choice_payload_step = std.math.maxInt(u32) - 13;
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
+        pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
@@ -323,6 +324,8 @@ pub const ReducedRelocations = struct {
                     else => {},
                 }
             }
+            var acquisitions: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition) = .empty;
+            defer acquisitions.deinit(allocator);
             var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
             defer captured_results.deinit(allocator);
             for (flow.blocks) |block| {
@@ -380,6 +383,22 @@ pub const ReducedRelocations = struct {
                         }
                     }
                     continue;
+                }
+                if (binding.initialization) |initializer| {
+                    if (nativeAcquisition(graph, initializer)) |producer| {
+                        const local = node.binding_declaration;
+                        if (addressed.contains(local) or reassigned.contains(local))
+                            return error.UnsupportedAcquisition;
+                        const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
+                        next_region += 1;
+                        const acquisition: Acquisition = .{
+                            .outcome = .{ .region = region, .kind = .local_control },
+                            .receipt = .{ .region = region, .kind = .acquisition_receipt },
+                            .failure = producer.failure,
+                        };
+                        try acquisitions.put(allocator, local, acquisition);
+                        try ports.appendSlice(allocator, &.{ acquisition.outcome, acquisition.receipt });
+                    }
                 }
                 const initializer = binding.initialization;
                 if (initializer) |value| {
@@ -571,6 +590,28 @@ pub const ReducedRelocations = struct {
                         const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
                         const call_site = projection.site;
                         const result_index = projection.index;
+                        if (write) |update| if (update.binding) |binding| {
+                            if (acquisitions.get(binding)) |acquisition| {
+                                const producer = nativeAcquisition(graph, site) orelse return error.UnsupportedAcquisition;
+                                const callee = graph.function(producer.call.callee);
+                                const arguments = try selectedCallArguments(graph, producer.call.input, callee.input);
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                for (arguments) |argument|
+                                    try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try operations.append(allocator, booleanWrite(ports.items[update.target], true));
+                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                var evaluated = try identity.publishOnInterface(allocator, &stream);
+                                defer evaluated.deinit(allocator);
+                                const diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
+                                var effects = try identity.acquireOnInterface(allocator, acquisition.outcome, acquisition.receipt, diagnostic);
+                                defer for (&effects) |*effect| effect.deinit(allocator);
+                                try row.transitions.ensureUnusedCapacity(allocator, effects.len);
+                                for (&effects) |*effect|
+                                    row.transitions.appendAssumeCapacity(.{ .effect = try evaluated.then(allocator, effect), .target = edge.destination });
+                                continue;
+                            }
+                        };
                         if (try resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
@@ -1250,6 +1291,8 @@ pub const ReducedRelocations = struct {
                                 }
                             }
                             const value = graph.node(condition.expression).content;
+                            if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard|
+                                break :blk try publishGuard(allocator, &identity, guard.outcome, guard.success == expected);
                             if (value == .comparison and
                                 usesInitializationOnly(graph, value.comparison.left) and
                                 usesInitializationOnly(graph, value.comparison.right))
@@ -1365,6 +1408,9 @@ pub const ReducedRelocations = struct {
             defer entry_operations.deinit(allocator);
             for (ports.items[public_count..]) |property| {
                 switch (property.kind) {
+                    .acquisition_receipt => try entry_operations.append(allocator, .{
+                        .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
+                    }),
                     .value_occupied => try entry_operations.append(allocator, booleanWrite(property, false)),
                     .value_custody => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_custody } },
@@ -1396,6 +1442,8 @@ pub const ReducedRelocations = struct {
                         return error.UnsupportedBody;
                 }
                 for (ports.items[public_count..], public_count..) |port, coordinate| {
+                    if (port.kind == .acquisition_receipt and !effect.exitHasNoReceipt(coordinate))
+                        return error.UnsupportedAcquisition;
                     if (port.kind == .value_occupied and !effect.exitIsBooleanConstant(coordinate, false) and
                         !effect.exitForwardsEntry(coordinate))
                         return error.UnsupportedBody;
@@ -2645,6 +2693,48 @@ pub const ReducedRelocations = struct {
                     value_shape.containsObservation(graph, shape.reference.child))
                     try traversed.put(allocator, node.binding_use, {});
             }
+        }
+
+        const AcquisitionFailure = @import("../primitives/schema.zig").AcquisitionFailure;
+        const Acquisition = struct {
+            outcome: Property,
+            receipt: Property,
+            failure: AcquisitionFailure,
+        };
+
+        fn nativeAcquisition(graph: *const Graph.GlobalSemanticGraph, expression: Site) ?struct {
+            call: @FieldType(Graph.Node.Content, "function_call"),
+            failure: AcquisitionFailure,
+        } {
+            const projection = callProjection(graph, expression);
+            const node = graph.node(projection.site).content;
+            if (projection.index != 0 or node != .function_call or node.function_call.callee_value != null) return null;
+            const function = graph.function(node.function_call.callee);
+            if (function.output.len != 1) return null;
+            const failure = function.acquisition_failure orelse return null;
+            const registry = @import("../primitives/registry.zig");
+            if (registry.forPrimitive(function.safety_primitive).value != .raw_storage or
+                (registry.memoryAccesses(function.safety_primitive) orelse return null).len != 0) return null;
+            return .{ .call = node.function_call, .failure = failure };
+        }
+
+        fn acquisitionGuard(graph: *const Graph.GlobalSemanticGraph, expression: Site, acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition)) ?struct { outcome: Property, success: bool } {
+            const node = graph.node(expression).content;
+            if (node != .comparison) return null;
+            const compare = node.comparison;
+            if (compare.operator != .equal and compare.operator != .not_equal) return null;
+            const lhs = graph.node(compare.left).content;
+            const rhs = graph.node(compare.right).content;
+            const binding = if (lhs == .binding_use and rhs == .int_literal) lhs.binding_use else if (rhs == .binding_use and lhs == .int_literal) rhs.binding_use else return null;
+            const literal = if (lhs == .int_literal) lhs.int_literal else rhs.int_literal;
+            const acquisition = acquisitions.get(binding) orelse return null;
+            const sentinel: i128 = switch (acquisition.failure) {
+                .zero => 0,
+                .one => 1,
+                .maximum_address => return null,
+            };
+            if (literal != sentinel) return null;
+            return .{ .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 
         fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {

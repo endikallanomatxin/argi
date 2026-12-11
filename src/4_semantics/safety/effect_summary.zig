@@ -3017,6 +3017,11 @@ pub const EffectSummary = struct {
         return false;
     }
 
+    pub fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
+        return self.has_normal_exit and self.ports[port].kind == .acquisition_receipt and
+            self.nodes.items[@intFromEnum(self.outputs.items[port])] == .absent_receipt;
+    }
+
     pub fn exitIsBooleanConstant(self: *const EffectSummary, port: usize, value: bool) bool {
         return self.has_normal_exit and self.outputs.items[port] == (if (value) Id.yes else Id.no);
     }
