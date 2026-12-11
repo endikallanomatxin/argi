@@ -1943,22 +1943,28 @@ pub const ReducedRelocations = struct {
                 const Key = struct { reference: ReferenceOperand, kind: Property.Kind };
                 var representatives: std.AutoHashMapUnmanaged(Key, u32) = .empty;
                 defer representatives.deinit(allocator);
+                var previous_region: ?u32 = null;
+                var resolved: ?ReferenceOperand = null;
                 for (callee.inputs, entries, controls, 0..) |formal, *entry, *control, index| {
                     entry.* = @intCast(index);
                     switch (formal.property.kind) {
                         .control, .reference_origin, .generation_snapshot, .backing_valid => {},
                         else => continue,
                     }
-                    const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
                     if (formal.property.kind == .control) {
+                        const argument = namedArgument(graph, arguments, graph.binding(formal.binding).name) catch continue;
                         const operand = graph.node(argument).content;
                         if (formal.projections.len == 0 and operand == .bool_literal) control.* = operand.bool_literal;
                         continue;
                     }
-                    const reference = resolveArgumentReference(graph, allocator, boundary, snapshots, argument, formal) catch |err| switch (err) {
-                        error.UnsupportedBody => continue,
-                        else => return err,
-                    };
+                    if (previous_region != formal.property.region) {
+                        previous_region = formal.property.region;
+                        resolved = resolvePublishedArgument(graph, allocator, boundary, snapshots, arguments, formal) catch |err| switch (err) {
+                            error.UnsupportedBody => null,
+                            else => return err,
+                        };
+                    }
+                    const reference = resolved orelse continue;
                     const binding = try representatives.getOrPut(allocator, .{ .reference = reference, .kind = formal.property.kind });
                     if (!binding.found_existing) binding.value_ptr.* = entry.*;
                     entry.* = binding.value_ptr.*;
@@ -1967,11 +1973,15 @@ pub const ReducedRelocations = struct {
                 defer query.deinit();
                 break :known (try callee.exactReferenceSourceWithControls(result, path, &query)) orelse return null;
             };
-            const argument = namedArgument(graph, arguments, graph.binding(source.binding).name) catch return null;
-            return resolveArgumentReference(graph, self.lowering.allocator, boundary, snapshots, argument, source) catch |err| switch (err) {
+            return resolvePublishedArgument(graph, self.lowering.allocator, boundary, snapshots, arguments, source) catch |err| switch (err) {
                 error.UnsupportedBody => null,
                 else => err,
             };
+        }
+
+        fn resolvePublishedArgument(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, arguments: []const Graph.ValueField, formal: FlowPublication.Port) !ReferenceOperand {
+            const argument = try namedArgument(graph, arguments, graph.binding(formal.binding).name);
+            return resolveArgumentReference(graph, allocator, boundary, snapshots, argument, formal);
         }
 
         fn resolveArgumentReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, argument: Site, formal: FlowPublication.Port) !ReferenceOperand {
