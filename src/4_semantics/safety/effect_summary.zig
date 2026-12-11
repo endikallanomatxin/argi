@@ -1762,48 +1762,67 @@ pub const EffectSummary = struct {
         coordinates: *const Coordinates,
         missing: Id,
         resolved: *std.AutoHashMapUnmanaged(Id, Id),
-    ) anyerror!Id {
+    ) !Id {
         const root = builder.followKnownDecision(location);
-        if (resolved.get(root)) |value| return value;
-        const node = builder.effect.nodes.items[@intFromEnum(root)];
-        const value = switch (node) {
-            .input, .storage_identity => |port| value: {
-                const origin = builder.effect.ports[port];
-                if (origin.kind != .reference_origin or
-                    !coordinates.contains(.{ .region = origin.region, .kind = .generation })) break :value missing;
-                const kind = switch (selection) {
-                    .read => |property| property,
-                    .initialize => .occupancy,
-                };
-                const cell = coordinates.get(.{ .region = origin.region, .kind = kind }) orelse return error.InvalidInterface;
-                switch (selection) {
-                    .read => break :value versions.at(cell),
-                    .initialize => |destination| {
-                        if (cell == destination) break :value .yes;
-                        const overlaps = builder.known_alias.get(
-                            builder.effect.ports[destination].region,
-                            origin.region,
-                        );
-                        if (overlaps) |same| break :value if (same) .yes else missing;
-                        break :value try builder.intern(allocator, .{ .select = .{
-                            .read = destination,
-                            .write = cell,
-                            .value = .yes,
-                            .fallback = missing,
-                        } });
-                    },
-                }
-            },
-            .select => |decision| value: {
-                var cell = decision;
-                cell.value = try selectStorage(builder, allocator, decision.value, selection, versions, coordinates, missing, resolved);
-                cell.fallback = try selectStorage(builder, allocator, decision.fallback, selection, versions, coordinates, missing, resolved);
-                break :value try builder.intern(allocator, .{ .select = cell });
-            },
-            else => missing,
-        };
-        try resolved.put(allocator, root, value);
-        return value;
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, root);
+        while (pending.items.len != 0) {
+            const id = pending.items[pending.items.len - 1];
+            if (resolved.contains(id)) {
+                _ = pending.pop();
+                continue;
+            }
+            const node = builder.effect.nodes.items[@intFromEnum(id)];
+            const value = switch (node) {
+                .input, .storage_identity => |port| value: {
+                    const origin = builder.effect.ports[port];
+                    if (origin.kind != .reference_origin or
+                        !coordinates.contains(.{ .region = origin.region, .kind = .generation })) break :value missing;
+                    const kind = switch (selection) {
+                        .read => |property| property,
+                        .initialize => .occupancy,
+                    };
+                    const cell = coordinates.get(.{ .region = origin.region, .kind = kind }) orelse return error.InvalidInterface;
+                    switch (selection) {
+                        .read => break :value versions.at(cell),
+                        .initialize => |destination| {
+                            if (cell == destination) break :value .yes;
+                            const overlaps = builder.known_alias.get(
+                                builder.effect.ports[destination].region,
+                                origin.region,
+                            );
+                            if (overlaps) |same| break :value if (same) .yes else missing;
+                            break :value try builder.intern(allocator, .{ .select = .{
+                                .read = destination,
+                                .write = cell,
+                                .value = .yes,
+                                .fallback = missing,
+                            } });
+                        },
+                    }
+                },
+                .select => |decision| value: {
+                    var cell = decision;
+                    const selected = builder.followKnownDecision(decision.value);
+                    const fallback = builder.followKnownDecision(decision.fallback);
+                    cell.value = resolved.get(selected) orelse {
+                        try pending.append(allocator, selected);
+                        continue;
+                    };
+                    cell.fallback = resolved.get(fallback) orelse {
+                        try pending.append(allocator, fallback);
+                        continue;
+                    };
+                    const choice = try builder.intern(allocator, .{ .select = cell });
+                    break :value try builder.reduceDecisionRoot(allocator, choice);
+                },
+                else => missing,
+            };
+            try resolved.put(allocator, id, value);
+            _ = pending.pop();
+        }
+        return resolved.get(root).?;
     }
 
     fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit }) !EffectSummary {
