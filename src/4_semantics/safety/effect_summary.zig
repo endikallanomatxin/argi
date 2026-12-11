@@ -366,8 +366,15 @@ pub const EffectSummary = struct {
             if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
             if ((left_node == .absent_observation and right_node == .storage_identity) or
                 (right_node == .absent_observation and left_node == .storage_identity)) return .no;
-            if (left_node == .storage_identity and right_node == .storage_identity)
-                return if (left_node.storage_identity == right_node.storage_identity) .yes else .no;
+            if (left_node == .storage_identity and right_node == .storage_identity) {
+                // A later call can identify two symbolic coordinates.
+                // Lexical positions and proven separation remain distinct.
+                const equal = self.known_alias.get(
+                    aliasRegion(self.effect.ports, left_node.storage_identity),
+                    aliasRegion(self.effect.ports, right_node.storage_identity),
+                ) orelse return null;
+                return if (equal) .yes else .no;
+            }
             if (left_node == .input and right_node == .input and
                 self.effect.ports[left_node.input].kind.followsStorageAlias() and
                 self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
@@ -1345,7 +1352,21 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, origin, .acquisition_origin, try builder.read(allocator, receipt, ports));
                     try builder.write(allocator, receipt, .acquisition_receipt, try builder.intern(allocator, .absent_receipt));
                     try builder.write(allocator, custody, .custody, try builder.freshIdentity(allocator, .fresh_custody));
-                    try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
+                    const version = try builder.fresh(allocator);
+                    try builder.write(allocator, generation, .generation, version);
+                    if (storage.observation) |observed| {
+                        const backing_origin = coordinates.get(.{ .region = region, .kind = .reference_origin }) orelse return error.InvalidInterface;
+                        const observed_origin = coordinates.get(.{ .region = observed, .kind = .reference_origin }) orelse return error.InvalidInterface;
+                        const observed_version = coordinates.get(.{ .region = observed, .kind = .generation_snapshot }) orelse return error.InvalidInterface;
+                        const observed_backing = coordinates.get(.{ .region = observed, .kind = .backing_valid }) orelse return error.InvalidInterface;
+                        // The coordinate names the backing. The snapshot
+                        // distinguishes separate lifetimes at that coordinate.
+                        const identity = try builder.intern(allocator, .{ .storage_identity = backing_origin });
+                        try builder.write(allocator, backing_origin, .reference_origin, identity);
+                        try builder.write(allocator, observed_origin, .reference_origin, identity);
+                        try builder.write(allocator, observed_version, .generation_snapshot, version);
+                        try builder.write(allocator, observed_backing, .backing_valid, .yes);
+                    }
                     try builder.write(allocator, backing, .backing_valid, .yes);
                     try builder.write(allocator, occupancy, .occupancy, .no);
                     try builder.write(allocator, authority, .authority, .yes);
@@ -6916,6 +6937,39 @@ test "sparse compositional graph keeps alias dependencies when projecting ports"
     try std.testing.expectEqual(null, projected.effects.items[0].apply(&.{ 0, 1 }, &.{ true, true }, &output));
 }
 
+test "compositional storage identities retain equality across call substitution" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 1, .kind = .reference_origin },
+    };
+    var builder = try EffectSummary.Builder.init(allocator, &ports, null);
+    errdefer builder.effect.deinit(allocator);
+    defer builder.deinitScratch(allocator);
+    const left = try builder.intern(allocator, .{ .storage_identity = 0 });
+    const right = try builder.intern(allocator, .{ .storage_identity = 1 });
+    const diagnostic: DiagnosticId = @enumFromInt(0);
+    try std.testing.expect(try builder.recordCheck(allocator, .{
+        .operand = left,
+        .other = right,
+        .expected = true,
+        .origin = diagnostic,
+    }));
+    try builder.appendOutput(allocator, left);
+    try builder.appendOutput(allocator, right);
+    var effect = try builder.seal(allocator);
+    defer effect.deinit(allocator);
+
+    var output: [2]EffectSummary.Value = undefined;
+    const input = [_]EffectSummary.Value{ .absent_observation, .absent_observation };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = diagnostic }, try effect.executeChecked(allocator, &.{ 0, 1 }, &input, &output, 1));
+
+    var aliased = try effect.composeBound(allocator, ports[0..1], &.{ 0, 0 }, null, null);
+    defer aliased.deinit(allocator);
+    try std.testing.expectEqual(.normal, try aliased.executeChecked(allocator, &.{7}, input[0..1], output[0..1], 1));
+    try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 7 }, output[0]);
+}
+
 test "compositional lexical storage stays private while its violations survive projection" {
     const allocator = std.testing.allocator;
     const external: Property = .{ .region = 0, .kind = .occupancy };
@@ -7432,16 +7486,20 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .region = 0, .kind = .read_authority },
         .{ .region = 0, .kind = .acquisition_origin },
         outcome,
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 2, .kind = .reference_origin },
+        .{ .region = 2, .kind = .generation_snapshot },
+        .{ .region = 2, .kind = .backing_valid },
     };
     const missing: DiagnosticId = @enumFromInt(17);
     const occupied: DiagnosticId = @enumFromInt(18);
     var instructions: elementary.Instruction.Cursor = .{ .remaining = &.{.{
-        .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = occupied } },
+        .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = occupied, .observation = 2 } },
         .diagnostic = missing,
     }} };
     var effect = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
     defer effect.deinit(allocator);
-    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 2, 2 };
     const previous: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
     var inputs = [_]EffectSummary.Value{
         .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } },
@@ -7453,6 +7511,10 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
         .{ .boolean = false },
         .absent_receipt,
         .{ .boolean = false },
+        .absent_observation,
+        .absent_observation,
+        .absent_observation,
+        .{ .boolean = false },
     };
     var outputs: [ports.len]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
@@ -7463,6 +7525,45 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expect(!outputs[4].boolean);
     try std.testing.expect(outputs[5].boolean and outputs[6].boolean);
     try std.testing.expectEqualDeep(inputs[0], outputs[7]);
+    try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 0 }, outputs[10]);
+    try std.testing.expectEqualDeep(outputs[2], outputs[11]);
+    try std.testing.expect(outputs[12].boolean);
+
+    // Reusing the backing coordinate after a generation change must not
+    // validate the original observation.
+    var renew: InstructionList = .{};
+    defer renew.deinit(allocator);
+    try renew.emit(allocator, ports[2], .fresh);
+    const temporal: DiagnosticId = @enumFromInt(20);
+    const access: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .origin = ports[10],
+        .use = .{ .read = .{
+            .validation = .{ .generation = ports[11], .backing = occupied, .temporal = temporal },
+            .authority = occupied,
+            .occupancy = missing,
+        } },
+    } } };
+    var uninitialized = try effect.thenAccessInstructions(allocator, &.{access});
+    defer uninitialized.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try uninitialized.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+    var initialize: InstructionList = .{};
+    defer initialize.deinit(allocator);
+    try initialize.emit(allocator, ports[4], .{ .set = true });
+    var initialization = try EffectSummary.publish(allocator, &initialize, &ports);
+    defer initialization.deinit(allocator);
+    var initialized = try effect.then(allocator, &initialization);
+    defer initialized.deinit(allocator);
+    var live = try initialized.thenAccessInstructions(allocator, &.{access});
+    defer live.deinit(allocator);
+    try std.testing.expectEqual(.normal, try live.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
+
+    var renewal = try EffectSummary.publish(allocator, &renew, &ports);
+    defer renewal.deinit(allocator);
+    var renewed = try effect.then(allocator, &renewal);
+    defer renewed.deinit(allocator);
+    var stale = try renewed.thenAccessInstructions(allocator, &.{access});
+    defer stale.deinit(allocator);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
     var counterfeit: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .property = .{ .target = receipt, .source = ports[7], .action = .copy } },

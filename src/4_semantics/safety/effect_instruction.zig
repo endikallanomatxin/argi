@@ -194,6 +194,9 @@ pub const Instruction = struct {
             receipt: Property,
             region: u32,
             vacant: DiagnosticId,
+            /// The observation may reside in a different value from the
+            /// backing storage whose generation it captures.
+            observation: ?u32 = null,
         },
         access_observation: ObservationAccess,
         age_custody: struct {
