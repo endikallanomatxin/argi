@@ -358,6 +358,51 @@ test "safety checks discarded and unused typed slots" {
     });
 }
 
+test "production compositional safety checks byte reservations across both result variants" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\inspect := (.owner: &Allocation) -> (.size: UIntNative) { size = owner&.size }
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= allocate_bytes(.self = $&heap, .size = 32, .alignment = 8)
+        \\        match attempt {
+    ;
+    const suffix =
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "checked_heap_loop",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\            ..error _ {}
+            \\            ..ok ~owner { size ::= inspect(.owner = &owner) }
+        ) ++ "\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "borrow_moved_reservation",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\            ..error _ {}
+            \\            ..ok ~owner { moved ::= ~owner; size ::= inspect(.owner = &owner) }
+        ) ++ "\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "reuse_result_after_moving_plain_payload",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\            ..error ~failure { match attempt { ..error _ {} ..ok ~owner {} } }
+            \\            ..ok ~owner {}
+        ) ++ "\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
 test "production compositional safety inherits a lifetime without selecting the parent storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
