@@ -4507,3 +4507,48 @@ test "compositional result projections evaluate selected arguments under lexical
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
 }
+
+test "compositional replacement renews only the selected field observation" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Pair := (.left: Item, .right: Item)
+        \\renew := (.self: $&Pair) -> () {
+        \\    current ::= $&self&.left
+        \\    deinit(.self = current)
+        \\    current&= (.digit = 42)
+        \\    if current&.digit != 42 { abort }
+        \\}
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    old ::= &self&.left
+        \\    child ::= &self&.left.digit
+        \\    other ::= &self&.right
+        \\    i :: Int32 = 0
+        \\    while i < 10 {
+        \\        renew(.self = self)
+        \\        i = i + 1
+        \\    }
+    ;
+    const suffix =
+        \\    if other&.digit != 2 { abort }
+        \\    deinit(.self = $&self&.left)
+        \\    deinit(.self = $&self&.right)
+        \\})
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    pair: Pair = (.left = (.digit = 4), .right = (.digit = 2))
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "renew_selected_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    }, .{}));
+    inline for (.{ .{ "owner", "old&.digit" }, .{ "child", "child&" } }) |case| {
+        _ = try environment.check(.{
+            .name = "renew_expired_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    stale ::= " ++ case[1] ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+}

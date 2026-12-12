@@ -26,7 +26,7 @@ pub const Flow = struct {
             switch_case: struct { selection: graph.GlobalSwitchId, case: graph.GlobalSwitchCaseId },
         };
         action: Action,
-        cleanup: union(enum) { whole, field: u32, finish } = .whole,
+        cleanup: union(enum) { whole, field: u32, finish, captured: graph.GlobalNodeId } = .whole,
         prepared_move: ?graph.GlobalNodeId = null,
         // Tests have matching and nonmatching destinations in that order.
         successors: [2]?usize,
@@ -272,6 +272,8 @@ const Builder = struct {
                 const cleanup = try self.lowerNode(nodes[1], commit, on_return, parent);
                 const prepare = try self.lowerNode(nodes[0], cleanup, on_return, parent);
                 if (self.semantic.node(replacement.write).content == .assignment) return prepare;
+                if (self.blocks.items[cleanup].cleanup != .whole) return error.UnsupportedReplacement;
+                self.blocks.items[cleanup].cleanup = .{ .captured = replacement.write };
                 return self.append(.{
                     .action = .{ .capture_destination = replacement.write },
                     .successors = .{ prepare, null },

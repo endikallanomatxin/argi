@@ -43,7 +43,21 @@ pub const ReducedRelocations = struct {
             region: u32,
             // A stable reference can select within the observed storage.
             // Keep the path in leaf-to-root order for further projection.
-            selection: ?struct { address: Site, base: Site, reverse: []const Projection } = null,
+            selection: ?struct {
+                address: Site,
+                reverse: []const Projection,
+                source: ?Publisher.ReferenceOperand,
+                owner: ?struct { region: u32, depth: usize } = null,
+            } = null,
+
+            fn observed(self: Slot) !Publisher.ReferenceOperand {
+                const source = self.selection.?.source orelse return error.UnsupportedBody;
+                return .{
+                    .region = source.region,
+                    .observation = .{ .region = self.region, .kind = .generation_snapshot },
+                    .bundle_region = if (source.bundle_region != null) self.region else null,
+                };
+            }
         };
         coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Slot) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
@@ -622,20 +636,7 @@ pub const ReducedRelocations = struct {
                     const local = node.binding_declaration;
                     if (!snapshots.coordinates.contains(local)) {
                         const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
-                        const value = binding.initialization.?;
-                        var slot: Snapshots.Slot = .{ .region = region };
-                        var reverse: std.ArrayList(Projection) = .empty;
-                        defer reverse.deinit(allocator);
-                        const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
-                        if (base != value) {
-                            slot.selection = .{ .address = value, .base = base, .reverse = try paths.allocator().dupe(Projection, reverse.items) };
-                        }
-                        try snapshots.coordinates.put(allocator, local, slot);
-                        if (slot.selection != null) {
-                            try ports.appendSlice(allocator, &referencePorts(region));
-                        } else {
-                            try ports.append(allocator, snapshot(&snapshots, local, region));
-                        }
+                        try snapshots.coordinates.put(allocator, local, .{ .region = region });
                     }
                 }
                 const kind = valueFact(graph, binding.ty) orelse continue;
@@ -652,6 +653,55 @@ pub const ReducedRelocations = struct {
             }
 
             snapshots.aggregate_ports = value_ports.items;
+            // Resolve after all stable slots are known, independent of flow
+            // block order. Descendants observe the enclosing owner's version.
+            var slots = snapshots.coordinates.iterator();
+            while (slots.next()) |entry| {
+                const local = entry.key_ptr.*;
+                const slot = entry.value_ptr;
+                if (Property.isLexicalRegion(slot.region) or value_shape.describe(graph, graph.binding(local).ty) != .reference) continue;
+                const value = graph.binding(local).initialization orelse return error.InvalidInterface;
+                var reverse: std.ArrayList(Projection) = .empty;
+                defer reverse.deinit(allocator);
+                const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
+                if (base == value) {
+                    try ports.append(allocator, snapshot(&snapshots, local, slot.region));
+                    continue;
+                }
+                try ports.appendSlice(allocator, &referencePorts(slot.region));
+                slot.selection = .{
+                    .address = value,
+                    .reverse = try paths.allocator().dupe(Projection, reverse.items),
+                    .source = resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{}) catch |err| switch (err) {
+                        error.UnsupportedBody => null,
+                        else => return err,
+                    },
+                };
+                const selection = &slot.selection.?;
+                const root = selection.source orelse continue;
+                const binding = for (boundary.items) |port| {
+                    if (port.property.region == root.region and port.property.kind == .generation and port.projections.len == 0) break port.binding;
+                } else continue;
+                for (boundary.items) |*port| {
+                    if (port.binding != binding or port.property.kind != .value_generation) continue;
+                    const path = port.projections[1..];
+                    if (path.len > selection.reverse.len) continue;
+                    for (path, 0..) |step, n| {
+                        if (!step.eql(selection.reverse[selection.reverse.len - n - 1])) break;
+                    } else {
+                        if (selection.owner == null or selection.owner.?.depth < path.len)
+                            selection.owner = .{ .region = port.property.region, .depth = path.len };
+                    }
+                }
+                if (selection.owner != null) try ports.append(allocator, fieldVersion(slot.region));
+            }
+
+            for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
+                for (layout) |leaf| {
+                    if (leaf.property.kind != .value_custody or leaf.projections.len == 0 or leaf.projections[0] == .dereference) continue;
+                    try ports.append(allocator, fieldVersion(leaf.property.region));
+                }
+            }
             var owner_slots: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer owner_slots.deinit(allocator);
             for (flow.blocks) |block| {
@@ -729,6 +779,62 @@ pub const ReducedRelocations = struct {
                         };
                         self.failure = .{ .function = function, .site = site };
                     };
+                    // The checked plan makes cleanup and commit refer to the
+                    // same evaluated destination, even across a fallible RHS.
+                    const captured = if (block.action == .capture_destination)
+                        block.action.capture_destination
+                    else if (block.cleanup == .captured)
+                        block.cleanup.captured
+                    else if (block.prepared_move != null and graph.node(statement_site.?).content != .assignment)
+                        statement_site
+                    else
+                        null;
+                    if (captured) |write_site| {
+                        const store = storeOperand(graph, write_site) orelse return error.UnsupportedReplacement;
+                        if (store.target != .indirect or store.selection != null) return error.UnsupportedReplacement;
+                        const pointer = graph.node(store.target.indirect).content;
+                        if (pointer != .binding_use) return error.UnsupportedReplacement;
+                        const slot = snapshots.coordinates.get(pointer.binding_use) orelse return error.UnsupportedReplacement;
+                        const selection = slot.selection orelse return error.UnsupportedReplacement;
+                        const owner = selection.owner orelse return error.UnsupportedReplacement;
+                        if (owner.depth != selection.reverse.len) return error.UnsupportedReplacement;
+                        const field = owner.region;
+                        const custody = ownerPorts(field)[0];
+                        var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                        defer operations.deinit(allocator);
+                        if (block.cleanup == .captured) {
+                            // Only a proved vacant place can omit old-value cleanup.
+                            try appendAccessCheck(allocator, &sites, &operations, write_site, DiagnosticSite.cleanup_retirement_step, .{
+                                .target = custody,
+                                .action = .{ .require_available = false },
+                            });
+                        } else {
+                            const parent = try slot.observed();
+                            if (parent.originProperty() != null) return error.UnsupportedReplacement;
+                            try requireObservationAccess(allocator, parent, write_site, .{ .value = true }, &sites, &operations);
+                            try checkSelection(allocator, slot, write_site, &sites, &operations);
+                        }
+                        if (block.prepared_move) |prepared| {
+                            const binding = try moveBinding(graph, prepared);
+                            const source = ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedReplacement);
+                            for (value_ports.items) |leaf| {
+                                if (leaf.binding == binding and leaf.property.kind != .value_occupied and leaf.property.kind != .value_custody)
+                                    return error.UnsupportedReplacement;
+                                if (leaf.binding == binding and leaf.projections.len != 0) return error.UnsupportedReplacement;
+                            }
+                            try appendAccessCheck(allocator, &sites, &operations, prepared, DiagnosticSite.move_occupancy_step, booleanCheck(source[1].region, .value_occupied));
+                            try appendAccessCheck(allocator, &sites, &operations, prepared, DiagnosticSite.move_occupancy_step, .{ .target = source[0], .action = .{ .require_available = true } });
+                            try operations.appendSlice(allocator, &moveCustody(source[0], custody));
+                            try operations.append(allocator, booleanWrite(source[1], false));
+                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = fieldVersion(field), .action = .fresh } } });
+                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = fieldVersion(slot.region), .source = fieldVersion(field), .action = .copy } } });
+                            if (self.annotations) |annotations| try annotations.recordInitialization(allocator, write_site, true);
+                        }
+                        var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                        try row.transitions.ensureUnusedCapacity(allocator, 1);
+                        row.transitions.appendAssumeCapacity(.{ .target = edge.destination, .effect = try identity.publishOnInterface(allocator, &instructions) });
+                        continue;
+                    }
                     const write: ?ValueWrite = switch (block.action) {
                         .statement => |site| if (block.prepared_move) |prepared| replacement: {
                             var commit = (try valueWrite(allocator, graph, site, &locals, ports.items, value_ports.items)) orelse return error.UnsupportedReplacement;
@@ -944,7 +1050,7 @@ pub const ReducedRelocations = struct {
                                     slot.* = try propertyCoordinate(ports.items, property);
                                     continue;
                                 }
-                                if (formal.property.kind == .value_custody or formal.property.kind == .value_occupied) {
+                                if (formal.property.kind == .value_custody or formal.property.kind == .value_generation or formal.property.kind == .value_occupied) {
                                     const through = formal.projections.len != 0 and formal.projections[0] == .dereference;
                                     const binding = if (through) try relocation.forwardedBinding(graph, argument) else try moveBinding(graph, argument);
                                     const leaf = findValuePort(value_ports.items, binding, formal.projections, formal.property.kind) orelse
@@ -1168,11 +1274,11 @@ pub const ReducedRelocations = struct {
                                 const base = if (through) blk: {
                                     if (place != .indirect) return error.UnsupportedCleanup;
                                     try path.append(arena, .dereference);
-                                    var parent = try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
-                                    if (receiver_selection.?.observation) |observed| {
-                                        if (parent.originProperty() != null) return error.UnsupportedCleanup;
-                                        parent.observation = observed;
-                                    }
+                                    const parent = if (receiver_selection.?.slot) |slot| observed: {
+                                        try checkSelection(allocator, slot, statement, &sites, &activation_ops);
+                                        break :observed try slot.observed();
+                                    } else try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
+                                    if (parent.originProperty() != null) return error.UnsupportedCleanup;
                                     try requireObservationAccess(allocator, parent, statement, .{ .value = true }, &sites, &activation_ops);
                                     break :blk place.indirect;
                                 } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
@@ -1215,10 +1321,8 @@ pub const ReducedRelocations = struct {
                                 const receiver = receiver_ports[0].region;
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
-                                const open = openReceiver(receiver, true) ++ moveCustody(custody, .{
-                                    .{ .region = receiver, .kind = .custody },
-                                    .{ .region = receiver, .kind = .occupancy },
-                                });
+                                const open = openReceiver(receiver, true) ++ moveCustody(custody, .{ .region = receiver, .kind = .custody }) ++
+                                    [_]effect_instruction.Instruction{booleanWrite(.{ .region = receiver, .kind = .occupancy }, true)};
                                 var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 try arguments_ops.appendSlice(arena, activation_ops.items);
                                 if (!explicit) try arguments_ops.append(arena, guardInstruction(owner.?[1], true));
@@ -1232,12 +1336,12 @@ pub const ReducedRelocations = struct {
                                         } else return error.UnsupportedCleanup;
                                         continue;
                                     }
-                                    if (formal.property.kind == .value_custody) {
+                                    if (formal.property.kind == .value_custody or formal.property.kind == .value_generation) {
                                         if (formal.projections[0] != .dereference) return error.UnsupportedCleanup;
                                         const selected = try std.mem.concat(arena, Projection, &.{ path.items, formal.projections[1..] });
                                         const leaf = findValuePort(value_ports.items, binding, selected, .value_custody) orelse
                                             findValuePort(boundary.items, binding, selected, .value_custody) orelse return error.UnsupportedCleanup;
-                                        slot.* = try propertyCoordinate(ports.items, leaf.property);
+                                        slot.* = try propertyCoordinate(ports.items, .{ .region = leaf.property.region, .kind = formal.property.kind });
                                         continue;
                                     }
                                     const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, receiver_selection.?.address, formal.projections, true);
@@ -1320,7 +1424,7 @@ pub const ReducedRelocations = struct {
                     }
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                     const effect = switch (block.action) {
-                        .capture_destination => return error.UnsupportedReplacement,
+                        .capture_destination => unreachable,
                         .none => identity.share(),
                         .leave_scope => |scope| blk: {
                             const block_nodes = graph.blocks.items[@intFromEnum(scope)].nodes;
@@ -1778,14 +1882,21 @@ pub const ReducedRelocations = struct {
                                 if (snapshots.coordinates.get(local)) |slot| {
                                     const region = slot.region;
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
-                                    const base = if (slot.selection) |selection| selection.base else initializer;
-                                    const source = try resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{});
+                                    const source = if (slot.selection) |selection|
+                                        selection.source orelse return error.UnsupportedBody
+                                    else
+                                        try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{});
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
-                                    if (base != initializer) {
+                                    if (slot.selection != null) {
                                         try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
                                         try transportObservation(allocator, region, source, initializer, &sites, &operations);
+                                        if (slot.selection.?.owner) |field| try operations.append(allocator, .{ .operation = .{ .property = .{
+                                            .target = fieldVersion(region),
+                                            .source = fieldVersion(field.region),
+                                            .action = .copy,
+                                        } } });
                                     } else {
                                         try operations.append(allocator, .{ .operation = .{ .property = .{
                                             .target = snapshot(&snapshots, local, region),
@@ -1974,6 +2085,7 @@ pub const ReducedRelocations = struct {
                     }),
                     .custody => if (Property.isLexicalRegion(property.region))
                         try entry_operations.append(allocator, clearStorageCustody(property.region)),
+                    .value_generation => try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .fresh } } }),
                     .value_occupied => try entry_operations.append(allocator, booleanWrite(property, false)),
                     .value_custody => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_custody } },
@@ -2184,7 +2296,7 @@ pub const ReducedRelocations = struct {
         const SelectedAddress = struct {
             operand: Site,
             address: Site,
-            observation: ?Property = null,
+            slot: ?Snapshots.Slot = null,
 
             fn resolve(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, operand: Site) !SelectedAddress {
                 const node = graph.node(operand).content;
@@ -2195,7 +2307,7 @@ pub const ReducedRelocations = struct {
                 return .{
                     .operand = operand,
                     .address = selection.address,
-                    .observation = .{ .region = slot.region, .kind = .generation_snapshot },
+                    .slot = slot,
                 };
             }
         };
@@ -2258,7 +2370,7 @@ pub const ReducedRelocations = struct {
                 // Consumption of the receiver grants no right to consume
                 // or replace the referents of its fields.
                 if (port.projections[0] != .dereference) return null;
-                if (port.property.kind == .value_custody or try projectsAddress(graph, port)) continue;
+                if (port.property.kind == .value_custody or port.property.kind == .value_generation or try projectsAddress(graph, port)) continue;
                 for (effects) |*effect| {
                     if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
                 }
@@ -2352,6 +2464,19 @@ pub const ReducedRelocations = struct {
             }
         }
 
+        fn checkSelection(allocator: std.mem.Allocator, slot: Snapshots.Slot, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            const field = slot.selection.?.owner orelse return;
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, .{
+                .target = fieldVersion(field.region),
+                .other = fieldVersion(slot.region),
+                .action = .{ .require_identity = true },
+            });
+        }
+
+        fn fieldVersion(region: u32) Property {
+            return .{ .region = region, .kind = .value_generation };
+        }
+
         fn ownerPorts(region: u32) [2]Property {
             return .{ .{ .region = region, .kind = .value_custody }, .{ .region = region, .kind = .value_occupied } };
         }
@@ -2363,10 +2488,9 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn moveCustody(source: Property, destination: [2]Property) [3]effect_instruction.Instruction {
-            return [_]effect_instruction.Instruction{
-                .{ .operation = .{ .property = .{ .target = destination[0], .source = source, .action = .copy } } },
-                booleanWrite(destination[1], true),
+        fn moveCustody(source: Property, destination: Property) [2]effect_instruction.Instruction {
+            return .{
+                .{ .operation = .{ .property = .{ .target = destination, .source = source, .action = .copy } } },
                 .{ .operation = .{ .property = .{ .target = source, .action = .clear_custody } } },
             };
         }
@@ -2515,13 +2639,19 @@ pub const ReducedRelocations = struct {
                     {
                         const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                         self.next_region.* += 1;
-                        const property: Property = .{ .region = region, .kind = .value_custody };
-                        try self.ports.append(self.allocator, property);
-                        try self.boundary.append(self.allocator, .{
-                            .binding = self.binding,
-                            .property = property,
-                            .projections = try self.project(path),
-                        });
+                        const projections = try self.project(path);
+                        for ([_]Property.Kind{ .value_custody, .value_generation }) |kind| {
+                            // A move transports custody. The version belongs
+                            // to the place and only crosses a borrowed boundary.
+                            if (kind == .value_generation and self.side != .through) continue;
+                            const property: Property = .{ .region = region, .kind = kind };
+                            try self.ports.append(self.allocator, property);
+                            try self.boundary.append(self.allocator, .{
+                                .binding = self.binding,
+                                .property = property,
+                                .projections = projections,
+                            });
+                        }
                     }
                     if (shape == .record and !leaf.carries_address) return true;
                     // A whole move forwards the potential observations for
@@ -2729,8 +2859,6 @@ pub const ReducedRelocations = struct {
             // A transported observation retains its own origin and backing
             // values independently of any known destination of a dereference.
             bundle_region: ?u32 = null,
-            // Only used to check overlapping fields, never as the target.
-            container: ?u32 = null,
 
             fn originProperty(self: ReferenceOperand) ?Property {
                 const bundle = self.bundle_region orelse return null;
@@ -3266,10 +3394,7 @@ pub const ReducedRelocations = struct {
                     .value_custody => {
                         if (node != null and (node.? == .move_value or node.? == .binding_use)) {
                             const origin = try source.?.property(graph, boundary, values, target.kind);
-                            try operations.appendSlice(allocator, &.{
-                                .{ .operation = .{ .property = .{ .target = target, .source = origin, .action = .copy } } },
-                                .{ .operation = .{ .property = .{ .target = origin, .action = .clear_custody } } },
-                            });
+                            try operations.appendSlice(allocator, &moveCustody(origin, target));
                         } else try operations.append(allocator, .{ .operation = .{ .property = .{
                             .target = target,
                             .action = if (source == null) .clear_custody else .acquire_custody,
@@ -3630,7 +3755,7 @@ pub const ReducedRelocations = struct {
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations, capture);
             try requireObservationAccess(allocator, reference, site, .{ .value = writable }, sites, operations);
             for (boundary) |root| {
-                if (root.property.region != (reference.container orelse reference.region) or root.property.kind != .generation or root.projections.len != 0) continue;
+                if (root.property.region != reference.region or root.property.kind != .generation or root.projections.len != 0) continue;
                 std.mem.reverse(Projection, path.items);
                 try requireIntact(allocator, graph, boundary, root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
                 break;
@@ -3759,17 +3884,12 @@ pub const ReducedRelocations = struct {
                 const binding = graph.node(base).content.binding_use;
                 if (snapshots.coordinates.get(binding)) |slot| {
                     if (slot.selection) |selection| {
-                        const root = try resolveReference(graph, allocator, boundary, snapshots, selection.base, &.{});
                         // A consumer that cannot retain the projection must
                         // not interpret this observation as the container.
                         const path = capture orelse return error.UnsupportedBody;
                         try path.reverse.appendSlice(path.allocator, selection.reverse);
-                        return .{
-                            .region = slot.region,
-                            .observation = snapshot(snapshots, binding, slot.region),
-                            .bundle_region = slot.region,
-                            .container = root.region,
-                        };
+                        try checkSelection(allocator, slot, pointer, sites, operations);
+                        return slot.observed();
                     }
                 }
             }

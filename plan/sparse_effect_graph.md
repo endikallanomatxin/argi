@@ -2427,3 +2427,34 @@ The native loop acquires four words, selects the first, inserts 42,
 selects again, extracts and checks 42, then runs owner cleanup. The probe
 observed 10,000 matched acquisitions and releases, and zero releases when
 all 10,000 requests failed. No assumption of zero initialization is valid.
+
+## Places and observations at the effect boundary
+
+A place denotes a storage selection. An observation names that selection
+and records the versions on which its use depends. Copying an observation
+preserves the captured versions. Loading through it compares those versions
+with current storage before checking occupancy and access authority.
+
+For a stable borrow into an owned field, the graph now carries both the
+parent observation and a field version. A descendant such as left.digit
+depends on left. A move transfers custody without transferring the place's
+version. Reinitializing a vacant field produces a fresh version and updates
+only the writing observation. An older observation must fail even though
+the field is occupied again. The version is a symbolic term with no
+runtime representation.
+
+The current implementation still resolves a structural path in lowering.
+It handles a stable, exact owner selection and a prepared owner without
+additional transported leaves. The cleanup edge requires vacancy.
+A live destination needs composition of its destructor before commit.
+This is not a general proof for conditional targets or overlapping paths.
+
+The next representation change should make projection a graph operation
+on storage identities. For a conditional base, project both arms under
+the original guard. Preserve that guard for the selected version, updates
+and access obligations. Keep the parent dependency even if a field's
+identity reduces to a constant. A path through a stored reference loads
+its observation before continuing. Substitution may identify two bases,
+so independent field writes require layout evidence or a symbolic overlap
+condition. Once these terms are available, remove the saved selection
+paths and the separate resolution of destructor receiver addresses.

@@ -40,6 +40,7 @@ pub const Property = struct {
         value_custody,
         historical_custody,
         value_occupied,
+        value_generation,
 
         pub fn isBoolean(self: Kind) bool {
             return !self.isGeneration() and self != .acquisition_receipt and self != .acquisition_origin and !self.isCustody() and self != .historical_custody and self != .reference_origin;
@@ -62,6 +63,7 @@ pub const Property = struct {
                 .reference_origin,
                 .value_custody,
                 .value_occupied,
+                .value_generation,
                 .historical_custody,
                 => false,
                 else => true,
@@ -79,7 +81,7 @@ pub const Property = struct {
         }
 
         pub fn isGeneration(self: Kind) bool {
-            return self == .generation or self == .generation_snapshot;
+            return self == .generation or self == .generation_snapshot or self == .value_generation;
         }
 
         fn canCompareIdentity(self: Kind, other: Kind) bool {
@@ -150,7 +152,7 @@ pub const Instruction = struct {
             switch (self.action) {
                 .require_identity => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
-                .fresh => if (target != source or (target != .generation and target != .acquisition_receipt)) return error.InvalidProperty,
+                .fresh => if (target != source or (target != .generation and target != .value_generation and target != .acquisition_receipt)) return error.InvalidProperty,
                 .copy => if (target == .acquisition_receipt or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
