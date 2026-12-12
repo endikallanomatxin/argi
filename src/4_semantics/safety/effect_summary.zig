@@ -2378,6 +2378,16 @@ pub const EffectSummary = struct {
         origin: Id,
         snapshot: Id,
 
+        fn dependencies(self: Observation, builder: *const Builder) ![2]Observation {
+            const origins = builder.effect.nodes.items[@intFromEnum(self.origin)];
+            const snapshots = builder.effect.nodes.items[@intFromEnum(self.snapshot)];
+            if (origins != .dependent or snapshots != .dependent) return error.UnsupportedInheritedAccess;
+            var pair: [2]Observation = undefined;
+            for (&pair, origins.dependent, snapshots.dependent) |*part, origin, snapshot|
+                part.* = .{ .origin = origin, .snapshot = snapshot };
+            return pair;
+        }
+
         fn validate(self: Observation, builder: *Builder, allocator: std.mem.Allocator, versions: StorageVersions, coordinates: *const Coordinates, diagnostics: elementary.Instruction.ObservationAccess.Validation) !bool {
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
@@ -2433,14 +2443,22 @@ pub const EffectSummary = struct {
             .read => |read| read.validation,
             .write => |write| write.validation,
         };
+        var location = versions.at(origin);
+        const opaque_inputs = if (access.use == .read) access.use.read.opaque_inputs else null;
         if (phase != .commit) {
-            const observation: Observation = .{
+            var observation: Observation = .{
                 .origin = versions.at(origin),
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
+            if (opaque_inputs != null) {
+                const parts = try observation.dependencies(&builder);
+                if (!try parts[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
+                observation = parts[0];
+                location = observation.origin;
+            }
             if (!try observation.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
-            if (phase == .backing) {
-                const parent = try observation.parent(&builder, allocator, versions, coordinates, phase.backing);
+            if (phase == .backing or opaque_inputs != null) {
+                const parent = try observation.parent(&builder, allocator, versions, coordinates, opaque_inputs orelse phase.backing);
                 if (!try parent.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
             }
         }
@@ -2458,7 +2476,7 @@ pub const EffectSummary = struct {
             };
             for (requirements) |requirement| {
                 const diagnostic = requirement.diagnostic orelse continue;
-                const value = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = .no }, &resolved);
+                const value = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = .no }, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = true, .origin = diagnostic }))
                     return builder.sealTerminal(allocator);
@@ -9291,4 +9309,59 @@ test "compositional subplace dependencies survive rebinding but prove no element
     var cleared = try rebound.thenAccessInstructions(a, &clear);
     defer cleared.deinit(a);
     for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
+}
+
+test "compositional opaque slot access retains independent snapshots and backing authority" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },          .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = 0, .kind = .backing_valid },       .{ .region = 0, .kind = .authority },
+        .{ .region = 0, .kind = .read_authority },      .{ .region = 1, .kind = .generation },
+        .{ .region = 1, .kind = .generation_snapshot }, .{ .region = 1, .kind = .backing_valid },
+        .{ .region = 2, .kind = .reference_origin },    .{ .region = 2, .kind = .generation_snapshot },
+        .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
+    };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[8], .source = ports[0], .action = .name_storage } } },
+        .{ .operation = .{ .property = .{ .target = ports[9], .source = ports[1], .action = .copy } } },
+        .{ .operation = .{ .property = .{ .target = ports[10], .source = ports[5], .action = .name_storage } } },
+        .{ .operation = .{ .property = .{ .target = ports[11], .source = ports[6], .action = .copy } } },
+        .{ .operation = .{ .derive_storage = .{ .target = 3, .backing = 2 } } },
+    } };
+    var selected = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer selected.deinit(a);
+    const stale: DiagnosticId = @enumFromInt(0);
+    const dead: DiagnosticId = @enumFromInt(1);
+    const denied: DiagnosticId = @enumFromInt(2);
+    var checked = try selected.thenAccessInstructions(a, &.{.{ .operation = .{ .access_observation = .{
+        .origin = ports[10],
+        .use = .{ .read = .{
+            .validation = .{ .generation = ports[11], .backing = dead, .temporal = stale },
+            .authority = denied,
+            .write_authority = denied,
+            .occupancy = null,
+            .opaque_inputs = &.{0},
+        } },
+    } } }});
+    defer checked.deinit(a);
+    const backing: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const anchor: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    const yes: EffectSummary.Value = .{ .boolean = true };
+    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3 };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    for (0..64) |bits| {
+        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation };
+        if (bits & 1 != 0) input[7].boolean = false;
+        if (bits & 2 != 0) input[6] = backing;
+        if (bits & 4 != 0) input[2].boolean = false;
+        if (bits & 8 != 0) input[1] = anchor;
+        if (bits & 16 != 0) input[4].boolean = false;
+        if (bits & 32 != 0) input[3].boolean = false;
+        const expected: EffectSummary.Outcome = if (bits == 0) .normal else .{ .failure = switch (@ctz(bits)) {
+            0, 2 => dead,
+            1, 3 => stale,
+            else => denied,
+        } };
+        try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
+    }
 }

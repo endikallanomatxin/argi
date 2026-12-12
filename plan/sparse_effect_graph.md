@@ -2404,3 +2404,26 @@ position and its own current generation independently of both lifetimes.
 The typed heap loop checks selection and owner cleanup on repeated
 success and failure. It does not initialize, move out or destroy a stored
 element. The collection destructor reaches the opaque move out operation.
+
+### Plain payload transfers at the opaque boundary
+
+For payloads represented solely by initialization, the storage-aware
+trusted moves assert the required element occupancy (empty on insertion,
+live on extraction). They still require the domain to be live, the
+selection's two snapshots to match and the backing to be readable and
+writable. Parent validation uses the same acquisition path as retirement.
+The transfer consumes the selected handle. It does not update the
+occupancy of the enclosing allocation or refresh the generation of any
+other observation. The extracted plain value becomes initialized.
+
+This is conditional on the explicit trusted bookkeeping contract. Clearing
+one handle does not invalidate all its copies. Reselection and aliases
+still require the programmer to maintain exactly-once transfer. Ordinary
+dereference remains unsupported for unresolved positions. Payloads with
+custody or observations need actual transport of hidden state before
+these rules can apply to them.
+
+The native loop acquires four words, selects the first, inserts 42,
+selects again, extracts and checks 42, then runs owner cleanup. The probe
+observed 10,000 matched acquisitions and releases, and zero releases when
+all 10,000 requests failed. No assumption of zero initialization is valid.

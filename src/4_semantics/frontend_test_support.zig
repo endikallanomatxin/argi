@@ -4357,3 +4357,52 @@ test "compositional typed selection in a heap loop does not initialize its eleme
         .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
     });
 }
+
+test "compositional opaque transfer checks both lifetimes and consumes its selected handle" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const transfer =
+        \\take := (.owner: $&Allocation) -> (.value: UIntNative) {
+        \\    raw ::= raw_pointer#(.t: UIntNative)(.address = owner&.data.address).raw
+        \\    index: ?UIntNative = ..some(.value = 0)
+        \\    destination ::= trusted_establish_allocation_slot#(.t: UIntNative)(
+        \\        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index
+        \\    ).reference
+        \\    trusted_opaque_move_in#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .destination = destination, .source = 42)
+        \\    selected ::= trusted_establish_allocation_slot#(.t: UIntNative)(
+        \\        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index
+        \\    ).reference
+        \\    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = selected).result
+    ;
+    const caller =
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&heap, .count = 4)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {
+        \\                value ::= take(.owner = $&owner)
+        \\                if value != 42 { abort }
+        \\            }
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "typed_heap_round_trip",
+        .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n" ++ caller }},
+    });
+    const repeat =
+        \\    again ::= trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = selected).result
+    ;
+    _ = try environment.check(.{
+        .name = "typed_heap_repeated_extraction",
+        .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n" ++ repeat ++ "\n" ++ caller }},
+        .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+    });
+}

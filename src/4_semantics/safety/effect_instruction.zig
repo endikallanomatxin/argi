@@ -180,6 +180,9 @@ pub const Instruction = struct {
                 authority: DiagnosticId,
                 occupancy: ?DiagnosticId,
                 write_authority: ?DiagnosticId = null,
+                /// An explicit opaque transfer supplies element occupancy.
+                /// The backing and anchor still require ordinary validation.
+                opaque_inputs: ?[]const u32 = null,
             },
             write: struct {
                 validation: Validation,
