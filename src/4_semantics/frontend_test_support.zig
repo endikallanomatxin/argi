@@ -2769,6 +2769,16 @@ test "production compositional safety consumes only the projected owner" {
         .name = "destroy_borrowed_field",
         .files = &.{.{ .path = "main.rg", .code = destroy_borrow ++ "    read ::= self&.right.digit\n" ++ suffix }},
     }, .{}));
+    const destroy_copy = declaration ++ "\n    alias ::= $&self&.left\n    copy ::= alias\n    deinit(.self = copy)\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "destroy_copied_borrow",
+        .files = &.{.{ .path = "main.rg", .code = destroy_copy ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "destroy_again_through_original_borrow",
+        .files = &.{.{ .path = "main.rg", .code = destroy_copy ++ "    deinit(.self = alias)\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot destroy a value in an empty slot" },
+    });
     inline for (.{
         .{ "again", "deinit(.self = $&self&.left)", "cannot destroy a value in an empty slot" },
         .{ "read", "read ::= alias&.digit", "cannot read an uninitialized value" },
