@@ -2064,14 +2064,8 @@ pub const EffectSummary = struct {
                 if (self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
                 // second write. Its producer already reaches every alias.
-                const node = self.nodes.items[@intFromEnum(self.outputs.items[formal])];
-                if (node == .select and !node.select.control and node.select.relation == .identity and
-                    node.select.read == formal and node.select.write != formal and
-                    self.outputs.items[node.select.write] == node.select.value and
-                    binding[node.select.write] < ports.len and self.ports[node.select.write].kind == self.ports[formal].kind)
-                {
-                    const previous = self.nodes.items[@intFromEnum(node.select.fallback)];
-                    if (previous == .input and previous.input == formal) continue;
+                if (self.reflectedWrite(formal)) |producer| {
+                    if (binding[producer] < ports.len) continue;
                 }
                 try changed.getPtr(ports[port].kind).append(allocator, port);
             }
@@ -2694,6 +2688,10 @@ pub const EffectSummary = struct {
                         const kind = effect.ports[index].kind;
                         if (!kind.isCustody() and effect.outstandingDisposition(index) != null) retained.set(index);
                         if (effect.exitForwardsEntry(index)) continue;
+                        if (effect.reflectedWrite(index)) |producer| {
+                            retained.set(producer);
+                            continue;
+                        }
                         retained.set(index);
                         try pending.append(allocator, output);
                     }
@@ -2726,7 +2724,7 @@ pub const EffectSummary = struct {
                 if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
                 if (effect.has_normal_exit) {
                     for (binding, 0..) |coordinate, formal| {
-                        if (coordinate == discarded_result and !effect.exitForwardsEntry(formal)) return error.ObservableInput;
+                        if (coordinate == discarded_result and !effect.framedBySelection(formal, binding)) return error.ObservableInput;
                     }
                 }
                 var live = effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
@@ -2967,7 +2965,7 @@ pub const EffectSummary = struct {
                 const omitted = port >= public_count or
                     (if (selection) |binding| binding[port] == discarded_result else false);
                 if (!omitted or !property.kind.requiresDisposition()) continue;
-                if (selection != null and port < input_count and property.kind.isCustody() and self.exitForwardsEntry(port)) continue;
+                if (selection != null and port < input_count and property.kind.isCustody() and self.framedBySelection(port, selection.?)) continue;
                 if (self.outstandingDisposition(port)) |err| return err;
             }
         }
@@ -3781,6 +3779,26 @@ pub const EffectSummary = struct {
             });
         }
         return if (reachable) true else null;
+    }
+
+    // A write already updates every alias when instantiated. The shadow
+    // output contributes no independent effect if the writer survives.
+    // Checks and reads of the shadow remain ordinary graph roots.
+    fn reflectedWrite(self: *const EffectSummary, port: usize) ?u32 {
+        if (!self.has_normal_exit or !self.ports[port].kind.followsStorageAlias()) return null;
+        const node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
+        if (node != .select) return null;
+        const edge = node.select;
+        if (edge.control or edge.relation != .identity or edge.read != port or edge.write == port or
+            self.ports[edge.write].kind != self.ports[port].kind or self.outputs.items[edge.write] != edge.value) return null;
+        const fallback = self.nodes.items[@intFromEnum(edge.fallback)];
+        return if (fallback == .input and fallback.input == port) edge.write else null;
+    }
+
+    fn framedBySelection(self: *const EffectSummary, port: usize, binding: []const u32) bool {
+        if (self.exitForwardsEntry(port)) return true;
+        const producer = self.reflectedWrite(port) orelse return false;
+        return binding[producer] != discarded_result;
     }
 
     pub fn exitForwardsEntry(self: *const EffectSummary, port: usize) bool {
@@ -7509,6 +7527,34 @@ test "compositional custody acquisition gives repeated calls independent identit
     try std.testing.expectEqual(.normal, try twice.executeChecked(allocator, &.{ 0, 1 }, &.{ vacant, vacant }, &output, 2));
     try std.testing.expect(first_invocation[0].custody != output[0].custody);
     try std.testing.expect(first_invocation[1].custody != output[1].custody);
+}
+
+test "compositional projection replays a surviving write on later aliases" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+    };
+    var block: InstructionList = .{};
+    defer block.deinit(allocator);
+    try block.emit(allocator, ports[1], .{ .set = false });
+    var effect = try EffectSummary.publish(allocator, &block, &ports);
+    defer effect.deinit(allocator);
+    const alternatives: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&effect)[0..1]) };
+    var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
+    defer observed.deinit(allocator);
+    try alternatives.includeObservedPorts(allocator, &observed);
+    try std.testing.expect(!observed.isSet(0) and observed.isSet(1));
+    try std.testing.expectError(error.ObservableInput, alternatives.projectUnusedInputs(allocator, ports[0..1]));
+    var projected = try alternatives.projectUnusedInputs(allocator, ports[1..]);
+    defer projected.deinit(allocator);
+    var rebound = try projected.effects.items[0].composeBound(allocator, &ports, &.{1}, null, null);
+    defer rebound.deinit(allocator);
+    for ([_]u32{ 0, 1 }) |target| {
+        var output: [2]bool = undefined;
+        try std.testing.expectEqual(null, rebound.apply(&.{ 0, target }, &.{ true, true }, &output));
+        try std.testing.expectEqual([2]bool{ target != 0, false }, output);
+    }
 }
 
 test "sparse compositional graph projects only unobserved ports" {
