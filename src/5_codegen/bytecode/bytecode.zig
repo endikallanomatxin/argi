@@ -152,7 +152,7 @@ pub const TraceLocation = struct {
 
 // Acquisition descriptors grow independently of the hot instruction union.
 // Lowering owns them immutably alongside layouts and selected cleanup plans.
-pub const AcquiredReference = struct { dst: Slot, address: Slot, receipt: ?struct { value: Slot, layout: *const @import("acquired_receipt.zig").Layout } = null, logical_index: ?struct { value: Slot, some_ordinal: u32 } = null, layout: *const @import("numeric_layout.zig").Layout, cleanup: ?*const @import("../cleanup_layout.zig").Layout = null, permission: p.PointerMutability, endian: std.builtin.Endian };
+pub const AcquiredReference = struct { dst: Slot, address: Slot, receipt: ?Slot = null, logical_index: ?struct { value: Slot, some_ordinal: u32 } = null, layout: *const @import("numeric_layout.zig").Layout, cleanup: ?*const @import("../cleanup_layout.zig").Layout = null, permission: p.PointerMutability, endian: std.builtin.Endian };
 
 pub const Instruction = struct {
     source: p.SourceRef,

@@ -74,7 +74,7 @@ fn benchmark(io: std.Io, files: []const sf.SourceFile, name: []const u8, edit: ?
 
 // Measure the shapes that a replacement call binder must handle. This
 // samples inference before temporal body feedback and measures static rows.
-const SafetyExperiment = enum { footprint, transformers, effect_dags };
+const SafetyExperiment = enum { footprint, effect_dags };
 
 fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.SourceFile, jobs: usize, experiment: SafetyExperiment, effects_allocator: std.mem.Allocator) !void {
     var diagnostics = try diag.Diagnostics.init(&allocator, files);
@@ -107,7 +107,6 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
         live_bytes.peak,
     });
     switch (experiment) {
-        .transformers => return measureTransformers(io, allocator, &pipeline),
         .effect_dags => return measureEffectDags(io, effects_allocator, &pipeline),
         .footprint => {},
     }
@@ -172,8 +171,6 @@ fn measureSafety(io: std.Io, allocator: std.mem.Allocator, files: []const sf.Sou
     }
 }
 
-const SafetyDecision = @import("4_semantics/safety/decision_transformer.zig");
-
 fn measureEffectDags(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
     const Graph = @import("4_semantics/global/graph.zig");
     const Reduced = @import("4_semantics/safety/relocation_effects.zig").ReducedRelocations;
@@ -227,102 +224,17 @@ fn measureEffectDags(io: std.Io, allocator: std.mem.Allocator, pipeline: *const 
     }
 }
 
-fn measureTransformers(io: std.Io, allocator: std.mem.Allocator, pipeline: *const frontend.FrontendPipeline) !void {
-    const inference = @import("4_semantics/safety/transformer_graph.zig");
-    const graph = &pipeline.global_graph.?;
-    var requested_bytes: u64 = 0;
-    const AllocationCounter = @import("1_base/profile.zig").AllocationCounter;
-    var live_bytes: AllocationCounter.LiveBytes = .{};
-    var allocations: AllocationCounter = .{
-        .child = allocator,
-        .requested_bytes = &requested_bytes,
-        .live = &live_bytes,
-    };
-    var context: SafetyDecision.Context = .{ .allocator = allocations.allocator() };
-    defer context.deinit();
-    var storage = std.heap.ArenaAllocator.init(context.allocator);
-    defer storage.deinit();
-    var session: inference.ProcedureSummaries = .{ .semantic = graph, .context = &context, .arena = storage.allocator() };
-    defer session.deinit();
-
-    const start = std.Io.Clock.awake.now(io);
-    var inferred: usize = 0;
-    var unsupported: usize = 0;
-    var returning: usize = 0;
-    var always_violates: usize = 0;
-    var conditional_violations: usize = 0;
-    var inference_ns: i96 = 0;
-    for (graph.functions.items, 0..) |function, index| {
-        const id: @import("4_semantics/global/graph.zig").GlobalFunctionId = @enumFromInt(index);
-        if (pipeline.global_unit) |unit| if (!unit.contains(id)) continue;
-        if (function.body == null or function.safety_primitive != .none) continue;
-        const name = graph.text(graph.declarationSourceName(function.declaration));
-        const inference_start = std.Io.Clock.awake.now(io);
-        const attempt = session.infer(id);
-        inference_ns += inference_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
-        const summary = attempt catch |err| switch (err) {
-            error.MissingCallTransformer,
-            error.MissingCoordinate,
-            error.MissingVirtualReceiver,
-            error.UnprovedSeparation,
-            error.UnrepresentedObservation,
-            error.UnrepresentedStorageCapability,
-            error.UnresolvedReferenceTarget,
-            error.UnsupportedTransformerNode,
-            => {
-                unsupported += 1;
-                std.debug.print("transformer_unsupported function={s} id={d} reason={s}\n", .{ name, index, @errorName(err) });
-                continue;
-            },
-            else => return err,
-        };
-        if (summary == null) {
-            unsupported += 1;
-            std.debug.print("transformer_unsupported function={s} id={d} reason=no_summary\n", .{ name, index });
-            continue;
-        }
-        const effect = summary.?.effect;
-        const normal = effect.hasNormalReturn();
-        inferred += 1;
-        returning += @intFromBool(normal);
-        always_violates += @intFromBool(effect.violates == .yes);
-        conditional_violations += @intFromBool(effect.violates != .yes and effect.violates != .no);
-        std.debug.print("transformer_inferred function={s} id={d} result={} normal_return={} violations={s}\n", .{
-            name, index, summary.?.result_type != null or summary.?.opaque_outputs.len != 0, normal,
-            switch (effect.violates) {
-                .no => "none",
-                .yes => "all",
-                else => "conditional",
-            },
-        });
-    }
-    std.debug.print("transformer_coverage inferred={d} unsupported={d} returning={d} always_violates={d} conditional_violations={d} inference_us={d} wall_us={d} requested_bytes={d} peak_live_bytes={d} interned_nodes={d}\n", .{
-        inferred,
-        unsupported,
-        returning,
-        always_violates,
-        conditional_violations,
-        @divTrunc(inference_ns, 1000),
-        @divTrunc(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000),
-        requested_bytes,
-        live_bytes.peak,
-        context.nodes.count(),
-    });
-}
-
 pub fn main(init: std.process.Init) !void {
     var allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len < 2 or args.len > 4) {
-        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--transformers|--effect-dags] [frontend-jobs]\n", .{});
+        std.debug.print("Usage: zig build benchmark-frontend -- <module-directory> [iterations|--safety-footprint|--effect-dags] [frontend-jobs]\n", .{});
         return error.InvalidArguments;
     }
     const experiment: ?SafetyExperiment = if (args.len < 3)
         null
     else if (std.mem.eql(u8, args[2], "--safety-footprint"))
         .footprint
-    else if (std.mem.eql(u8, args[2], "--transformers"))
-        .transformers
     else if (std.mem.eql(u8, args[2], "--effect-dags"))
         .effect_dags
     else

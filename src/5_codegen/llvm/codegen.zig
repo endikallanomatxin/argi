@@ -952,7 +952,7 @@ pub const CodeGenerator = struct {
                 try self.storeReferenceView(binding, try self.fieldEvidence(function.input, index, evidence));
             };
         }
-        if (function.safety_primitive == .prepare_allocation_metadata) return self.prepareAllocationMetadata(id, function);
+        if (function.safety_primitive == .prepare_storage_metadata) return self.prepareAllocationMetadata(id, function);
         for (self.graph.binding_refs.items[function.output_bindings.start..][0..function.output_bindings.len], 0..) |binding, index| {
             if (self.graph.binding(binding).initialization != null) return CodegenError.InvalidType;
             try self.allocateLocalBinding(binding, null);
@@ -2150,35 +2150,24 @@ pub const CodeGenerator = struct {
     }
 
     const MetadataInput = struct {
-        receipt: c.LLVMValueRef,
-        layout: @import("../bytecode/acquired_receipt.zig").Layout,
+        base: c.LLVMValueRef,
+        extent: c.LLVMValueRef,
+        start: c.LLVMValueRef,
         token: c.LLVMValueRef,
         count: c.LLVMValueRef,
-        element_size: c.LLVMValueRef,
+        stride: c.LLVMValueRef,
     };
 
     fn metadataInput(self: *CodeGenerator, binding: graph_mod.GlobalBindingId) !MetadataInput {
-        const pointer = try self.bindingValue(binding);
-        const ty = pointer.ty orelse return CodegenError.InvalidType;
-        const child = self.graph.semanticType(ty).pointer.child;
-        const record = c.LLVMBuildLoad2(self.builder, try self.toLLVMType(child), pointer.value_ref, "metadata.receipt");
-        const layout = try @import("../bytecode/acquired_receipt.zig").compile(self.graph, ty);
-        const description = layout.metadata orelse return CodegenError.InvalidType;
-        const word = try self.nativeUIntType();
-        const zero = c.LLVMConstInt(word, 0, 0);
-        const token = c.LLVMBuildExtractValue(self.builder, record, description.field, "metadata.handle");
-        const extent = c.LLVMBuildExtractValue(self.builder, record, description.extent, "metadata.extent");
-        const tag = c.LLVMBuildExtractValue(self.builder, extent, 0, "metadata.extent.tag");
-        const payload = c.LLVMBuildExtractValue(self.builder, extent, description.some_ordinal + 1, "metadata.extent.payload");
-        const extent_value = c.LLVMBuildExtractValue(self.builder, payload, description.value, "metadata.extent.value");
-        const present = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, tag, c.LLVMConstInt(c.LLVMTypeOf(tag), description.some_ordinal, 0), "metadata.extent.present");
-        return .{
-            .receipt = record,
-            .layout = layout,
-            .token = token,
-            .count = c.LLVMBuildSelect(self.builder, present, c.LLVMBuildExtractValue(self.builder, extent_value, description.count, "metadata.count"), zero, "metadata.selected.count"),
-            .element_size = c.LLVMBuildSelect(self.builder, present, c.LLVMBuildExtractValue(self.builder, extent_value, description.element_size, "metadata.element.size"), zero, "metadata.selected.size"),
-        };
+        const window = try self.bindingValue(binding);
+        const abi = @import("../bytecode/acquired_receipt.zig");
+        try abi.validate(self.graph, window.ty orelse return CodegenError.InvalidType);
+        var input: MetadataInput = undefined;
+        inline for (std.meta.fields(MetadataInput)) |field| {
+            const index = @intFromEnum(@field(abi.Field, field.name));
+            @field(input, field.name) = c.LLVMBuildExtractValue(self.builder, window.value_ref, index, "metadata." ++ field.name);
+        }
+        return input;
     }
 
     fn prepareAllocationMetadata(self: *CodeGenerator, id: graph_mod.GlobalFunctionId, function: graph_mod.Function) !void {
@@ -2192,16 +2181,15 @@ pub const CodeGenerator = struct {
         const input = try self.metadataInput(self.graph.binding_refs.items[function.input_bindings.start]);
         const word = try self.nativeUIntType();
         const zero = c.LLVMConstInt(word, 0, 0);
-        const data = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.grant.?.data, "metadata.data");
-        const address = c.LLVMBuildExtractValue(self.builder, data, input.layout.grant.?.address, "metadata.data.address");
-        const base = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.address, "metadata.backing");
+        const address = input.start;
+        const base = input.base;
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, c.LLVMBuildURem(self.builder, base, c.LLVMConstInt(word, shape.alignment, 0), "metadata.alignment"), zero, "metadata.aligned"));
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.token, zero, "metadata.vacant"));
         const representation = try types.layoutOf(self.graph, ty);
-        try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.element_size, c.LLVMConstInt(word, representation.size, 0), "metadata.shape"));
+        try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.stride, c.LLVMConstInt(word, representation.size, 0), "metadata.shape"));
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntUGE, address, base, "metadata.prefix"));
         const prefix = c.LLVMBuildSub(self.builder, address, base, "metadata.bytes");
-        const extent = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.size, "metadata.backing.size");
+        const extent = input.extent;
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, prefix, extent, "metadata.prefix.bounded"));
         try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntUGE, prefix, c.LLVMConstInt(word, shape.header_bytes, 0), "metadata.header.bounded"));
         const payload_prefix = c.LLVMBuildSub(self.builder, prefix, c.LLVMConstInt(word, shape.header_bytes, 0), "metadata.available.prefix");
@@ -2262,11 +2250,11 @@ pub const CodeGenerator = struct {
         const word = try self.nativeUIntType();
         const zero = c.LLVMConstInt(word, 0, 0);
         const prepared = c.LLVMBuildICmp(self.builder, c.LLVMIntNE, input.token, zero, "metadata.prepared");
-        const backing = c.LLVMBuildExtractValue(self.builder, input.receipt, input.layout.address, "metadata.backing");
+        const backing = input.base;
         try self.metadataCondition(c.LLVMBuildOr(self.builder, c.LLVMBuildNot(self.builder, prepared, "metadata.absent"), c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.token, backing, "metadata.origin"), "metadata.valid.origin"));
         const present = c.LLVMBuildAnd(self.builder, c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, tag, c.LLVMConstInt(c.LLVMTypeOf(tag), ordinal, 0), "metadata.index.present"), prepared, "metadata.available");
         const unprepared = c.LLVMBuildNot(self.builder, present, "metadata.unprepared");
-        const matching_element = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.element_size, c.LLVMConstInt(word, (try types.layoutOf(self.graph, ty)).size, 0), "metadata.borrow.element.size");
+        const matching_element = c.LLVMBuildICmp(self.builder, c.LLVMIntEQ, input.stride, c.LLVMConstInt(word, (try types.layoutOf(self.graph, ty)).size, 0), "metadata.borrow.element.size");
         try self.metadataCondition(c.LLVMBuildOr(self.builder, unprepared, matching_element, "metadata.element.compatible"));
         try self.metadataCondition(c.LLVMBuildOr(self.builder, unprepared, c.LLVMBuildICmp(self.builder, c.LLVMIntULT, selected, input.count, "metadata.index.bounded"), "metadata.borrow.bounded"));
         // Only a prepared, selected slot uses the companion header.
@@ -2309,7 +2297,7 @@ pub const CodeGenerator = struct {
 
     fn castReferenceEvidence(self: *CodeGenerator, target: graph_mod.GlobalTypeId) !?c.LLVMValueRef {
         const function = self.graph.function(self.current_function orelse return null);
-        if (function.safety_primitive == .establish_allocation_slot) return self.allocationReferenceEvidence(target);
+        if (function.safety_primitive == .select_storage) return self.allocationReferenceEvidence(target);
         const offset = switch (function.safety_primitive) {
             .reference_offset, .mutable_reference_offset => true,
             .read_reference => false,

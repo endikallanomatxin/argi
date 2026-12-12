@@ -71,6 +71,19 @@ trusted_establish_allocation_slot := #(.t: Type) (
         }
         ..none {}
     }
+    reference = _select_storage#(.t: t)(
+        .window = _storage_window(.allocation = allocation).window
+        .slot = slot
+        .anchor = anchor
+        .index = index
+    ).reference
+}
+
+-- Only the checked range selector may interpret these execution operands.
+-- The caller establishes containment and index agreement before selection.
+_select_storage := #(.t: Type) (
+    .window: _StorageWindow, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative
+) -> (.reference: $&t) {
     reference = __trusted_reference_from_address#(.to: $&t)(.address = slot.address)
 }
 

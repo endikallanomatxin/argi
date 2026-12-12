@@ -557,9 +557,9 @@ pub const Vm = struct {
                 .prepare_acquired => |x| {
                     const storage = &self.context().storage;
                     const receipt = @import("../5_codegen/bytecode/acquired_receipt.zig");
-                    const value = try storage.read((try slots.get(x.receipt)).reference);
-                    const bounds = try receipt.decode(x.layout.receipt, value);
-                    const state = (try receipt.decodeState(x.layout.receipt, value)) orelse return error.ExecutionInvalidAcquisition;
+                    const value = try slots.get(x.receipt);
+                    const bounds = try receipt.decode(value);
+                    const state = try receipt.decodeState(value);
                     if (state.token != 0 or state.element_size != x.layout.physical.size) return error.ExecutionInvalidAcquisition;
                     const geometry = x.layout.geometry;
                     if (bounds.address % geometry.alignment != 0) return error.ExecutionInvalidAlignment;
@@ -581,8 +581,8 @@ pub const Vm = struct {
                     const storage = &self.context().storage;
                     var element_count: usize = 1;
                     const range = if (x.receipt) |receipt| blk: {
-                        const value = try storage.read((try slots.get(receipt.value)).reference);
-                        const bounds = try @import("../5_codegen/bytecode/acquired_receipt.zig").decode(receipt.layout.*, value);
+                        const value = try slots.get(receipt);
+                        const bounds = try @import("../5_codegen/bytecode/acquired_receipt.zig").decode(value);
                         const selected = try storage.acquisitions.resolveReceipt(storage, bounds, address, x.layout.size, x.layout.alignment);
                         if (bounds.grant != null and x.layout.size != 0) element_count = (try bounds.remaining(address)) / x.layout.size;
                         break :blk selected;
@@ -593,8 +593,8 @@ pub const Vm = struct {
                     } else null;
                     const reference = if (x.cleanup != null or x.layout.has_references) blk: {
                         const receipt = x.receipt orelse return error.ExecutionMissingCleanup;
-                        const value = try storage.read((try slots.get(receipt.value)).reference);
-                        const state = (try @import("../5_codegen/bytecode/acquired_receipt.zig").decodeState(receipt.layout.*, value)) orelse return error.ExecutionMissingCleanup;
+                        const value = try slots.get(receipt);
+                        const state = try @import("../5_codegen/bytecode/acquired_receipt.zig").decodeState(value);
                         break :blk try storage.borrowPreparedAcquired(state, logical_index orelse return error.ExecutionMissingCleanup, range.handle, range.offset, x.layout, x.permission);
                     } else try storage.acquiredReferenceBatch(range.handle, range.offset, x.layout, x.endian, x.permission, logical_index, element_count);
                     try slots.put(x.dst, .{ .reference = reference });

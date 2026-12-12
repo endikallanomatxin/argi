@@ -311,11 +311,7 @@ pub const Infer = struct {
                 const summary = self.engine.summaries.getPtr(id).?;
                 summary.required_live_inputs = primitive.required_live_inputs;
                 if (summary.outputs.len == 1) {
-                    if (primitive.value == .allocation_slot) {
-                        // Slot establishment has no call-local fresh result.
-                        // Publish the same input-relative effect as direct calls.
-                        summary.outputs = &.{primitive_transfer.AllocationSlotTransfer.effect};
-                    } else if (self.primitiveReferenceRelation(function)) |relation| {
+                    if (self.primitiveReferenceRelation(function)) |relation| {
                         const outputs = try self.allocator.dupe(facts.ValueEffect, summary.outputs);
                         outputs[0].reference_relation = relation;
                         summary.outputs = outputs;
@@ -9218,7 +9214,7 @@ pub const Infer = struct {
                 if (callee) |id| result.reference_relation = self.primitiveReferenceRelation(self.graph.function(id));
                 break :blk result;
             },
-            .allocation_slot => primitive_transfer.AllocationSlotTransfer.effect,
+            .selected_storage => error.UnsupportedStorageEstablishment,
             .restrict_reference, .depend_on => |transfer| blk: {
                 var result = try self.mergeValueEffects(
                     if (transfer == .depend_on)

@@ -2974,13 +2974,13 @@ test "acquired slot indices use verified inputs and survive execution" {
         .{ .pointer = .{ .child = @enumFromInt(1), .mutability = .read_write } },
         .{ .structural = .{ .fields = .{ .start = 0, .len = 1 } } },
         .{ .structural_choice = .{ .variants = .{ .start = 0, .len = 2 } } },
-        .{ .structural = .{ .fields = .{ .start = 6, .len = 3 } } },
+        .{ .structural = .{ .fields = .{ .start = 6, .len = 8 } } },
         .{ .pointer = .{ .child = @enumFromInt(5), .mutability = .read_only } },
     });
     for ([_]g.GlobalTypeId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(2) }) |ty|
         try graph.fields.append(a, .{ .name = .{ .start = 0, .len = 0 }, .ty = ty, .source = source });
-    graph.fields.items[1].ty = @enumFromInt(6);
-    for ([_][]const u8{ "_storage_address", "_storage_size", "_storage_alignment" }) |name| {
+    graph.fields.items[1].ty = @enumFromInt(5);
+    for ([_][]const u8{ "base", "extent", "alignment", "start", "length", "token", "stride", "count" }) |name| {
         const start: u32 = @intCast(graph.strings.items.len);
         try graph.strings.appendSlice(a, name);
         try graph.fields.append(a, .{ .name = .{ .start = start, .len = @intCast(name.len) }, .ty = @enumFromInt(0), .source = source });
@@ -2989,19 +2989,17 @@ test "acquired slot indices use verified inputs and survive execution" {
         .{ .name = .{ .start = 0, .len = 0 }, .source = source, .value = 0 },
         .{ .name = .{ .start = 0, .len = 0 }, .source = source, .value = 1, .payload_type = @enumFromInt(3) },
     });
-    try graph.functions.append(a, .{ .declaration = @enumFromInt(0), .input = .{ .start = 1, .len = 4 }, .output = .{ .start = 5, .len = 1 }, .safety_primitive = .establish_allocation_slot });
+    try graph.functions.append(a, .{ .declaration = @enumFromInt(0), .input = .{ .start = 1, .len = 4 }, .output = .{ .start = 5, .len = 1 }, .safety_primitive = .select_storage });
     const layout: @import("../5_codegen/bytecode/numeric_layout.zig").Layout = .{ .size = 4, .alignment = 4, .shape = .{ .integer = .{ .signed = true } } };
-    var receipt_layout: @import("../5_codegen/bytecode/acquired_receipt.zig").Layout = .{ .address = 0, .size = 1, .alignment = 2 };
-    var acquired_instruction: b.AcquiredReference = .{ .dst = 4, .address = 0, .receipt = .{ .value = 5, .layout = &receipt_layout }, .logical_index = .{ .value = 3, .some_ordinal = 1 }, .layout = &layout, .permission = .read_write, .endian = graph.target.stdTarget().cpu.arch.endian() };
+    var acquired_instruction: b.AcquiredReference = .{ .dst = 4, .address = 0, .receipt = 5, .logical_index = .{ .value = 3, .some_ordinal = 1 }, .layout = &layout, .permission = .read_write, .endian = graph.target.stdTarget().cpu.arch.endian() };
     const code = [_]b.Instruction{
         .{ .source = source, .op = .{ .acquired_reference = &acquired_instruction } },
         .{ .source = source, .op = .{ .ret = &.{4} } },
     };
-    const functions = [_]b.Function{.{ .slots = &.{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(2), @enumFromInt(6) }, .inputs = &.{ 5, 0, 2, 3 }, .outputs = &.{4}, .code = &code }};
+    const functions = [_]b.Function{.{ .slots = &.{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(2), @enumFromInt(5) }, .inputs = &.{ 5, 0, 2, 3 }, .outputs = &.{4}, .code = &code }};
     const entry_code = [_]b.Instruction{
-        .{ .source = source, .op = .{ .record = .{ .dst = 5, .fields = &.{ 1, 2, 3 } } } },
-        .{ .source = source, .op = .{ .borrow_storage = .{ .dst = 6, .place = .{ .root = 5, .path = &.{} }, .permission = .read_only } } },
-        .{ .source = source, .op = .{ .call = .{ .function = @enumFromInt(0), .args = &.{ 6, 0, 3, 4 }, .outputs = &.{7} } } },
+        .{ .source = source, .op = .{ .record = .{ .dst = 5, .fields = &.{ 1, 2, 3, 1, 2, 3, 3, 2 } } } },
+        .{ .source = source, .op = .{ .call = .{ .function = @enumFromInt(0), .args = &.{ 5, 0, 3, 4 }, .outputs = &.{7} } } },
         .{ .source = source, .op = .{ .ret = &.{7} } },
     };
     const entry: b.Function = .{ .slots = &.{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(2) }, .inputs = &.{ 0, 1, 2, 3, 4 }, .outputs = &.{7}, .code = &entry_code };
@@ -3024,15 +3022,13 @@ test "acquired slot indices use verified inputs and survive execution" {
     try std.testing.expectEqual(@as(?u64, 11), view.logical_index);
     try std.testing.expectEqual(@as(usize, 44), view.offset);
     const original = acquired_instruction;
-    acquired_instruction.receipt.?.value = 2;
+    acquired_instruction.receipt = 2;
     try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
     acquired_instruction = original;
-    receipt_layout.size = 0;
+    const original_name = graph.fields.items[6].name;
+    graph.fields.items[6].name = graph.fields.items[7].name;
     try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
-    receipt_layout.size = 1;
-    receipt_layout.grant = .{ .data = 0, .address = 0, .size = 1 };
-    try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
-    receipt_layout.grant = null;
+    graph.fields.items[6].name = original_name;
     acquired_instruction = original;
     acquired_instruction.receipt = null;
     try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
@@ -3424,24 +3420,12 @@ test "prepared acquisition verifies bytecode descriptors and emits exact native 
         .{ .path = "core/memory/heap_allocation/probe.rg", .origin = .bundled_core, .code =
         \\ProbeElement := (.id: UIntNative, .reference: &Int32)
         \\implement Deinit#(ProbeElement) (.deinit = (.self: $&ProbeElement) -> () {})
-        \\SlotExtent := (.element_size: UIntNative, .count: UIntNative)
-        \\OptionalExtent: Type = (..none, ..some(.value: SlotExtent))
-        \\Allocation := (
-        \\    .data: (.address: UIntNative)
-        \\    .size: UIntNative
-        \\    ._storage_address: UIntNative
-        \\    ._storage_size: UIntNative
-        \\    ._storage_alignment: UIntNative
-        \\    ._slot_state: UIntNative
-        \\    ._slot_extent: OptionalExtent
-        \\)
         \\reserve_probe := () -> (.status_code: Int32)  {
-        \\    value: Allocation = (
-        \\        .data = (.address = 0), .size = 0,
-        \\        ._storage_address = 0, ._storage_size = 0, ._storage_alignment = 8,
-        \\        ._slot_state = 0, ._slot_extent = ..none
+        \\    value: _StorageWindow = (
+        \\        .base = 0, .extent = 0, .alignment = 8, .start = 0, .length = 0,
+        \\        .token = 0, .stride = 0, .count = 0
         \\    )
-        \\    state := _prepare_allocation_metadata#(.t: ProbeElement)(.allocation = &value).state
+        \\    state := _prepare_storage_metadata#(.t: ProbeElement)(.window = value).state
         \\    status_code = 0
         \\}
         },
@@ -3472,9 +3456,6 @@ test "prepared acquisition verifies bytecode descriptors and emits exact native 
                 const original = instruction.op.prepare_acquired.layout;
                 var altered = original.*;
                 instruction.op.prepare_acquired.layout = &altered;
-                altered.receipt.address = altered.receipt.size;
-                try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
-                altered = original.*;
                 altered.endian = if (altered.endian == .little) .big else .little;
                 try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
                 altered = original.*;

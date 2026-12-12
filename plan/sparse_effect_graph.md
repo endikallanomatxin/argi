@@ -2326,3 +2326,34 @@ under a live caller parent, and a second forwarding call that would let the
 address escape a lexical parent. This covers whole addresses. Tracking
 dependencies across extraction and reconstruction of integer addresses
 remains separate from whole-value transport.
+
+### Storage operands at the executor boundary
+
+The library now supplies the authorized extent separately from the requested
+prefix. The private establishment operation checks range representation and
+containment. The library passes release geometry at construction, including
+when a provider grants a smaller prefix. Binding the extent to the physical
+acquisition is still an obligation of trusted core.
+
+Slot selection and metadata preparation take an ephemeral `_StorageWindow`
+value. It has eight native words describing the physical interval and
+alignment, the visible interval, the prepared state token, stride and count.
+LLVM and bytecode check this fixed ABI. Neither searches the library owner,
+decodes its optional extent or retains field paths. The VM still intersects
+the two ranges and resolves the live acquisition. Logical indices remain
+separate because zero-sized values can share a physical address.
+
+This removes the synthetic optional byte reference from each owner. There
+is no persistent window per slot. Passing a window by value can still cost
+a temporary and argument copies. The operand list is not proof of authority.
+Independent establishment, selection and preparation must remain unavailable
+to safety until custody and backing dependencies reach the actual operations.
+Selection must retain both the region generation and the caller's anchor.
+A successful representation check cannot establish occupancy.
+
+The obsolete decision-transformer graph and its benchmark mode were removed
+with the field-based slot transfer. Tests internal to that engine are no
+longer run. Independent observation, executor and compositional graph tests
+remain. The heap prefix, arena baseline and bridge controls still fail at
+independent establishment. Backend validation alone does not verify these
+programs.

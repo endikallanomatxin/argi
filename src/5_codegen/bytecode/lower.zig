@@ -346,7 +346,7 @@ const FunctionLower = struct {
             slot.* = try self.bindingSlot(binding);
             if (self.drops.get(binding)) |drop| try self.setDrop(drop, true);
         }
-        if (f.safety_primitive == .establish_allocation_slot) {
+        if (f.safety_primitive == .select_storage) {
             if (inputs.len != 4) return error.InvalidBytecode;
             self.allocation_receipt = inputs[0];
             self.allocation_index = inputs[3];
@@ -370,7 +370,7 @@ const FunctionLower = struct {
             const words = try a.alloc(b.Value, 5);
             for (words, shape.words()) |*word, number| word.* = .{ .integer = number };
             _ = try self.emit(source, .{ .constant = .{ .dst = outputs[0], .value = .{ .record = words } } });
-        } else if (f.safety_primitive == .prepare_allocation_metadata) {
+        } else if (f.safety_primitive == .prepare_storage_metadata) {
             if (inputs.len != 1 or outputs.len != 1) return error.InvalidBytecode;
             const metadata = @import("../allocation_metadata.zig");
             const ty = try metadata.participant(self.parent.graph, id);
@@ -1415,7 +1415,7 @@ const FunctionLower = struct {
                     return dst;
                 }
                 if (self.parent.mode == .compile_time or target != .pointer or !types.isBuiltin(self.parent.graph, from, .UIntNative) or
-                    (self.safety_primitive != .establish_inherited_reference and self.safety_primitive != .establish_allocation_slot))
+                    (self.safety_primitive != .establish_inherited_reference and self.safety_primitive != .select_storage))
                     return self.parent.reject(node.source, "cast outside checked acquired reference establishment");
                 const needs_cleanup = self.parent.cleanup_types[@intFromEnum(target.pointer.child)];
                 if (needs_cleanup and self.allocation_receipt == null) return self.parent.reject(node.source, "acquired reference requiring a prepared allocation receipt");
@@ -1426,9 +1426,8 @@ const FunctionLower = struct {
                 const instruction = try self.parent.allocator.create(b.AcquiredReference);
                 instruction.* = .{ .dst = dst, .address = source_slot, .layout = layout, .permission = target.pointer.mutability, .endian = self.parent.graph.target.stdTarget().cpu.arch.endian() };
                 if (self.allocation_receipt) |receipt| {
-                    const description = try self.parent.allocator.create(@import("acquired_receipt.zig").Layout);
-                    description.* = try @import("acquired_receipt.zig").compile(self.parent.graph, self.slots.items[receipt]);
-                    instruction.receipt = .{ .value = receipt, .layout = description };
+                    try @import("acquired_receipt.zig").validate(self.parent.graph, self.slots.items[receipt]);
+                    instruction.receipt = receipt;
                 }
                 if (needs_cleanup) {
                     _ = try self.parent.cleanup_layouts.count(self.parent.allocator, self.parent.graph, target.pointer.child);

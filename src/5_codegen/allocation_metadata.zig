@@ -42,7 +42,6 @@ pub fn describe(allocator: std.mem.Allocator, graph: *const g.GlobalSemanticGrap
 pub const Reservation = struct {
     endian: std.builtin.Endian,
     geometry: Shape,
-    receipt: @import("bytecode/acquired_receipt.zig").Layout,
     physical: *const @import("bytecode/numeric_layout.zig").Layout,
     values: @import("bytecode/storage_layout.zig").Layout,
     cleanup: ?*const cleanup.Layout,
@@ -55,12 +54,10 @@ pub fn reservation(allocator: std.mem.Allocator, graph: *const g.GlobalSemanticG
     var leaves: references.Layout = .{};
     defer leaves.deinit(allocator);
     const geometry = try describe(allocator, graph, ty, owning, counts, &leaves);
-    const receipt = try @import("bytecode/acquired_receipt.zig").compile(graph, receipt_type);
-    if (receipt.metadata == null or receipt.grant == null) return error.InvalidAllocationMetadataPrimitive;
+    try @import("bytecode/acquired_receipt.zig").validate(graph, receipt_type);
     result.* = .{
         .endian = graph.target.stdTarget().cpu.arch.endian(),
         .geometry = geometry,
-        .receipt = receipt,
         .physical = physical,
         .values = try @import("bytecode/storage_layout.zig").compile(allocator, graph, ty),
         .cleanup = if (owning) counts.retained(ty) else null,

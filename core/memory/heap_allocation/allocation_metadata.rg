@@ -20,8 +20,21 @@ _allocation_metadata_layout := #(.t: Type) () -> (.layout: _AllocationMetadataLa
     )
 }
 
+-- Transient operands for the executor. The window has no ownership or
+-- authority. It is never stored alongside the payload.
+_StorageWindow := (
+    .base: UIntNative
+    .extent: UIntNative
+    .alignment: UIntNative
+    .start: UIntNative
+    .length: UIntNative
+    .token: UIntNative
+    .stride: UIntNative
+    .count: UIntNative
+)
+
 -- Preparation returns a private backend-local handle, never a data address
 -- usable as a language reference or proof of initialized values.
-_prepare_allocation_metadata := #(.t: Type) (.allocation: &Allocation) -> (.state: UIntNative) {
+_prepare_storage_metadata := #(.t: Type) (.window: _StorageWindow) -> (.state: UIntNative) {
     state = 0
 }

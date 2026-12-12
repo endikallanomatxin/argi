@@ -2608,7 +2608,7 @@ pub const Resolver = struct {
         if ((try self.inferAndValidateConstraints(located.module_index, located.parameterized.parameters, &substitutions)) != .satisfied)
             return error.GenericContractConstraintNotSatisfied;
 
-        if (located.parameterized.safety_primitive == .allocation_metadata_layout or located.parameterized.safety_primitive == .prepare_allocation_metadata) {
+        if (located.parameterized.safety_primitive == .allocation_metadata_layout or located.parameterized.safety_primitive == .prepare_storage_metadata) {
             if (arguments.len != 1) return error.InvalidAllocationMetadataPrimitive;
             const participant = self.graph.generic_arguments.items[arguments.start].value;
             if (participant != .type) return error.InvalidAllocationMetadataPrimitive;
@@ -4134,7 +4134,7 @@ pub const Resolver = struct {
                 // The hook has no global declaration and cannot be selected by
                 // ordinary lookup. Only these concrete primitive bodies use it.
                 switch (self.parameterized.safety_primitive) {
-                    .establish_inherited_reference, .establish_allocation_slot, .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference, .read_reference => {},
+                    .establish_inherited_reference, .select_storage, .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference, .read_reference => {},
                     else => return error.NoMatchingGenericFunction,
                 }
                 return (try self.resolver.makeTrustedReferenceFromAddress(arguments, input, self.resolver.sourceFor(self.module_index, source))) orelse error.ReferenceAddressInputMustBeStruct;

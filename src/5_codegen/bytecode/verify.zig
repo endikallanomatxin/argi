@@ -153,33 +153,32 @@ pub fn verify(allocator: std.mem.Allocator, program: Program) !void {
                 },
                 .prepare_acquired => |x| {
                     const id = function_id orelse return error.InvalidBytecode;
-                    if (program.graph.function(id).safety_primitive != .prepare_allocation_metadata or f.inputs.len != 1 or f.outputs.len != 1 or x.receipt != f.inputs[0] or x.dst != f.outputs[0] or !types.isBuiltin(program.graph, f.slots[x.dst], .UIntNative)) return error.InvalidBytecode;
+                    if (program.graph.function(id).safety_primitive != .prepare_storage_metadata or f.inputs.len != 1 or f.outputs.len != 1 or x.receipt != f.inputs[0] or x.dst != f.outputs[0] or !types.isBuiltin(program.graph, f.slots[x.dst], .UIntNative)) return error.InvalidBytecode;
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
                     const metadata = @import("../allocation_metadata.zig");
                     const ty = metadata.participant(program.graph, id) catch return error.InvalidBytecode;
                     if (owning_types[@intFromEnum(ty)]) _ = try cleanup_counts.count(allocator, program.graph, ty);
                     const expected = metadata.reservation(arena.allocator(), program.graph, ty, f.slots[x.receipt], &cleanup_counts, owning_types[@intFromEnum(ty)]) catch |err| return descriptorFailure(err);
-                    if (expected.endian != x.layout.endian or !std.meta.eql(expected.geometry, x.layout.geometry) or !std.meta.eql(expected.receipt, x.layout.receipt) or !@import("numeric_layout.zig").equal(expected.physical, x.layout.physical) or expected.values.nodes.len != x.layout.values.nodes.len) return error.InvalidBytecode;
+                    if (expected.endian != x.layout.endian or !std.meta.eql(expected.geometry, x.layout.geometry) or !@import("numeric_layout.zig").equal(expected.physical, x.layout.physical) or expected.values.nodes.len != x.layout.values.nodes.len) return error.InvalidBytecode;
                     for (expected.values.nodes, x.layout.values.nodes) |left, right| if (!std.meta.eql(left, right)) return error.InvalidBytecode;
                     if ((expected.cleanup == null) != (x.layout.cleanup == null)) return error.InvalidBytecode;
                     if (expected.cleanup) |layout| if (!try cleanup_equal.compare(layout, x.layout.cleanup.?, 0)) return error.InvalidBytecode;
                 },
                 .acquired_reference => |x| {
                     const primitive = program.graph.function(function_id orelse return error.InvalidBytecode).safety_primitive;
-                    if (primitive != .establish_inherited_reference and primitive != .establish_allocation_slot) return error.InvalidBytecode;
+                    if (primitive != .establish_inherited_reference and primitive != .select_storage) return error.InvalidBytecode;
                     const target = program.graph.semanticType(f.slots[x.dst]);
                     if (target != .pointer or !types.isBuiltin(program.graph, f.slots[x.address], .UIntNative)) return error.InvalidBytecode;
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
                     if (x.permission != target.pointer.mutability or x.endian != program.graph.target.stdTarget().cpu.arch.endian()) return error.InvalidBytecode;
                     if (x.receipt) |receipt| {
-                        if (primitive != .establish_allocation_slot or f.inputs.len != 4 or receipt.value != f.inputs[0]) return error.InvalidBytecode;
-                        const expected_receipt = @import("acquired_receipt.zig").compile(program.graph, f.slots[receipt.value]) catch return error.InvalidBytecode;
-                        if (!std.meta.eql(expected_receipt, receipt.layout.*)) return error.InvalidBytecode;
-                    } else if (primitive == .establish_allocation_slot) return error.InvalidBytecode;
+                        if (primitive != .select_storage or f.inputs.len != 4 or receipt != f.inputs[0]) return error.InvalidBytecode;
+                        @import("acquired_receipt.zig").validate(program.graph, f.slots[receipt]) catch return error.InvalidBytecode;
+                    } else if (primitive == .select_storage) return error.InvalidBytecode;
                     if (x.logical_index) |selection| {
-                        if (primitive != .establish_allocation_slot or f.inputs.len != 4 or selection.value != f.inputs[3]) return error.InvalidBytecode;
+                        if (primitive != .select_storage or f.inputs.len != 4 or selection.value != f.inputs[3]) return error.InvalidBytecode;
                         if (selection.value >= f.slots.len) return error.InvalidBytecode;
                         const variants = types.variants(program.graph, f.slots[selection.value]) orelse return error.InvalidBytecode;
                         if (variants.len != 2 or selection.some_ordinal >= variants.len) return error.InvalidBytecode;
@@ -191,10 +190,10 @@ pub fn verify(allocator: std.mem.Allocator, program: Program) !void {
                             const fields = types.fields(program.graph, variant.payload_type orelse return error.InvalidBytecode) orelse return error.InvalidBytecode;
                             if (fields.len != 1 or !types.isBuiltin(program.graph, program.graph.fields.items[fields.start].ty, .UIntNative)) return error.InvalidBytecode;
                         }
-                    } else if (primitive == .establish_allocation_slot) return error.InvalidBytecode;
+                    } else if (primitive == .select_storage) return error.InvalidBytecode;
                     if (owning_types[@intFromEnum(target.pointer.child)] != (x.cleanup != null)) return error.InvalidBytecode;
                     if (x.cleanup != null or x.layout.has_references) {
-                        if (x.receipt == null or x.receipt.?.layout.metadata == null) return error.InvalidBytecode;
+                        if (x.receipt == null) return error.InvalidBytecode;
                         if (x.cleanup) |layout| {
                             _ = try cleanup_counts.count(allocator, program.graph, target.pointer.child);
                             if (!try cleanup_equal.compare(cleanup_counts.retained(target.pointer.child), layout, 0)) return error.InvalidBytecode;
@@ -617,7 +616,7 @@ fn readSlots(a: std.mem.Allocator, i: Instruction, out: *std.ArrayList(Slot)) !v
         },
         .acquired_reference => |x| {
             try out.append(a, x.address);
-            if (x.receipt) |receipt| try out.append(a, receipt.value);
+            if (x.receipt) |receipt| try out.append(a, receipt);
             if (x.logical_index) |selection| try out.append(a, selection.value);
         },
         .erase_reference => |x| try out.append(a, x.src),

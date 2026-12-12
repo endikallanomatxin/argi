@@ -430,10 +430,6 @@ pub const ReducedRelocations = struct {
                 }
                 const initializer = binding.initialization;
                 if (initializer) |value| {
-                    if (value_shape.describe(graph, binding.ty) == .reference and checkedObservationCall(graph, callProjection(graph, value).site) != null)
-                        continue;
-                }
-                if (initializer) |value| {
                     const expression = graph.node(value).content;
                     const local = node.binding_declaration;
                     const stable_handle = binding.mutability == .constant or
@@ -1081,12 +1077,11 @@ pub const ReducedRelocations = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
-                                const discarded_observation = write == null and transfer.value == .allocation_slot and function_info.output.len == 1;
                                 const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.normal_return_fact != null;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const attach = transfer.value == .inherited_storage and function_info.output.len == 1;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
-                                if ((discarded_observation or guard or receipt_check or attach) and transfer.input == .none and transfer.opaque_state == .none) {
+                                if ((guard or receipt_check or attach) and transfer.input == .none and transfer.opaque_state == .none) {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try relocation.completedArguments(graph, call.input);
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -3217,7 +3212,7 @@ pub const ReducedRelocations = struct {
                 const primitive = graph.function(call.callee).safety_primitive;
                 switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
                     .raw_storage => return error.UnsupportedAcquisition,
-                    .fresh_storage => return error.UnsupportedStorageEstablishment,
+                    .fresh_storage, .selected_storage => return error.UnsupportedStorageEstablishment,
                     else => {},
                 }
                 if (primitive != .none) return null;
@@ -3342,7 +3337,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
-                .allocation_slot, .inherited_storage => {},
+                .inherited_storage => {},
                 else => return null,
             }
             return node.function_call;

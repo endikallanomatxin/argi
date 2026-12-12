@@ -146,8 +146,8 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
             allocation.data.address = allocation.data.address + prefix
             allocation.size = bytes
             if prefix != 0 {
-                allocation._slot_state = _prepare_allocation_metadata#(.t: t)(
-                    .allocation = &allocation
+                allocation._slot_state = _prepare_storage_metadata#(.t: t)(
+                    .window = _storage_window(.allocation = &allocation).window
                 ).state
             }
             result = ..ok ~allocation

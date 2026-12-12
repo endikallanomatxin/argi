@@ -39,8 +39,6 @@ Allocation := (
     ._release_size : UIntNative
     ._slot_extent  : ?_AllocationSlotExtent
     ._slot_state   : UIntNative             = 0
-    -- Private physical observation; it does not certify byte initialization.
-    ._storage_reference: ?&UInt8 = ..none
 )
 
 -- Cleanup uses the authenticated bounds and the retained release
@@ -86,7 +84,6 @@ _bind_storage_release := (
         ._storage_alignment = release_alignment
         ._release_size      = release_size
         ._slot_extent       = ..none
-        ._storage_reference = _observe_allocation_storage(.raw = data, .size = size, .root = anchor)
     )
 }
 
@@ -128,12 +125,24 @@ implement Deinit#(Allocation) (
     }
 )
 
--- Called only after acquisition or arena range validation. This observation
--- describes backing without reading its bytes or authorizing their use.
-_observe_allocation_storage := (.raw: RawPointer#(.t: UInt8), .size: UIntNative, .root: &Any) -> (.reference: ?&UInt8) {
-    if size == 0 { reference = ..none; return }
-    observed ::= trusted_establish_inherited_reference#(.t: UInt8)(
-        .raw = raw, .root = root
-    ).reference
-    reference = ..some(.value = read_reference#(.t: UInt8)(.base = observed).reference)
+_storage_window := (.allocation: &Allocation) -> (.window: _StorageWindow) {
+    stride :: UIntNative = 0
+    count :: UIntNative = 0
+    match allocation&._slot_extent {
+        ..none {}
+        ..some extent {
+            stride = extent.value.element_size
+            count = extent.value.count
+        }
+    }
+    window = (
+        .base = allocation&._storage_address
+        .extent = allocation&._storage_size
+        .alignment = allocation&._storage_alignment
+        .start = allocation&.data.address
+        .length = allocation&.size
+        .token = allocation&._slot_state
+        .stride = stride
+        .count = count
+    )
 }

@@ -32,7 +32,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .require_task_output_transfer, .path = "core/tasks/future.rg", .name = "_require_task_output_transfer", .signatures = &.{"#(.T: Type, .F: Function)(.value: &T) -> ()"} },
     .{ .primitive = .execution_complete, .path = "core/memory/execution_access.rg", .name = "_execution_complete", .signatures = &.{"(.receipt: $&_ExecutionReceipt, .join: ?_ExecutionJoin = ..none) -> ()"} },
     .{ .primitive = .execution_input, .path = "core/memory/execution_access.rg", .name = "_execution_input", .signatures = &.{"#(.t: Type)(.invocation: _ExecutionInvocation, .anchor: &Any) -> (.reference: $&t)"} },
-    .{ .primitive = .prepare_allocation_metadata, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_prepare_allocation_metadata", .signatures = &.{"#(.t: Type)(.allocation: &Allocation) -> (.state: UIntNative)"} },
+    .{ .primitive = .prepare_storage_metadata, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_prepare_storage_metadata", .signatures = &.{"#(.t: Type)(.window: _StorageWindow) -> (.state: UIntNative)"} },
     .{ .primitive = .allocation_metadata_layout, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_allocation_metadata_layout", .signatures = &.{"#(.t: Type)() -> (.layout: _AllocationMetadataLayout)"} },
     .{ .flags = .{ .is_source_location_id = true }, .path = "core/errors/source_location.rg", .name = "error_location_id", .signatures = &.{"() -> (.location: SourceLocationId)"} },
     .{ .flags = .{ .is_source_location_resolver = true }, .path = "core/errors/source_location.rg", .name = "source_location", .signatures = &.{"(.id: SourceLocationId) -> (.location: SourceLocation)"} },
@@ -48,7 +48,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .mutable_reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_mutable_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: $&from) -> (.reference: $&to)"} },
     .{ .primitive = .read_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "read_reference", .signatures = &.{"#(.t: Type)(.base: $&t) -> (.reference: &t)"} },
     .{ .primitive = .establish_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_establish_storage", .signatures = &.{"(.address: UIntNative, .extent: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
-    .{ .primitive = .establish_allocation_slot, .path = "core/memory/heap_allocation/allocation_slots.rg", .name = "trusted_establish_allocation_slot", .signatures = &.{"#(.t: Type)(.allocation: &Allocation, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative = ..none) -> (.reference: $&t)"} },
+    .{ .primitive = .select_storage, .path = "core/memory/heap_allocation/allocation_slots.rg", .name = "_select_storage", .signatures = &.{"#(.t: Type)(.window: _StorageWindow, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative) -> (.reference: $&t)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{ .linux, .macos }, .acquisition_failure = .one, .path = "core/platforms/posix/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{.windows}, .acquisition_failure = .maximum_address, .path = "core/platforms/windows/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
     .{ .primitive = .native_allocated_storage, .acquisition_failure = .zero, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_acquire_zeroed_c_heap", .signatures = &.{"(.alignment: UIntNative, .size: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
@@ -231,7 +231,7 @@ pub const Transfer = struct {
         inherited_reference,
         inherited_storage,
         fresh_storage,
-        allocation_slot,
+        selected_storage,
         reference_copy,
         reference_view,
         restrict_reference,
@@ -263,7 +263,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .execution_lend, .execution_transfer => .{ .value = .execution_lend },
         .execution_complete => .{ .value = .execution_complete },
         .execution_input => .{ .value = .execution_input },
-        .none, .recover_ordinary, .float_math, .allocation_metadata_layout, .prepare_allocation_metadata, .task_input_handoff, .require_task_input_transfer, .require_task_output_transfer, .recover_task_output_evidence, .bind_task_output => .{ .value = .empty },
+        .none, .recover_ordinary, .float_math, .allocation_metadata_layout, .prepare_storage_metadata, .task_input_handoff, .require_task_input_transfer, .require_task_output_transfer, .recover_task_output_evidence, .bind_task_output => .{ .value = .empty },
         // Physical release identity selects an execution boundary. Language
         // consumption remains in checked allocation-owner cleanup, not raw ABI.
         .raw_released_storage => .{ .value = .empty },
@@ -275,7 +275,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .establish_inherited_reference => .{ .value = .inherited_reference },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 1 }} },
         .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 4 }} },
-        .establish_allocation_slot => .{ .value = .allocation_slot, .required_live_inputs = AllocationSlotTransfer.required_live_inputs },
+        .select_storage => .{ .value = .selected_storage, .required_live_inputs = &.{.{ .input_index = 2 }} },
         .trust_disjoint_allocations => .{
             .value = .empty,
             .normal_return_fact = .{ .disjoint_allocations = .{ 0, 1 } },
@@ -358,13 +358,10 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         // Both native page acquisition adapters select fresh OS storage.
         // Their scalar inputs cannot designate a range owned by the caller.
         .native_allocated_storage, .raw_allocated_storage => &.{},
-        // Slot establishment checks the receipt's authenticated bounds and
-        // logical index. It does not read or initialize the addressed bytes.
-        .establish_allocation_slot => &.{.{ .target = .{ .input_index = AllocationSlotTransfer.backing_input }, .mode = .read }},
-        .prepare_allocation_metadata => &.{
-            .{ .target = .{ .input_index = 0 }, .mode = .read },
-            .{ .target = .{ .input_index = 0, .projections = AllocationSlotTransfer.observation.source.projections }, .mode = .write, .backing = true },
-        },
+        // Selection does not access payload bytes. Preparation writes
+        // through a raw range whose footprint is not yet resolved.
+        .select_storage => &.{},
+        .prepare_storage_metadata => null,
         .execution_complete => &.{.{ .target = .{ .input_index = 0 }, .mode = .write }},
         .trusted_opaque_move => &.{.{ .target = .{ .input_index = exact_opaque_move.destination }, .mode = .write }},
         .trusted_opaque_move_in => &.{.{ .target = .{ .input_index = domain_opaque_move.destination }, .mode = .write }},
@@ -409,38 +406,6 @@ pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").Gl
     const child = graph.semanticType(output.pointer.child);
     return output.pointer.mutability == .read_only and child == .builtin and child.builtin == .Any;
 }
-
-/// Operand roles of checked slot establishment in the completed call record.
-pub const AllocationSlotTransfer = struct {
-    pub const backing_input = 0;
-    pub const raw_slot_input = 1;
-    pub const anchor_input = 2;
-    pub const index_input = 3;
-
-    // Entry observations must be live independently of which dependencies
-    // are retained by the resulting reference.
-    pub const required_live_inputs: []const safety.InputPath = &.{
-        .{ .input_index = backing_input },
-        .{ .input_index = anchor_input },
-    };
-
-    pub const observation: safety.ReferenceRelation = .{
-        .source = .{
-            .input_index = backing_input,
-            .projections = &.{ .dereference, .{ .field = 11 }, .{ .variant = 1 }, .{ .field = 0 } },
-        },
-        .grade = .checked_backing,
-    };
-
-    pub const effect: safety.ValueEffect = .{
-        .input_dependencies = &.{
-            .{ .path = .{ .input_index = anchor_input }, .validity_only = true },
-            .{ .path = .{ .input_index = backing_input, .projections = &.{.dereference} }, .validity_only = true },
-        },
-        .input_owned_roots = &.{.{ .input_index = backing_input }},
-        .reference_relation = observation,
-    };
-};
 
 // Successful opaque transfers change obligations on the evaluated referent,
 // never on the slot holding its reference. Data initialization remains separate.
@@ -522,7 +487,7 @@ test "reference identity classification excludes offsets and representation chan
     };
     try std.testing.expect(forwardsIdenticalReference(&graph, function));
     try std.testing.expect(preservesReferenceStorage(&graph, function));
-    for ([_]primitives.SafetyPrimitive{ .reference_offset, .mutable_reference_offset, .establish_inherited_reference, .establish_allocation_slot, .none }) |primitive| {
+    for ([_]primitives.SafetyPrimitive{ .reference_offset, .mutable_reference_offset, .establish_inherited_reference, .select_storage, .none }) |primitive| {
         function.safety_primitive = primitive;
         try std.testing.expect(!forwardsIdenticalReference(&graph, function));
         try std.testing.expect(!preservesReferenceStorage(&graph, function));
