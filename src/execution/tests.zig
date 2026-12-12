@@ -3412,17 +3412,17 @@ test "allocation metadata retains generic cleanup evidence without checking unus
     return error.MissingEntry;
 }
 
-test "prepared acquisition bytecode rejects altered receipt value and cleanup descriptors" {
+test "prepared acquisition verifies bytecode descriptors and emits exact native writes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const metadata_source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "core/memory/heap_allocation/allocation_metadata.rg", a, .limited(64 * 1024));
     const files = [_]sf.SourceFile{
-        .{ .path = "app/main.rg", .code = "main := () -> (.result: UIntNative)  { result = reserve_probe() }" },
+        .{ .path = "app/main.rg", .code = "main := () -> (.result: UIntNative) { result = 0 }" },
         .{ .path = "core/memory/Deinit.rg", .origin = .bundled_core, .code = "Deinit#(.T: Type): Contract = (.deinit: (.self: $&T) -> () where consumes(self))" },
         .{ .path = "core/memory/heap_allocation/allocation_metadata.rg", .origin = .bundled_core, .code = metadata_source },
         .{ .path = "core/memory/heap_allocation/probe.rg", .origin = .bundled_core, .code =
-        \\ProbeElement := (.id: UIntNative)
+        \\ProbeElement := (.id: UIntNative, .reference: &Int32)
         \\implement Deinit#(ProbeElement) (.deinit = (.self: $&ProbeElement) -> () {})
         \\SlotExtent := (.element_size: UIntNative, .count: UIntNative)
         \\OptionalExtent: Type = (..none, ..some(.value: SlotExtent))
@@ -3435,26 +3435,31 @@ test "prepared acquisition bytecode rejects altered receipt value and cleanup de
         \\    ._slot_state: UIntNative
         \\    ._slot_extent: OptionalExtent
         \\)
-        \\reserve_probe := () -> (.state: UIntNative)  {
+        \\reserve_probe := () -> (.status_code: Int32)  {
         \\    value: Allocation = (
         \\        .data = (.address = 0), .size = 0,
         \\        ._storage_address = 0, ._storage_size = 0, ._storage_alignment = 8,
         \\        ._slot_state = 0, ._slot_extent = ..none
         \\    )
-        \\    state = _prepare_allocation_metadata#(.t: ProbeElement)(.allocation = &value).state
+        \\    state := _prepare_allocation_metadata#(.t: ProbeElement)(.allocation = &value).state
+        \\    status_code = 0
         \\}
         },
     };
     var diagnostics = try diag.Diagnostics.init(&a, &files);
     defer diagnostics.deinit();
-    var pipeline = frontend.FrontendPipeline.init(a, std.testing.io, &diagnostics, .{});
+    // The probe supplies a synthetic receipt for descriptor verification.
+    // Materialize its body and compile it directly as the bytecode test root.
+    var pipeline = frontend.FrontendPipeline.init(a, std.testing.io, &diagnostics, .{
+        .semantizing = .{ .exhaustive_function_bodies = true },
+    });
     defer pipeline.deinit();
     const graph = pipeline.semantizeGlobalFiles(&files) catch |err| {
         for (diagnostics.list.items) |entry| std.debug.print("{s}\n", .{entry.msg});
         return err;
     };
     for (graph.functions.items, 0..) |function, index| {
-        if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "main")) continue;
+        if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "reserve_probe")) continue;
         var compiler = try lower.Lower.init(a, graph, .{});
         if (pipeline.safety_ctx) |*safety| compiler.annotations = &safety.annotations;
         compiler.mode = .runtime;
@@ -3495,6 +3500,30 @@ test "prepared acquisition bytecode rejects altered receipt value and cleanup de
                 try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
                 instruction.op.prepare_acquired.layout = original;
                 try b.verify(a, program);
+
+                // Generate the same probe as a native entry so the LLVM
+                // verifier sees its body. The probe is never executed.
+                for (pipeline.global_graph.?.functions.items, 0..) |*candidate, ordinal|
+                    candidate.flags.is_entry = ordinal == index;
+                const native = @import("../5_codegen/llvm/codegen.zig");
+                const c = @import("../5_codegen/llvm/llvm.zig").c;
+                var generator = try native.CodeGenerator.init(a, std.testing.io, graph, &diagnostics, .{});
+                defer generator.deinit();
+                const module = try generator.generate();
+                const ir = c.LLVMPrintModuleToString(module) orelse return error.MissingNativeModule;
+                defer c.LLVMDisposeMessage(ir);
+                var flags_cleared = false;
+                var companions_cleared = false;
+                var lines = std.mem.splitScalar(u8, std.mem.span(ir), '\n');
+                while (lines.next()) |line| {
+                    if (std.mem.indexOf(u8, line, "call void @llvm.memset") == null) continue;
+                    if (std.mem.indexOf(u8, line, "%metadata.flags.base") != null and
+                        std.mem.indexOf(u8, line, "%metadata.flag.bytes") != null) flags_cleared = true;
+                    if (std.mem.indexOf(u8, line, "%metadata.references.base") != null and
+                        std.mem.indexOf(u8, line, "%metadata.references.bytes") != null) companions_cleared = true;
+                    try std.testing.expect(std.mem.indexOf(u8, line, "%metadata.storage,") == null);
+                }
+                try std.testing.expect(flags_cleared and companions_cleared);
                 return;
             }
         }
