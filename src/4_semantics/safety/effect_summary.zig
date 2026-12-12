@@ -2028,13 +2028,11 @@ pub const EffectSummary = struct {
                 const origin = maybe_origin orelse continue;
                 if (self.exitPreservesEntry(formal)) continue;
                 const property = self.ports[formal];
-                if (property.kind == .generation) {
-                    // Distinct renewals need their relative order when
-                    // selections alias. The reduced exits alone cannot supply it.
-                    for (self.ports, 0..) |other, ordinal| {
-                        if (other.kind == .generation and ordinal != formal and !self.exitPreservesEntry(ordinal))
-                            return error.UnsupportedBody;
-                    }
+                // Equal post-values commute. Distinct writes that might
+                // collide need an order beyond these reduced exits.
+                for (self.ports, 0..) |other, ordinal| {
+                    if (other.kind == property.kind and self.outputs.items[ordinal] != self.outputs.items[formal] and
+                        !self.exitPreservesEntry(ordinal)) return error.UnsupportedBody;
                 }
                 const source = coordinates.get(origin) orelse return error.InvalidInterface;
                 try selected_writes.append(allocator, .{
@@ -2068,10 +2066,14 @@ pub const EffectSummary = struct {
             for (selected_writes.items) |write| {
                 if (write.property.kind != property.kind) continue;
                 const caller = prefix.?;
+                const coordinates = &caller.interface_owner.?.coordinates.?;
+                // Observation bundles also have a backing field. Only a
+                // storage coordinate has a current generation to write to.
+                if (!coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
                 output = try mapDecisionLeaves(&builder, allocator, write.location, StorageSelection{
                     .selection = .{ .write = .{ .destination = @intCast(index), .value = write.value } },
                     .versions = .{ .exits = caller.outputs.items, .copy = &prior },
-                    .coordinates = &caller.interface_owner.?.coordinates.?,
+                    .coordinates = coordinates,
                     .missing = output,
                     .require_storage = true,
                 }, &selection_cache);
@@ -3668,9 +3670,13 @@ pub const EffectSummary = struct {
 
     pub fn supportsSelectedInput(self: *const EffectSummary, port: usize) bool {
         if (self.exitPreservesEntry(port)) return true;
+        if (!self.has_normal_exit) return false;
+        const output = self.outputs.items[port];
         return switch (self.ports[port].kind) {
-            .occupancy => self.exitIsBooleanConstant(port, true),
-            .generation => self.has_normal_exit and self.nodes.items[@intFromEnum(self.outputs.items[port])] == .fresh,
+            .occupancy => output == .yes,
+            .generation => self.nodes.items[@intFromEnum(output)] == .fresh,
+            .backing_valid, .authority, .read_authority => output == .no,
+            .custody => self.nodes.items[@intFromEnum(output)] == .vacant_custody,
             else => false,
         };
     }
@@ -7779,7 +7785,7 @@ test "compositional storage selection uses current versions and preserves the fr
     const ports = [_]Property{
         origin,                                   observed,                                 flag,                                 left,                                 right,                                     left_generation,                           right_generation,
         .{ .region = 1, .kind = .backing_valid }, .{ .region = 2, .kind = .backing_valid }, .{ .region = 1, .kind = .authority }, .{ .region = 2, .kind = .authority }, .{ .region = 1, .kind = .read_authority }, .{ .region = 2, .kind = .read_authority }, .{ .region = 1, .kind = .occupancy },
-        .{ .region = 2, .kind = .occupancy },     saved,
+        .{ .region = 2, .kind = .occupancy },     saved,                                    .{ .region = 1, .kind = .custody },   .{ .region = 2, .kind = .custody },
     };
     var arms: [2]EffectSummary = undefined;
     var count: usize = 0;
@@ -7841,6 +7847,26 @@ test "compositional storage selection uses current versions and preserves the fr
     var renewed_by_call = try call.apply(allocator, &written, &renew);
     defer renewed_by_call.deinit(allocator);
 
+    const retirement_properties = [_]Property.Kind{ .custody, .occupancy, .backing_valid, .authority, .read_authority, .generation };
+    var retirement_ports: [retirement_properties.len]Property = undefined;
+    for (retirement_properties, &retirement_ports) |kind, *property|
+        property.* = .{ .region = 0, .kind = kind };
+    const retire_diagnostic: DiagnosticId = @enumFromInt(21);
+    var retire_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .retire_storage = 0 },
+        .diagnostic = retire_diagnostic,
+    }} };
+    var retirement = try EffectSummary.publishInstructions(allocator, &retirement_ports, &retire_stream);
+    defer retirement.deinit(allocator);
+    const retire_call: EffectSummary.SelectedCall = .{
+        .coordinates = &.{ 0, 0, 0, 0, 0, 0 },
+        .origins = &.{ origin, origin, origin, origin, origin, origin },
+        .input_count = retirement_ports.len,
+    };
+    var retired = try retire_call.apply(allocator, chosen, &retirement);
+    defer retired.deinit(allocator);
+    var retired_access = try retired.thenAccessInstructions(allocator, &.{read});
+    defer retired_access.deinit(allocator);
     var stale = try written.thenAccessInstructions(allocator, &.{
         .{ .operation = .{ .property = .{ .target = right_generation, .action = .fresh } } },
         read,
@@ -7866,17 +7892,34 @@ test "compositional storage selection uses current versions and preserves the fr
     defer diverging.deinit(allocator);
 
     const generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
-    const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 4 };
+    const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 4, 1, 2 };
     for ([_]bool{ false, true }) |takes_left| {
-        const input = [_]EffectSummary.Value{
+        var input = [_]EffectSummary.Value{
             .absent_observation,        generation,                 .{ .boolean = takes_left },
             .{ .reference_origin = 1 }, .{ .reference_origin = 2 }, generation,
             generation,                 .{ .boolean = true },       .{ .boolean = true },
             .{ .boolean = true },       .{ .boolean = true },       .{ .boolean = true },
             .{ .boolean = true },       .{ .boolean = false },      .{ .boolean = false },
-            .absent_observation,
+            .absent_observation,        .{ .custody = 42 },         .{ .custody = 43 },
         };
         var output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqual(.normal, try retired.executeChecked(allocator, &mapping, &input, &output, 1));
+        const retired_custody: usize = if (takes_left) 16 else 17;
+        const remaining_custody: usize = if (takes_left) 17 else 16;
+        try std.testing.expectEqualDeep(EffectSummary.Value{ .custody = null }, output[retired_custody]);
+        try std.testing.expectEqualDeep(input[remaining_custody], output[remaining_custody]);
+        try std.testing.expect(output[7].boolean != takes_left);
+        try std.testing.expect(output[8].boolean == takes_left);
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try retired_access.executeChecked(allocator, &mapping, &input, &output, 1));
+        const selected_occupancy: usize = if (takes_left) 13 else 14;
+        input[selected_occupancy] = .{ .boolean = true };
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = retire_diagnostic }, try retired.executeChecked(allocator, &mapping, &input, &output, 1));
+        input[selected_occupancy] = .{ .boolean = false };
+        const custody = input[retired_custody];
+        input[retired_custody] = .{ .custody = null };
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = retire_diagnostic }, try retired.executeChecked(allocator, &mapping, &input, &output, 1));
+        input[retired_custody] = custody;
+
         try std.testing.expectEqual(.normal, try written.executeChecked(allocator, &mapping, &input, &output, 1));
         try std.testing.expectEqual(takes_left, output[13].boolean);
         try std.testing.expectEqual(!takes_left, output[14].boolean);
