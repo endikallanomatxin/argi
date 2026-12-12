@@ -2874,10 +2874,15 @@ pub const EffectSummary = struct {
         coordinates: []const u32,
         origins: []const ?Property,
         input_count: usize,
+        arguments: []const elementary.Instruction = &.{},
 
-        fn apply(call: SelectedCall, allocator: std.mem.Allocator, prefix: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
+        fn apply(call: SelectedCall, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
             if (call.input_count > callee.ports.len or call.origins.len != call.input_count or call.coordinates.len != callee.ports.len)
                 return error.InvalidInterface;
+            var evaluated = if (call.arguments.len == 0) incoming.share() else try incoming.thenAccessInstructions(allocator, call.arguments);
+            defer evaluated.deinit(allocator);
+            if (!evaluated.has_normal_exit) return evaluated.share();
+            const prefix = &evaluated;
             const mapping = try allocator.dupe(u32, call.coordinates);
             defer allocator.free(mapping);
             var regions: std.AutoHashMapUnmanaged(Property, u32) = .empty;

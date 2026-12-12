@@ -718,11 +718,6 @@ pub const ReducedRelocations = struct {
                                     try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 }
                             }
-                            var read_effect = if (reads.items.len == 0) null else result: {
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
-                                break :result try identity.publishOnInterface(allocator, &instructions);
-                            };
-                            defer if (read_effect) |*effect| effect.deinit(allocator);
                             const selected_result = if (write != null) blk: {
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
@@ -881,12 +876,13 @@ pub const ReducedRelocations = struct {
                                     break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
                             } else null;
                             if (selected_origins.items.len != 0) {
-                                if (read_effect != null or starts_storage != null or receipt_vacancy != null or block.action == .condition)
+                                if (starts_storage != null or receipt_vacancy != null or block.action == .condition)
                                     return error.UnsupportedBody;
                                 const arena = edge_arena.allocator();
                                 const selected_call: EffectSummary.SelectedCall = .{
                                     .coordinates = try arena.dupe(u32, mapping),
                                     .origins = try arena.dupe(?Property, selected_origins.items),
+                                    .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
                                     .input_count = formal_inputs.len,
                                 };
                                 for (alternatives) |*alternative| {
@@ -904,6 +900,11 @@ pub const ReducedRelocations = struct {
                                 }
                                 continue;
                             }
+                            var read_effect = if (reads.items.len == 0) null else result: {
+                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
+                                break :result try identity.publishOnInterface(allocator, &instructions);
+                            };
+                            defer if (read_effect) |*effect| effect.deinit(allocator);
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);

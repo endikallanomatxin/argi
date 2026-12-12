@@ -3317,6 +3317,18 @@ test "production compositional safety preserves returned lexical loans through c
         }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
+    try std.testing.expectEqual(@as(i128, 9), try environment.execute(.{
+        .name = "returned_loan_with_evaluated_argument",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\add_value := (.source: &Int32, .offset: Int32) -> (.result: Int32) { result = source& + offset }
+            \\main := () -> (.status_code: Int32) {
+            \\    value: Int32 = 7
+            \\    offset: Int32 = 2
+            \\    loan := forward(&value)
+            \\    status_code = add_value(.source = loan, .offset = offset)
+            \\}
+        }},
+    }, .{}));
     _ = try environment.check(.{
         .name = "escape_lexical_loan_after_forwarding",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
