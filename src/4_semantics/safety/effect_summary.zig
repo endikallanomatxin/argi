@@ -642,7 +642,11 @@ pub const EffectSummary = struct {
             }
 
             fn root(self: *const TermCopy, original: Id) Id {
-                var current = self.translate(original);
+                return self.resolve(self.translate(original));
+            }
+
+            fn resolve(self: *const TermCopy, local: Id) Id {
+                var current = local;
                 while (self.redirects.get(current)) |next| current = next;
                 return current;
             }
@@ -861,6 +865,30 @@ pub const EffectSummary = struct {
                 _ = pending.pop();
             }
             return results.get(root).?;
+        }
+
+        fn requireSeparateBacking(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, caller: *const EffectSummary, prior: *const TermCopy, origins: []const ?Property, destination: u32, diagnostic: DiagnosticId) !bool {
+            var visited: std.AutoHashMapUnmanaged(Property, void) = .empty;
+            defer visited.deinit(allocator);
+            const backing = try self.intern(allocator, .{ .storage_identity = destination });
+            for (origins) |maybe_origin| {
+                const origin = maybe_origin orelse continue;
+                if ((try visited.getOrPut(allocator, origin)).found_existing) continue;
+                const selected = try self.readSelectedEntry(allocator, caller, prior, origin, .identity);
+                const collision = try self.graftStoragePredicate(allocator, copy, selected, backing, .{
+                    .read = destination,
+                    .write = destination,
+                    .value = .yes,
+                    .fallback = .no,
+                });
+                _ = try copy.reduce(self, allocator);
+                if (!try self.recordCheck(allocator, .{
+                    .operand = try self.reduceDecisionRoot(allocator, copy.resolve(collision)),
+                    .expected = false,
+                    .origin = diagnostic,
+                })) return false;
+            }
+            return true;
         }
 
         fn boundStorageIdentity(self: *Builder, allocator: std.mem.Allocator, call: CallBinding, caller: *const EffectSummary, prior: *const TermCopy, binding: []const u32, formal: u32) !Id {
@@ -1792,13 +1820,6 @@ pub const EffectSummary = struct {
                 if (entry.found_existing) return error.InvalidInterface;
             }
         }
-        if (origins.len != 0) {
-            // Backing result vacancy alone does not establish separation
-            // from every alternative of a symbolic input.
-            for (self.ports[input_count..]) |result| {
-                if (result.kind == .acquisition_origin) return error.UnsupportedBody;
-            }
-        }
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
         var receipt_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -1960,6 +1981,9 @@ pub const EffectSummary = struct {
                         term.* = try builder.callEntry(allocator, prefix, &prior, port);
                     }
                     if (!try builder.requireVacantStorage(allocator, terms[0], terms[1], terms[2], origin))
+                        return builder.sealTerminal(allocator);
+                    if (results.origins.len != 0 and
+                        !try builder.requireSeparateBacking(allocator, &imported, prefix.?, &prior, results.origins, actual, origin))
                         return builder.sealTerminal(allocator);
                 }
             }
@@ -8685,4 +8709,85 @@ test "compositional storage binds alias predicates across correlated selections"
             try std.testing.expectEqual(expected, result.evaluate(check.operand, &mapping, &input) != check.expected);
         }
     }
+}
+
+test "compositional storage publication checks separation from selected inputs" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 2, .kind = .acquisition_receipt };
+    const selected: Property = .{ .region = 3, .kind = .reference_origin };
+    const result = [_]Property{
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 1, .kind = .generation },
+        .{ .region = 1, .kind = .acquisition_origin },
+        .{ .region = 1, .kind = .backing_valid },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 1, .kind = .authority },
+        .{ .region = 1, .kind = .read_authority },
+        .{ .region = 1, .kind = .custody },
+    };
+    const callee_ports = [_]Property{ receipt, selected } ++ result;
+    const caller_ports = callee_ports ++ [_]Property{
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 4, .kind = .control },
+    };
+    const diagnostic: DiagnosticId = @enumFromInt(17);
+    const vacancy: DiagnosticId = @enumFromInt(18);
+    var instructions: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 1, .vacant = vacancy } },
+        .diagnostic = diagnostic,
+    }} };
+    var callee = try EffectSummary.publishInstructions(allocator, &callee_ports, &instructions);
+    defer callee.deinit(allocator);
+    const caller = caller: {
+        var builder = try EffectSummary.Builder.init(allocator, &caller_ports, null);
+        errdefer builder.effect.deinit(allocator);
+        defer builder.deinitScratch(allocator);
+        const inside = try builder.intern(allocator, .{ .storage_identity = 2 });
+        const outside = try builder.intern(allocator, .{ .storage_identity = 10 });
+        const choice = try builder.intern(allocator, .{ .select = .{
+            .read = 12,
+            .write = 12,
+            .control = true,
+            .value = inside,
+            .fallback = outside,
+        } });
+        for (0..caller_ports.len) |port| {
+            const value = if (port == 1) choice else try builder.intern(allocator, .{ .input = @intCast(port) });
+            try builder.appendOutput(allocator, value);
+        }
+        break :caller try builder.seal(allocator);
+    };
+    var reaching = caller;
+    defer reaching.deinit(allocator);
+    const call: EffectSummary.SelectedCall = .{
+        .coordinates = &.{ 0, EffectSummary.discarded_result, 2, 3, 4, 5, 6, 7, 8, 9 },
+        .origins = &.{ null, selected },
+        .input_count = 2,
+        .receipt_vacancy = vacancy,
+    };
+    var publication = try call.apply(allocator, &reaching, &callee);
+    defer publication.deinit(allocator);
+    const gen: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    var input = [_]EffectSummary.Value{
+        .{ .acquisition_receipt = .{ .invocation = 0, .name = 0 } },
+        .absent_observation,
+        .absent_observation,
+        gen,
+        .absent_receipt,
+        .{ .boolean = false },
+        .{ .boolean = false },
+        .{ .boolean = false },
+        .{ .boolean = false },
+        .{ .custody = null },
+        .{ .reference_origin = 0 },
+        gen,
+        .{ .boolean = false },
+    };
+    const mapping = [_]u32{ 2, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 4 };
+    var output: [caller_ports.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try publication.executeChecked(allocator, &mapping, &input, &output, 1));
+    try std.testing.expectEqualDeep(input[0], output[4]);
+    input[12] = .{ .boolean = true };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = vacancy }, try publication.executeChecked(allocator, &mapping, &input, &output, 1));
 }
