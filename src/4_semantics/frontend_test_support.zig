@@ -1255,17 +1255,17 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
-        \\    _require_storage_capability(.address = _trusted_acquisition_subaddress(.base = address, .address = address).result)
+        \\    _require_storage_capability(.address = address)
         \\    abort
         \\}
-        \\test_pack_subaddress := (.ffi: $&ForeignFunctionInterface) -> (.result: Errable#(AcquiredStorage, (..out_of_memory))) {
+        \\test_pack_acquisition := (.ffi: $&ForeignFunctionInterface) -> (.result: Errable#(AcquiredStorage, (..out_of_memory))) {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { result = ..error(.reason = ..out_of_memory); return }
-        \\    result = ..ok(._address = _trusted_acquisition_subaddress(.base = address, .address = address).result, ._size = 8, ._alignment = 8)
+        \\    result = ..ok(._address = address, ._size = 8, ._alignment = 8)
         \\}
-        \\test_unpack_subaddress := (.ffi: $&ForeignFunctionInterface) -> () {
-        \\    acquired ::= test_pack_subaddress(.ffi = ffi)
+        \\test_unpack_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    acquired ::= test_pack_acquisition(.ffi = ffi)
         \\    match acquired {
         \\        ..error _ { return }
         \\        ..ok ~owner {
@@ -1280,7 +1280,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    if address == 0 { return }
         \\    owner: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
         \\    _require_storage_capability(.address = owner._address)
-        \\    _require_storage_capability(.address = address)
+        \\    _require_storage_capability(.address = address) -- The receipt was moved into owner.
         \\    abort
         \\}
         \\test_overwrite_receipt := (.ffi: $&ForeignFunctionInterface) -> () {
@@ -1294,7 +1294,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address != 0 { abort }
-        \\    _require_storage_capability(.address = _trusted_acquisition_subaddress(.base = address, .address = address).result)
+        \\    _require_storage_capability(.address = address)
         \\}
     });
     defer allocator.free(extended);
@@ -1311,11 +1311,11 @@ test "compositional safety checks deferred native acquisition outcomes" {
         }},
     });
     _ = try environment.check(.{
-        .name = "publish_acquisition_subaddress",
+        .name = "publish_acquisition_receipt",
         .files = &.{.{ .path = "main.rg", .code =
         \\main := () -> () {
         \\    ffi ::= ForeignFunctionInterface()
-        \\    test_unpack_subaddress(.ffi = $&ffi)
+        \\    test_unpack_acquisition(.ffi = $&ffi)
         \\}
         }},
     });
@@ -1337,7 +1337,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_reuse_transferred_receipt(.ffi = $&ffi)
         \\}
         }},
-        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "_require_storage_capability(.address = address)" },
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "_require_storage_capability(.address = address) -- The receipt was moved into owner." },
     });
     _ = try environment.check(.{
         .name = "overwrite_live_receipt",

@@ -51,7 +51,6 @@ pub const specs = [_]Spec{
     .{ .primitive = .establish_allocation_slot, .path = "core/memory/heap_allocation/allocation_slots.rg", .name = "trusted_establish_allocation_slot", .signatures = &.{"#(.t: Type)(.allocation: &Allocation, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative = ..none) -> (.reference: $&t)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{ .linux, .macos }, .acquisition_failure = .one, .path = "core/platforms/posix/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{.windows}, .acquisition_failure = .maximum_address, .path = "core/platforms/windows/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
-    .{ .primitive = .acquisition_subaddress, .path = "core/memory/heap_allocation/Memory.rg", .name = "_trusted_acquisition_subaddress", .signatures = &.{"(.base: UIntNative, .address: UIntNative) -> (.result: UIntNative)"} },
     .{ .primitive = .native_allocated_storage, .acquisition_failure = .zero, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_acquire_zeroed_c_heap", .signatures = &.{"(.alignment: UIntNative, .size: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
     .{ .primitive = .relocate, .path = "core/memory/relocation.rg", .name = "relocate", .signatures = &.{"#(.t: Type)(.source: $&t, .destination: $&t) -> ()"} },
     .{ .primitive = .restrict_reference, .path = "core/memory/validity_dependency.rg", .name = "restrict_reference", .signatures = &.{"#(.t: Type)(.input: t, .on: &Any) -> (.reference: t)"} },
@@ -272,7 +271,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         // Body-backed page acquisition retains the Argi UIntNative ABI;
         // libc acquisition identity also selects its pointer-return ABI.
         .native_allocated_storage => .{ .value = .raw_storage },
-        .acquisition_subaddress, .trusted_concurrent_view => .{ .value = .reference_copy },
+        .trusted_concurrent_view => .{ .value = .reference_copy },
         .establish_inherited_reference => .{ .value = .inherited_reference },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
         .establish_allocation => .{ .value = .allocation, .consumes_storage_input = AllocationTransfer.origin_input },
@@ -340,7 +339,6 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         .mutable_reinterpret_reference,
         .read_reference,
         .establish_allocation,
-        .acquisition_subaddress,
         .restrict_reference,
         .depend_on,
         .execution_lend,

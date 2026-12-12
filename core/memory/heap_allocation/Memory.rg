@@ -6,14 +6,6 @@ Memory := (
     ._page_size : UIntNative
 )
 
--- Trimming an aligned page mapping keeps the same acquisition authorization.
--- The platform boundary proves this address is a subrange of base's mapping.
-_trusted_acquisition_subaddress := (.base: UIntNative, .address: UIntNative) -> (
-    .result : UIntNative
-) {
-    result = address
-}
-
 _acquire_memory := once _MemoryInitArgs -> (.result: Memory) {
     assume ffi := ffi
 

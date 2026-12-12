@@ -14775,7 +14775,7 @@ test "storage capability consumption agrees between primitives and summaries" {
     try std.testing.expectEqual(@as(usize, 0), diags.list.items.len);
 }
 
-test "native acquisition and page trimming agree with symbolic transfers" {
+test "native acquisition agrees with symbolic transfer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -14795,18 +14795,6 @@ test "native acquisition and page trimming agree with symbolic transfers" {
     const inferred = try checker.instantiateOutput(acquired_effect, &.{}, &symbolic);
     try std.testing.expectEqual(acquired.foreign_storage, inferred.foreign_storage);
     try std.testing.expectEqualSlices(facts.StorageCapabilityId, acquired.storage_capabilities, inferred.storage_capabilities);
-    const trimmed_effect = try inference.primitiveValueEffect(.acquisition_subaddress, 2, null);
-    inline for (.{ SafetyChecker.StorageCapabilityState.available, SafetyChecker.StorageCapabilityState.consumed }) |state| {
-        direct.storage_capabilities.items[0] = state;
-        symbolic.storage_capabilities.items[0] = state;
-        const trimmed = try checker.evaluatePrimitive(@enumFromInt(0), @enumFromInt(0), .acquisition_subaddress, &.{}, &.{ acquired, .{} }, &direct, source);
-        const inferred_trimmed = try checker.instantiateOutput(trimmed_effect, &.{ inferred, .{} }, &symbolic);
-        try std.testing.expectEqualSlices(facts.StorageCapabilityId, acquired.storage_capabilities, trimmed.storage_capabilities);
-        try std.testing.expectEqualSlices(facts.StorageCapabilityId, trimmed.storage_capabilities, inferred_trimmed.storage_capabilities);
-        try std.testing.expectEqual(trimmed.foreign_storage, inferred_trimmed.foreign_storage);
-        try std.testing.expectEqual(state, direct.storage_capabilities.items[0]);
-        try std.testing.expectEqual(state, symbolic.storage_capabilities.items[0]);
-    }
 }
 
 test "stored anchor lifetime agrees between dependency primitives and summaries" {
