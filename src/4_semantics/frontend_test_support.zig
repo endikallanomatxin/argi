@@ -384,11 +384,17 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        }
         \\    }
         \\}
+        \\TestRange := (.original: RawPointer#(UInt8))
+        \\test_original := (.range: &TestRange) -> (.pointer: RawPointer#(UInt8)) {
+        \\    pointer = range&.original
+        \\}
         \\test_region := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
         \\    raw ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
-        \\    _retire_storage(.storage = raw)
+        \\    range: TestRange = (.original = raw)
+        \\    selected ::= test_original(.range = &range).pointer
+        \\    _retire_storage(.storage = selected)
         \\    if twice { _retire_storage(.storage = raw) }
         \\}
         \\test_region_loop := (.ffi: $&ForeignFunctionInterface, .root: &Any, .count: UIntNative) -> () {

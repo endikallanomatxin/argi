@@ -13,7 +13,7 @@ main := (.system: System) -> (.status_code: Int32 = 0) {
             .base = &allocation_static_anchor
         ).reference
         ._deallocator       = deallocator
-        ._storage_address   = 1
+        ._storage           = raw_pointer#(.t: UInt8)(.address = 1).raw
         ._storage_size      = 8
         ._storage_alignment = 1
         ._release_size      = 8

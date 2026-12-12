@@ -210,8 +210,8 @@ pub const ReducedRelocations = struct {
                         try demandForwardedPointees(graph, allocator, call, input, &traversed);
                 }
                 if (node.content != .struct_field_access) continue;
-                const shape = value_shape.describe(graph, node.ty orelse continue);
-                if (shape != .reference) continue;
+                const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
+                if (!leaf.observesStorage()) continue;
                 const receiver = graph.node(try peelFields(graph, site.*, null)).content;
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;

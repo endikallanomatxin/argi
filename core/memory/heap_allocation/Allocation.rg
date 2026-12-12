@@ -25,14 +25,14 @@ Allocation := (
     .data      : RawPointer#(.t: UInt8)
     .size      : UIntNative
     .alignment : UIntNative
-    -- The heap uses a static marker; arena children point at ArenaDomain.
+    -- The provider selects the parent lifetime independently of the payload.
     .anchor      : &Any
     -- Moving the owner preserves its selected release operation.
     ._deallocator : Virtual#(Deallocator)
     -- Allocator-authenticated bounds. Public receipt fields can restrict a
     -- request, but cannot enlarge this region or change the address, size,
     -- or alignment passed to physical cleanup.
-    ._storage_address   : UIntNative
+    ._storage           : RawPointer#(.t: UInt8)
     ._storage_size      : UIntNative
     ._storage_alignment : UIntNative
     -- A granted prefix may be smaller than the acquisition being released.
@@ -79,7 +79,7 @@ _bind_storage_release := (
         .alignment          = alignment
         .anchor             = anchor
         ._deallocator       = deallocator
-        ._storage_address   = data.address
+        ._storage           = data
         ._storage_size      = size
         ._storage_alignment = release_alignment
         ._release_size      = release_size
@@ -114,11 +114,10 @@ establish_allocation := (
 
 implement Deinit#(Allocation) (
     .deinit = (.self: $&Allocation) -> () {
-        -- Release requires the backing lifetime, without loading the anchor.
-        address ::= depend_on#(UIntNative)(.value = self&._storage_address, .on = self&.anchor).result
-        data ::= raw_pointer#(.t: UInt8)(.address = address).raw
+        -- Use the original observation even if the public view was narrowed
+        -- or redirected. The parent must still be live when release runs.
         self&._deallocator._deallocate(
-            .data      = data
+            .data      = depend_on#(RawPointer#(UInt8))(.value = self&._storage, .on = self&.anchor).result
             .size      = self&._release_size
             .alignment = self&._storage_alignment
         )
@@ -136,7 +135,7 @@ _storage_window := (.allocation: &Allocation) -> (.window: _StorageWindow) {
         }
     }
     window = (
-        .base = allocation&._storage_address
+        .base = allocation&._storage.address
         .extent = allocation&._storage_size
         .alignment = allocation&._storage_alignment
         .start = allocation&.data.address

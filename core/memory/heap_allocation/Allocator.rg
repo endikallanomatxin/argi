@@ -43,15 +43,15 @@ _require_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> 
         and [second&._storage_size != 0 or second&._release_size != 0]
     ] {
         -- Compare both extents against the distance between the ordered starts.
-        if first&._storage_address <= second&._storage_address {
+        if first&._storage.address <= second&._storage.address {
             if [
-                first&._storage_size > second&._storage_address - first&._storage_address
-                or first&._release_size > second&._storage_address - first&._storage_address
+                first&._storage_size > second&._storage.address - first&._storage.address
+                or first&._release_size > second&._storage.address - first&._storage.address
             ] { abort }
         } else {
             if [
-                second&._storage_size > first&._storage_address - second&._storage_address
-                or second&._release_size > first&._storage_address - second&._storage_address
+                second&._storage_size > first&._storage.address - second&._storage.address
+                or second&._release_size > first&._storage.address - second&._storage.address
             ] { abort }
         }
     }

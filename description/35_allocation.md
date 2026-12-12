@@ -86,7 +86,7 @@ Allocation : Type = (
     .alignment: UIntNative
     .anchor: &Any
     ._deallocator: Virtual#(Deallocator)
-    ._storage_address: UIntNative
+    ._storage: RawPointer#(.t: UInt8)
     ._storage_size: UIntNative
     ._storage_alignment: UIntNative
     ._release_size: UIntNative
@@ -98,7 +98,8 @@ Allocation : Type = (
 Typed allocation requests retain their element size and count. When the selected
 representation needs cleanup or reference companions, the allocator request also
 reserves a private prefix for them. Public data and size describe only the payload;
-physical cleanup releases the original acquisition, including that prefix.
+physical cleanup uses the private original pointer, including that prefix.
+The private copy preserves provenance without transferring custody a second time.
 The private slot-state handle travels with the receipt. Preparing it does not
 initialize elements or activate destruction. Borrowing selects an existing slot
 identity and requires no additional metadata allocation. Cleanup conformance

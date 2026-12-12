@@ -93,7 +93,7 @@ _require_allocation_slot_range := (
     .allocation: &Allocation, .address: UIntNative, .size: UIntNative, .alignment: UIntNative
 ) -> () {
     _require_byte_subrange(
-        .base = allocation&._storage_address, .extent = allocation&._storage_size,
+        .base = allocation&._storage.address, .extent = allocation&._storage_size,
         .address = address, .size = size
     )
     _require_byte_subrange(
