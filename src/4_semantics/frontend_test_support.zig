@@ -2693,6 +2693,40 @@ test "production compositional safety requires a live opaque anchor without reti
     });
 }
 
+test "production compositional safety requires explicit cleanup and skips subsequent lexical cleanup" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.counter: $&Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {
+        \\    self&.counter& = self&.counter& + 1
+        \\})
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    observed :: Int32 = 0
+        \\    if true {
+        \\        item :: Owner = (.counter = $&count)
+    ;
+    const finish =
+        \\        deinit(.self = $&item)
+        \\        observed = count
+        \\    }
+        \\    status_code = observed * 10 + count
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 11), try environment.execute(.{
+        .name = "explicit_cleanup_once",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ finish }},
+    }, .{}));
+    inline for (.{ "deinit(.self = $&item)", "moved ::= ~item" }, .{ "twice", "after_move" }) |before, name| {
+        _ = try environment.check(.{
+            .name = "explicit_cleanup_" ++ name,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        " ++ before ++ "\n" ++ finish }},
+            .diagnostic = .{ .message = "cannot destroy a value in an empty slot" },
+        });
+    }
+}
+
 test "production compositional safety composes nested field cleanup in declaration order" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

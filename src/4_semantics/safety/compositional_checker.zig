@@ -41,6 +41,8 @@ pub const Checker = struct {
     }
 
     pub fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId) !void {
+        self.publisher.annotations = &self.annotations;
+        defer self.publisher.annotations = null;
         var unit = try reachability.dependencyUnit(self.allocator, self.graph, roots);
         defer unit.deinit();
         var functions = unit.values.keyIterator();
@@ -123,6 +125,7 @@ pub const Checker = struct {
                         switch (site.step) {
                             Reduced.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),
                             Reduced.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding storage acquisition receipt", .{}),
+                            Reduced.DiagnosticSite.destroy_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot destroy a value in an empty slot", .{}),
                             Reduced.DiagnosticSite.cleanup_retirement_step => try self.diagnostics.add(location, .semantic, "cleanup could not account for the storage's destruction obligation", .{}),
                             Reduced.DiagnosticSite.move_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot move a value from an empty slot", .{}),
                             Reduced.DiagnosticSite.read_generation_step, Reduced.DiagnosticSite.write_generation_step => try self.diagnostics.add(location, .semantic, "reference observes an expired storage generation", .{}),

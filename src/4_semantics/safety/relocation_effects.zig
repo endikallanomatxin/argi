@@ -32,6 +32,7 @@ pub const ReducedRelocations = struct {
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
+        pub const destroy_occupancy_step = std.math.maxInt(u32) - 26;
         pub const cleanup_retirement_step = std.math.maxInt(u32) - 25;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
     };
@@ -81,6 +82,7 @@ pub const ReducedRelocations = struct {
         cache: Cache = .empty,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
         failure: ?LoweringFailure = null,
+        annotations: ?*@import("annotations.zig").Annotations = null,
         erased_accesses: std.AutoHashMapUnmanaged(evidence.Operation, Graph.FieldRange) = .empty,
 
         pub const LoweringFailure = struct {
@@ -628,9 +630,8 @@ pub const ReducedRelocations = struct {
             defer owner_slots.deinit(allocator);
             for (flow.blocks) |block| {
                 if (block.action != .statement) continue;
-                const node = graph.node(block.action.statement).content;
-                if (node != .auto_deinit_binding) continue;
-                const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+                // Boundary discovery must not reject an unreachable call.
+                const cleanup = (cleanupAt(graph, block.action.statement) catch continue) orelse continue;
                 if (cleanup.storage != .binding) continue;
                 const binding = cleanup.storage.binding;
                 if (ownerRegion(boundary.items, value_ports.items, binding) == null) continue;
@@ -705,7 +706,8 @@ pub const ReducedRelocations = struct {
                         .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
                     };
-                    if (if (write) |update| update.operand else statement_site) |site| {
+                    const destruction = if (statement_site) |site| try cleanupAt(graph, site) else null;
+                    if (if (write) |update| update.operand else if (destruction == null) statement_site else null) |site| {
                         const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
                         const call_site = projection.site;
                         const result_index = projection.index;
@@ -1084,8 +1086,9 @@ pub const ReducedRelocations = struct {
                     }
                     if (statement_site) |statement| {
                         const node = graph.node(statement).content;
-                        if (node == .auto_deinit_binding) {
-                            var cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+                        if (destruction) |plan| {
+                            var cleanup = plan;
+                            const explicit = node == .function_call;
                             if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
                             const binding = cleanup.storage.binding;
                             const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup;
@@ -1098,10 +1101,20 @@ pub const ReducedRelocations = struct {
                             }
                             var cleanup_site = statement;
                             const publication = try self.cleanupPublication(cleanup, &cleanup_site);
+                            var activation = guardInstruction(owner[1], true);
+                            if (explicit) {
+                                if (publication == null) return error.UnsupportedCleanup;
+                                activation.diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.destroy_occupancy_step);
+                                if (self.annotations) |annotations| {
+                                    const arguments = try relocation.completedArguments(graph, cleanup.input.?);
+                                    try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = arguments[0].value });
+                                }
+                            }
                             const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
                             if (block.cleanup == .finish or trivial) {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
+                                if (explicit) try operations.append(allocator, activation);
                                 if (block.cleanup != .field) {
                                     try operations.appendSlice(allocator, &clearOwner(owner, false));
                                     try dischargeFields(allocator, boundary.items, value_ports.items, binding, &operations);
@@ -1135,7 +1148,7 @@ pub const ReducedRelocations = struct {
                                 const receiver = receiver_ports[0].region;
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
-                                const open = [_]effect_instruction.Instruction{guardInstruction(owner[1], true)} ++
+                                const open = [_]effect_instruction.Instruction{activation} ++
                                     openReceiver(receiver, true) ++ moveCustody(custody, .{
                                     .{ .region = receiver, .kind = .custody },
                                     .{ .region = receiver, .kind = .occupancy },
@@ -1187,6 +1200,7 @@ pub const ReducedRelocations = struct {
                                         .target = edge.destination,
                                     });
                                 }
+                                if (explicit) continue;
                                 const vacant = try publishGuard(allocator, &identity, owner[1], false);
                                 row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
                             } else {
@@ -2037,6 +2051,24 @@ pub const ReducedRelocations = struct {
         }
 
         const owner_slot_width = semantics.properties_per_region + 3;
+
+        // A selected destructor has the same receiver and effects whether
+        // invoked explicitly or by lexical cleanup. Only activation differs.
+        fn cleanupAt(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Graph.AutoDeinit {
+            const node = graph.node(site).content;
+            if (node == .auto_deinit_binding) return graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+            if (node != .function_call) return null;
+            const call = node.function_call;
+            const function = graph.function(call.callee);
+            if (!function.flags.is_deinit) return null;
+            if (call.callee_value != null or function.input.len != 1) return error.UnsupportedCleanup;
+            const arguments = try selectedCallArguments(graph, call.input, function.input);
+            const address = graph.node(arguments[0].value).content;
+            if (address != .address_of) return error.UnsupportedCleanup;
+            const target = graph.node(address.address_of).content;
+            if (target != .binding_use) return error.UnsupportedCleanup;
+            return .{ .storage = .{ .binding = target.binding_use }, .deinit_fn = call.callee, .input = call.input };
+        }
 
         fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit, failure_site: *Site) !?*const FlowPublication {
             const callee = cleanup.deinit_fn orelse return null;
