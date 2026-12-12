@@ -55,7 +55,7 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedInheritedAccess, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -67,6 +67,7 @@ pub const ReducedRelocations = struct {
             error.UnsupportedForeign => error.UnsupportedForeign,
             error.UnsupportedAcquisition => error.UnsupportedAcquisition,
             error.UnsupportedStorageEstablishment => error.UnsupportedStorageEstablishment,
+            error.UnsupportedInheritedAccess => error.UnsupportedInheritedAccess,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -1161,7 +1162,7 @@ pub const ReducedRelocations = struct {
                                 const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.guard;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const fresh = transfer.value == .fresh_storage;
-                                const attach = (fresh or transfer.value == .inherited_storage) and function_info.output.len == 1;
+                                const attach = (fresh or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
                                 if ((guard or receipt_check or attach or transfer.observed_storage_input != null) and transfer.input == .none and transfer.opaque_state == .none) {
@@ -1176,7 +1177,7 @@ pub const ReducedRelocations = struct {
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, path.input_index);
-                                        const parent = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
+                                        const parent = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, try self.forwardedObservationOperand(argument), statement, .observe, &sites, &reads);
                                         if (attach) {
                                             if (dependency != null) return error.InvalidInterface;
                                             dependency = parent;
@@ -1244,10 +1245,22 @@ pub const ReducedRelocations = struct {
                                     // Parent access rights and custody stay in place.
                                     if (attach) if (write) |update| {
                                         const target = ports.items[update.target];
-                                        if (target.kind != .reference_origin or update.field != null or
-                                            !value_shape.Value.fromType(graph, graph.binding(update.binding orelse return error.UnsupportedBody).ty).carries_address)
+                                        if (target.kind != .reference_origin or update.field != null) return error.UnsupportedStorageEstablishment;
+                                        const result = value_shape.Value.fromType(graph, graph.binding(update.binding orelse return error.UnsupportedBody).ty);
+                                        if (if (transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
                                             return error.UnsupportedStorageEstablishment;
-                                        try transportObservation(allocator, target.region, dependency orelse return error.InvalidInterface, statement, &sites, &reads);
+                                        const source = dependency orelse return error.InvalidInterface;
+                                        if (fresh) {
+                                            try transportObservation(allocator, target.region, source, statement, &sites, &reads);
+                                        } else {
+                                            if (source.bundle_region != null) return error.UnsupportedStorageEstablishment;
+                                            const destination = referencePorts(target.region);
+                                            try reads.appendSlice(allocator, &.{
+                                                .{ .operation = .{ .property = .{ .target = destination[0], .source = .{ .region = source.region, .kind = .generation }, .action = .name_lifetime } } },
+                                                .{ .operation = .{ .property = .{ .target = destination[1], .source = source.observation, .action = .copy } } },
+                                                booleanWrite(destination[2], true),
+                                            });
+                                        }
                                     };
                                     if (try appendAccessTransitions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions))
                                         continue;
@@ -3834,7 +3847,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
-                .inherited_storage, .fresh_storage => {},
+                .inherited_reference, .inherited_storage, .fresh_storage => {},
                 else => return null,
             }
             return node.function_call;

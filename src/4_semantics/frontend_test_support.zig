@@ -358,6 +358,46 @@ test "safety checks discarded and unused typed slots" {
     });
 }
 
+test "production compositional safety inherits a lifetime without selecting the parent storage" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\derive := (.parent: &Any, .address: UIntNative) -> (.result: $&UInt8) {
+        \\    raw ::= raw_pointer#(.t: UInt8)(.address = address).raw
+        \\    result = trusted_establish_inherited_reference#(.t: UInt8)(.raw = raw, .root = parent).reference
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner {
+        \\            parent :: UInt8 = 0
+        \\            borrowed ::= derive(.parent = erase_reference#(UInt8)(.base = &parent).reference, .address = owner.data.address).result
+    ;
+    const suffix = "\n        }\n    }\n}";
+    _ = try environment.check(.{
+        .name = "inherit_heap_address",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "inherit_expired_generation",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\            other :: UInt8
+            \\            relocate(.source = $&parent, .destination = $&other)
+            \\            read ::= borrowed&
+        ) ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+    _ = try environment.check(.{
+        .name = "inherit_without_parent_authority",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n            borrowed& = 1" ++ suffix }},
+        .diagnostic = .{ .message = "without a distinct storage target" },
+    });
+}
+
 test "compositional safety checks deferred native acquisition outcomes" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

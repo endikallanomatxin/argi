@@ -267,7 +267,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         // libc acquisition identity also selects its pointer-return ABI.
         .native_allocated_storage => .{ .value = .raw_storage },
         .trusted_concurrent_view => .{ .value = .reference_copy },
-        .establish_inherited_reference => .{ .value = .inherited_reference },
+        .establish_inherited_reference => .{ .value = .inherited_reference, .required_live_inputs = &.{.{ .input_index = 1 }} },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 1 }} },
         .retire_storage => .{ .value = .retire_storage, .observed_storage_input = 0 },
         .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 4 }} },
