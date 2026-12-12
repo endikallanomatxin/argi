@@ -3,6 +3,7 @@ const std = @import("std");
 const relocation = @import("effect_lowering.zig");
 const effect_instruction = @import("effect_instruction.zig");
 const Property = effect_instruction.Property;
+const ReferenceOperand = effect_instruction.ObservationSource;
 const DiagnosticId = effect_instruction.DiagnosticId;
 const semantics = @import("relocation_semantics.zig");
 const value_shape = @import("value_shape.zig");
@@ -39,18 +40,21 @@ pub const ReducedRelocations = struct {
     };
 
     const Snapshots = struct {
+        // A selection describes the place. Its users each have an independent
+        // graph coordinate for the observation made at their definition.
+        const Selection = struct {
+            address: Site,
+            reverse: []const Projection,
+            source: ?ReferenceOperand,
+            owner: ?struct { region: u32, depth: usize } = null,
+        };
+
         const Slot = struct {
             region: u32,
-            // A stable reference can select within the observed storage.
-            // Keep the path in leaf-to-root order for further projection.
-            selection: ?struct {
-                address: Site,
-                reverse: []const Projection,
-                source: ?Publisher.ReferenceOperand,
-                owner: ?struct { region: u32, depth: usize } = null,
-            } = null,
+            selection: ?*const Selection = null,
+            copy_from: ?u32 = null,
 
-            fn observed(self: Slot) !Publisher.ReferenceOperand {
+            fn observed(self: Slot) !ReferenceOperand {
                 const source = self.selection.?.source orelse return error.UnsupportedBody;
                 return .{
                     .region = source.region,
@@ -655,6 +659,10 @@ pub const ReducedRelocations = struct {
             snapshots.aggregate_ports = value_ports.items;
             // Resolve after all stable slots are known, independent of flow
             // block order. Descendants observe the enclosing owner's version.
+            // Flow blocks are not in definition order. Resolve each chain of
+            // stable copies once, retaining its immediate producer for SSA.
+            var copies: std.ArrayList(*Snapshots.Slot) = .empty;
+            defer copies.deinit(allocator);
             var slots = snapshots.coordinates.iterator();
             while (slots.next()) |entry| {
                 const local = entry.key_ptr.*;
@@ -664,12 +672,10 @@ pub const ReducedRelocations = struct {
                 var reverse: std.ArrayList(Projection) = .empty;
                 defer reverse.deinit(allocator);
                 const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
-                if (base == value) {
-                    try ports.append(allocator, snapshot(&snapshots, local, slot.region));
-                    continue;
-                }
-                try ports.appendSlice(allocator, &referencePorts(slot.region));
-                slot.selection = .{
+                if (base == value) continue;
+                const selection = try paths.allocator().create(Snapshots.Selection);
+                slot.selection = selection;
+                selection.* = .{
                     .address = value,
                     .reverse = try paths.allocator().dupe(Projection, reverse.items),
                     .source = resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{}) catch |err| switch (err) {
@@ -677,7 +683,6 @@ pub const ReducedRelocations = struct {
                         else => return err,
                     },
                 };
-                const selection = &slot.selection.?;
                 const root = selection.source orelse continue;
                 const binding = for (boundary.items) |port| {
                     if (port.property.region == root.region and port.property.kind == .generation and port.projections.len == 0) break port.binding;
@@ -693,7 +698,28 @@ pub const ReducedRelocations = struct {
                             selection.owner = .{ .region = port.property.region, .depth = path.len };
                     }
                 }
-                if (selection.owner != null) try ports.append(allocator, fieldVersion(slot.region));
+            }
+            slots = snapshots.coordinates.iterator();
+            while (slots.next()) |entry| {
+                const local = entry.key_ptr.*;
+                const slot = entry.value_ptr;
+                if (Property.isLexicalRegion(slot.region) or value_shape.describe(graph, graph.binding(local).ty) != .reference) continue;
+                var origin = slot;
+                var binding = local;
+                while (origin.selection == null and origin.copy_from == null) {
+                    const value = graph.binding(binding).initialization orelse break;
+                    binding = referenceCopyBinding(graph, value) orelse relocation.forwardedBinding(graph, value) catch break;
+                    const source = snapshots.coordinates.getPtr(binding) orelse break;
+                    if (Property.isLexicalRegion(source.region)) break;
+                    origin.copy_from = source.region;
+                    try copies.append(allocator, origin);
+                    origin = source;
+                }
+                while (copies.pop()) |copy| copy.selection = origin.selection;
+                if (slot.selection) |selection| {
+                    try ports.appendSlice(allocator, &referencePorts(slot.region));
+                    if (selection.owner != null) try ports.append(allocator, fieldVersion(slot.region));
+                } else try ports.append(allocator, snapshot(&snapshots, local, slot.region));
             }
 
             for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
@@ -1882,22 +1908,19 @@ pub const ReducedRelocations = struct {
                                 if (snapshots.coordinates.get(local)) |slot| {
                                     const region = slot.region;
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
-                                    const source = if (slot.selection) |selection|
-                                        selection.source orelse return error.UnsupportedBody
-                                    else
-                                        try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{});
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
-                                    if (slot.selection != null) {
-                                        try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
+                                    if (slot.selection) |selection| {
+                                        var source = if (slot.copy_from) |producer|
+                                            ReferenceOperand.stored(producer)
+                                        else
+                                            selection.source orelse return error.UnsupportedBody;
+                                        if (slot.copy_from == null) try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
+                                        if (selection.owner) |field| source.field_version = slot.copy_from orelse field.region;
                                         try transportObservation(allocator, region, source, initializer, &sites, &operations);
-                                        if (slot.selection.?.owner) |field| try operations.append(allocator, .{ .operation = .{ .property = .{
-                                            .target = fieldVersion(region),
-                                            .source = fieldVersion(field.region),
-                                            .action = .copy,
-                                        } } });
                                     } else {
+                                        const source = try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{});
                                         try operations.append(allocator, .{ .operation = .{ .property = .{
                                             .target = snapshot(&snapshots, local, region),
                                             .source = source.observation,
@@ -2853,23 +2876,6 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        const ReferenceOperand = struct {
-            region: u32,
-            observation: Property,
-            // A transported observation retains its own origin and backing
-            // values independently of any known destination of a dereference.
-            bundle_region: ?u32 = null,
-
-            fn originProperty(self: ReferenceOperand) ?Property {
-                const bundle = self.bundle_region orelse return null;
-                return .{ .region = bundle, .kind = .reference_origin };
-            }
-
-            fn generationCheck(self: ReferenceOperand) effect_instruction.Instruction.PropertyOperation {
-                return semantics.requireObservedGeneration(self.region, self.observation);
-            }
-        };
-
         fn clearObservation(allocator: std.mem.Allocator, region: u32, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             for (referencePorts(region)) |property|
                 try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
@@ -2883,27 +2889,13 @@ pub const ReducedRelocations = struct {
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            if (reference.observation.kind == .generation) {
-                try operations.append(allocator, .{
-                    .operation = .{ .capture_storage = .{ .storage = reference.region, .observation = region } },
-                    .diagnostic = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step),
-                });
-                return;
-            }
-            // Copy an existing observation without refreshing its snapshot.
-            const origin_region = reference.bundle_region orelse reference.region;
-            const source: Property = if (reference.bundle_region != null)
-                .{ .region = origin_region, .kind = .reference_origin }
-            else
-                .{ .region = origin_region, .kind = .generation };
-            const targets = referencePorts(region);
-            try operations.append(allocator, .{ .operation = .{ .property = .{
-                .target = targets[0],
-                .source = source,
-                .action = if (reference.bundle_region != null) .copy else .name_storage,
-            } } });
-            for (targets[1..], [_]Property{ reference.observation, .{ .region = origin_region, .kind = .backing_valid } }) |destination, operand|
-                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = operand, .action = .copy } } });
+            try operations.append(allocator, .{
+                .operation = .{ .observe = .{ .source = reference, .destination = region } },
+                .diagnostic = if (reference.observation.kind == .generation)
+                    try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step)
+                else
+                    null,
+            });
         }
 
         fn pathsMayOverlap(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, write: []const Projection, receipt: []const Projection) !bool {
@@ -3934,7 +3926,7 @@ pub const ReducedRelocations = struct {
             }
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-            try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step, reference.generationCheck());
+            try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step, semantics.requireObservedGeneration(reference.region, reference.observation));
         }
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {

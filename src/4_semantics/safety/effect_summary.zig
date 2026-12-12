@@ -1570,23 +1570,38 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, occupancy, .occupancy, .no);
                     continue;
                 },
-                .capture_storage => |capture| {
-                    const source = capture.storage;
-                    const destination = capture.observation;
-                    const source_backing = coordinates.get(.{ .region = source, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                    const version = coordinates.get(.{ .region = source, .kind = .generation }) orelse return error.InvalidInterface;
-                    const observed_origin = coordinates.get(.{ .region = destination, .kind = .reference_origin }) orelse return error.InvalidInterface;
-                    const observed_version = coordinates.get(.{ .region = destination, .kind = .generation_snapshot }) orelse return error.InvalidInterface;
-                    const observed_backing = coordinates.get(.{ .region = destination, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, source_backing, ports),
+                .observe => |transfer| {
+                    const source = transfer.source;
+                    const destination = transfer.destination;
+                    const capture = source.observation.kind == .generation;
+                    if (capture) {
+                        if (source.bundle_region != null or source.observation.region != source.region) return error.InvalidProperty;
+                    } else if (source.observation.kind != .generation_snapshot) return error.InvalidProperty;
+                    const backing = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
+                    const live = try builder.read(allocator, backing, ports);
+                    if (capture and !try builder.recordCheck(allocator, .{
+                        .operand = live,
                         .expected = true,
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
-                    const identity = try builder.intern(allocator, .{ .storage_identity = version });
-                    try builder.write(allocator, observed_origin, .reference_origin, identity);
-                    try builder.write(allocator, observed_version, .generation_snapshot, try builder.read(allocator, version, ports));
-                    try builder.write(allocator, observed_backing, .backing_valid, .yes);
+
+                    // Read the complete source before replacing any destination
+                    // component. Even self-assignment preserves an old version.
+                    const origin = if (source.originProperty()) |property|
+                        try builder.read(allocator, coordinates.get(property) orelse return error.InvalidInterface, ports)
+                    else
+                        try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .generation }) orelse return error.InvalidInterface });
+                    const version = try builder.read(allocator, coordinates.get(source.observation) orelse return error.InvalidInterface, ports);
+                    const field = coordinates.get(.{ .region = destination, .kind = .value_generation });
+                    if ((field != null) != (source.field_version != null)) return error.InvalidInterface;
+                    if (field) |target| {
+                        const observed = coordinates.get(.{ .region = source.field_version.?, .kind = .value_generation }) orelse return error.InvalidInterface;
+                        try builder.write(allocator, target, .value_generation, try builder.read(allocator, observed, ports));
+                    }
+                    for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ origin, version, if (capture) .yes else live }) |kind, value| {
+                        const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
+                        try builder.write(allocator, target, kind, value);
+                    }
                     continue;
                 },
                 .derive_storage => |derive| {
@@ -1675,7 +1690,7 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             try operation.validate();
             switch (operation.action) {
-                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .name_storage, .name_lifetime, .set_historical_custody => {
+                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .name_lifetime, .set_historical_custody => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => fresh: {
@@ -1690,9 +1705,6 @@ pub const EffectSummary = struct {
                         .name_lexical_storage => try builder.intern(allocator, .{ .storage_identity = port }),
                         .name_lifetime => try builder.intern(allocator, .{
                             .lifetime_root = coordinates.get(operation.operand()) orelse return error.InvalidInterface,
-                        }),
-                        .name_storage => try builder.intern(allocator, .{
-                            .storage_identity = coordinates.get(operation.operand()) orelse return error.InvalidInterface,
                         }),
                         .clear_receipt => try builder.intern(allocator, .absent_receipt),
                         .clear_observation => switch (property.kind) {
@@ -8438,7 +8450,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     defer establishment.deinit(allocator);
     const unavailable: DiagnosticId = @enumFromInt(23);
     var capture_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
-        .operation = .{ .capture_storage = .{ .storage = 0, .observation = 2 } },
+        .operation = .{ .observe = .{ .source = .current(0), .destination = 2 } },
         .diagnostic = unavailable,
     }} };
     var capture = try EffectSummary.publishInstructions(allocator, &ports, &capture_stream);
@@ -9200,7 +9212,7 @@ test "compositional storage scope exit closes access before lexical reuse" {
     const close: elementary.Instruction = .{ .operation = .{ .end_storage_lifetime = .{ .region = lexical, .cause = .scope } } };
     var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
         open,
-        .{ .operation = .{ .capture_storage = .{ .storage = lexical, .observation = 0 } }, .diagnostic = inactive },
+        .{ .operation = .{ .observe = .{ .source = .current(lexical), .destination = 0 } }, .diagnostic = inactive },
         close,
     } };
     var closed = try EffectSummary.publishInstructions(allocator, &ports, &stream);
@@ -9346,12 +9358,11 @@ test "compositional opaque slot access retains independent snapshots and backing
         .{ .region = 1, .kind = .generation_snapshot }, .{ .region = 1, .kind = .backing_valid },
         .{ .region = 2, .kind = .reference_origin },    .{ .region = 2, .kind = .generation_snapshot },
         .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
+        .{ .region = 2, .kind = .backing_valid },       .{ .region = 3, .kind = .backing_valid },
     };
     var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
-        .{ .operation = .{ .property = .{ .target = ports[8], .source = ports[0], .action = .name_storage } } },
-        .{ .operation = .{ .property = .{ .target = ports[9], .source = ports[1], .action = .copy } } },
-        .{ .operation = .{ .property = .{ .target = ports[10], .source = ports[5], .action = .name_storage } } },
-        .{ .operation = .{ .property = .{ .target = ports[11], .source = ports[6], .action = .copy } } },
+        .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[1] }, .destination = 2 } } },
+        .{ .operation = .{ .observe = .{ .source = .{ .region = 1, .observation = ports[6] }, .destination = 3 } } },
         .{ .operation = .{ .derive_storage = .{ .target = 3, .backing = 2 } } },
     } };
     var selected = try EffectSummary.publishInstructions(a, &ports, &stream);
@@ -9373,10 +9384,10 @@ test "compositional opaque slot access retains independent snapshots and backing
     const backing: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const anchor: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     const yes: EffectSummary.Value = .{ .boolean = true };
-    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3 };
+    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3 };
     var output: [ports.len]EffectSummary.Value = undefined;
     for (0..64) |bits| {
-        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation };
+        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes };
         if (bits & 1 != 0) input[7].boolean = false;
         if (bits & 2 != 0) input[6] = backing;
         if (bits & 4 != 0) input[2].boolean = false;

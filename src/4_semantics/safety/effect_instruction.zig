@@ -100,6 +100,28 @@ pub const Property = struct {
         }
     };
 };
+/// The origin and the observed version are independent graph operands.
+/// A missing bundle names the storage directly. Only a current generation
+/// captures a new observation, all other sources preserve their snapshots.
+pub const ObservationSource = struct {
+    region: u32,
+    observation: Property,
+    bundle_region: ?u32 = null,
+    field_version: ?u32 = null,
+
+    pub fn originProperty(self: ObservationSource) ?Property {
+        return .{ .region = self.bundle_region orelse return null, .kind = .reference_origin };
+    }
+
+    pub fn current(region: u32) ObservationSource {
+        return .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
+    }
+
+    pub fn stored(region: u32) ObservationSource {
+        return .{ .region = region, .bundle_region = region, .observation = .{ .region = region, .kind = .generation_snapshot } };
+    }
+};
+
 pub const HistoricalCustody = @import("cyclic_custody.zig").Custody;
 pub const DiagnosticId = enum(u32) { _ };
 
@@ -111,7 +133,6 @@ pub const Action = union(enum) {
     acquire_custody,
     clear_observation,
     name_lexical_storage,
-    name_storage,
     name_lifetime,
     clear_receipt,
     require_available: bool,
@@ -157,7 +178,7 @@ pub const Instruction = struct {
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
                 .name_lexical_storage => if (source != target or target != .reference_origin or !Property.isLexicalRegion(self.target.region)) return error.InvalidProperty,
-                .name_storage, .name_lifetime => if (target != .reference_origin or source != .generation) return error.InvalidProperty,
+                .name_lifetime => if (target != .reference_origin or source != .generation) return error.InvalidProperty,
                 .issue_receipt_if => if (target != .acquisition_receipt or source != .control) return error.InvalidProperty,
                 .move_receipt => if (target != .acquisition_receipt or source != target) return error.InvalidProperty,
                 .clear_receipt => if (source != target or (target != .acquisition_receipt and target != .acquisition_origin)) return error.InvalidProperty,
@@ -210,12 +231,8 @@ pub const Instruction = struct {
             region: u32,
             vacant: DiagnosticId,
         },
-        /// Snapshot a known storage position without reading its contents.
-        /// The observation can travel independently of the storage custody.
-        capture_storage: struct {
-            storage: u32,
-            observation: u32,
-        },
+        /// Transfer all observation components without moving custody.
+        observe: struct { source: ObservationSource, destination: u32 },
         /// Constrain a derived observation by a second, independent lifetime.
         /// Both operands are snapshots, never permissions to access a parent.
         derive_storage: struct { target: u32, backing: u32 },

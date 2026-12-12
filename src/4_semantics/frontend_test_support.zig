@@ -4552,3 +4552,39 @@ test "compositional replacement renews only the selected field observation" {
         });
     }
 }
+
+test "compositional copies retain the version observed by their immediate source" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Pair := (.left: Item, .right: Item)
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    current ::= $&self&.left
+        \\    borrowed ::= current
+        \\    writer ::= borrowed
+        \\    deinit(.self = writer)
+        \\    writer&= (.digit = 42)
+    ;
+    const suffix =
+        \\    observed ::= after&.digit
+        \\    deinit(.self = writer)
+        \\    deinit(.self = $&self&.right)
+        \\})
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    pair: Pair = (.left = (.digit = 4), .right = (.digit = 2))
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "copy_renewed_writer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    after ::= writer\n" ++ suffix }},
+    }, .{}));
+    inline for (.{ "current", "borrowed" }) |source| {
+        _ = try environment.check(.{
+            .name = "copy_expired_" ++ source,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    after ::= " ++ source ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+}
