@@ -3533,6 +3533,9 @@ test "production compositional safety composes a nested reference erasure" {
                     const summary = try publisher.inferFlow(@enumFromInt(index));
                     const input = graph.binding_refs.items[function.input_bindings.start];
                     try std.testing.expect(summary.provesExactReference(summary.results[0], input));
+                    for (summary.inputs) |port| try std.testing.expect(port.property.kind != .reference_origin);
+                    const source = summary.exactReferenceSource(summary.results[0]) orelse return error.MissingEffectInput;
+                    try std.testing.expectEqual(.generation, source.property.kind);
                     return;
                 }
                 return error.MissingForwarder;
@@ -3919,7 +3922,8 @@ test "production compositional safety publishes observations only in the active 
                 const output = try allocator.alloc(Effect.Value, count);
                 defer allocator.free(output);
                 const observed: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 37 } };
-                const origin: Effect.Value = .{ .reference_origin = 21 };
+                const source_region = publication.inputs[0].property.region;
+                const origin: Effect.Value = .{ .reference_origin = source_region };
                 for ([_]bool{ false, true }) |success| {
                     var reached = false;
                     for (publication.effects.effects.items) |*effect| {

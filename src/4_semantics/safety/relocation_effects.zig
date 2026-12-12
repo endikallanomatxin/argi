@@ -156,14 +156,10 @@ pub const ReducedRelocations = struct {
             const input = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
             if (signature.flags.is_c_abi) return self.foreignFlow(signature, input, results);
-            var transports_reference = false;
             for (results) |result| {
                 const ty = graph.binding(result).ty;
-                if (referenceResult(graph, ty)) {
-                    transports_reference = true;
-                } else if (wholeOwnerResult(graph, ty)) {
-                    transports_reference = transports_reference or value_shape.containsObservation(graph, ty);
-                } else if (valueFact(graph, ty) == null) return error.UnsupportedResultType;
+                if (!referenceResult(graph, ty) and !wholeOwnerResult(graph, ty) and valueFact(graph, ty) == null)
+                    return error.UnsupportedResultType;
             }
             const body = signature.body orelse return error.UnsupportedBody;
             const Flow = @import("structured_flow.zig").Flow;
@@ -208,20 +204,6 @@ pub const ReducedRelocations = struct {
             var field_nodes = body_nodes.keyIterator();
             while (field_nodes.next()) |site| {
                 const node = graph.node(site.*);
-                if (node.content == .binding_declaration) {
-                    const declaration = graph.binding(node.content.binding_declaration);
-                    const ty = declaration.ty;
-                    // Local aggregates use the same origin ports as returned
-                    // values, even when the function itself returns a scalar.
-                    const shape = value_shape.describe(graph, ty);
-                    transports_reference = transports_reference or
-                        (shape == .record and referenceResult(graph, ty)) or
-                        (wholeOwnerResult(graph, ty) and value_shape.containsObservation(graph, ty));
-                    if (shape == .reference) if (declaration.initialization) |initializer| {
-                        transports_reference = transports_reference or (readBorrowBase(graph, initializer) catch initializer) != initializer;
-                    };
-                }
-                if (node.content == .virtualize) transports_reference = true;
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
                     if (call.callee_value == null)
@@ -243,7 +225,6 @@ pub const ReducedRelocations = struct {
                 const ty = graph.binding(binding).ty;
                 const owner = wholeOwnerResult(graph, ty);
                 if (owner) {
-                    transports_reference = transports_reference or value_shape.containsObservation(graph, ty);
                     try appendOwnerPorts(allocator, binding, paths.allocator(), ownerVariants(graph, ty), &next_region, &ports, &boundary);
                 }
                 const shape = value_shape.describe(graph, ty);
@@ -252,34 +233,6 @@ pub const ReducedRelocations = struct {
                 }
                 if (!owner and shape != .record and shape != .virtual) continue;
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
-            }
-
-            if (!transports_reference) {
-                for (flow.blocks) |block| {
-                    if (block.action != .statement) continue;
-                    const node = graph.node(block.action.statement).content;
-                    if (node != .function_call or node.function_call.callee_value != null) continue;
-                    const callee = graph.function(node.function_call.callee);
-                    if (callee.safety_primitive != .none) continue;
-                    for (graph.fields.items[callee.output.start..][0..callee.output.len]) |field| {
-                        if (referenceResult(graph, field.ty)) {
-                            transports_reference = true;
-                            break;
-                        }
-                    }
-                    if (transports_reference) break;
-                }
-            }
-
-            if (transports_reference) {
-                const existing = boundary.items.len;
-                for (0..existing) |index| {
-                    var port = boundary.items[index];
-                    if (port.property.kind != .generation) continue;
-                    port.property.kind = .reference_origin;
-                    try ports.append(allocator, port.property);
-                    try boundary.append(allocator, port);
-                }
             }
 
             var receipt_nodes = body_nodes.keyIterator();
@@ -922,6 +875,12 @@ pub const ReducedRelocations = struct {
                                                         alternative.exitRenewsObservation(generation, port)) break;
                                                 } else return error.UnsupportedBody;
                                                 continue;
+                                            }
+                                            // The owner slot moves independently of the
+                                            // referents of its contained observations.
+                                            switch (formal.property.kind) {
+                                                .value_custody, .value_occupied, .variant_tag => continue,
+                                                else => {},
                                             }
                                             return error.UnsupportedBody;
                                         }
@@ -2294,13 +2253,18 @@ pub const ReducedRelocations = struct {
             }
             // Copy an existing observation without refreshing its snapshot.
             const origin_region = reference.bundle_region orelse reference.region;
-            const sources = [3]Property{
-                .{ .region = origin_region, .kind = .reference_origin },
-                reference.observation,
-                .{ .region = origin_region, .kind = .backing_valid },
-            };
-            for (referencePorts(region), sources) |destination, origin|
-                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = origin, .action = .copy } } });
+            const source: Property = if (reference.bundle_region != null)
+                .{ .region = origin_region, .kind = .reference_origin }
+            else
+                .{ .region = origin_region, .kind = .generation };
+            const targets = referencePorts(region);
+            try operations.append(allocator, .{ .operation = .{ .property = .{
+                .target = targets[0],
+                .source = source,
+                .action = if (reference.bundle_region != null) .copy else .name_storage,
+            } } });
+            for (targets[1..], [_]Property{ reference.observation, .{ .region = origin_region, .kind = .backing_valid } }) |destination, operand|
+                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = operand, .action = .copy } } });
         }
 
         fn receiptWriteMayOverlap(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, write: []const Projection, receipt: []const Projection) !bool {
@@ -3595,10 +3559,11 @@ pub const ReducedRelocations = struct {
                 if (!effect.has_normal_exit) continue;
                 // The three reference properties occupy consecutive ports.
                 for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, start..) |kind, coordinate| {
-                    const entry = effect.exitEntryCoordinate(coordinate) orelse return null;
+                    const named = if (kind == .reference_origin) effect.exitStorageCoordinate(coordinate) else null;
+                    const entry = named orelse effect.exitEntryCoordinate(coordinate) orelse return null;
                     if (entry >= self.inputs.len) return null;
                     const incoming = self.inputs[entry];
-                    if (incoming.property.kind != kind) return null;
+                    if (incoming.property.kind != if (named != null) Property.Kind.generation else kind) return null;
                     if (source) |first| {
                         if (incoming.binding != first.binding or incoming.property.region != first.property.region or
                             !sameProjectionPath(incoming.projections, first.projections)) return null;

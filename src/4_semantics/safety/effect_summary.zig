@@ -1539,7 +1539,6 @@ pub const EffectSummary = struct {
                     const source = capture.storage;
                     const destination = capture.observation;
                     const source_backing = coordinates.get(.{ .region = source, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                    const origin = coordinates.get(.{ .region = source, .kind = .reference_origin }) orelse return error.InvalidInterface;
                     const version = coordinates.get(.{ .region = source, .kind = .generation }) orelse return error.InvalidInterface;
                     const observed_origin = coordinates.get(.{ .region = destination, .kind = .reference_origin }) orelse return error.InvalidInterface;
                     const observed_version = coordinates.get(.{ .region = destination, .kind = .generation_snapshot }) orelse return error.InvalidInterface;
@@ -1549,7 +1548,7 @@ pub const EffectSummary = struct {
                         .expected = true,
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
-                    const identity = try builder.intern(allocator, .{ .storage_identity = origin });
+                    const identity = try builder.intern(allocator, .{ .storage_identity = version });
                     try builder.write(allocator, observed_origin, .reference_origin, identity);
                     try builder.write(allocator, observed_version, .generation_snapshot, try builder.read(allocator, version, ports));
                     try builder.write(allocator, observed_backing, .backing_valid, .yes);
@@ -1629,7 +1628,7 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             try operation.validate();
             switch (operation.action) {
-                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .set_historical_custody => {
+                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .name_storage, .set_historical_custody => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => fresh: {
@@ -1642,6 +1641,9 @@ pub const EffectSummary = struct {
                         .set_historical_custody => |count| try builder.intern(allocator, .{ .historical_custody = count }),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .name_lexical_storage => try builder.intern(allocator, .{ .storage_identity = port }),
+                        .name_storage => try builder.intern(allocator, .{
+                            .storage_identity = coordinates.get(operation.operand()) orelse return error.InvalidInterface,
+                        }),
                         .clear_receipt => try builder.intern(allocator, .absent_receipt),
                         .clear_observation => switch (property.kind) {
                             .reference_origin, .generation_snapshot => try builder.intern(allocator, .absent_observation),
@@ -2152,7 +2154,7 @@ pub const EffectSummary = struct {
             else => return null,
         };
         const origin = ports[port];
-        if (origin.kind != .reference_origin or
+        if ((origin.kind != .reference_origin and !(node == .storage_identity and origin.kind == .generation)) or
             !coordinates.contains(.{ .region = origin.region, .kind = .generation })) return null;
         return origin.region;
     }
@@ -2213,7 +2215,7 @@ pub const EffectSummary = struct {
             };
             const kind = switch (selection) {
                 .read => |property| property,
-                .identity => .reference_origin,
+                .identity => .generation,
                 .write => |write| builder.effect.ports[write.destination].kind,
             };
             const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
@@ -3603,6 +3605,12 @@ pub const EffectSummary = struct {
             if (!passed) return if (check.origin) |origin| .{ .failure = origin } else .disabled;
         }
         return if (self.has_normal_exit) .normal else .disabled;
+    }
+
+    pub fn exitStorageCoordinate(self: *const EffectSummary, port: usize) ?u32 {
+        if (!self.has_normal_exit) return null;
+        const node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
+        return if (node == .storage_identity) node.storage_identity else null;
     }
 
     pub fn exitEntryCoordinate(self: *const EffectSummary, port: usize) ?u32 {
@@ -8753,7 +8761,8 @@ test "compositional storage binds alias predicates across correlated selections"
             const flag_a = combination & 1 != 0;
             const flag_b = combination & 2 != 0;
             const aliases = combination & 4 != 0;
-            const mapping = [_]u32{ 0, if (aliases) 0 else 1, 2, 3, 0, 1, 6, 7 };
+            const right_storage: u32 = if (aliases) 0 else 1;
+            const mapping = [_]u32{ 0, right_storage, 2, 3, 0, right_storage, 6, 7 };
             const input = [_]bool{ false, false, false, false, false, false, flag_a, flag_b };
             const expected = aliases or (if (other) |selected| flag_a == (if (std.meta.eql(selected, first)) flag_a else flag_b) else !flag_a);
             const check = result.checks.items[0];
