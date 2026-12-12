@@ -2467,3 +2467,16 @@ its observation before continuing. Substitution may identify two bases,
 so independent field writes require layout evidence or a symbolic overlap
 condition. Once these terms are available, remove the saved selection
 paths. Destructor dependencies and custody already use the same path.
+
+Version validation now reads through the reaching origin. For a selected
+field it maps each origin leaf to the current version of that position
+and compares the resulting term with the saved snapshot. A join can
+therefore select either of two fields and retain one shared decision
+through subsequent renewal. The graph test renews each possible target
+and checks both outcomes of that decision.
+
+This temporal check grants neither custody nor access. Root observations
+still require a backing check. While custody updates use a structural
+path, lowering also requires the reaching origin to match that path.
+Conditional field **selection** in the graph does not yet imply general
+conditional field **mutation** in the frontend.

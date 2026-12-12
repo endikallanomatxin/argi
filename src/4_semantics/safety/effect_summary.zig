@@ -2314,6 +2314,11 @@ pub const EffectSummary = struct {
                 },
                 else => return error.UnsupportedInheritedAccess,
             } else node;
+            if (selection == .read and selection.read == .value_generation) {
+                if (location != .storage_identity or builder.effect.ports[location.storage_identity].kind != .value_generation)
+                    return error.UnsupportedProjection;
+                return versions.at(location.storage_identity);
+            }
             const region = selectedStorageRegion(builder.effect.ports, coordinates, location) orelse {
                 if (self.require_storage) return error.UnsupportedBody;
                 return missing orelse error.UnsupportedBody;
@@ -2416,10 +2421,18 @@ pub const EffectSummary = struct {
         fn validate(self: Observation, builder: *Builder, allocator: std.mem.Allocator, versions: StorageVersions, coordinates: *const Coordinates, diagnostics: elementary.Instruction.ObservationAccess.Validation) !bool {
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
-            const absent = try builder.intern(allocator, .absent_observation);
-            for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ diagnostics.backing, diagnostics.temporal }) |kind, diagnostic| {
-                const temporal = kind == .generation;
-                const value = try mapDecisionLeaves(builder, allocator, self.origin, StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = if (temporal) absent else .no }, &resolved);
+            const projected = diagnostics.generation.kind == .value_generation;
+            if (projected != (diagnostics.backing == null)) return error.InvalidProperty;
+            const version: Property.Kind = if (projected) .value_generation else .generation;
+            for ([_]Property.Kind{ .backing_valid, version }, [_]?DiagnosticId{ diagnostics.backing, diagnostics.temporal }) |kind, diagnostic| {
+                if (diagnostic == null) continue;
+                const temporal = kind != .backing_valid;
+                const value = try mapDecisionLeaves(builder, allocator, self.origin, StorageSelection{
+                    .selection = .{ .read = kind },
+                    .versions = versions,
+                    .coordinates = coordinates,
+                    .missing = if (!temporal) .no else if (projected) null else try builder.intern(allocator, .absent_observation),
+                }, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{
                     .operand = value,
@@ -2463,14 +2476,17 @@ pub const EffectSummary = struct {
         const origin = coordinates.get(access.origin) orelse return error.InvalidInterface;
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
-        const validation = switch (access.use) {
-            .observe => |observe| observe,
-            .read => |read| read.validation,
-            .write => |write| write.validation,
-        };
         var location = versions.at(origin);
         const opaque_inputs = if (access.use == .read) access.use.read.opaque_inputs else null;
         if (phase != .commit) {
+            const validation = switch (access.use) {
+                .observe => |observe| observe,
+                .read => |read| read.validation,
+                .write => |write| write.validation,
+            };
+            if (validation.generation.kind == .value_generation and
+                (phase != .complete or access.use != .observe or access.origin.kind != .reference_origin or
+                    validation.generation.region != access.origin.region)) return error.InvalidProperty;
             var observation: Observation = .{
                 .origin = versions.at(origin),
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
@@ -8269,7 +8285,7 @@ test "compositional storage selection uses current versions and preserves the fr
         try std.testing.expectEqualDeep(input[remaining_custody], output[remaining_custody]);
         try std.testing.expect(output[7].boolean != takes_left);
         try std.testing.expect(output[8].boolean == takes_left);
-        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try retired_access.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing.? }, try retired_access.executeChecked(allocator, &mapping, &input, &output, 1));
         const selected_occupancy: usize = if (takes_left) 13 else 14;
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(20) }, try borrowed.executeChecked(allocator, &mapping, &input, &output, 1));
         const permission: usize = if (takes_left) 9 else 10;
@@ -8319,7 +8335,7 @@ test "compositional storage selection uses current versions and preserves the fr
         try std.testing.expectEqual(!takes_left, reached_temporal_failure);
 
         try std.testing.expectEqualDeep(expected, try stale.executeChecked(allocator, &mapping, &input, &output, 1));
-        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try unknown.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing.? }, try unknown.executeChecked(allocator, &mapping, &input, &output, 1));
     }
 }
 
@@ -9492,5 +9508,52 @@ test "compositional projected observations distinguish position from version acr
         defer effect.deinit(a);
         const expected: EffectSummary.Outcome = if (sibling) .{ .failure = wrong } else if (renew) .{ .failure = stale } else .normal;
         try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &.{ 0, 0, 1, 2, 3, 3, 3, 3, 4, 4, 4, 4 }, &input, &output, 1));
+    }
+}
+
+test "compositional version checks follow only the selected field after a join" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation_snapshot }, .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 1, .kind = .value_generation },    .{ .region = 2, .kind = .value_generation },
+        .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
+        .{ .region = 3, .kind = .backing_valid },       .{ .region = 3, .kind = .value_generation },
+        .{ .region = 0, .kind = .control },
+    };
+    var arms: [2]EffectSummary = undefined;
+    var count: usize = 0;
+    defer for (arms[0..count]) |*arm| arm.deinit(a);
+    for (&arms, 0..) |*arm, i| {
+        var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+            .{ .operation = .{ .property = .{ .target = ports[8], .action = .{ .require = i == 1 } } } },
+            .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[0], .projection = ports[2 + i] }, .destination = 3 } } },
+        } };
+        arm.* = try EffectSummary.publishInstructions(a, &ports, &stream);
+        count += 1;
+    }
+    const branches = [_]EffectSummary.FlowEdge{ .{ .target = 1, .effect = &arms[0] }, .{ .target = 1, .effect = &arms[1] } };
+    var joined = try EffectSummary.closeFlow(a, &ports, &.{ &branches, &.{} }, 0, 1);
+    defer joined.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), joined.effects.items.len);
+    const stale: DiagnosticId = @enumFromInt(7);
+    // A missing backing diagnostic must never suppress a root check.
+    try std.testing.expectError(error.InvalidProperty, joined.effects.items[0].thenAccessInstructions(a, &.{
+        .{ .operation = .{ .access_observation = .{ .origin = ports[4], .use = .{ .observe = .{ .generation = ports[5], .backing = null, .temporal = stale } } } } },
+    }));
+    const left: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const right: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    const yes: EffectSummary.Value = .{ .boolean = true };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    for (0..2) |renew| {
+        var checked = try joined.effects.items[0].thenAccessInstructions(a, &.{
+            .{ .operation = .{ .property = .{ .target = ports[2 + renew], .action = .fresh } } },
+            .{ .operation = .{ .access_observation = .{ .origin = ports[4], .use = .{ .observe = .{ .generation = ports[7], .backing = null, .temporal = stale } } } } },
+        });
+        defer checked.deinit(a);
+        for (0..2) |selected| {
+            const input = [_]EffectSummary.Value{ left, yes, left, right, .absent_observation, left, yes, left, .{ .boolean = selected == 1 } };
+            const expected: EffectSummary.Outcome = if (selected == renew) .{ .failure = stale } else .normal;
+            try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &.{ 0, 0, 1, 2, 3, 3, 3, 3, 0 }, &input, &output, 1));
+        }
     }
 }

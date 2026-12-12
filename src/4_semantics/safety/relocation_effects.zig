@@ -861,6 +861,7 @@ pub const ReducedRelocations = struct {
                             try operations.append(allocator, .{ .operation = .{ .property = .{ .target = fieldVersion(slot.region), .source = fieldVersion(field), .action = .copy } } });
                             if (self.annotations) |annotations| try annotations.recordInitialization(allocator, write_site, true);
                         }
+                        if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;
                         var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                         try row.transitions.ensureUnusedCapacity(allocator, 1);
                         row.transitions.appendAssumeCapacity(.{ .target = edge.destination, .effect = try identity.publishOnInterface(allocator, &instructions) });
@@ -1333,6 +1334,7 @@ pub const ReducedRelocations = struct {
                                     try operations.appendSlice(allocator, &clearOwner(owner.?, false));
                                     try dischargeFields(allocator, boundary.items, value_ports.items, binding, &operations);
                                 }
+                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 row.transitions.appendAssumeCapacity(.{
@@ -1982,6 +1984,7 @@ pub const ReducedRelocations = struct {
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
                                 try self.requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions)) continue;
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
@@ -2014,6 +2017,7 @@ pub const ReducedRelocations = struct {
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
                                 try self.requirePlainValue(allocator, graph, selection.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions)) continue;
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
                             }
@@ -2485,15 +2489,19 @@ pub const ReducedRelocations = struct {
 
         fn checkSelection(allocator: std.mem.Allocator, slot: Snapshots.Slot, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const field = slot.selection.?.owner orelse return;
+            // The structural custody path still needs its position proof.
+            try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                .origin = .{ .region = slot.region, .kind = .reference_origin },
+                .use = .{ .observe = .{
+                    .generation = fieldVersion(slot.region),
+                    .backing = null,
+                    .temporal = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_generation_step),
+                } },
+            } } });
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, .{
                 .target = .{ .region = slot.region, .kind = .reference_origin },
                 .other = fieldVersion(field.region),
                 .action = .require_location,
-            });
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, .{
-                .target = fieldVersion(field.region),
-                .other = fieldVersion(slot.region),
-                .action = .{ .require_identity = true },
             });
         }
 

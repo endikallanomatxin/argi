@@ -221,7 +221,9 @@ pub const Instruction = struct {
 
         pub const Validation = struct {
             generation: Property,
-            backing: DiagnosticId,
+            /// Required for storage roots. Projected versions have a
+            /// separate parent observation that carries this obligation.
+            backing: ?DiagnosticId,
             temporal: DiagnosticId,
         };
     };
