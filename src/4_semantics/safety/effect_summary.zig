@@ -457,12 +457,12 @@ pub const EffectSummary = struct {
             return results.get(root).?;
         }
 
-        fn checkReceipt(self: *Builder, allocator: std.mem.Allocator, port: u32, available: bool, diagnostic: ?DiagnosticId) !bool {
+        fn checkAvailable(self: *Builder, allocator: std.mem.Allocator, port: u32, available: bool, diagnostic: ?DiagnosticId) !bool {
             return self.recordCheck(allocator, .{
                 .operand = try self.read(allocator, port, self.effect.ports),
                 .expected = !available,
                 .origin = diagnostic,
-                .other = try self.intern(allocator, .absent_receipt),
+                .other = try self.intern(allocator, if (self.effect.ports[port].kind.isCustody()) .vacant_custody else .absent_receipt),
             });
         }
 
@@ -1532,7 +1532,7 @@ pub const EffectSummary = struct {
                     const origin = coordinates.get(.{ .region = region, .kind = .acquisition_origin }) orelse return error.InvalidInterface;
                     const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse return error.InvalidInterface;
                     const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
-                    if (!try builder.checkReceipt(allocator, receipt, true, instruction.diagnostic))
+                    if (!try builder.checkAvailable(allocator, receipt, true, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
                     if (!try builder.requireVacantStorage(
                         allocator,
@@ -1653,7 +1653,7 @@ pub const EffectSummary = struct {
                         .set => |value| if (value) .yes else .no,
                         .fresh => fresh: {
                             if (property.kind != .acquisition_receipt) break :fresh try builder.fresh(allocator);
-                            if (!try builder.checkReceipt(allocator, port, false, instruction.diagnostic))
+                            if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
                                 return builder.sealTerminal(allocator);
                             break :fresh try builder.freshIdentity(allocator, .fresh_receipt);
                         },
@@ -1698,7 +1698,7 @@ pub const EffectSummary = struct {
                 },
                 .issue_receipt_if => {
                     const success = coordinates.get(operation.operand()) orelse return error.InvalidInterface;
-                    if (!try builder.checkReceipt(allocator, port, false, instruction.diagnostic))
+                    if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
                     const value = try builder.intern(allocator, .{ .select = .{
                         .control = true,
@@ -1714,18 +1714,18 @@ pub const EffectSummary = struct {
                     if (source == port) continue;
                     const value = try builder.read(allocator, source, ports);
                     const absent = try builder.intern(allocator, .absent_receipt);
-                    if (!try builder.checkReceipt(allocator, port, false, instruction.diagnostic))
+                    if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
                     try builder.write(allocator, source, property.kind, absent);
                     try builder.write(allocator, port, property.kind, value);
                 },
-                .require_receipt, .consume_receipt => {
+                .require_available, .consume_receipt => {
                     const available = switch (operation.action) {
-                        .require_receipt => |expected| expected,
+                        .require_available => |expected| expected,
                         .consume_receipt => true,
                         else => unreachable,
                     };
-                    if (!try builder.checkReceipt(allocator, port, available, instruction.diagnostic))
+                    if (!try builder.checkAvailable(allocator, port, available, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
                     if (operation.action == .consume_receipt)
                         try builder.write(allocator, port, property.kind, try builder.intern(allocator, .absent_receipt));
@@ -1761,7 +1761,7 @@ pub const EffectSummary = struct {
             const operations = [_]elementary.Instruction{
                 .{ .operation = .{ .property = .{
                     .target = receipt,
-                    .action = if (success) .fresh else .{ .require_receipt = false },
+                    .action = if (success) .fresh else .{ .require_available = false },
                 } }, .diagnostic = diagnostic },
                 .{ .operation = .{ .property = .{ .target = outcome, .action = .{ .set = success } } } },
             };
@@ -2554,7 +2554,7 @@ pub const EffectSummary = struct {
             if (staged and current.has_normal_exit) {
                 for (access.use.write.operands) |operand| switch (operand.operation) {
                     .property => |property| switch (property.action) {
-                        .require, .require_identity, .require_receipt => {},
+                        .require, .require_identity, .require_available => {},
                         else => return error.UnsupportedProjection,
                     },
                     .access_observation => |nested| if (nested.use == .write) return error.UnsupportedProjection,
@@ -3100,7 +3100,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_identity, .require_receipt => {},
+                .require, .require_identity, .require_available => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -4026,7 +4026,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_identity, .require_receipt, .consume_receipt, .move_receipt => @enumFromInt(self.operations.items.len),
+                .require, .require_identity, .require_available, .consume_receipt, .move_receipt => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -7899,7 +7899,7 @@ test "compositional receipt branches follow the transferred value" {
 
     for ([_]bool{ false, true }) |available| {
         block.operations.clearRetainingCapacity();
-        try block.emit(allocator, destination, .{ .require_receipt = available });
+        try block.emit(allocator, destination, .{ .require_available = available });
         if (available) try block.emit(allocator, destination, .consume_receipt);
         var consumer = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
         defer consumer.deinit(allocator);

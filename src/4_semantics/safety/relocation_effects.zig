@@ -225,7 +225,7 @@ pub const ReducedRelocations = struct {
                 }
                 if (node.content != .struct_field_access) continue;
                 const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
-                if (!leaf.observesStorage()) continue;
+                if (!leaf.observesStorage() and !value_shape.containsCustody(graph, node.ty.?)) continue;
                 const receiver = graph.node(try peelFields(graph, site.*, null)).content;
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;
@@ -632,9 +632,8 @@ pub const ReducedRelocations = struct {
                 if (block.action != .statement) continue;
                 // Boundary discovery must not reject an unreachable call.
                 const cleanup = (cleanupAt(graph, block.action.statement) catch continue) orelse continue;
-                if (cleanup.storage != .binding) continue;
-                const binding = cleanup.storage.binding;
-                if (ownerRegion(boundary.items, value_ports.items, binding) == null) continue;
+                const binding = cleanup.ownerBinding() orelse continue;
+                if (cleanup.storage == .binding and ownerRegion(boundary.items, value_ports.items, binding) == null) continue;
                 const entry = try owner_slots.getOrPut(allocator, binding);
                 if (entry.found_existing) continue;
                 entry.value_ptr.* = @intCast(ports.items.len);
@@ -727,7 +726,7 @@ pub const ReducedRelocations = struct {
                                         return error.UnsupportedAcquisition;
                                     try appendAccessCheck(allocator, &sites, &operations, site, DiagnosticSite.receipt_vacancy_step, .{
                                         .target = acquisition.receipt,
-                                        .action = .{ .require_receipt = false },
+                                        .action = .{ .require_available = false },
                                     });
                                     try operations.append(allocator, booleanWrite(acquisition.outcome, false));
                                 }
@@ -799,6 +798,8 @@ pub const ReducedRelocations = struct {
                                     self.failure = .{ .function = function, .site = argument.value };
                                 };
                                 const operand = graph.node(argument.value);
+                                if (operand.content == .binding_use)
+                                    try requireIntact(allocator, graph, boundary.items, operand.content.binding_use, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
                                 if (ownerBorrow(graph, &owner_slots, ports.items, argument.value)) |borrow| {
                                     const shape = value_shape.describe(graph, operand.ty orelse return error.UnsupportedBody);
                                     if (shape != .reference or shape.reference.mutability != .read_only) return error.UnsupportedBody;
@@ -901,7 +902,8 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 if (formal.property.kind == .value_custody or formal.property.kind == .value_occupied) {
-                                    const binding = try moveBinding(graph, argument);
+                                    const through = formal.projections.len != 0 and formal.projections[0] == .dereference;
+                                    const binding = if (through) try relocation.forwardedBinding(graph, argument) else try moveBinding(graph, argument);
                                     const leaf = findValuePort(value_ports.items, binding, formal.projections, formal.property.kind) orelse
                                         findValuePort(boundary.items, binding, formal.projections, formal.property.kind) orelse return error.UnsupportedBody;
                                     slot.* = try propertyCoordinate(ports.items, leaf.property);
@@ -1089,10 +1091,15 @@ pub const ReducedRelocations = struct {
                         if (destruction) |plan| {
                             var cleanup = plan;
                             const explicit = node == .function_call;
-                            if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
-                            const binding = cleanup.storage.binding;
-                            const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup;
-                            const owner = ownerPorts(region);
+                            if (cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
+                            const binding = cleanup.ownerBinding() orelse return error.UnsupportedCleanup;
+                            const arena = edge_arena.allocator();
+                            const through = cleanup.storage == .projected;
+                            if (through and !explicit) return error.UnsupportedCleanup;
+                            var activation_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer activation_ops.deinit(allocator);
+                            var path: std.ArrayList(Projection) = .empty;
+                            const owner = if (through) null else ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup);
                             if (block.cleanup == .field) {
                                 const field = graph.auto_deinit_fields.items[block.cleanup.field];
                                 cleanup.deinit_fn = field.deinit_fn;
@@ -1101,22 +1108,41 @@ pub const ReducedRelocations = struct {
                             }
                             var cleanup_site = statement;
                             const publication = try self.cleanupPublication(cleanup, &cleanup_site);
-                            var activation = guardInstruction(owner[1], true);
-                            if (explicit) {
-                                if (publication == null) return error.UnsupportedCleanup;
-                                activation.diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.destroy_occupancy_step);
-                                if (self.annotations) |annotations| {
-                                    const arguments = try relocation.completedArguments(graph, cleanup.input.?);
+                            if (explicit and publication == null) return error.UnsupportedCleanup;
+                            if (explicit or block.cleanup == .field and publication != null) {
+                                const arguments = try relocation.completedArguments(graph, cleanup.input.?);
+                                const address = graph.node(arguments[0].value).content;
+                                if (address != .address_of) return error.UnsupportedCleanup;
+                                const place = try StorageOperand.resolvePlace(graph, address.address_of, .{ .allocator = arena, .reverse = &path });
+                                const base = if (through) blk: {
+                                    if (place != .indirect) return error.UnsupportedCleanup;
+                                    try path.append(arena, .dereference);
+                                    const parent = try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
+                                    try requireObservationAccess(allocator, parent, statement, true, true, &sites, &activation_ops);
+                                    break :blk place.indirect;
+                                } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
+                                if (try relocation.forwardedBinding(graph, base) != binding) return error.UnsupportedCleanup;
+                                std.mem.reverse(Projection, path.items);
+                                if (through) try requireIntact(allocator, graph, boundary.items, binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
+                                if (explicit) if (self.annotations) |annotations| {
                                     try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = arguments[0].value });
-                                }
+                                };
                             }
+                            if (explicit and !through) try appendAccessCheck(allocator, &sites, &activation_ops, statement, DiagnosticSite.destroy_occupancy_step, booleanCheck(owner.?[1].region, .value_occupied));
+                            const custody = if (path.items.len == 0) owner.?[0] else blk: {
+                                const leaf = findValuePort(value_ports.items, binding, path.items, .value_custody) orelse
+                                    findValuePort(boundary.items, binding, path.items, .value_custody) orelse return error.UnsupportedCleanup;
+                                break :blk leaf.property;
+                            };
                             const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
                             if (block.cleanup == .finish or trivial) {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                if (explicit) try operations.append(allocator, activation);
-                                if (block.cleanup != .field) {
-                                    try operations.appendSlice(allocator, &clearOwner(owner, false));
+                                try operations.appendSlice(allocator, activation_ops.items);
+                                if (through) {
+                                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = custody, .action = .clear_custody } } });
+                                } else if (block.cleanup != .field) {
+                                    try operations.appendSlice(allocator, &clearOwner(owner.?, false));
                                     try dischargeFields(allocator, boundary.items, value_ports.items, binding, &operations);
                                 }
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -1129,31 +1155,19 @@ pub const ReducedRelocations = struct {
                             }
                             if (publication) |callee| {
                                 const effects = callee.effects.effects.items;
-                                const arena = edge_arena.allocator();
                                 const arguments = try relocation.completedArguments(graph, cleanup.input.?);
-                                const custody = if (block.cleanup == .field) projected: {
-                                    const address = graph.node(arguments[0].value).content;
-                                    if (address != .address_of) return error.UnsupportedCleanup;
-                                    var path: std.ArrayList(Projection) = .empty;
-                                    const place = try StorageOperand.resolvePlace(graph, address.address_of, .{ .allocator = arena, .reverse = &path });
-                                    if (place != .direct or path.items.len == 0) return error.UnsupportedCleanup;
-                                    const root = graph.node(place.direct).content;
-                                    if (root != .binding_use or root.binding_use != binding) return error.UnsupportedCleanup;
-                                    std.mem.reverse(Projection, path.items);
-                                    const source = ValueSource{ .site = place.direct, .path = path.items };
-                                    break :projected try source.property(graph, boundary.items, value_ports.items, .value_custody);
-                                } else owner[0];
                                 const start = owner_slots.get(binding) orelse return error.UnsupportedCleanup;
                                 const receiver_ports = ports.items[start..][0..owner_slot_width];
                                 const receiver = receiver_ports[0].region;
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
-                                const open = [_]effect_instruction.Instruction{activation} ++
-                                    openReceiver(receiver, true) ++ moveCustody(custody, .{
+                                const open = openReceiver(receiver, true) ++ moveCustody(custody, .{
                                     .{ .region = receiver, .kind = .custody },
                                     .{ .region = receiver, .kind = .occupancy },
                                 });
                                 var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                try arguments_ops.appendSlice(arena, activation_ops.items);
+                                if (!explicit) try arguments_ops.append(arena, guardInstruction(owner.?[1], true));
                                 try arguments_ops.appendSlice(arena, &open);
                                 const mapping = try arena.alloc(u32, callee.inputs.len);
                                 var origins: std.ArrayList(?Property) = .empty;
@@ -1162,6 +1176,14 @@ pub const ReducedRelocations = struct {
                                         slot.* = for (receiver_ports, 0..) |actual, offset| {
                                             if (actual.kind == formal.property.kind) break start + @as(u32, @intCast(offset));
                                         } else return error.UnsupportedCleanup;
+                                        continue;
+                                    }
+                                    if (formal.property.kind == .value_custody) {
+                                        if (formal.projections[0] != .dereference) return error.UnsupportedCleanup;
+                                        const selected = try std.mem.concat(arena, Projection, &.{ path.items, formal.projections[1..] });
+                                        const leaf = findValuePort(value_ports.items, binding, selected, .value_custody) orelse
+                                            findValuePort(boundary.items, binding, selected, .value_custody) orelse return error.UnsupportedCleanup;
+                                        slot.* = try propertyCoordinate(ports.items, leaf.property);
                                         continue;
                                     }
                                     const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, arguments[0].value, formal.projections, true);
@@ -1176,8 +1198,8 @@ pub const ReducedRelocations = struct {
                                 // Resolve stored observations only after the occupancy
                                 // guard. A moved receiver has no destructor call.
                                 var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                if (block.cleanup != .field) {
-                                    try retirement.append(arena, booleanWrite(owner[1], false));
+                                if (!through and block.cleanup != .field) {
+                                    try retirement.append(arena, booleanWrite(owner.?[1], false));
                                     try dischargeFields(arena, boundary.items, value_ports.items, binding, &retirement);
                                 }
                                 try retirement.appendSlice(arena, &.{
@@ -1201,7 +1223,7 @@ pub const ReducedRelocations = struct {
                                     });
                                 }
                                 if (explicit) continue;
-                                const vacant = try publishGuard(allocator, &identity, owner[1], false);
+                                const vacant = try publishGuard(allocator, &identity, owner.?[1], false);
                                 row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
                             } else {
                                 const variants = if (cleanup.deinit_fn == null)
@@ -1212,13 +1234,13 @@ pub const ReducedRelocations = struct {
                                 defer operations.deinit(allocator);
                                 const diagnostic = try recordDiagnostic(allocator, &sites, cleanup_site, unsupported_cleanup_step);
                                 if (variants) |range| {
-                                    var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner[1], false)} };
+                                    var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner.?[1], false)} };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                                     row.transitions.appendAssumeCapacity(.{
                                         .effect = try identity.publishOnInterface(allocator, &vacant_stream),
                                         .target = edge.destination,
                                     });
-                                    try operations.append(allocator, guardInstruction(owner[1], true));
+                                    try operations.append(allocator, guardInstruction(owner.?[1], true));
                                     for (graph.variants.items[range.start..][0..range.len], 0..) |variant, ordinal| {
                                         const payload = variant.payload_type orelse continue;
                                         if (!value_shape.containsCustody(graph, payload)) continue;
@@ -1227,9 +1249,9 @@ pub const ReducedRelocations = struct {
                                         check.diagnostic = diagnostic;
                                         try operations.append(allocator, check);
                                     }
-                                    try operations.appendSlice(allocator, &clearOwner(owner, false));
+                                    try operations.appendSlice(allocator, &clearOwner(owner.?, false));
                                 } else {
-                                    var check = guardInstruction(owner[1], false);
+                                    var check = guardInstruction(owner.?[1], false);
                                     check.diagnostic = diagnostic;
                                     try operations.append(allocator, check);
                                 }
@@ -1330,7 +1352,7 @@ pub const ReducedRelocations = struct {
                                             dependency = .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
                                         } else try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.receipt_required_step, .{
                                             .target = receipt,
-                                            .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_receipt = true },
+                                            .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_available = true },
                                         });
                                     }
                                     if (transfer.observed_storage_input) |ordinal| {
@@ -1541,10 +1563,10 @@ pub const ReducedRelocations = struct {
                                             for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
                                                 for (layout) |leaf| {
                                                     if (leaf.binding != binding or leaf.property.kind != .acquisition_receipt) continue;
-                                                    if (!try receiptWriteMayOverlap(graph, graph.binding(binding).ty, path.items, leaf.projections)) continue;
+                                                    if (!try pathsMayOverlap(graph, graph.binding(binding).ty, path.items, leaf.projections)) continue;
                                                     try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_vacancy_step, .{
                                                         .target = leaf.property,
-                                                        .action = .{ .require_receipt = false },
+                                                        .action = .{ .require_available = false },
                                                     });
                                                 }
                                             }
@@ -1569,7 +1591,8 @@ pub const ReducedRelocations = struct {
                                     return error.UnsupportedBody;
                                 const projected = path.items.len != 0;
                                 var selected_type = pointer.pointer.child;
-                                while (path.pop()) |projection| {
+                                std.mem.reverse(Projection, path.items);
+                                for (path.items) |projection| {
                                     // An indirect write cannot silently preserve a stored
                                     // observation after mutating its address representation.
                                     if (projection == .field and (!recordHasIndependentFields(graph, selected_type) or
@@ -1586,6 +1609,11 @@ pub const ReducedRelocations = struct {
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
                                 const origin = reference.originProperty();
                                 const region = reference.region;
+                                for (boundary.items) |root| {
+                                    if (root.property.region != region or root.property.kind != .generation or root.projections.len != 0) continue;
+                                    try requireIntact(allocator, graph, boundary.items, root.binding, path.items, statement, DiagnosticSite.write_occupancy_step, &sites, &operations);
+                                    break;
+                                }
                                 if (origin == null)
                                     try requireLiveObservation(allocator, reference, statement, .write, &sites, &operations);
                                 var operands: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1642,7 +1670,7 @@ pub const ReducedRelocations = struct {
                                     const coordinate = locals.get(local) orelse return error.UnsupportedAcquisition;
                                     var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
                                         .{
-                                            .operation = .{ .property = .{ .target = acquisition.receipt, .action = .{ .require_receipt = false } } },
+                                            .operation = .{ .property = .{ .target = acquisition.receipt, .action = .{ .require_available = false } } },
                                             .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.receipt_vacancy_step),
                                         },
                                         booleanWrite(ports.items[coordinate], false),
@@ -2066,8 +2094,16 @@ pub const ReducedRelocations = struct {
             const address = graph.node(arguments[0].value).content;
             if (address != .address_of) return error.UnsupportedCleanup;
             const target = graph.node(address.address_of).content;
-            if (target != .binding_use) return error.UnsupportedCleanup;
-            return .{ .storage = .{ .binding = target.binding_use }, .deinit_fn = call.callee, .input = call.input };
+            const storage: @FieldType(Graph.AutoDeinit, "storage") = if (target == .binding_use)
+                .{ .binding = target.binding_use }
+            else projected: {
+                const place = try StorageOperand.resolvePlace(graph, address.address_of, null);
+                if (place != .indirect or target != .struct_field_access) return error.UnsupportedCleanup;
+                const base = graph.node(place.indirect).content;
+                if (base != .binding_use) return error.UnsupportedCleanup;
+                break :projected .{ .projected = .{ .binding = base.binding_use, .target = address.address_of } };
+            };
+            return .{ .storage = storage, .deinit_fn = call.callee, .input = call.input };
         }
 
         fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit, failure_site: *Site) !?*const FlowPublication {
@@ -2103,7 +2139,7 @@ pub const ReducedRelocations = struct {
                 // Consumption of the receiver grants no right to consume
                 // or replace the referents of its fields.
                 if (port.projections[0] != .dereference) return null;
-                if (try projectsAddress(graph, port)) continue;
+                if (port.property.kind == .value_custody or try projectsAddress(graph, port)) continue;
                 for (effects) |*effect| {
                     if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
                 }
@@ -2340,11 +2376,22 @@ pub const ReducedRelocations = struct {
                 whole_owner: bool,
                 side: ReferenceBoundary,
 
+                fn project(self: @This(), path: []const Projection) ![]const Projection {
+                    const depth: usize = switch (self.side) {
+                        .input, .result => 0,
+                        .through => |count| count,
+                    };
+                    const projections = try self.paths.alloc(Projection, path.len + depth);
+                    @memset(projections[0..depth], .dereference);
+                    @memcpy(projections[depth..], path);
+                    return projections;
+                }
+
                 pub fn visit(self: @This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     const leaf = value_shape.Value.fromType(self.graph, leaf_ty);
                     // The active payload uses the envelope's root. Independent
                     // owned fields retain their own identities at their paths.
-                    if (self.whole_owner and self.side != .through and path.len != 0 and
+                    if (self.whole_owner and path.len != 0 and
                         path[path.len - 1] == .field and value_shape.containsCustody(self.graph, leaf_ty))
                     {
                         const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
@@ -2354,7 +2401,7 @@ pub const ReducedRelocations = struct {
                         try self.boundary.append(self.allocator, .{
                             .binding = self.binding,
                             .property = property,
-                            .projections = try self.paths.dupe(Projection, path),
+                            .projections = try self.project(path),
                         });
                     }
                     if (shape == .record and !leaf.carries_address) return true;
@@ -2367,13 +2414,7 @@ pub const ReducedRelocations = struct {
                     if (!leaf.observesStorage() and !plain) return false;
                     const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                     self.next_region.* += 1;
-                    const depth: usize = switch (self.side) {
-                        .input, .result => 0,
-                        .through => |count| count,
-                    };
-                    const projections = try self.paths.alloc(Projection, path.len + depth);
-                    @memset(projections[0..depth], .dereference);
-                    @memcpy(projections[depth..], path);
+                    const projections = try self.project(path);
                     if (plain) {
                         const property: Property = .{ .region = region, .kind = .local_control };
                         try self.ports.append(self.allocator, property);
@@ -2484,7 +2525,7 @@ pub const ReducedRelocations = struct {
                                 if (port.binding != binding or port.property.kind != .acquisition_receipt) continue;
                                 try appendAccessCheck(allocator, sites, &postconditions, value, DiagnosticSite.receipt_vacancy_step, .{
                                     .target = port.property,
-                                    .action = .{ .require_receipt = false },
+                                    .action = .{ .require_available = false },
                                 });
                             }
                         }
@@ -2618,7 +2659,7 @@ pub const ReducedRelocations = struct {
                 try operations.append(allocator, .{ .operation = .{ .property = .{ .target = destination, .source = operand, .action = .copy } } });
         }
 
-        fn receiptWriteMayOverlap(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, write: []const Projection, receipt: []const Projection) !bool {
+        fn pathsMayOverlap(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, write: []const Projection, receipt: []const Projection) !bool {
             var parent = ty;
             for (write[0..@min(write.len, receipt.len)], receipt[0..@min(write.len, receipt.len)]) |left, right| {
                 if (left != .field or right != .field or !recordHasIndependentFields(graph, parent)) return true;
@@ -3103,7 +3144,7 @@ pub const ReducedRelocations = struct {
                                 if (acquisitions.get(node.?.binding_use)) |acquisition| {
                                     try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_required_step, .{
                                         .target = acquisition.receipt,
-                                        .action = .{ .require_receipt = true },
+                                        .action = .{ .require_available = true },
                                     });
                                     break :receipt acquisition.receipt;
                                 }
@@ -3113,7 +3154,7 @@ pub const ReducedRelocations = struct {
                         try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_vacancy_step, .{
                             .target = target,
                             .source = receipt,
-                            .action = if (receipt != null) .move_receipt else .{ .require_receipt = false },
+                            .action = if (receipt != null) .move_receipt else .{ .require_available = false },
                         });
                     },
                     else => unreachable,
@@ -3389,6 +3430,20 @@ pub const ReducedRelocations = struct {
             _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, operand, operand, .observe, sites, operations);
         }
 
+        // A whole-slot occupancy proof does not cover a subobject consumed
+        // through its owner. Only intersecting custody paths constrain a use.
+        fn requireIntact(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            for (boundary) |leaf| {
+                if (leaf.binding != binding or leaf.property.kind != .value_custody or leaf.projections.len < 2 or leaf.projections[0] != .dereference) continue;
+                const child = value_shape.projectedType(graph, graph.binding(binding).ty, .dereference) orelse return error.UnsupportedBody;
+                if (!try pathsMayOverlap(graph, child, path, leaf.projections[1..])) continue;
+                try appendAccessCheck(allocator, sites, operations, site, step, .{
+                    .target = leaf.property,
+                    .action = .{ .require_available = true },
+                });
+            }
+        }
+
         fn requireStorageAccess(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
@@ -3403,6 +3458,15 @@ pub const ReducedRelocations = struct {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations);
             try requireObservationAccess(allocator, reference, site, true, writable, sites, operations);
+            for (boundary) |root| {
+                if (root.property.region != reference.region or root.property.kind != .generation or root.projections.len != 0) continue;
+                var path: std.ArrayList(Projection) = .empty;
+                defer path.deinit(allocator);
+                _ = try StorageOperand.resolvePlace(graph, site, .{ .allocator = allocator, .reverse = &path });
+                std.mem.reverse(Projection, path.items);
+                try requireIntact(allocator, graph, boundary, root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
+                break;
+            }
         }
 
         fn requireObservationAccess(
@@ -3832,7 +3896,7 @@ pub const ReducedRelocations = struct {
                         try traversed.put(allocator, node.binding_use, {});
                         break;
                     }
-                } else if (shape == .reference and value_shape.containsObservation(graph, shape.reference.child))
+                } else if (shape == .reference and (value_shape.containsObservation(graph, shape.reference.child) or value_shape.containsCustody(graph, shape.reference.child)))
                     try traversed.put(allocator, node.binding_use, {});
             }
         }

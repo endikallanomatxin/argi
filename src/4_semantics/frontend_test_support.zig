@@ -2693,6 +2693,51 @@ test "production compositional safety requires a live opaque anchor without reti
     });
 }
 
+test "production compositional safety consumes only the projected owner" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.counter: $&Int32, .digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
+        \\    self&.counter& = self&.counter& * 10 + self&.digit
+        \\})
+        \\Pair := (.left: Item, .right: Item)
+        \\destroy_left := (.p: $&Pair) -> () { deinit(.self = $&p&.left) }
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    alias ::= self
+        \\    destroy_left(.p = self)
+    ;
+    const suffix =
+        \\    deinit(.self = $&self&.right)
+        \\})
+        \\Box := (.pair: Pair)
+        \\implement Deinit#(Box) (.deinit = (.self: $&Box) -> () { deinit(.self = $&self&.pair) })
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    if true {
+        \\        pair: Pair = (.left = (.counter = $&count, .digit = 4), .right = (.counter = $&count, .digit = 2))
+        \\        moved: Box = (.pair = ~pair)
+        \\    }
+        \\    status_code = count
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "field_cleanup_order",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= alias&.right.digit\n" ++ suffix }},
+    }, .{}));
+    inline for (.{
+        .{ "double", "deinit(.self = $&self&.left)", "cannot destroy a value in an empty slot" },
+        .{ "read", "read ::= alias&.left.digit", "cannot read an uninitialized value" },
+        .{ "write", "self&.left.digit = 3", "cannot write a field or element of an uninitialized value" },
+    }) |case| {
+        _ = try environment.check(.{
+            .name = "field_cleanup_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    " ++ case[1] ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = case[2] },
+        });
+    }
+}
+
 test "production compositional safety requires explicit cleanup and skips subsequent lexical cleanup" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
