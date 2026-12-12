@@ -237,7 +237,7 @@ pub const ReducedRelocations = struct {
 
             var receipt_nodes = body_nodes.keyIterator();
             while (receipt_nodes.next()) |site| {
-                const demand = (try storageCapabilityOperand(graph, site.*, .boundary)) orelse continue;
+                const demand = (try storageCapabilityOperand(graph, site.*)) orelse continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 const binding = (try capabilityPlace(graph, allocator, demand, &path)) orelse continue;
@@ -656,7 +656,7 @@ pub const ReducedRelocations = struct {
                                 continue;
                             }
                         };
-                        if (try resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
+                        if (try resolveCall(graph, call_site, write == null and statement_site == call_site, boundary.items, &snapshots, allocator)) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1225,18 +1225,6 @@ pub const ReducedRelocations = struct {
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
                             const node = graph.node(statement).content;
-                            if (try storageCapabilityOperand(graph, statement, .require)) |demand| {
-                                const receipt = try resolveCapability(graph, allocator, demand, &acquisitions, boundary.items, value_ports.items);
-                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                defer operations.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, demand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_required_step, .{
-                                    .target = receipt,
-                                    .action = .{ .require_receipt = true },
-                                });
-                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-                                break :blk try identity.publishOnInterface(allocator, &stream);
-                            }
                             const primitive_call = if (node == .binding_declaration) result: {
                                 const initializer = graph.binding(node.binding_declaration).initialization orelse break :result null;
                                 break :result checkedObservationCall(graph, callProjection(graph, initializer).site);
@@ -1248,9 +1236,12 @@ pub const ReducedRelocations = struct {
                                 const transfer = registry.forPrimitive(primitive);
                                 const discarded_observation = transfer.value == .allocation_slot and function_info.output.len == 1;
                                 const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.normal_return_fact != null;
-                                if ((discarded_observation or guard) and transfer.input == .none and transfer.opaque_state == .none and
-                                    transfer.requires_storage_input == null and transfer.consumes_storage_input == null)
-                                {
+                                // An inherited range has no independent custody. When
+                                // its raw result is discarded the parent must still be
+                                // live and the acquisition must still be consumed.
+                                const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
+                                const attach = node == .function_call and transfer.value == .inherited_storage and function_info.output.len == 1;
+                                if ((discarded_observation or guard or receipt_check or attach) and transfer.input == .none and transfer.opaque_state == .none) {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try relocation.completedArguments(graph, call.input);
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1268,6 +1259,14 @@ pub const ReducedRelocations = struct {
                                             return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
                                         try requireStorageRead(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
+                                    }
+                                    if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
+                                        const demand = try primitiveArgument(graph, formals, arguments, ordinal);
+                                        const receipt = try resolveCapability(graph, allocator, demand, &acquisitions, boundary.items, value_ports.items);
+                                        try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.receipt_required_step, .{
+                                            .target = receipt,
+                                            .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_receipt = true },
+                                        });
                                     }
                                     // Keep entry obligations independently of
                                     // the discarded value or assertion fact.
@@ -3129,23 +3128,14 @@ pub const ReducedRelocations = struct {
             return port.property;
         }
 
-        fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site, mode: enum { boundary, require }) !?Site {
+        fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Site {
             const node = graph.node(site).content;
             if (node != .function_call or node.function_call.callee_value != null) return null;
             const call = node.function_call;
             const function = graph.function(call.callee);
             const registry = @import("../primitives/registry.zig");
             const transfer = registry.forPrimitive(function.safety_primitive);
-            const ordinal = switch (mode) {
-                .boundary => transfer.requires_storage_input orelse transfer.consumes_storage_input orelse return null,
-                .require => transfer.requires_storage_input orelse return null,
-            };
-            // Interface discovery records which input carries the receipt.
-            // Lowering remains responsible for all effects of the primitive.
-            if (mode == .require and (transfer.value != .empty or transfer.input != .none or transfer.opaque_state != .none or
-                transfer.consumes_storage_input != null or transfer.required_live_inputs.len != 0 or function.output.len != 0 or
-                (registry.memoryAccesses(function.safety_primitive) orelse return error.UnsupportedAcquisition).len != 0))
-                return error.UnsupportedAcquisition;
+            const ordinal = transfer.requires_storage_input orelse transfer.consumes_storage_input orelse return null;
             const arguments = try selectedCallArguments(graph, call.input, function.input);
             const formals = graph.fields.items[function.input.start..][0..function.input.len];
             return try primitiveArgument(graph, formals, arguments, ordinal);
@@ -3188,7 +3178,7 @@ pub const ReducedRelocations = struct {
             return .{ .binding = binding, .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 
-        fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
+        fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, discarded: bool, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
             const node = graph.node(site).content;
             if (node == .function_call) {
                 const call = node.function_call;
@@ -3196,7 +3186,8 @@ pub const ReducedRelocations = struct {
                 const primitive = graph.function(call.callee).safety_primitive;
                 switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
                     .raw_storage => return error.UnsupportedAcquisition,
-                    .fresh_storage, .inherited_storage => return error.UnsupportedStorageEstablishment,
+                    .fresh_storage => return error.UnsupportedStorageEstablishment,
+                    .inherited_storage => if (!discarded) return error.UnsupportedStorageEstablishment,
                     else => {},
                 }
                 if (primitive != .none) return null;

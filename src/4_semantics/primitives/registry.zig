@@ -273,7 +273,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .native_allocated_storage => .{ .value = .raw_storage },
         .trusted_concurrent_view => .{ .value = .reference_copy },
         .establish_inherited_reference => .{ .value = .inherited_reference },
-        .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
+        .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 1 }} },
         .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 3 }} },
         .establish_allocation_slot => .{ .value = .allocation_slot, .required_live_inputs = AllocationSlotTransfer.required_live_inputs },
         .trust_disjoint_allocations => .{

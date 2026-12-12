@@ -2312,3 +2312,11 @@ retain the resulting custody on the region. Copying a raw pointer may carry
 its origin but must never duplicate custody or authorization. The separate
 legacy typed slot interface still projects the backing observation from an
 Allocation and remains to be replaced together with its backend consumers.
+
+Inherited storage offers a smaller complete transition when the returned
+raw pointer is discarded. The ordinary primitive lowering evaluates the
+arguments, validates the parent observation and consumes the acquisition
+receipt. It shares the same operand resolution and graph checks as a
+non-consuming capability demand. No byte load, new region custody or
+runtime tracking is implied. A retained result would also need to carry the
+parent dependency. That case and independent establishment remain unsupported.

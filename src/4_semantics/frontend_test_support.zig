@@ -1251,6 +1251,17 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\test_attach := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    trusted_establish_inherited_storage(.address = address, .root = root)
+        \\}
+        \\test_reattach := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    trusted_establish_inherited_storage(.address = address, .root = root)
+        \\    trusted_establish_inherited_storage(.address = address, .root = root) -- Already consumed.
+        \\}
         \\test_deferred_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -1301,6 +1312,41 @@ test "compositional safety checks deferred native acquisition outcomes" {
     core_file.code = extended;
     defer core_file.code = original;
 
+    _ = try environment.check(.{
+        .name = "attach",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_attach(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "attach_expired_parent",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent :: UInt8 = 0
+        \\    destination :: UInt8
+        \\    old := &parent
+        \\    relocate(.source = $&parent, .destination = $&destination)
+        \\    test_attach(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = old).reference)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference observes an expired storage generation" },
+    });
+    _ = try environment.check(.{
+        .name = "reattach",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_reattach(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "trusted_establish_inherited_storage(.address = address, .root = root) -- Already consumed." },
+    });
     _ = try environment.check(.{
         .name = "deferred_native_acquisition",
         .files = &.{.{ .path = "main.rg", .code =
