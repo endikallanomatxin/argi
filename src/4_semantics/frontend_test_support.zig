@@ -408,9 +408,13 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    _retire_storage(.storage = selected)
         \\    if twice { _require_storage_range(.storage = raw, .extent = 4, .address = address, .size = 4) }
         \\}
+        \\test_forward_release := (.provider: Virtual#(Deallocator)) -> (.result: Virtual#(Deallocator)) {
+        \\    result = provider
+        \\}
         \\test_region_loop := (.ffi: $&ForeignFunctionInterface, .root: &Any, .count: UIntNative) -> () {
         \\    heap :: CAllocator = (.ffi = ffi)
-        \\    release ::= Virtual#(Deallocator)($&heap)
+        \\    provider ::= Virtual#(Deallocator)($&heap)
+        \\    release ::= test_forward_release(.provider = provider).result
         \\    i :: UIntNative = 0
         \\    while i < count {
         \\        address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -2943,21 +2947,26 @@ test "production compositional safety binds known Virtual receiver effects" {
             \\}
         }},
     });
-    _ = try environment.check(.{
-        .name = "virtual_receiver_through_calls",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
-            \\forward := (.handle: Virtual#(Editor)) -> (.result: Virtual#(Editor)) {
-            \\    copy := handle
-            \\    result = copy
-            \\}
-            \\main := () -> () {
-            \\    cell :: Cell = (.number = 1)
-            \\    editor := Virtual#(Editor)($&cell)
-            \\    first := forward(.handle = editor).result
-            \\    second := forward(.handle = first).result
-            \\}
-        }},
-    });
+    inline for (.{ false, true }) |expired| {
+        _ = try environment.check(.{
+            .name = if (expired) "virtual_forward_expired" else "virtual_receiver_through_calls",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+                \\forward := (.handle: Virtual#(Editor)) -> (.result: Virtual#(Editor)) {
+                \\    copy := handle
+                \\    result = copy
+                \\}
+                \\main := () -> () {
+                \\    cell :: Cell = (.number = 1)
+                \\    editor := Virtual#(Editor)($&cell)
+                \\    first := forward(.handle = editor).result
+                \\    second := forward(.handle = first).result
+            ++ (if (expired) "\n    target :: Cell\n    relocate(.source = $&cell, .destination = $&target)" else "") ++ "\n" ++
+                \\    result := read(&second)
+                \\}
+            }},
+            .diagnostic = if (expired) .{ .message = "reference observes an expired storage generation" } else null,
+        });
+    }
     inline for (.{ true, false }) |left| inline for (.{ true, false }) |write| {
         _ = try environment.check(.{
             .name = if (write) (if (left) "virtual_write_left" else "virtual_write_right") else if (left) "virtual_selected_live" else "virtual_selected_vacant",

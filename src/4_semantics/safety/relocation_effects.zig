@@ -462,11 +462,14 @@ pub const ReducedRelocations = struct {
                     const stable_handle = binding.mutability == .constant or
                         (!(addressed.get(local) orelse false) and !reassigned.contains(local));
                     if (value_shape.describe(graph, binding.ty) == .virtual and !binding.deferred_initialization and
-                        stable_handle and (expression == .virtualize or expression == .binding_use))
+                        stable_handle and (expression == .virtualize or expression == .binding_use or
+                        graph.node(callProjection(graph, value).site).content == .function_call))
                     {
                         if (!snapshots.coordinates.contains(local)) {
                             const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
                             try snapshots.coordinates.put(allocator, local, region);
+                            if (expression != .virtualize and expression != .binding_use)
+                                try locals.put(allocator, local, @intCast(ports.items.len));
                             for (referencePorts(region)) |property| {
                                 try ports.append(allocator, property);
                                 try value_ports.append(allocator, .{ .binding = local, .property = property });
@@ -707,7 +710,7 @@ pub const ReducedRelocations = struct {
                                 continue;
                             }
                         };
-                        if (try resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
+                        if (try self.resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -3297,32 +3300,47 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn virtualDescriptor(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, snapshots: *Snapshots, binding: Graph.GlobalBindingId) !Graph.Virtualize {
+        fn virtualDescriptor(self: *Publisher, snapshots: *Snapshots, binding: Graph.GlobalBindingId) !Graph.Virtualize {
+            const allocator = self.lowering.allocator;
+            const graph = self.lowering.graph;
+            var path: std.ArrayList(Graph.GlobalBindingId) = .empty;
+            defer path.deinit(allocator);
             var current = binding;
-            // Each slot retains its own captured generation. This cache
-            // indexes only descriptor identities through stable value copies.
             const id = search: {
-                for (0..snapshots.coordinates.count()) |_| {
+                while (path.items.len < snapshots.coordinates.count()) {
                     if (snapshots.virtual_descriptors.get(current)) |id| break :search id;
-                    if (!snapshots.coordinates.contains(current)) return error.UnsupportedVirtual;
                     const slot = graph.binding(current);
-                    if (value_shape.describe(graph, slot.ty) != .virtual) return error.UnsupportedVirtual;
-                    const expression = graph.node(slot.initialization orelse return error.UnsupportedVirtual).content;
+                    if (!snapshots.coordinates.contains(current) or value_shape.describe(graph, slot.ty) != .virtual)
+                        return error.UnsupportedVirtual;
+                    try path.append(allocator, current);
+                    const initializer = slot.initialization orelse return error.UnsupportedVirtual;
+                    const expression = graph.node(initializer).content;
                     switch (expression) {
                         .virtualize => |id| break :search id,
                         .binding_use => |source| current = source,
-                        else => return error.UnsupportedVirtual,
+                        else => {
+                            // Only a whole handle forwarded from the same formal on
+                            // every returning path preserves the dispatch identity.
+                            const projection = callProjection(graph, initializer);
+                            const node = graph.node(projection.site).content;
+                            if (node != .function_call or node.function_call.callee_value != null) return error.UnsupportedVirtual;
+                            const call = node.function_call;
+                            const callee = try self.inferFlow(call.callee);
+                            if (projection.index >= callee.results.len) return error.InvalidInterface;
+                            const source = callee.exactReferenceSource(callee.results[projection.index]) orelse return error.UnsupportedVirtual;
+                            const formal = graph.binding(source.binding);
+                            if (source.projections.len != 0 or !@import("../global/types.zig").equal(graph, formal.ty, slot.ty))
+                                return error.UnsupportedVirtual;
+                            const arguments = try selectedCallArguments(graph, call.input, graph.function(call.callee).input);
+                            const argument = graph.node(try namedArgument(graph, arguments, formal.name)).content;
+                            if (argument != .binding_use) return error.UnsupportedVirtual;
+                            current = argument.binding_use;
+                        },
                     }
                 }
                 return error.UnsupportedVirtual;
             };
-            current = binding;
-            while (!snapshots.virtual_descriptors.contains(current)) {
-                try snapshots.virtual_descriptors.put(allocator, current, id);
-                const expression = graph.node(graph.binding(current).initialization.?).content;
-                if (expression != .binding_use) break;
-                current = expression.binding_use;
-            }
+            for (path.items) |slot| try snapshots.virtual_descriptors.put(allocator, slot, id);
             return graph.virtualizes.items[@intFromEnum(id)];
         }
 
@@ -3408,7 +3426,7 @@ pub const ReducedRelocations = struct {
             return .{ .binding = binding, .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 
-        fn resolveCall(graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
+        fn resolveCall(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
             const node = graph.node(site).content;
             if (node == .function_call) {
                 const call = node.function_call;
@@ -3429,7 +3447,7 @@ pub const ReducedRelocations = struct {
             const handle = graph.node(address.address_of).content;
             if (handle != .binding_use) return error.UnsupportedVirtual;
             const binding = handle.binding_use;
-            const descriptor = try virtualDescriptor(graph, allocator, snapshots, binding);
+            const descriptor = try self.virtualDescriptor(snapshots, binding);
             if (call.method_index >= descriptor.methods.len or call.method_index >= descriptor.safety_methods.len)
                 return error.InvalidInterface;
             const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + call.method_index];
