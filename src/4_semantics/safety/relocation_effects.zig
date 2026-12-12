@@ -1084,7 +1084,7 @@ pub const ReducedRelocations = struct {
                                         const literal = graph.node(update.operand).content.struct_value_literal;
                                         for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
                                             try self.lowerArgument(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, site_node.binding_declaration, update.operand, &.{}, false, &operations);
+                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, site_node.binding_declaration, update.operand, &.{}, false, &sites, &operations);
                                         _ = try transferReceiptLeaves(graph, allocator, &acquisitions, value_ports.items, site_node.binding_declaration, update.operand, &sites, &operations);
                                         const destination = ownerPorts(target.region);
                                         try operations.appendSlice(allocator, &.{
@@ -1132,7 +1132,7 @@ pub const ReducedRelocations = struct {
                                             }
                                         } else try operations.appendSlice(allocator, &clearOwner(destination, true));
                                         try operations.appendSlice(allocator, receipt_updates.items);
-                                        try writeChoiceObservations(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, variant, operand.choice_literal.payload, &operations);
+                                        try writeChoiceObservations(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, variant, operand.choice_literal.payload, &sites, &operations);
                                         for (0..variants.len) |tag_index| {
                                             const tag = ownerTag(boundary.items, value_ports.items, binding, @intCast(tag_index)) orelse return error.UnsupportedBody;
                                             try operations.append(allocator, booleanWrite(tag, tag_index == variant));
@@ -1172,7 +1172,7 @@ pub const ReducedRelocations = struct {
                                             .action = .move_receipt,
                                         });
                                     }
-                                    try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, graph.node(update.operand).content.move_value, &.{}, true, &operations);
+                                    try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, graph.node(update.operand).content.move_value, &.{}, true, &sites, &operations);
                                     for (0..ownerVariants(graph, graph.binding(binding).ty)) |variant| {
                                         try operations.append(allocator, .{ .operation = .{ .property = .{
                                             .target = ownerTag(boundary.items, value_ports.items, binding, @intCast(variant)) orelse return error.UnsupportedBody,
@@ -1192,7 +1192,7 @@ pub const ReducedRelocations = struct {
                                     if (update.field) |field| {
                                         const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, update.operand, &.{});
                                         const leaf = findValuePort(value_ports.items, binding, field, .reference_origin) orelse return error.UnsupportedBody;
-                                        try copyObservation(allocator, leaf.property.region, reference, &operations);
+                                        try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                     } else {
                                         const ty = graph.binding(binding).ty;
                                         if (value_shape.describe(graph, ty) == .record) {
@@ -1203,7 +1203,7 @@ pub const ReducedRelocations = struct {
                                                 try operations.append(allocator, booleanWrite(leaf.property, true));
                                             }
                                         }
-                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, update.operand, &.{}, false, &operations);
+                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, update.operand, &.{}, false, &sites, &operations);
                                         if (lexicalBindingRegion(&snapshots, binding)) |region| {
                                             const declaration = graph.binding(binding);
                                             if (graph.node(statement).content != .binding_declaration) return error.UnsupportedBody;
@@ -1476,7 +1476,7 @@ pub const ReducedRelocations = struct {
                                             .binding_use => try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{}),
                                             else => return error.UnsupportedVirtual,
                                         };
-                                        try copyObservation(allocator, region, reference, &operations);
+                                        try transportObservation(allocator, region, reference, initializer, &sites, &operations);
                                         if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
                                             continue;
                                         var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -1608,7 +1608,7 @@ pub const ReducedRelocations = struct {
                                         var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                         defer operations.deinit(allocator);
                                         try operations.append(allocator, guardInstruction(property.?, true));
-                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, selection.expression, &.{.{ .variant = variant }}, true, &operations);
+                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, selection.expression, &.{.{ .variant = variant }}, true, &sites, &operations);
                                         var receipt_path: std.ArrayList(Projection) = .empty;
                                         defer receipt_path.deinit(allocator);
                                         try receipt_path.append(allocator, .{ .variant = variant });
@@ -1636,7 +1636,7 @@ pub const ReducedRelocations = struct {
                                         var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                         defer operations.deinit(allocator);
                                         try operations.append(allocator, guardInstruction(property orelse return error.UnsupportedBody, tag));
-                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, selection.expression, &.{projection}, true, &operations);
+                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, selection.expression, &.{projection}, true, &sites, &operations);
                                         var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                         break :blk try identity.publishOnInterface(allocator, &stream);
                                     }
@@ -2170,10 +2170,7 @@ pub const ReducedRelocations = struct {
                 .address_of => {
                     const reference = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
                     if (reference.observation.kind != .generation) return error.UnsupportedBody;
-                    try reads.append(allocator, .{
-                        .operation = .{ .capture_storage = .{ .storage = reference.region, .observation = reference.region } },
-                        .diagnostic = try recordDiagnostic(allocator, sites, expression, DiagnosticSite.read_backing_step),
-                    });
+                    try transportObservation(allocator, reference.region, reference, expression, sites, reads);
                 },
                 .struct_field_access => {
                     if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
@@ -2219,6 +2216,7 @@ pub const ReducedRelocations = struct {
             operand: Site,
             prefix: []const Projection,
             owner_move: bool,
+            sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             var path: std.ArrayList(Projection) = .empty;
@@ -2232,7 +2230,7 @@ pub const ReducedRelocations = struct {
                     break :projected path.items;
                 };
                 const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, operand, projections, owner_move);
-                try copyObservation(allocator, leaf.property.region, reference, operations);
+                try transportObservation(allocator, leaf.property.region, reference, operand, sites, operations);
             }
         }
 
@@ -2245,6 +2243,7 @@ pub const ReducedRelocations = struct {
             binding: Graph.GlobalBindingId,
             variant: u32,
             payload: ?Site,
+            sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             for (values) |leaf| {
@@ -2259,13 +2258,26 @@ pub const ReducedRelocations = struct {
                 const node = graph.node(value).content;
                 const moved = node == .move_value;
                 const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) node.move_value else value, leaf.projections[1..], moved);
-                try copyObservation(allocator, leaf.property.region, reference, operations);
+                try transportObservation(allocator, leaf.property.region, reference, value, sites, operations);
             }
         }
 
-        fn copyObservation(allocator: std.mem.Allocator, region: u32, reference: ReferenceOperand, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            // A lexical origin can circulate inside its frame. Boundary
-            // projection rejects it when retained as an escaping result.
+        fn transportObservation(
+            allocator: std.mem.Allocator,
+            region: u32,
+            reference: ReferenceOperand,
+            site: Site,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
+            if (reference.observation.kind == .generation) {
+                try operations.append(allocator, .{
+                    .operation = .{ .capture_storage = .{ .storage = reference.region, .observation = region } },
+                    .diagnostic = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_backing_step),
+                });
+                return;
+            }
+            // Copy an existing observation without refreshing its snapshot.
             const origin_region = reference.bundle_region orelse reference.region;
             const sources = [3]Property{
                 .{ .region = origin_region, .kind = .reference_origin },

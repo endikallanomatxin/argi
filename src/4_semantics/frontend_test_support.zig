@@ -3303,6 +3303,18 @@ test "production compositional safety preserves returned lexical loans through c
         }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "capture_vacant_lexical_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\Record := (.loan: &Int32)
+            \\main := () -> (.status_code: Int32) {
+            \\    value :: Int32
+            \\    stored: Record = (.loan = &value)
+            \\    value = 7
+            \\    status_code = read_value(stored.loan)
+            \\}
+        }},
+    }, .{}));
     _ = try environment.check(.{
         .name = "read_expired_through_returned_loan",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
