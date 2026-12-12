@@ -814,6 +814,63 @@ pub const EffectSummary = struct {
             }, &cache);
         }
 
+        /// Substitute storage terms into an alias predicate. Both operands
+        /// follow the same edge when they test the same predicate. Memoize
+        /// pairs so sharing in the original decisions survives the graft.
+        fn graftStoragePredicate(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, left: Id, right: Id, arms: @FieldType(Node, "select")) !Id {
+            const Pair = struct { left: Id, right: Id };
+            var results: std.AutoHashMapUnmanaged(Pair, Id) = .empty;
+            defer results.deinit(allocator);
+            var pending: std.ArrayList(Pair) = .empty;
+            defer pending.deinit(allocator);
+            const root: Pair = .{ .left = left, .right = right };
+            try pending.append(allocator, root);
+            while (pending.items.len != 0) {
+                const pair = pending.items[pending.items.len - 1];
+                const lhs = self.effect.nodes.items[@intFromEnum(pair.left)];
+                const rhs = self.effect.nodes.items[@intFromEnum(pair.right)];
+                const value = value: {
+                    if (pair.left == pair.right) break :value arms.value;
+                    if (lhs == .select or rhs == .select) {
+                        var decision = if (lhs == .select) lhs.select else rhs.select;
+                        const key = predicateKey(self.effect.ports, decision);
+                        const yes: Pair = .{
+                            .left = self.followDecision(pair.left, key, true),
+                            .right = self.followDecision(pair.right, key, true),
+                        };
+                        const no: Pair = .{
+                            .left = self.followDecision(pair.left, key, false),
+                            .right = self.followDecision(pair.right, key, false),
+                        };
+                        decision.value = results.get(yes) orelse {
+                            try pending.append(allocator, yes);
+                            continue;
+                        };
+                        decision.fallback = results.get(no) orelse {
+                            try pending.append(allocator, no);
+                            continue;
+                        };
+                        break :value try self.stageCopiedTerm(allocator, copy, .{ .select = decision }, false, true, true);
+                    }
+                    var decision = arms;
+                    decision.read = lhs.storage_identity;
+                    decision.write = rhs.storage_identity;
+                    break :value try self.stageCopiedTerm(allocator, copy, .{ .select = decision }, false, true, true);
+                };
+                try results.put(allocator, pair, value);
+                _ = pending.pop();
+            }
+            return results.get(root).?;
+        }
+
+        fn boundStorageIdentity(self: *Builder, allocator: std.mem.Allocator, call: CallBinding, caller: *const EffectSummary, prior: *const TermCopy, binding: []const u32, formal: u32) !Id {
+            if (call.origin(formal)) |origin|
+                return self.readSelectedEntry(allocator, caller, prior, origin, .identity);
+            const port = binding[formal];
+            if (port >= self.effect.ports.len) return error.InvalidInterface;
+            return self.intern(allocator, .{ .storage_identity = port });
+        }
+
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
         fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding, prior: ?*const TermCopy) !TermCopy {
@@ -858,10 +915,15 @@ pub const EffectSummary = struct {
                         copy.translation.appendAssumeCapacity(value);
                         continue;
                     };
-                    // Alias decisions still name coordinates. A selected
-                    // value can replace an entry term, but not a coordinate in a predicate.
-                    if (node == .select and (options.origin(node.select.read) != null or options.origin(node.select.write) != null))
-                        return error.UnsupportedBody;
+                    if (node == .select and !node.select.control and
+                        (options.origin(node.select.read) != null or options.origin(node.select.write) != null))
+                    {
+                        const select = node.select;
+                        const left = try self.boundStorageIdentity(allocator, options, prefix.?, prior.?, binding.?, select.read);
+                        const right = try self.boundStorageIdentity(allocator, options, prefix.?, prior.?, binding.?, select.write);
+                        copy.translation.appendAssumeCapacity(try self.graftStoragePredicate(allocator, &copy, left, right, select));
+                        continue;
+                    }
                 }
                 var changed = false;
                 switch (node) {
@@ -8464,4 +8526,86 @@ test "compositional historical custody updates only its partition" {
     try std.testing.expectEqual(.normal, try rebound.executeChecked(allocator, &.{ 0, 0 }, &inputs, &outputs, 1));
     try std.testing.expectEqualDeep(one, outputs[0].historical_custody);
     try std.testing.expectEqualDeep(multiple, outputs[1].historical_custody);
+}
+
+test "compositional storage binds alias predicates across correlated selections" {
+    const allocator = std.testing.allocator;
+    const left: Property = .{ .region = 0, .kind = .reference_origin };
+    const right: Property = .{ .region = 1, .kind = .reference_origin };
+    const first: Property = .{ .region = 2, .kind = .reference_origin };
+    const second: Property = .{ .region = 3, .kind = .reference_origin };
+    const caller_ports = [_]Property{
+        left,                                            right,                                            first,                              second,
+        .{ .region = left.region, .kind = .generation }, .{ .region = right.region, .kind = .generation }, .{ .region = 4, .kind = .control }, .{ .region = 5, .kind = .control },
+    };
+    var caller_builder = try EffectSummary.Builder.init(allocator, &caller_ports, null);
+    errdefer caller_builder.effect.deinit(allocator);
+    defer caller_builder.deinitScratch(allocator);
+    const a = try caller_builder.intern(allocator, .{ .storage_identity = 0 });
+    const b = try caller_builder.intern(allocator, .{ .storage_identity = 1 });
+    const select_a = try caller_builder.intern(allocator, .{ .select = .{
+        .read = 6,
+        .write = 6,
+        .control = true,
+        .value = a,
+        .fallback = b,
+    } });
+    const select_b = try caller_builder.intern(allocator, .{ .select = .{
+        .read = 7,
+        .write = 7,
+        .control = true,
+        .value = a,
+        .fallback = b,
+    } });
+    for (&caller_ports, 0..) |property, port| {
+        const value = if (std.meta.eql(property, first))
+            select_a
+        else if (std.meta.eql(property, second))
+            select_b
+        else
+            try caller_builder.intern(allocator, .{ .input = @intCast(port) });
+        try caller_builder.appendOutput(allocator, value);
+    }
+    var caller = try caller_builder.seal(allocator);
+    caller_builder.effect = .{};
+    defer caller.deinit(allocator);
+
+    var callee_builder = try EffectSummary.Builder.init(allocator, &.{ left, right }, null);
+    errdefer callee_builder.effect.deinit(allocator);
+    defer callee_builder.deinitScratch(allocator);
+    const alias = try callee_builder.intern(allocator, .{ .select = .{
+        .read = 0,
+        .write = 1,
+        .value = .yes,
+        .fallback = .no,
+    } });
+    try callee_builder.appendCheck(allocator, .{ .operand = alias, .expected = false, .origin = @enumFromInt(17) });
+    for (0..2) |port| {
+        const value = try callee_builder.intern(allocator, .{ .input = @intCast(port) });
+        try callee_builder.appendOutput(allocator, value);
+    }
+    var callee = try callee_builder.seal(allocator);
+    callee_builder.effect = .{};
+    defer callee.deinit(allocator);
+
+    for ([_]?Property{ null, first, second }) |other| {
+        const call: EffectSummary.SelectedCall = .{
+            .coordinates = &.{ EffectSummary.discarded_result, 1 },
+            .origins = &.{ first, other },
+            .input_count = 2,
+        };
+        var result = try call.apply(allocator, &caller, &callee);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), result.checks.items.len);
+        for (0..8) |combination| {
+            const flag_a = combination & 1 != 0;
+            const flag_b = combination & 2 != 0;
+            const aliases = combination & 4 != 0;
+            const mapping = [_]u32{ 0, if (aliases) 0 else 1, 2, 3, 0, 1, 6, 7 };
+            const input = [_]bool{ false, false, false, false, false, false, flag_a, flag_b };
+            const expected = aliases or (if (other) |selected| flag_a == (if (std.meta.eql(selected, first)) flag_a else flag_b) else !flag_a);
+            const check = result.checks.items[0];
+            try std.testing.expectEqual(expected, result.evaluate(check.operand, &mapping, &input) != check.expected);
+        }
+    }
 }
