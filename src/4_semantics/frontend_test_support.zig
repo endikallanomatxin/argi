@@ -2881,6 +2881,42 @@ test "production compositional safety checks storage preservation before Virtual
     });
 }
 
+test "production compositional safety checks erased arguments through owner cleanup" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Sink#(.T: Type): Contract = (
+        \\    .put: (.self: &T, .item: &Int32, .offset: Int32) -> () where {}
+        \\)
+        \\Cell := (.number: Int32)
+        \\implement Sink#(Cell) (
+        \\    .put = (.self: &Cell, .item: &Int32, .offset: Int32) -> () {
+        \\        value := item& + offset
+        \\    }
+        \\)
+        \\Owner := (.sink: Virtual#(Sink), .item: &Int32, .offset: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () {
+        \\        put(&self&.sink, self&.item, self&.offset)
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    cell: Cell = (.number = 1)
+        \\    sink := Virtual#(Sink)(&cell)
+        \\    item :: Int32 = 42
+        \\    owner: Owner = (.sink = sink, .item = &item, .offset = 1)
+        \\    moved ::= ~owner
+    ;
+    inline for (.{ false, true }) |expired| {
+        _ = try environment.check(.{
+            .name = if (expired) "erased_stale_argument" else "erased_live_argument",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ (if (expired) "\n    target :: Int32\n    relocate(.source = $&item, .destination = $&target)" else "") ++ "\n}" }},
+            .diagnostic = if (expired) .{ .message = "reference observes an expired storage generation" } else null,
+        });
+    }
+}
+
 test "production compositional safety checks erased receiver requirements at dispatch" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

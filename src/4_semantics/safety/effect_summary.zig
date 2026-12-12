@@ -3848,21 +3848,21 @@ pub const EffectSummary = struct {
         };
     }
 
-    /// The erased caller supplies one readable, initialized receiver.
+    /// The caller supplies readable, initialized input regions.
     /// Check every obligation, including those on paths without an exit.
-    pub fn requiresOnlyReceiverRead(self: *const EffectSummary, receiver: u32) bool {
+    pub fn requiresOnlyReads(self: *const EffectSummary, input_count: usize) bool {
         for (self.checks.items) |check| {
             if (check.origin == null) continue;
             if (!check.expected) return false;
             const term = self.nodes.items[@intFromEnum(check.operand)];
             if (term != .input) return false;
             const property = self.ports[term.input];
-            if (property.region != receiver) return false;
+            if (term.input >= input_count) return false;
             if (check.other) |id| {
                 const other = self.nodes.items[@intFromEnum(id)];
                 if (other != .input) return false;
                 const peer = self.ports[other.input];
-                if (peer.region != receiver or !((property.kind == .generation and peer.kind == .generation_snapshot) or
+                if (other.input >= input_count or peer.region != property.region or !((property.kind == .generation and peer.kind == .generation_snapshot) or
                     (peer.kind == .generation and property.kind == .generation_snapshot))) return false;
             } else switch (property.kind) {
                 .occupancy, .read_authority, .backing_valid => {},

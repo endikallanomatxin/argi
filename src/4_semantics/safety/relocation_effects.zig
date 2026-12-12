@@ -718,10 +718,19 @@ pub const ReducedRelocations = struct {
                             const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
                             const handle = graph.node(dispatch.handle).content;
                             if (handle == .address_of and graph.node(handle.address_of).content == .struct_field_access) {
-                                try self.requireErasedRead(dispatch);
+                                const parameters = try self.requireErasedRead(dispatch);
+                                const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try requireStorageRead(allocator, graph, boundary.items, &snapshots, handle.address_of, call_site, &sites, &reads);
+                                for (arguments, 0..) |argument, ordinal| {
+                                    const ty = graph.fields.items[parameters.start + ordinal].ty;
+                                    if (ordinal == dispatch.self_input_index or value_shape.describe(graph, ty) == .reference) {
+                                        const pointer = if (ordinal == dispatch.self_input_index) handle.address_of else argument.value;
+                                        try requireStorageRead(allocator, graph, boundary.items, &snapshots, pointer, call_site, &sites, &reads);
+                                    } else {
+                                        try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    }
+                                }
                                 if (write) |update| {
                                     const target = ports.items[update.target];
                                     if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
@@ -3204,17 +3213,30 @@ pub const ReducedRelocations = struct {
             capture: ?struct { position: u32, reference: ReferenceOperand, place: ?Site } = null,
         };
 
-        fn requireErasedRead(self: *Publisher, call: Graph.VirtualCall) !void {
+        fn requireErasedRead(self: *Publisher, call: Graph.VirtualCall) !Graph.FieldRange {
             const graph = self.lowering.graph;
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
             const contract = method.safety_contract orelse return error.UnsupportedVirtual;
             const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
-            if (call.self_permission != .read_only or method.contract_input_count != 1 or call.self_input_index != 0 or
+            const inputs = @import("../global/types.zig").fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
+            if (call.self_permission != .read_only or method.contract_input_count != inputs.len or
+                method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
+            if (!readableSignature(graph, inputs)) return error.UnsupportedVirtual;
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
             try self.erased_reads.put(self.lowering.allocator, operation, {});
+            return inputs;
+        }
+
+        fn readableSignature(graph: *const Graph.GlobalSemanticGraph, inputs: Graph.FieldRange) bool {
+            for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
+                const shape = value_shape.describe(graph, field.ty);
+                if (shape == .reference and shape.reference.mutability == .read_only) continue;
+                if (valueFact(graph, field.ty) != .initialization) return false;
+            }
+            return true;
         }
 
         /// Link erased entry requirements once, after all roots have been
@@ -3228,11 +3250,15 @@ pub const ReducedRelocations = struct {
                 if (entry != .published or descriptor.domains.len != 0) return error.UnsupportedVirtual;
                 const publication = entry.published;
                 const signature = graph.function(implementation);
-                if (signature.input.len != 1 or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
-                const receiver = graph.semanticType(graph.fields.items[signature.input.start].ty);
-                if (receiver != .pointer or receiver.pointer.mutability != .read_only) return error.UnsupportedVirtual;
+                if (!readableSignature(graph, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
+                // Only direct arguments have been validated by the caller.
+                // A reference stored inside one of them has its own generation.
+                for (publication.inputs) |port| {
+                    if (port.projections.len != 0 or value_shape.describe(graph, graph.binding(port.binding).ty) != .reference)
+                        return error.UnsupportedVirtual;
+                }
                 for (publication.effects.effects.items) |*effect| {
-                    if (!effect.requiresOnlyReceiverRead(0)) return error.UnsupportedVirtual;
+                    if (!effect.requiresOnlyReads(publication.inputs.len)) return error.UnsupportedVirtual;
                     if (!effect.has_normal_exit) continue;
                     for (publication.inputs, 0..) |_, port| {
                         if (!effect.exitPreservesEntry(port)) return error.UnsupportedVirtual;
