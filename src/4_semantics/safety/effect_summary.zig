@@ -3709,17 +3709,17 @@ pub const EffectSummary = struct {
     }
 
     pub fn exitProvesFreshCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
-        return try self.exitImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], .fresh_custody) != false;
+        return try self.exitImplies(allocator, active, port, .fresh_custody) != false;
     }
 
     pub fn exitProvesVacantCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
-        return try self.exitImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], .vacant_custody) != false;
+        return try self.exitImplies(allocator, active, port, .vacant_custody) != false;
     }
 
     /// null means no reachable obligation. A live backing must be named
     /// by the returned observation under the same control and alias choices.
     pub fn exitExposesBacking(self: *const EffectSummary, allocator: std.mem.Allocator, custody: usize, observation: usize) !?bool {
-        return self.exitImplies(allocator, self.outputs.items[custody], self.outputs.items[observation], .{ .backing = self.ports[custody].region });
+        return self.exitImplies(allocator, custody, observation, .{ .backing = self.ports[custody].region });
     }
 
     const ExitPredicate = union(enum) {
@@ -3731,11 +3731,13 @@ pub const EffectSummary = struct {
 
     pub fn exitUsesOnly(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize, permitted: []const bool) !bool {
         if (permitted.len != self.ports.len) return error.InvalidInterface;
-        return try self.exitImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], .{ .permitted_sources = permitted }) != false;
+        return try self.exitImplies(allocator, active, port, .{ .permitted_sources = permitted }) != false;
     }
 
-    fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, condition: Id, consequence: Id, predicate: ExitPredicate) !?bool {
+    fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, output_index: usize, predicate: ExitPredicate) !?bool {
         if (!self.has_normal_exit) return null;
+        const condition: Id = if (active) |tag| self.outputs.items[tag] else .yes;
+        const consequence = self.outputs.items[output_index];
         var reachable = false;
         const Pair = struct { value: Id, guard: Id };
         var pending: std.ArrayList(Pair) = .empty;
@@ -7284,6 +7286,8 @@ test "sparse compositional graph preserves diagnostics before explicit divergenc
     var bound = try diverging.rebind(allocator, &.{ port, .{ .region = 1, .kind = .occupancy } }, &.{0});
     defer bound.deinit(allocator);
     try std.testing.expect(!bound.has_normal_exit);
+    try std.testing.expectEqual(null, try bound.exitExposesBacking(allocator, 0, 1));
+    try std.testing.expect(try bound.exitProvesVacantCustody(allocator, 0, 1));
     try std.testing.expectEqual(@as(usize, 0), bound.outputs.items.len);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(17) }, bound.checkEntry(&.{ 0, 1 }, &[_]bool{ false, false }, 0, null));
     try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, bound.checkEntry(&.{ 0, 1 }, &[_]bool{ true, false }, 0, null));
