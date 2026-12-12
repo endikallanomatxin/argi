@@ -835,10 +835,7 @@ pub const ReducedRelocations = struct {
                         defer operations.deinit(allocator);
                         if (block.cleanup == .captured) {
                             // Only a proved vacant place can omit old-value cleanup.
-                            try appendAccessCheck(allocator, &sites, &operations, write_site, DiagnosticSite.cleanup_retirement_step, .{
-                                .target = custody,
-                                .action = .{ .require_available = false },
-                            });
+                            try requireCustody(allocator, slot, custody, false, write_site, DiagnosticSite.cleanup_retirement_step, &sites, &operations);
                         } else {
                             const parent = try slot.observed();
                             if (parent.originProperty() != null) return error.UnsupportedReplacement;
@@ -972,7 +969,7 @@ pub const ReducedRelocations = struct {
                                 };
                                 const operand = graph.node(argument.value);
                                 if (operand.content == .binding_use)
-                                    try requireIntact(allocator, graph, boundary.items, operand.content.binding_use, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
+                                    try requireIntact(allocator, graph, boundary.items, null, operand.content.binding_use, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
                                 // Only an access-only summary may use the enclosing
                                 // footprint in place of a projected storage identity.
                                 if (operand.content == .address_of and graph.node(operand.content.address_of).content == .struct_field_access) {
@@ -1312,7 +1309,7 @@ pub const ReducedRelocations = struct {
                                 } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
                                 if (try relocation.forwardedBinding(graph, base) != binding) return error.UnsupportedCleanup;
                                 std.mem.reverse(Projection, path.items);
-                                if (through) try requireIntact(allocator, graph, boundary.items, binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
+                                if (through) try requireIntact(allocator, graph, boundary.items, snapshots.atOperand(graph, operand), binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
                                 if (explicit) if (self.annotations) |annotations| {
                                     try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = operand });
                                 };
@@ -1832,7 +1829,7 @@ pub const ReducedRelocations = struct {
                                 const region = reference.region;
                                 for (boundary.items) |root| {
                                     if (root.property.region != region or root.property.kind != .generation or root.projections.len != 0) continue;
-                                    try requireIntact(allocator, graph, boundary.items, root.binding, path.items, statement, DiagnosticSite.write_occupancy_step, &sites, &operations);
+                                    try requireIntact(allocator, graph, boundary.items, null, root.binding, path.items, statement, DiagnosticSite.write_occupancy_step, &sites, &operations);
                                     break;
                                 }
                                 if (origin == null)
@@ -3722,17 +3719,35 @@ pub const ReducedRelocations = struct {
             _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, operand, operand, .observe, sites, operations);
         }
 
+        fn requireCustody(allocator: std.mem.Allocator, selected: ?Snapshots.Slot, property: Property, expected: bool, site: Site, step: u32, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            // Only the observed owner follows the selection. Intersecting
+            // ancestors and descendants retain their own obligations.
+            if (selected) |slot| if (slot.selection) |selection| if (selection.owner) |owner| {
+                if (owner.region == property.region) {
+                    return operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                        .origin = .{ .region = slot.region, .kind = .reference_origin },
+                        .use = .{ .available = .{
+                            .kind = property.kind,
+                            .expected = expected,
+                            .diagnostic = try recordDiagnostic(allocator, sites, site, step),
+                        } },
+                    } } });
+                }
+            };
+            try appendAccessCheck(allocator, sites, operations, site, step, .{
+                .target = property,
+                .action = .{ .require_available = expected },
+            });
+        }
+
         // A whole-slot occupancy proof does not cover a subobject consumed
         // through its owner. Only intersecting custody paths constrain a use.
-        fn requireIntact(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn requireIntact(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, selected: ?Snapshots.Slot, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             for (boundary) |leaf| {
                 if (leaf.binding != binding or leaf.property.kind != .value_custody or leaf.projections.len < 2 or leaf.projections[0] != .dereference) continue;
                 const child = value_shape.projectedType(graph, graph.binding(binding).ty, .dereference) orelse return error.UnsupportedBody;
                 if (!try pathsMayOverlap(graph, child, path, leaf.projections[1..])) continue;
-                try appendAccessCheck(allocator, sites, operations, site, step, .{
-                    .target = leaf.property,
-                    .action = .{ .require_available = true },
-                });
+                try requireCustody(allocator, selected, leaf.property, true, site, step, sites, operations);
             }
         }
 
@@ -3757,7 +3772,7 @@ pub const ReducedRelocations = struct {
             for (boundary) |root| {
                 if (root.property.region != reference.region or root.property.kind != .generation or root.projections.len != 0) continue;
                 std.mem.reverse(Projection, path.items);
-                try requireIntact(allocator, graph, boundary, root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
+                try requireIntact(allocator, graph, boundary, snapshots.atOperand(graph, pointer), root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
                 break;
             }
         }

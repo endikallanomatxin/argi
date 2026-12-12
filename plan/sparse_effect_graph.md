@@ -2480,3 +2480,16 @@ still require a backing check. While custody updates use a structural
 path, lowering also requires the reaching origin to match that path.
 Conditional field **selection** in the graph does not yet imply general
 conditional field **mutation** in the frontend.
+
+Availability checks follow the same selected position as version checks.
+A query reads the current custody token and compares it with vacancy using
+the ordinary direct check rule. A query cannot move the token, authorize
+an access, renew an observation or discharge a destructor. The joined
+field test varies the selected field, renewed field, both custody bits and
+required availability independently. It checks diagnostic order and
+preservation of both custody tokens on normal return.
+
+The frontend uses this query for the observed owner on reads, destruction
+and vacancy checks before replacement. Overlapping ancestors and descendants
+remain separate obligations. Mutation still requires the structural target
+and its location proof.

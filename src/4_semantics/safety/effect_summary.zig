@@ -467,11 +467,15 @@ pub const EffectSummary = struct {
         }
 
         fn checkAvailable(self: *Builder, allocator: std.mem.Allocator, port: u32, available: bool, diagnostic: ?DiagnosticId) !bool {
+            return self.checkAvailability(allocator, try self.read(allocator, port, self.effect.ports), self.effect.ports[port].kind, available, diagnostic);
+        }
+
+        fn checkAvailability(self: *Builder, allocator: std.mem.Allocator, value: Id, kind: Property.Kind, available: bool, diagnostic: ?DiagnosticId) !bool {
             return self.recordCheck(allocator, .{
-                .operand = try self.read(allocator, port, self.effect.ports),
+                .operand = value,
                 .expected = !available,
                 .origin = diagnostic,
-                .other = try self.intern(allocator, if (self.effect.ports[port].kind.isCustody()) .vacant_custody else .absent_receipt),
+                .other = try self.intern(allocator, if (kind.isCustody()) .vacant_custody else .absent_receipt),
             });
         }
 
@@ -2314,10 +2318,12 @@ pub const EffectSummary = struct {
                 },
                 else => return error.UnsupportedInheritedAccess,
             } else node;
-            if (selection == .read and selection.read == .value_generation) {
+            if (selection == .read and (selection.read == .value_generation or selection.read == .value_custody)) {
                 if (location != .storage_identity or builder.effect.ports[location.storage_identity].kind != .value_generation)
                     return error.UnsupportedProjection;
-                return versions.at(location.storage_identity);
+                const position = builder.effect.ports[location.storage_identity];
+                const cell = coordinates.get(.{ .region = position.region, .kind = selection.read }) orelse return error.InvalidInterface;
+                return versions.at(cell);
             }
             const region = selectedStorageRegion(builder.effect.ports, coordinates, location) orelse {
                 if (self.require_storage) return error.UnsupportedBody;
@@ -2478,8 +2484,21 @@ pub const EffectSummary = struct {
         defer resolved.deinit(allocator);
         var location = versions.at(origin);
         const opaque_inputs = if (access.use == .read) access.use.read.opaque_inputs else null;
-        if (phase != .commit) {
+        if (access.use == .available) {
+            const check = access.use.available;
+            if (phase != .complete or access.origin.kind != .reference_origin or !check.kind.isCustody()) return error.InvalidProperty;
+            // An unknown selection proves neither vacancy nor responsibility.
+            const value = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{
+                .selection = .{ .read = check.kind },
+                .versions = versions,
+                .coordinates = coordinates,
+                .missing = null,
+            }, &resolved);
+            if (!try builder.checkAvailability(allocator, value, check.kind, check.expected, check.diagnostic))
+                return builder.sealTerminal(allocator);
+        } else if (phase != .commit) {
             const validation = switch (access.use) {
+                .available => unreachable,
                 .observe => |observe| observe,
                 .read => |read| read.validation,
                 .write => |write| write.validation,
@@ -2506,7 +2525,7 @@ pub const EffectSummary = struct {
 
         const commit = phase != .validate and access.use == .write;
         const initialize = commit and access.use.write.projected_occupancy == null;
-        if (phase != .validate and access.use != .observe) {
+        if (phase != .validate and (access.use == .read or access.use == .write)) {
             const authority: Property.Kind = if (commit) .authority else .read_authority;
             const authority_diagnostic = if (commit) access.use.write.authority else access.use.read.authority;
             const occupancy_diagnostic = if (commit) access.use.write.projected_occupancy else access.use.read.occupancy;
@@ -9511,14 +9530,15 @@ test "compositional projected observations distinguish position from version acr
     }
 }
 
-test "compositional version checks follow only the selected field after a join" {
+test "compositional version and custody checks follow only the selected field after a join" {
     const a = std.testing.allocator;
     const ports = [_]Property{
         .{ .region = 0, .kind = .generation_snapshot }, .{ .region = 0, .kind = .backing_valid },
         .{ .region = 1, .kind = .value_generation },    .{ .region = 2, .kind = .value_generation },
         .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
         .{ .region = 3, .kind = .backing_valid },       .{ .region = 3, .kind = .value_generation },
-        .{ .region = 0, .kind = .control },
+        .{ .region = 0, .kind = .control },             .{ .region = 1, .kind = .value_custody },
+        .{ .region = 2, .kind = .value_custody },
     };
     var arms: [2]EffectSummary = undefined;
     var count: usize = 0;
@@ -9544,16 +9564,21 @@ test "compositional version checks follow only the selected field after a join" 
     const right: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     const yes: EffectSummary.Value = .{ .boolean = true };
     var output: [ports.len]EffectSummary.Value = undefined;
-    for (0..2) |renew| {
+    const missing: DiagnosticId = @enumFromInt(8);
+    const mapping = [_]u32{ 0, 0, 1, 2, 3, 3, 3, 3, 0, 1, 2 };
+    for (0..2) |renew| for ([_]bool{ false, true }) |required| {
         var checked = try joined.effects.items[0].thenAccessInstructions(a, &.{
             .{ .operation = .{ .property = .{ .target = ports[2 + renew], .action = .fresh } } },
             .{ .operation = .{ .access_observation = .{ .origin = ports[4], .use = .{ .observe = .{ .generation = ports[7], .backing = null, .temporal = stale } } } } },
+            .{ .operation = .{ .access_observation = .{ .origin = ports[4], .use = .{ .available = .{ .kind = .value_custody, .expected = required, .diagnostic = missing } } } } },
         });
         defer checked.deinit(a);
-        for (0..2) |selected| {
-            const input = [_]EffectSummary.Value{ left, yes, left, right, .absent_observation, left, yes, left, .{ .boolean = selected == 1 } };
-            const expected: EffectSummary.Outcome = if (selected == renew) .{ .failure = stale } else .normal;
-            try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &.{ 0, 0, 1, 2, 3, 3, 3, 3, 0 }, &input, &output, 1));
-        }
-    }
+        for (0..2) |selected| for (0..4) |owners| {
+            const input = [_]EffectSummary.Value{ left, yes, left, right, .absent_observation, left, yes, left, .{ .boolean = selected == 1 }, .{ .custody = if (owners & 1 != 0) 11 else null }, .{ .custody = if (owners & 2 != 0) 22 else null } };
+            const held = (owners & (@as(usize, 1) << @intCast(selected))) != 0;
+            const expected: EffectSummary.Outcome = if (selected == renew) .{ .failure = stale } else if (held != required) .{ .failure = missing } else .normal;
+            try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
+            if (expected == .normal) try std.testing.expectEqualDeep(input[9..11].*, output[9..11].*);
+        };
+    };
 }

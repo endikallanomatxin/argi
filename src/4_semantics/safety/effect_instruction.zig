@@ -202,6 +202,8 @@ pub const Instruction = struct {
             /// Establishes only temporal validity. Forming a dependency
             /// does not read the referent or initialize its storage.
             observe: Validation,
+            /// Query a linear obligation without acquiring or consuming it.
+            available: struct { kind: Property.Kind, expected: bool, diagnostic: DiagnosticId },
             read: struct {
                 validation: Validation,
                 authority: DiagnosticId,
