@@ -401,6 +401,44 @@ test "production compositional safety transports nonowning choice payloads throu
     });
 }
 
+test "production compositional safety binds the captured receiver through an addressed Virtual parameter" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\run := (.provider: Virtual#(Allocator)) -> () {
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&provider, .count = 4)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {}
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    provider ::= Virtual#(Allocator)($&heap)
+    ;
+    const suffix =
+        \\    run(.provider = provider)
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "typed_virtual_input",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "expired_hidden_receiver_dependency",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\    other :: ForeignFunctionInterface
+            \\    relocate(.source = $&ffi, .destination = $&other)
+        ) ++ "\n" ++ suffix }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety checks byte reservations across both result variants" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
