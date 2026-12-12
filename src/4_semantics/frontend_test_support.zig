@@ -4406,3 +4406,27 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
         .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
     });
 }
+
+test "compositional array acquisition and cleanup close over both allocation outcomes" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "array_acquisition_loop",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    allocator ::= Virtual#(Allocator)($&heap)
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= DynamicArray#(UIntNative)(.allocator = allocator, .capacity = 4)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {}
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+        }},
+    });
+}

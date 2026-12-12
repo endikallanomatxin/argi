@@ -92,12 +92,9 @@ implement#(.t: Type) Deinit#(DynamicArray#(.t: t)) (
             )
             i = i + 1
         }
-        -- Capacity records whether backing allocation ownership exists.
+        -- Every complete array owns its backing, including an empty array.
         trusted_opaque_mark_empty(.storage = $&self&._allocation)
-
-        if self&._capacity != 0 {
-            deinit(.self = $&self&._allocation)
-        }
+        deinit(.self = $&self&._allocation)
     }
 )
 
