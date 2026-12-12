@@ -2663,6 +2663,35 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
     });
 }
 
+test "production compositional safety requires a live opaque anchor without retiring its container" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Pair := (.left: Int32, .right: Int32)
+        \\clear := (.self: $&Pair) -> () {
+        \\    trusted_opaque_mark_empty(.storage = $&self&.left)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    pair :: Pair = (.left = 1, .right = 42)
+        \\    old ::= $&pair
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "live_projected_anchor",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    clear(.self = old)\n    status_code = old&.right\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "expired_projected_anchor",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\    other :: Pair
+            \\    relocate(.source = $&pair, .destination = $&other)
+            \\    clear(.self = old)
+            \\    status_code = 0
+            \\}
+        ) }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety moves observations with custody into a result variant" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

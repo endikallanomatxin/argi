@@ -292,7 +292,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .trusted_opaque_move_out => .{ .value = .opaque_move_out },
         .trusted_opaque_relocate => .{ .value = .opaque_relocate, .input = .ignore, .opaque_state = .relocate_hidden },
         .trusted_opaque_drop => .{ .value = .opaque_drop },
-        .trusted_opaque_mark_empty => .{ .value = .opaque_mark_empty, .opaque_state = .mark_empty },
+        .trusted_opaque_mark_empty => .{ .value = .opaque_mark_empty, .opaque_state = .mark_empty, .required_live_inputs = &.{.{ .input_index = 0 }} },
     };
 }
 

@@ -1242,18 +1242,29 @@ pub const ReducedRelocations = struct {
                                 const attach = (fresh or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
-                                if ((guard or receipt_check or attach or transfer.observed_storage_input != null) and transfer.input == .none and transfer.opaque_state == .none) {
+                                // Hidden stores are still unsupported, so an empty-domain
+                                // assertion can only forget an empty dependency set. It
+                                // still requires a live anchor and cannot retire storage.
+                                const empty_domain = transfer.opaque_state == .mark_empty and transfer.value == .opaque_mark_empty;
+                                if (transfer.input == .none and (empty_domain or (transfer.opaque_state == .none and
+                                    (guard or receipt_check or attach or transfer.observed_storage_input != null))))
+                                {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
-                                    const arguments = try relocation.completedArguments(graph, call.input);
+                                    const arguments = try selectedCallArguments(graph, call.input, function_info.input);
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
-                                    for (arguments) |argument|
-                                        try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
+                                    // Only transient anchors can use an enclosing footprint.
+                                    // Escaping observations must preserve the exact selection.
+                                    const anchor = if (empty_domain) try borrowFootprint(graph, try primitiveArgument(graph, formals, arguments, 0), .read_write) else null;
+                                    for (arguments, 0..) |argument, ordinal| {
+                                        const operand = if (ordinal == 0) anchor orelse argument.value else argument.value;
+                                        try self.lowerArgument(allocator, graph, operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    }
                                     var dependency: ?ReferenceOperand = null;
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
-                                        const argument = try primitiveArgument(graph, formals, arguments, path.input_index);
+                                        const argument = anchor orelse try primitiveArgument(graph, formals, arguments, path.input_index);
                                         const parent = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, try self.forwardedObservationOperand(argument), statement, .observe, &sites, &reads);
                                         if (attach) {
                                             if (dependency != null) return error.InvalidInterface;
@@ -3469,16 +3480,20 @@ pub const ReducedRelocations = struct {
             return resolveReference(graph, allocator, boundary, snapshots, base, &.{});
         }
 
-        // This is a conservative read footprint. It conveys no projected
-        // identity for forwarding the borrow or writing through it.
         fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
+            return borrowFootprint(graph, pointer, .read_only);
+        }
+
+        // A whole-place footprint suffices for checking access. It cannot
+        // identify the selected field for mutation or observation transport.
+        fn borrowFootprint(graph: *const Graph.GlobalSemanticGraph, pointer: Site, permission: @import("../primitives/schema.zig").PointerMutability) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
                 const storage = try StorageOperand.resolvePlace(graph, graph.node(base).content.address_of, null);
                 if (storage != .indirect) break;
                 const ty = graph.node(base).ty orelse return error.UnsupportedBody;
                 const shape = value_shape.describe(graph, ty);
-                if (shape != .reference or shape.reference.mutability != .read_only) return error.UnsupportedBody;
+                if (shape != .reference or shape.reference.mutability != permission) return error.UnsupportedBody;
                 base = storage.indirect;
             }
             return base;
