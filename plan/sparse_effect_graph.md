@@ -2243,8 +2243,10 @@ Checking an individual observation still requires separate liveness evidence.
   not need the companion. Leaf-wise specialization would require proving
   that every consumer can recover the same cleanup targets across copies,
   alias selection, calls and partial writes.
-- Native preparation checks the reservation geometry, zeroes the metadata
-  prefix and writes the two stride words. Prepared reference recovery checks
+- Native preparation checks the reservation geometry, clears the cleanup flags
+  and reference companions, and writes the two stride words. It leaves
+  alignment padding untouched. Types without either form of execution state
+  have no metadata prefix. Prepared reference recovery checks
   the shape and index before deriving the addresses of flags and companions.
   The shape and bounds guards are candidates for removal only when the
   establishment boundary already certifies those exact invariants through

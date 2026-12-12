@@ -2207,7 +2207,7 @@ pub const CodeGenerator = struct {
         const payload_prefix = c.LLVMBuildSub(self.builder, prefix, c.LLVMConstInt(word, shape.header_bytes, 0), "metadata.available.prefix");
         const flags_bytes = c.LLVMBuildMul(self.builder, input.count, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flag.bytes");
         if (shape.cleanup_flags != 0) try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.count, c.LLVMBuildUDiv(self.builder, payload_prefix, c.LLVMConstInt(word, shape.cleanup_flags, 0), "metadata.flag.capacity"), "metadata.flags.bounded"));
-        if (shape.reference_leaves != 0) {
+        const reference_range: ?struct { offset: c.LLVMValueRef, size: c.LLVMValueRef } = if (shape.reference_leaves != 0) range: {
             const stride = try std.math.mul(u64, shape.reference_leaves, shape.reference_bytes);
             const reference_start = c.LLVMBuildAnd(self.builder, c.LLVMBuildAdd(self.builder, flags_bytes, c.LLVMConstInt(word, 7, 0), "metadata.references.padding"), c.LLVMConstInt(word, @bitCast(@as(i64, -8)), 0), "metadata.references.start");
             // The unpadded cleanup flags must precede the reference cells.
@@ -2216,9 +2216,25 @@ pub const CodeGenerator = struct {
             try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, reference_start, payload_prefix, "metadata.references.prefix"));
             const available = c.LLVMBuildSub(self.builder, payload_prefix, reference_start, "metadata.references.available");
             try self.metadataCondition(c.LLVMBuildICmp(self.builder, c.LLVMIntULE, input.count, c.LLVMBuildUDiv(self.builder, available, c.LLVMConstInt(word, stride, 0), "metadata.reference.capacity"), "metadata.references.bounded"));
-        }
+            break :range .{
+                .offset = reference_start,
+                .size = c.LLVMBuildMul(self.builder, input.count, c.LLVMConstInt(word, stride, 0), "metadata.references.bytes"),
+            };
+        } else null;
         const pointer = c.LLVMBuildIntToPtr(self.builder, base, c.LLVMPointerType(c.LLVMInt8Type(), 0), "metadata.storage");
-        _ = c.LLVMBuildMemSet(self.builder, pointer, c.LLVMConstInt(c.LLVMInt8Type(), 0, 0), prefix, 1);
+        // The header is overwritten below. Padding used to align the
+        // companion array or the data is outside both initialized ranges.
+        var flags_index = [_]c.LLVMValueRef{c.LLVMConstInt(word, shape.header_bytes, 0)};
+        const flags = c.LLVMBuildGEP2(self.builder, c.LLVMInt8Type(), pointer, &flags_index, 1, "metadata.flags.base");
+        const zero_byte = c.LLVMConstInt(c.LLVMInt8Type(), 0, 0);
+        if (shape.cleanup_flags != 0)
+            _ = c.LLVMBuildMemSet(self.builder, flags, zero_byte, flags_bytes, 1);
+        if (reference_range) |range| {
+            var reference_index = [_]c.LLVMValueRef{range.offset};
+            const references = c.LLVMBuildGEP2(self.builder, c.LLVMInt8Type(), flags, &reference_index, 1, "metadata.references.base");
+            _ = c.LLVMBuildMemSet(self.builder, references, zero_byte, range.size, @intCast(shape.alignment));
+        }
+
         var header_words = [_]c.LLVMValueRef{ c.LLVMConstInt(word, shape.cleanup_flags, 0), c.LLVMConstInt(word, shape.reference_leaves, 0) };
         _ = c.LLVMBuildStore(self.builder, c.LLVMConstStruct(&header_words, header_words.len, 0), pointer);
         try self.returnArgi(c.LLVMBuildInsertValue(self.builder, c.LLVMGetUndef(try self.fieldsLLVMType(function.output)), base, 0, "metadata.result"), null);

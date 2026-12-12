@@ -561,10 +561,10 @@ pub const Vm = struct {
                     const bounds = try receipt.decode(x.layout.receipt, value);
                     const state = (try receipt.decodeState(x.layout.receipt, value)) orelse return error.ExecutionInvalidAcquisition;
                     if (state.token != 0 or state.element_size != x.layout.physical.size) return error.ExecutionInvalidAcquisition;
-                    if (bounds.address % 8 != 0) return error.ExecutionInvalidAlignment;
+                    const geometry = x.layout.geometry;
+                    if (bounds.address % geometry.alignment != 0) return error.ExecutionInvalidAlignment;
                     const bytes = std.math.mul(usize, state.count, state.element_size) catch return error.ExecutionMemoryLimit;
                     const flags = std.math.mul(usize, state.count, if (x.layout.cleanup) |layout| layout.count else 0) catch return error.ExecutionMemoryLimit;
-                    const geometry = x.layout.geometry;
                     const leaves = std.math.mul(usize, state.count, @intCast(geometry.reference_leaves)) catch return error.ExecutionMemoryLimit;
                     const reference_bytes = std.math.mul(usize, leaves, @intCast(geometry.reference_bytes)) catch return error.ExecutionMemoryLimit;
                     const padded_flags = (std.math.add(usize, flags, @intCast(geometry.alignment - 1)) catch return error.ExecutionMemoryLimit) & ~@as(usize, @intCast(geometry.alignment - 1));

@@ -21,13 +21,17 @@ pub const Shape = struct {
 };
 
 pub fn describe(allocator: std.mem.Allocator, graph: *const g.GlobalSemanticGraph, ty: g.GlobalTypeId, owning: bool, counts: *cleanup.Counts, leaves: *references.Layout) !Shape {
+    const cleanup_flags = if (owning) try counts.count(allocator, graph, ty) else 0;
+    const reference_leaves = try leaves.count(allocator, graph, ty);
+    if (cleanup_flags == 0 and reference_leaves == 0)
+        return .{ .cleanup_flags = 0, .reference_leaves = 0, .reference_bytes = 0, .alignment = 1, .header_bytes = 0 };
     // Execution currently requires a native target. The private reference-view
     // ABI consists of four pointers and a 64-bit owner projection offset.
     if (graph.target.pointerBytes() != 8) return error.UnsupportedAllocationMetadataTarget;
     return .{
-        .cleanup_flags = if (owning) try counts.count(allocator, graph, ty) else 0,
-        .reference_leaves = try leaves.count(allocator, graph, ty),
-        .reference_bytes = 40,
+        .cleanup_flags = cleanup_flags,
+        .reference_leaves = reference_leaves,
+        .reference_bytes = if (reference_leaves == 0) 0 else 40,
         .alignment = 8,
         .header_bytes = header_bytes,
     };
@@ -102,8 +106,7 @@ test "allocation metadata separates cleanup from reference storage geometry" {
     var leaves: references.Layout = .{};
     defer leaves.deinit(a);
     const scalar = try describe(a, &graph, @enumFromInt(0), false, &counts, &leaves);
-    try std.testing.expectEqual(@as(u64, 0), scalar.cleanup_flags);
-    try std.testing.expectEqual(@as(u64, 0), scalar.reference_leaves);
+    try std.testing.expectEqual([_]u64{ 0, 0, 0, 1, 0 }, scalar.words());
     const owner = try describe(a, &graph, @enumFromInt(2), true, &counts, &leaves);
     try std.testing.expectEqual(@as(u64, 1001), owner.cleanup_flags);
     try std.testing.expectEqual(@as(u64, 1000), owner.reference_leaves);
