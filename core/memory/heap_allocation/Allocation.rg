@@ -121,6 +121,7 @@ implement Deinit#(Allocation) (
             .size      = self&._release_size
             .alignment = self&._storage_alignment
         )
+        _retire_storage(.storage = self&._storage)
     }
 )
 

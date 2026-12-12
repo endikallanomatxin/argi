@@ -2027,10 +2027,20 @@ pub const EffectSummary = struct {
             exits[port] = candidate;
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
-            for (binding, self.outputs.items, 0..) |port, output, formal| {
+            for (binding, 0..) |port, formal| {
                 if (port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null) or !ports[port].kind.followsStorageAlias()) continue;
-                const node = self.nodes.items[@intFromEnum(output)];
-                if (node == .input and node.input == formal) continue;
+                if (self.exitPreservesEntry(formal)) continue;
+                // A conditional reflection of another output is not a
+                // second write. Its producer already reaches every alias.
+                const node = self.nodes.items[@intFromEnum(self.outputs.items[formal])];
+                if (node == .select and !node.select.control and node.select.relation == .identity and
+                    node.select.read == formal and node.select.write != formal and
+                    self.outputs.items[node.select.write] == node.select.value and
+                    binding[node.select.write] < ports.len and self.ports[node.select.write].kind == self.ports[formal].kind)
+                {
+                    const previous = self.nodes.items[@intFromEnum(node.select.fallback)];
+                    if (previous == .input and previous.input == formal) continue;
+                }
                 try changed.getPtr(ports[port].kind).append(allocator, port);
             }
         }

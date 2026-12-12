@@ -18,8 +18,21 @@ implement Allocator#(CAllocator) (
         .result : Errable#(Allocation, (..out_of_memory))
     ) {
 
-        deallocator ::= Virtual#(Deallocator)(self)
+        deallocator ::= Virtual#(Deallocator)(self&.ffi)
         result = _allocate_c_storage(.ffi = self&.ffi, .deallocator = deallocator, .size = size, .alignment = alignment)
+    }
+)
+
+-- C release needs only the authorization used to acquire the bytes.
+-- Capture it directly so that a later allocator edit cannot retarget it.
+implement Deallocator#($&ForeignFunctionInterface) (
+    ._deallocate = (
+        .self      : $&ForeignFunctionInterface,
+        .data      : RawPointer#(.t: UInt8),
+        .size      : UIntNative,
+        .alignment : UIntNative
+    ) -> () {
+        _release_c_storage(.address = data.address, .ffi = self)
     }
 )
 

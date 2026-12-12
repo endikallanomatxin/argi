@@ -728,6 +728,9 @@ pub const ReducedRelocations = struct {
                                         const pointer = if (ordinal == dispatch.self_input_index) handle.address_of else argument.value;
                                         const permission = if (ordinal == dispatch.self_input_index) dispatch.self_permission else value_shape.describe(graph, ty).reference.mutability;
                                         try requireStorageAccess(allocator, graph, boundary.items, &snapshots, pointer, call_site, permission == .read_write, &sites, &reads);
+                                    } else if (value_shape.Value.fromType(graph, ty).carries_address) {
+                                        if (write != null) return error.UnsupportedVirtual;
+                                        try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
                                     } else {
                                         try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     }
@@ -840,6 +843,8 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, formal);
+                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal))
+                                        try validateBacking(graph, boundary.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, reference, &selected_origins);
                                     continue;
                                 }
@@ -1038,6 +1043,8 @@ pub const ReducedRelocations = struct {
                                     .{ .region = receiver, .kind = .occupancy },
                                 });
                                 const arena = edge_arena.allocator();
+                                var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                try arguments_ops.appendSlice(arena, &open);
                                 const mapping = try arena.alloc(u32, callee.inputs.len);
                                 var origins: std.ArrayList(?Property) = .empty;
                                 for (callee.inputs, mapping, 0..) |formal, *slot, ordinal| {
@@ -1049,6 +1056,8 @@ pub const ReducedRelocations = struct {
                                     }
                                     const arguments = try relocation.completedArguments(graph, cleanup.input.?);
                                     const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, arguments[0].value, formal.projections, true);
+                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal))
+                                        try validateBacking(graph, boundary.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
                                 if (origins.items.len == 0) {
@@ -1061,7 +1070,7 @@ pub const ReducedRelocations = struct {
                                     .input_count = callee.inputs.len,
                                     .coordinates = mapping,
                                     .origins = origins.items,
-                                    .arguments = try arena.dupe(effect_instruction.Instruction, &open),
+                                    .arguments = arguments_ops.items,
                                     .continuation = try arena.dupe(effect_instruction.Instruction, &.{
                                         booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
                                         .{
@@ -1203,7 +1212,26 @@ pub const ReducedRelocations = struct {
                                     if (transfer.observed_storage_input) |ordinal| {
                                         const operand = try primitiveArgument(graph, formals, arguments, ordinal);
                                         const address = try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads);
-                                        try reads.append(allocator, .{
+                                        if (address.originProperty() == null) {
+                                            // Only a formal backing can defer its provenance proof to the caller.
+                                            try requireFormalBacking(graph, boundary.items, address);
+                                            try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &reads);
+                                            try requireLiveObservation(allocator, address, statement, .observe, &sites, &reads);
+                                            // Retirement must leave independent borrowed capabilities intact.
+                                            if (retire) for (boundary.items) |other| {
+                                                if (other.property.kind != .generation or other.property.region == address.region or try projectsAddress(graph, other)) continue;
+                                                try reads.append(allocator, .{
+                                                    .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{
+                                                        .{ .region = address.region, .kind = .generation }, other.property,
+                                                    } } },
+                                                    .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.separation_step),
+                                                });
+                                            };
+                                            if (retire) try reads.append(allocator, .{
+                                                .operation = .{ .retire_storage = address.region },
+                                                .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                            });
+                                        } else try reads.append(allocator, .{
                                             .operation = .{ .observe_storage = .{
                                                 .retire = retire,
                                                 .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
@@ -2027,6 +2055,7 @@ pub const ReducedRelocations = struct {
                 // Consumption of the receiver grants no right to consume
                 // or replace the referents of its fields.
                 if (port.projections[0] != .dereference) return null;
+                if (try projectsAddress(graph, port)) continue;
                 for (effects) |*effect| {
                     if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
                 }
@@ -2255,7 +2284,7 @@ pub const ReducedRelocations = struct {
                         .{ .region = region, .kind = .read_authority },
                         .{ .region = region, .kind = .backing_valid },
                     };
-                    const properties: []const Property = if (side == .result or (shape != .reference and !(side == .pointee and shape == .virtual))) &observation else &referent;
+                    const properties: []const Property = if (side == .result or (shape != .reference and !(side == .pointee and leaf.observesStorage()))) &observation else &referent;
                     for (properties) |property| {
                         try self.ports.append(self.allocator, property);
                         try self.boundary.append(self.allocator, .{
@@ -3031,6 +3060,31 @@ pub const ReducedRelocations = struct {
             accesses: []const effect_instruction.Instruction = &.{},
         };
 
+        // A non-retaining use observes the address and each explicit
+        // restriction. It neither dereferences the bytes nor transfers custody.
+        fn requireAddressUse(
+            allocator: std.mem.Allocator,
+            graph: *const Graph.GlobalSemanticGraph,
+            boundary: []const FlowPublication.Port,
+            snapshots: *const Snapshots,
+            operand: Site,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) anyerror!void {
+            const projection = callProjection(graph, operand);
+            const node = graph.node(projection.site).content;
+            if (node == .function_call and node.function_call.callee_value == null) {
+                const callee = graph.function(node.function_call.callee);
+                if (callee.safety_primitive != .depend_on or projection.index != 0) return error.UnsupportedBody;
+                const arguments = try selectedCallArguments(graph, node.function_call.input, callee.input);
+                if (arguments.len != 2) return error.InvalidInterface;
+                try requireAddressUse(allocator, graph, boundary, snapshots, arguments[0].value, sites, operations);
+                _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, arguments[1].value, operand, .observe, sites, operations);
+                return;
+            }
+            _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, operand, operand, .observe, sites, operations);
+        }
+
         fn requireStorageAccess(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
@@ -3229,6 +3283,9 @@ pub const ReducedRelocations = struct {
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
+            if (outputs.len != 0) for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
+                if (value_shape.Value.fromType(graph, field.ty).carries_address) return error.UnsupportedVirtual;
+            };
             if (!accessSignature(graph, inputs, inputs)) return error.UnsupportedVirtual;
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
             const requirement = try self.erased_accesses.getOrPut(self.lowering.allocator, operation);
@@ -3249,6 +3306,8 @@ pub const ReducedRelocations = struct {
                 if (expected == .reference) {
                     if (actual != .reference or actual.reference.mutability == .concurrent or
                         expected.reference.mutability != actual.reference.mutability) return false;
+                } else if (value_shape.Value.fromType(graph, graph.fields.items[contract.start + ordinal].ty).carries_address) {
+                    if (!value_shape.Value.fromType(graph, ty).carries_address) return false;
                 } else if (valueFact(graph, ty) != .initialization) return false;
             }
             return true;
@@ -3606,6 +3665,29 @@ pub const ReducedRelocations = struct {
                     continue;
                 return error.UnsupportedBody;
             }
+        }
+
+        fn requireFormalBacking(graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, address: ReferenceOperand) !void {
+            for (boundary) |port| {
+                if (port.property.region == address.region and port.property.kind == .generation and try projectsAddress(graph, port)) return;
+            }
+            return error.UnsupportedStorageEstablishment;
+        }
+
+        fn validateBacking(graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            const origin = reference.originProperty() orelse return requireFormalBacking(graph, boundary, reference);
+            try operations.append(arena, .{ .operation = .{ .observe_storage = .{
+                .origin = origin,
+                .validation = try observationValidation(allocator, reference, site, .observe, sites),
+                .retire = false,
+            } } });
+        }
+
+        fn projectsAddress(graph: *const Graph.GlobalSemanticGraph, port: FlowPublication.Port) !bool {
+            if (port.projections.len == 0 or port.projections[0] != .dereference) return false;
+            var ty = graph.binding(port.binding).ty;
+            for (port.projections) |step| ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedProjection;
+            return value_shape.Value.fromType(graph, ty).carries_address;
         }
 
         fn bindReference(allocator: std.mem.Allocator, ports: []const Property, inputs: []const FlowPublication.Port, ordinal: usize, reference: ReferenceOperand, origins: *std.ArrayList(?Property)) !u32 {

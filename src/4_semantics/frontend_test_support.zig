@@ -368,6 +368,14 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\test_early_retirement := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    heap :: CAllocator = (.ffi = ffi)
+        \\    attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner { _retire_storage(.storage = owner._storage) }
+        \\    }
+        \\}
         \\TestStorageOwner := (.pointer: RawPointer#(.t: UInt8), .alias: RawPointer#(.t: UInt8))
         \\implement Deinit#(TestStorageOwner) (
         \\    .deinit = (.self: $&TestStorageOwner) -> () {}
@@ -511,6 +519,35 @@ test "compositional safety checks deferred native acquisition outcomes" {
     defer allocator.free(extended);
     core_file.code = extended;
     defer core_file.code = original;
+
+    _ = try environment.check(.{
+        .name = "heap_cleanup_loop",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {}
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "heap_retired_before_cleanup",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_early_retirement(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
+    });
 
     inline for ([_]bool{ false, true }) |twice| {
         const invocation = if (twice) "true" else "false";
