@@ -4343,11 +4343,20 @@ pub const ReducedRelocations = struct {
         }
 
         fn callProjection(graph: *const Graph.GlobalSemanticGraph, site: Site) CallProjection {
-            const node = graph.node(site).content;
-            return if (node == .struct_field_access)
+            // Moving a call result selects its output directly. Moving a
+            // place must still consume the source and its cleanup evidence.
+            const outer = graph.node(site).content;
+            const candidate = if (outer == .move_value) outer.move_value else site;
+            const node = graph.node(candidate).content;
+            const projection: CallProjection = if (node == .struct_field_access)
                 .{ .site = node.struct_field_access.value, .index = node.struct_field_access.field_index }
             else
-                .{ .site = site };
+                .{ .site = candidate };
+            if (candidate == site) return projection;
+            return switch (graph.node(projection.site).content) {
+                .function_call, .virtual_call => projection,
+                else => .{ .site = site },
+            };
         }
 
         const ValueWrite = struct { target: u32, operand: Site, kind: ValueFact, binding: ?Graph.GlobalBindingId = null, field: ?[]const Projection = null };

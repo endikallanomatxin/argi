@@ -537,7 +537,7 @@ test "production compositional safety distinguishes projected reads from escapin
         \\    slot = (.raw = raw_pointer#(.t: UInt8)(.address = 16).raw, .index = source&.index)
         \\}
         \\read := (.box: &Box) -> (.result: UIntNative) {
-        \\    slot ::= pack(.source = &box&.part)
+        \\    slot ::= ~pack(.source = &box&.part)
         \\    result = slot.index
         \\}
         \\main := () -> (.status_code: Int32) {
