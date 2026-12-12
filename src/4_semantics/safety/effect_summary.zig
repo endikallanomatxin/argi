@@ -2091,8 +2091,11 @@ pub const EffectSummary = struct {
                 if (self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
                 // second write. Its producer already reaches every alias.
-                if (self.reflectedWrite(formal)) |producer| {
-                    if (binding[producer] < ports.len) continue;
+                if (self.reflections(formal)) |chain| {
+                    var writes = chain;
+                    while (writes.next()) |producer| {
+                        if (binding[producer] >= ports.len) break;
+                    } else continue;
                 }
                 try changed.getPtr(ports[port].kind).append(allocator, port);
             }
@@ -2760,8 +2763,9 @@ pub const EffectSummary = struct {
                         const kind = effect.ports[index].kind;
                         if (!kind.isCustody() and effect.outstandingDisposition(index) != null) retained.set(index);
                         if (effect.exitForwardsEntry(index)) continue;
-                        if (effect.reflectedWrite(index)) |producer| {
-                            retained.set(producer);
+                        if (effect.reflections(index)) |chain| {
+                            var writes = chain;
+                            while (writes.next()) |producer| retained.set(producer);
                             continue;
                         }
                         retained.set(index);
@@ -3866,21 +3870,43 @@ pub const EffectSummary = struct {
     // A write already updates every alias when instantiated. The shadow
     // output contributes no independent effect if the writer survives.
     // Checks and reads of the shadow remain ordinary graph roots.
-    fn reflectedWrite(self: *const EffectSummary, port: usize) ?u32 {
+    const Reflections = struct {
+        nodes: []const Node,
+        current: Id,
+
+        fn next(self: *Reflections) ?u32 {
+            const node = self.nodes[@intFromEnum(self.current)];
+            if (node != .select) return null;
+            self.current = node.select.fallback;
+            return node.select.write;
+        }
+    };
+
+    // An untouched port can reflect several writes. Each hit must yield
+    // the producer's final value and the all-miss path must frame the port.
+    // Validate the entire chain before allowing any consumer to omit it.
+    fn reflections(self: *const EffectSummary, port: usize) ?Reflections {
         if (!self.has_normal_exit or !self.ports[port].kind.followsStorageAlias()) return null;
-        const node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
+        const root = self.outputs.items[port];
+        var node = self.nodes.items[@intFromEnum(root)];
         if (node != .select) return null;
-        const edge = node.select;
-        if (edge.control or edge.relation != .identity or edge.read != port or edge.write == port or
-            self.ports[edge.write].kind != self.ports[port].kind or self.outputs.items[edge.write] != edge.value) return null;
-        const fallback = self.nodes.items[@intFromEnum(edge.fallback)];
-        return if (fallback == .input and fallback.input == port) edge.write else null;
+        while (node == .select) {
+            const edge = node.select;
+            if (edge.control or edge.relation != .identity or edge.read != port or edge.write == port or
+                self.ports[edge.write].kind != self.ports[port].kind or self.outputs.items[edge.write] != edge.value) return null;
+            node = self.nodes.items[@intFromEnum(edge.fallback)];
+        }
+        if (node != .input or node.input != port) return null;
+        return .{ .nodes = self.nodes.items, .current = root };
     }
 
     fn framedBySelection(self: *const EffectSummary, port: usize, binding: []const u32) bool {
         if (self.exitForwardsEntry(port)) return true;
-        const producer = self.reflectedWrite(port) orelse return false;
-        return binding[producer] != discarded_result;
+        var writes = self.reflections(port) orelse return false;
+        while (writes.next()) |producer| {
+            if (binding[producer] == discarded_result) return false;
+        }
+        return true;
     }
 
     pub fn exitForwardsEntry(self: *const EffectSummary, port: usize) bool {
@@ -9363,5 +9389,47 @@ test "compositional opaque slot access retains independent snapshots and backing
             else => denied,
         } };
         try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
+    }
+}
+
+test "compositional projection reconstructs all reflected writes under late aliasing" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+    };
+    var effect = build: {
+        var builder = try EffectSummary.Builder.init(a, &ports, null);
+        errdefer builder.effect.deinit(a);
+        defer builder.deinitScratch(a);
+        var value = try builder.intern(a, .{ .input = 2 });
+        for (0..2) |writer| {
+            value = try builder.intern(a, .{ .select = .{
+                .read = 2,
+                .write = @intCast(writer),
+                .value = .no,
+                .fallback = value,
+            } });
+            try builder.appendOutput(a, .no);
+        }
+        try builder.appendOutput(a, value);
+        break :build try builder.seal(a);
+    };
+    defer effect.deinit(a);
+    const alternatives: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&effect)[0..1]) };
+    var observed = try std.DynamicBitSetUnmanaged.initEmpty(a, ports.len);
+    defer observed.deinit(a);
+    try alternatives.includeObservedPorts(a, &observed);
+    try std.testing.expect(observed.isSet(0) and observed.isSet(1) and !observed.isSet(2));
+    try std.testing.expect(!effect.framedBySelection(2, &.{ EffectSummary.discarded_result, 0, 1 }));
+    var projected = try alternatives.projectUnusedInputs(a, ports[0..2]);
+    defer projected.deinit(a);
+    var restored = try projected.effects.items[0].rebind(a, &ports, &.{ 0, 1 });
+    defer restored.deinit(a);
+    for ([_][3]u32{ .{ 0, 1, 2 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 0, 0 }, .{ 0, 0, 2 } }) |regions| {
+        var result: [3]bool = undefined;
+        try std.testing.expectEqual(null, restored.apply(&regions, &.{ true, true, true }, &result));
+        try std.testing.expectEqual([3]bool{ false, false, regions[2] == 2 }, result);
     }
 }

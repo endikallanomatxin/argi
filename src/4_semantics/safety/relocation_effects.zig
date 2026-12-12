@@ -2044,6 +2044,9 @@ pub const ReducedRelocations = struct {
                 defer retained.deinit(allocator);
                 var kept: usize = 0;
                 for (boundary.items, 0..) |port, coordinate| {
+                    // Storage-relative requirements need a substitution key even
+                    // when the generation value reduced out of all predicates.
+                    if (port.property.kind == .generation and addressed_regions.contains(port.property.region)) observed.set(coordinate);
                     const transport_only = observation_regions.contains(port.property.region) and !addressed_regions.contains(port.property.region);
                     if ((port.projections.len != 0 or transport_only) and !observed.isSet(coordinate)) continue;
                     try retained.append(allocator, port.property);
