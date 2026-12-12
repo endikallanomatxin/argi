@@ -985,3 +985,16 @@ pub fn isExecutionReceiptType(graph: *const graph_mod.GlobalSemanticGraph, ty: g
     }
     return false;
 }
+
+// A registered generic primitive selects its one type participant during
+// ordinary specialization. No runtime type lookup or source-name dispatch.
+pub fn storageParticipant(graph: *const graph_mod.GlobalSemanticGraph, function: graph_mod.GlobalFunctionId) !graph_mod.GlobalTypeId {
+    for (graph.generic_function_instances.items) |instance| {
+        if (instance.function != function) continue;
+        if (instance.arguments.len != 1) return error.InvalidAllocationMetadataPrimitive;
+        const argument = graph.generic_arguments.items[instance.arguments.start].value;
+        if (argument != .type) return error.InvalidAllocationMetadataPrimitive;
+        return argument.type;
+    }
+    return error.InvalidAllocationMetadataPrimitive;
+}

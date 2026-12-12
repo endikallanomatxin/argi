@@ -143,7 +143,16 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
             allocation.size = bytes
             if prefix != 0 {
                 allocation._slot_state = _prepare_storage_metadata#(.t: t)(
-                    .window = _storage_window(.allocation = &allocation).window
+                    .window = (
+                        .base = allocation._storage.address
+                        .extent = allocation._storage_size
+                        .alignment = allocation._storage_alignment
+                        .start = allocation.data.address
+                        .length = bytes
+                        .token = allocation._slot_state
+                        .stride = element_size
+                        .count = count
+                    )
                 ).state
             }
             result = ..ok ~allocation

@@ -505,6 +505,17 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    _retire_storage(.storage = alias)
         \\    _retire_storage(.storage = storage)
         \\}
+        \\test_modified_address := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    heap :: CAllocator = (.ffi = ffi)
+        \\    attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner {
+        \\            owner.data.address = owner.data.address + 1
+        \\            _retire_storage(.storage = owner.data)
+        \\        }
+        \\    }
+        \\}
         \\test_early_retirement := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    heap :: CAllocator = (.ffi = ffi)
         \\    attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
@@ -690,6 +701,24 @@ test "compositional safety checks deferred native acquisition outcomes" {
         .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
     });
     _ = try environment.check(.{
+        .name = "typed_heap_cleanup_loop",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&heap, .count = 4)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {}
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
         .name = "heap_cleanup_loop",
         .files = &.{.{ .path = "main.rg", .code =
         \\main := () -> () {
@@ -707,6 +736,17 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\}
         }},
     });
+    _ = try environment.check(.{
+        .name = "modified_address_cannot_retire_storage",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_modified_address(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
+    });
+
     _ = try environment.check(.{
         .name = "heap_retired_before_cleanup",
         .files = &.{.{ .path = "main.rg", .code =

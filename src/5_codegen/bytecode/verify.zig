@@ -157,7 +157,7 @@ pub fn verify(allocator: std.mem.Allocator, program: Program) !void {
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
                     const metadata = @import("../allocation_metadata.zig");
-                    const ty = metadata.participant(program.graph, id) catch return error.InvalidBytecode;
+                    const ty = types.storageParticipant(program.graph, id) catch return error.InvalidBytecode;
                     if (owning_types[@intFromEnum(ty)]) _ = try cleanup_counts.count(allocator, program.graph, ty);
                     const expected = metadata.reservation(arena.allocator(), program.graph, ty, f.slots[x.receipt], &cleanup_counts, owning_types[@intFromEnum(ty)]) catch |err| return descriptorFailure(err);
                     if (expected.endian != x.layout.endian or !std.meta.eql(expected.geometry, x.layout.geometry) or !@import("numeric_layout.zig").equal(expected.physical, x.layout.physical) or expected.values.nodes.len != x.layout.values.nodes.len) return error.InvalidBytecode;

@@ -25,6 +25,10 @@ pub fn describe(allocator: std.mem.Allocator, graph: *const g.GlobalSemanticGrap
     const reference_leaves = try leaves.count(allocator, graph, ty);
     if (cleanup_flags == 0 and reference_leaves == 0)
         return .{ .cleanup_flags = 0, .reference_leaves = 0, .reference_bytes = 0, .alignment = 1, .header_bytes = 0 };
+    // Safety can certify preparation as effect-free for plain values.
+    // Reject inconsistent cleanup evidence before either backend emits writes.
+    if (@import("../4_semantics/safety/value_shape.zig").isPlainValue(graph, ty))
+        return error.InvalidAllocationMetadataPrimitive;
     // Execution currently requires a native target. The private reference-view
     // ABI consists of four pointers and a 64-bit owner projection offset.
     if (graph.target.pointerBytes() != 8) return error.UnsupportedAllocationMetadataTarget;
@@ -63,19 +67,6 @@ pub fn reservation(allocator: std.mem.Allocator, graph: *const g.GlobalSemanticG
         .cleanup = if (owning) counts.retained(ty) else null,
     };
     return result;
-}
-
-// A registered generic primitive selects its one type participant during
-// ordinary specialization. No runtime type lookup or source-name dispatch.
-pub fn participant(graph: *const g.GlobalSemanticGraph, function: g.GlobalFunctionId) !g.GlobalTypeId {
-    for (graph.generic_function_instances.items) |instance| {
-        if (instance.function != function) continue;
-        if (instance.arguments.len != 1) return error.InvalidAllocationMetadataPrimitive;
-        const argument = graph.generic_arguments.items[instance.arguments.start].value;
-        if (argument != .type) return error.InvalidAllocationMetadataPrimitive;
-        return argument.type;
-    }
-    return error.InvalidAllocationMetadataPrimitive;
 }
 
 pub fn outputFields(graph: *const g.GlobalSemanticGraph, function: g.Function) !g.FieldRange {

@@ -1518,13 +1518,18 @@ pub const ReducedRelocations = struct {
                                             try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .value_occupied));
                                             try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                             std.mem.reverse(Projection, path.items);
-                                            // A direct field store can take the owner's address
-                                            // transiently. Only independent payload bytes are
-                                            // untracked. Never overwrite an observation's encoding.
+                                            // Changing address bits is equivalent to constructing
+                                            // a raw pointer from a number. Forget just this leaf's
+                                            // observation, never the backing or its other observers.
                                             var container = graph.binding(binding).ty;
-                                            for (path.items) |step| {
-                                                if (step != .field or !recordHasIndependentFields(graph, container) or
-                                                    value_shape.Value.fromType(graph, container).observesStorage()) return error.UnsupportedBody;
+                                            for (path.items, 0..) |step, depth| {
+                                                if (step != .field or !recordHasIndependentFields(graph, container)) return error.UnsupportedBody;
+                                                const shape = value_shape.Value.fromType(graph, container);
+                                                if (shape.observesStorage()) {
+                                                    if (!shape.carries_address) return error.UnsupportedBody;
+                                                    const leaf = findValuePort(value_ports.items, binding, path.items[0..depth], .reference_origin) orelse return error.UnsupportedBody;
+                                                    try clearObservation(allocator, leaf.property.region, &operations);
+                                                }
                                                 container = value_shape.projectedType(graph, container, step) orelse return error.UnsupportedBody;
                                             }
                                             if (!value_shape.isPlainValue(graph, container)) return error.UnsupportedBody;
@@ -1560,7 +1565,10 @@ pub const ReducedRelocations = struct {
                                 const projected = path.items.len != 0;
                                 var selected_type = pointer.pointer.child;
                                 while (path.pop()) |projection| {
-                                    if (projection == .field and !recordHasIndependentFields(graph, selected_type))
+                                    // An indirect write cannot silently preserve a stored
+                                    // observation after mutating its address representation.
+                                    if (projection == .field and (!recordHasIndependentFields(graph, selected_type) or
+                                        value_shape.Value.fromType(graph, selected_type).observesStorage()))
                                         return error.UnsupportedBody;
                                     selected_type = value_shape.projectedType(graph, selected_type, projection) orelse return error.UnsupportedBody;
                                 }
@@ -3131,9 +3139,17 @@ pub const ReducedRelocations = struct {
                             _ = try selectedCallArguments(graph, call.input, callee.input);
                             continue;
                         }
-                        if (callee.safety_primitive != .none or callee.output.len != 1)
-                            return error.UnsupportedBody;
-                        try self.requireFreshResult(call.callee, false);
+                        if (callee.output.len != 1) return error.UnsupportedBody;
+                        switch (callee.safety_primitive) {
+                            .none => try self.requireFreshResult(call.callee, false),
+                            .prepare_storage_metadata => {
+                                // Both backends return zero without accessing memory.
+                                // Argument evaluation remains observable.
+                                const element = try @import("../global/types.zig").storageParticipant(graph, call.callee);
+                                if (!value_shape.isPlainValue(graph, element)) return error.UnsupportedBody;
+                            },
+                            else => return error.UnsupportedBody,
+                        }
                         const arguments = try relocation.completedArguments(graph, call.input);
                         var remaining = arguments.len;
                         while (remaining != 0) {

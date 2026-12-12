@@ -924,7 +924,7 @@ pub const CodeGenerator = struct {
         if (function.safety_primitive == .allocation_metadata_layout) {
             const metadata = @import("../allocation_metadata.zig");
             _ = try metadata.outputFields(self.graph, function);
-            const ty = try metadata.participant(self.graph, id);
+            const ty = try types.storageParticipant(self.graph, id);
             const shape = try self.allocationShape(ty);
             var words: [5]c.LLVMValueRef = undefined;
             for (&words, shape.words()) |*word, number| word.* = c.LLVMConstInt(try self.nativeUIntType(), number, 0);
@@ -2172,7 +2172,7 @@ pub const CodeGenerator = struct {
 
     fn prepareAllocationMetadata(self: *CodeGenerator, id: graph_mod.GlobalFunctionId, function: graph_mod.Function) !void {
         if (function.input_bindings.len != 1 or function.output.len != 1) return CodegenError.InvalidType;
-        const ty = try @import("../allocation_metadata.zig").participant(self.graph, id);
+        const ty = try types.storageParticipant(self.graph, id);
         const shape = try self.allocationShape(ty);
         if (shape.cleanup_flags == 0 and shape.reference_leaves == 0) {
             try self.returnArgi(c.LLVMConstNull(try self.fieldsLLVMType(function.output)), null);

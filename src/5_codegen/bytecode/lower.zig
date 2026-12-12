@@ -363,7 +363,7 @@ const FunctionLower = struct {
         if (f.safety_primitive == .allocation_metadata_layout) {
             const metadata = @import("../allocation_metadata.zig");
             _ = try metadata.outputFields(self.parent.graph, f);
-            const ty = try metadata.participant(self.parent.graph, id);
+            const ty = try types.storageParticipant(self.parent.graph, id);
             var leaves: @import("../reference_layout.zig").Layout = .{};
             defer leaves.deinit(a);
             const shape = try metadata.describe(a, self.parent.graph, ty, self.parent.cleanup_types[@intFromEnum(ty)], &self.parent.cleanup_layouts, &leaves);
@@ -373,7 +373,7 @@ const FunctionLower = struct {
         } else if (f.safety_primitive == .prepare_storage_metadata) {
             if (inputs.len != 1 or outputs.len != 1) return error.InvalidBytecode;
             const metadata = @import("../allocation_metadata.zig");
-            const ty = try metadata.participant(self.parent.graph, id);
+            const ty = try types.storageParticipant(self.parent.graph, id);
             var leaves: @import("../reference_layout.zig").Layout = .{};
             defer leaves.deinit(a);
             const shape = try metadata.describe(a, self.parent.graph, ty, self.parent.cleanup_types[@intFromEnum(ty)], &self.parent.cleanup_layouts, &leaves);
