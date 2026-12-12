@@ -2663,6 +2663,50 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
     });
 }
 
+test "production compositional safety moves observations with custody into a result variant" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.borrow: &Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Box := (.item: Item)
+        \\implement Deinit#(Box) (.deinit = (.self: $&Box) -> () {})
+        \\pack := (.source: &Int32) -> (.result: Errable#(Box, (..bad))) {
+        \\    item: Item = (.borrow = source)
+        \\    result = ..ok(.item = ~item)
+    ;
+    const call =
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    number :: Int32 = 42
+        \\    attempt ::= pack(.source = &number)
+    ;
+    const use =
+        \\    match attempt {
+        \\        ..error _ { status_code = 0 }
+        \\        ..ok ~owner { status_code = owner.item.borrow& }
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "packed_borrow",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ call ++ "\n" ++ use }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "packed_moved_source",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= item.borrow&\n" ++ call ++ "\n" ++ use }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "packed_expired_borrow",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ call ++ "\n" ++ (
+            \\    other :: Int32
+            \\    relocate(.source = $&number, .destination = $&other)
+        ) ++ "\n" ++ use }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety packs fresh nested owners" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
