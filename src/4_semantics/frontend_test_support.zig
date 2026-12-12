@@ -2851,6 +2851,30 @@ test "production compositional safety composes a nested reference erasure" {
     });
 }
 
+test "production compositional safety checks storage preservation before Virtual erasure" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "virtual_void_replaces_input",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Editor#(.T: Type): Contract = (
+        \\    .edit: (.self: &T, .target: $&Int32) -> () where {}
+        \\)
+        \\Cell := (.number: Int32)
+        \\replace := (.target: $&Int32) -> () { target&= 42 }
+        \\implement Editor#(Cell) (
+        \\    .edit = (.self: &Cell, .target: $&Int32) -> () { replace(.target = target) }
+        \\)
+        \\main := () -> () {
+        \\    cell: Cell = (.number = 1)
+        \\    editor := Virtual#(Editor)(&cell)
+        \\}
+        }},
+        .diagnostic = .{ .message = "Virtual implementation does not preserve input storage as required by the contract" },
+    });
+}
+
 test "production compositional safety binds known Virtual receiver effects" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

@@ -3194,12 +3194,18 @@ pub const ReducedRelocations = struct {
                     }
                 }
                 const signature = graph.function(implementation);
-                const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
-                const tracked_results = for (results) |result| {
-                    if (value_shape.containsObservation(graph, graph.binding(result).ty) or value_shape.containsCustody(graph, graph.binding(result).ty)) break true;
-                } else false;
-                if (!tracked_results and contract.owned_outputs.len == 0 and contract.outcomes.len == 0 and contract.dependencies.len == 0) continue;
+                // Accepted contracts only describe outputs. Even a method
+                // returning nothing must preserve the caller's storage.
                 const publication = try self.inferFlow(implementation);
+                for (publication.effects.effects.items) |*effect| {
+                    if (!effect.has_normal_exit) continue;
+                    for (publication.inputs, 0..) |port, coordinate| {
+                        const kind = port.property.kind;
+                        if (kind.isControl() or effect.exitPreservesEntry(coordinate)) continue;
+                        if (kind == .occupancy and effect.exitIsBooleanConstant(coordinate, true)) continue;
+                        return error.VirtualInputNotPreserved;
+                    }
+                }
                 try self.proveVirtualOwnership(publication, contract.owned_outputs, null);
                 for (contract.outcomes) |outcome| {
                     if (outcome.input_index != null or outcome.input_dereference) return error.UnsupportedVirtual;
