@@ -19,6 +19,7 @@ pub const ReducedRelocations = struct {
         operation: ?Site,
         call: ?Site,
         step: u32,
+        deferred: ?UnsupportedFlow = null,
 
         pub const read_generation_step = std.math.maxInt(u32) - 1;
         pub const read_authority_step = std.math.maxInt(u32) - 2;
@@ -51,8 +52,6 @@ pub const ReducedRelocations = struct {
     fn snapshot(snapshots: *const Snapshots, binding: Graph.GlobalBindingId, region: u32) Property {
         return .{ .region = snapshots.coordinates.get(binding) orelse region, .kind = .generation_snapshot };
     }
-
-    const unsupported_cleanup_step = std.math.maxInt(u32) - 15;
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
@@ -1113,9 +1112,14 @@ pub const ReducedRelocations = struct {
                                 cleanup.input = field.input;
                                 cleanup.self_field_index = field.self_field_index;
                             }
-                            var cleanup_site = statement;
+                            // Only report an unavailable effect if its activation
+                            // check survives composition with the incoming state.
+                            var cleanup_site: DiagnosticSite = .{ .operation = statement, .call = null, .step = 0, .deferred = error.UnsupportedCleanup };
                             const publication = try self.cleanupPublication(cleanup, &cleanup_site);
-                            if (explicit and publication == null) return error.UnsupportedCleanup;
+                            if (explicit and publication == null) {
+                                self.failure = .{ .function = function, .site = cleanup_site.operation };
+                                return cleanup_site.deferred.?;
+                            }
                             if (explicit or block.cleanup == .field and publication != null) {
                                 const arguments = try relocation.completedArguments(graph, cleanup.input.?);
                                 const address = graph.node(arguments[0].value).content;
@@ -1239,7 +1243,8 @@ pub const ReducedRelocations = struct {
                                     null;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                const diagnostic = try recordDiagnostic(allocator, &sites, cleanup_site, unsupported_cleanup_step);
+                                const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
+                                try sites.append(allocator, cleanup_site);
                                 if (variants) |range| {
                                     var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner.?[1], false)} };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -1919,9 +1924,9 @@ pub const ReducedRelocations = struct {
                 for (effect.checks.items) |check| {
                     if (check.origin) |origin| {
                         const diagnostic = sites.items[@intFromEnum(origin)];
-                        if (diagnostic.step == unsupported_cleanup_step) {
+                        if (diagnostic.deferred) |reason| {
                             self.failure = .{ .function = function, .site = diagnostic.operation };
-                            return error.UnsupportedCleanup;
+                            return reason;
                         }
                     }
                 }
@@ -2113,7 +2118,7 @@ pub const ReducedRelocations = struct {
             return .{ .storage = storage, .deinit_fn = call.callee, .input = call.input };
         }
 
-        fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit, failure_site: *Site) !?*const FlowPublication {
+        fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit, failure_site: *DiagnosticSite) !?*const FlowPublication {
             const callee = cleanup.deinit_fn orelse return null;
             // A tracked whole owner is either complete or vacant. With a
             // destructor, field plans only run for partially occupied storage,
@@ -2126,8 +2131,9 @@ pub const ReducedRelocations = struct {
             if (arguments.len != 1) return null;
             const prior_failure = self.failure;
             const publication = self.inferFlow(callee) catch |err| {
-                if (unsupportedFlow(err) != null) {
-                    if (self.failure) |failure| failure_site.* = failure.site orelse failure_site.*;
+                if (unsupportedFlow(err)) |reason| {
+                    if (reason != error.UnsupportedBody) failure_site.deferred = reason;
+                    if (self.failure) |failure| failure_site.operation = failure.site orelse failure_site.operation;
                     self.failure = prior_failure;
                     return null;
                 }

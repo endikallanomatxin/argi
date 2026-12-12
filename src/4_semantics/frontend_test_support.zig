@@ -3182,7 +3182,7 @@ test "production compositional safety rejects cleanup outside the owned receiver
         \\    value: Owner = (.number = 7)
         \\}
         }},
-        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects" },
+        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects", .marker = "counter = counter + 1" },
     });
 }
 
