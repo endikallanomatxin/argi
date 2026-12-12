@@ -1268,8 +1268,7 @@ pub const ReducedRelocations = struct {
                                             .action = .{ .require = false },
                                         });
                                         const literal = graph.node(update.operand).content.struct_value_literal;
-                                        for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
-                                            try self.lowerArgument(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                        try self.lowerOwnerFields(allocator, graph, graph.value_fields.items[literal.fields.start..][0..literal.fields.len], input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                         try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, update.operand, &.{}, false, &sites, &operations);
                                         _ = try transferReceiptLeaves(graph, allocator, &acquisitions, value_ports.items, binding, update.operand, &sites, &operations);
                                         const destination = ownerPorts(target.region);
@@ -1298,8 +1297,7 @@ pub const ReducedRelocations = struct {
                                                 if (ownerVariants(graph, ty) != 0) return error.UnsupportedBody;
                                                 if (transfers_receipt and ownerRecordLiteral(graph, ty, payload)) {
                                                     const literal = graph.node(payload).content.struct_value_literal;
-                                                    for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
-                                                        try self.lowerArgument(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                                    try self.lowerOwnerFields(allocator, graph, graph.value_fields.items[literal.fields.start..][0..literal.fields.len], input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                                     try operations.appendSlice(allocator, &.{
                                                         .{ .operation = .{ .property = .{ .target = destination[0], .action = .acquire_custody } } },
                                                         booleanWrite(destination[1], true),
@@ -2027,7 +2025,10 @@ pub const ReducedRelocations = struct {
 
         fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit, failure_site: *Site) !?*const FlowPublication {
             const callee = cleanup.deinit_fn orelse return null;
-            if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or cleanup.input == null) return null;
+            // A tracked whole owner is either complete or vacant. With a
+            // destructor, field plans only run for partially occupied storage,
+            // which whole-value transitions cannot produce.
+            if (cleanup.self_field_index != 0 or cleanup.input == null) return null;
             const graph = self.lowering.graph;
             const function = graph.function(callee);
             if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
@@ -2096,7 +2097,12 @@ pub const ReducedRelocations = struct {
             const literal = graph.node(initializer).content;
             if (literal != .struct_value_literal or literal.struct_value_literal.assumed_fields.len != 0) return false;
             const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
-            return fields.len == literal.struct_value_literal.fields.len and recordMembersTransportable(graph, ty, fields);
+            if (fields.len != literal.struct_value_literal.fields.len or !recordHasIndependentFields(graph, ty)) return false;
+            for (graph.fields.items[fields.start..][0..fields.len]) |field| {
+                if (transportableResult(graph, field.ty)) continue;
+                if (!value_shape.containsCustody(graph, field.ty) or value_shape.containsObservation(graph, field.ty)) return false;
+            }
+            return true;
         }
 
         fn wholeOwnerResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
@@ -2338,6 +2344,34 @@ pub const ReducedRelocations = struct {
                 if (!summary.provesExactReference(summary.results[0], input)) return site;
                 const arguments = try selectedCallArguments(graph, call.input, function.input);
                 site = arguments[0].value;
+            }
+        }
+
+        fn lowerOwnerFields(
+            self: *Publisher,
+            allocator: std.mem.Allocator,
+            graph: *const Graph.GlobalSemanticGraph,
+            fields: []const Graph.ValueField,
+            inputs: []const Graph.GlobalBindingId,
+            boundary: []const FlowPublication.Port,
+            snapshots: *const Snapshots,
+            locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
+            ports: []const Property,
+            sites: *std.ArrayList(DiagnosticSite),
+            reads: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
+            for (fields) |field| {
+                const child = graph.node(field.value);
+                if (value_shape.containsCustody(graph, child.ty orelse return error.UnsupportedBody)) {
+                    if (child.content != .function_call) return error.UnsupportedBody;
+                    const call = child.content.function_call;
+                    if (call.callee_value != null or graph.function(call.callee).safety_primitive != .none) return error.UnsupportedBody;
+                    try self.requireFreshResult(call.callee, true);
+                    for (try relocation.completedArguments(graph, call.input)) |argument|
+                        try self.requirePlainValue(allocator, graph, argument.value, inputs, boundary, snapshots, locals, ports, sites, reads);
+                    continue;
+                }
+                try self.lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
             }
         }
 
@@ -2890,6 +2924,30 @@ pub const ReducedRelocations = struct {
             try self.requirePlainValue(allocator, graph, current, inputs, boundary, snapshots, locals, ports, sites, operations);
         }
 
+        // A nested call can be reduced to initialization only when every
+        // normal exit creates the complete value and no input or check survives.
+        // Fresh child custody is then owned by the enclosing record as a whole.
+        fn requireFreshResult(self: *Publisher, function: Graph.GlobalFunctionId, owner: bool) !void {
+            const publication = try self.inferFlow(function);
+            if (publication.inputs.len != 0 or publication.results.len != 1 or
+                publication.outputs.len != @as(usize, if (owner) 2 else 1)) return error.UnsupportedBody;
+            const graph = self.lowering.graph;
+            const ty = graph.binding(publication.results[0]).ty;
+            if (owner) {
+                if (!wholeOwnerResult(graph, ty) or value_shape.containsObservation(graph, ty) or
+                    publication.outputs[0].property.kind != .value_custody or publication.outputs[1].property.kind != .value_occupied) return error.UnsupportedBody;
+            } else if (valueFact(graph, ty) != .initialization or publication.outputs[0].property.kind != .local_control) return error.UnsupportedBody;
+            var returns = false;
+            for (publication.effects.effects.items) |*effect| {
+                if (effect.checks.items.len != 0) return error.UnsupportedBody;
+                if (!effect.has_normal_exit) continue;
+                if (!effect.exitIsBooleanConstant(@intFromBool(owner), true)) return error.UnsupportedBody;
+                if (owner and !try effect.exitProvesFreshCustody(self.lowering.allocator, 0, null)) return error.UnsupportedBody;
+                returns = true;
+            }
+            if (!returns) return error.UnsupportedBody;
+        }
+
         fn requirePlainValue(
             self: *Publisher,
             allocator: std.mem.Allocator,
@@ -2942,21 +3000,7 @@ pub const ReducedRelocations = struct {
                         }
                         if (callee.safety_primitive != .none or callee.output.len != 1)
                             return error.UnsupportedBody;
-                        const publication = try self.inferFlow(call.callee);
-                        // No symbolic input or storage effects are needed
-                        // when only the initialization of the result escapes.
-                        if (publication.inputs.len != 0 or publication.outputs.len != 1 or
-                            publication.outputs[0].property.kind != .local_control or
-                            valueFact(graph, graph.binding(publication.results[0]).ty) != .initialization)
-                            return error.UnsupportedBody;
-                        var returns = false;
-                        for (publication.effects.effects.items) |*effect| {
-                            if (effect.checks.items.len != 0) return error.UnsupportedBody;
-                            if (!effect.has_normal_exit) continue;
-                            if (!effect.exitIsBooleanConstant(0, true)) return error.UnsupportedBody;
-                            returns = true;
-                        }
-                        if (!returns) return error.UnsupportedBody;
+                        try self.requireFreshResult(call.callee, false);
                         const arguments = try relocation.completedArguments(graph, call.input);
                         var remaining = arguments.len;
                         while (remaining != 0) {

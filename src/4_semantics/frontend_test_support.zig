@@ -2385,6 +2385,38 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
     });
 }
 
+test "production compositional safety packs fresh nested owners" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.number: Int32)
+        \\implement Deinit#(Item) (
+        \\    .deinit = (.self: $&Item) -> () {}
+        \\)
+        \\make := (.number: Int32) -> (.result: Item) { result = (.number = number) }
+        \\Pair := (.left: Item, .right: Item)
+        \\implement Deinit#(Pair) (
+        \\    .deinit = (.self: $&Pair) -> () {}
+        \\)
+        \\main := () -> () {
+        \\    first ::= make(2)
+    ;
+    const suffix =
+        \\    pair: Pair = (.left = make(1), .right = make(first.number))
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "nested_owner",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "nested_owner_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    moved ::= ~first\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
 test "production compositional safety creates and moves lexical owners" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
