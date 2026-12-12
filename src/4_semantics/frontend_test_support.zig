@@ -3325,7 +3325,22 @@ test "production compositional safety preserves returned lexical loans through c
             \\    value: Int32 = 7
             \\    offset: Int32 = 2
             \\    loan := forward(&value)
-            \\    status_code = add_value(.source = loan, .offset = offset)
+            \\    sum := add_value(.source = loan, .offset = offset)
+            \\    status_code = sum
+            \\}
+        }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 9), try environment.execute(.{
+        .name = "returned_loan_in_condition",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\check_source := (.source: &Int32) -> (.result: Bool) {
+            \\    copy := source&
+            \\    result = true
+            \\}
+            \\main := () -> (.status_code: Int32) {
+            \\    value: Int32 = 7
+            \\    loan := forward(&value)
+            \\    if check_source(loan) { status_code = 9 } else { status_code = 1 }
             \\}
         }},
     }, .{}));

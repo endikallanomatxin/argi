@@ -2232,7 +2232,7 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
+    pub fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
         var current = self.share();
         defer current.deinit(allocator);
         var start: usize = 0;
@@ -2875,6 +2875,8 @@ pub const EffectSummary = struct {
         origins: []const ?Property,
         input_count: usize,
         arguments: []const elementary.Instruction = &.{},
+        continuation: []const elementary.Instruction = &.{},
+        receipt_vacancy: ?DiagnosticId = null,
 
         fn apply(call: SelectedCall, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
             if (call.input_count > callee.ports.len or call.origins.len != call.input_count or call.coordinates.len != callee.ports.len)
@@ -2894,7 +2896,10 @@ pub const EffectSummary = struct {
                     region.value_ptr.* = (try prefix.selectedStorage(allocator, origin)) orelse return error.UnsupportedBody;
                 slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = region.value_ptr.*, .kind = formal.kind }) orelse return error.UnsupportedBody;
             }
-            return callee.composeCall(allocator, prefix.ports, mapping, prefix, null, call.input_count, null);
+            var bound = try callee.composeCall(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy);
+            defer bound.deinit(allocator);
+            if (!bound.has_normal_exit or call.continuation.len == 0) return bound.share();
+            return bound.thenAccessInstructions(allocator, call.continuation);
         }
     };
 

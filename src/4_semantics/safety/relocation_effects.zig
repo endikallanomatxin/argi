@@ -853,8 +853,8 @@ pub const ReducedRelocations = struct {
                                 };
                             }
                             var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
-                            var starts_storage: ?EffectSummary = null;
-                            defer if (starts_storage) |*start| start.deinit(allocator);
+                            var storage_start: [startLexicalStorage(0, false).len + 2]effect_instruction.Instruction = undefined;
+                            var continuation: []const effect_instruction.Instruction = &.{};
                             if (write) |update| if (statement_site) |statement| {
                                 const target = ports.items[update.target];
                                 const declaration = graph.node(statement).content;
@@ -867,22 +867,26 @@ pub const ReducedRelocations = struct {
                                     // Aggregate returns initialize their
                                     // individual leaves and then the whole slot.
                                     const length = if (update.kind == .reference) operations.len else operations.len - 1;
-                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations[0..length] };
-                                    starts_storage = try identity.publishOnInterface(allocator, &instructions);
+                                    storage_start = operations;
+                                    continuation = storage_start[0..length];
                                 }
                             };
                             const receipt_vacancy = for (callee.outputs) |port| {
                                 if (port.property.kind == .acquisition_receipt or port.property.kind == .acquisition_origin)
                                     break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
                             } else null;
+                            if (block.action == .condition) {
+                                storage_start[0] = guardInstruction(ports.items[write.?.target], edge.outcome == .matched);
+                                continuation = storage_start[0..1];
+                            }
                             if (selected_origins.items.len != 0) {
-                                if (starts_storage != null or receipt_vacancy != null or block.action == .condition)
-                                    return error.UnsupportedBody;
                                 const arena = edge_arena.allocator();
                                 const selected_call: EffectSummary.SelectedCall = .{
                                     .coordinates = try arena.dupe(u32, mapping),
                                     .origins = try arena.dupe(?Property, selected_origins.items),
                                     .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
+                                    .continuation = try arena.dupe(effect_instruction.Instruction, continuation),
+                                    .receipt_vacancy = receipt_vacancy,
                                     .input_count = formal_inputs.len,
                                 };
                                 for (alternatives) |*alternative| {
@@ -912,18 +916,9 @@ pub const ReducedRelocations = struct {
                                     .context = &context,
                                     .resolve = CallDiagnostics.resolve,
                                 }, formal_inputs.len, receipt_vacancy);
-                                if (block.action == .condition) {
-                                    var call_effect = bound;
-                                    defer call_effect.deinit(allocator);
-                                    var guard = try publishGuard(allocator, &identity, ports.items[write.?.target], edge.outcome == .matched);
-                                    defer guard.deinit(allocator);
-                                    const guarded = try call_effect.then(allocator, &guard);
-                                    row.transitions.appendAssumeCapacity(.{ .effect = guarded, .target = edge.destination });
-                                    continue;
-                                }
-                                if (starts_storage) |*start| {
+                                if (continuation.len != 0) {
                                     defer bound.deinit(allocator);
-                                    const initialized = try bound.then(allocator, start);
+                                    const initialized = try bound.thenAccessInstructions(allocator, continuation);
                                     row.transitions.appendAssumeCapacity(.{ .effect = initialized, .target = edge.destination });
                                 } else {
                                     row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
