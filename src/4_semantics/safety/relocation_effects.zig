@@ -43,7 +43,7 @@ pub const ReducedRelocations = struct {
             region: u32,
             // A stable reference can select within the observed storage.
             // Keep the path in leaf-to-root order for further projection.
-            selection: ?struct { base: Site, reverse: []const Projection } = null,
+            selection: ?struct { address: Site, base: Site, reverse: []const Projection } = null,
         };
         coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Slot) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
@@ -628,7 +628,7 @@ pub const ReducedRelocations = struct {
                         defer reverse.deinit(allocator);
                         const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
                         if (base != value) {
-                            slot.selection = .{ .base = base, .reverse = try paths.allocator().dupe(Projection, reverse.items) };
+                            slot.selection = .{ .address = value, .base = base, .reverse = try paths.allocator().dupe(Projection, reverse.items) };
                         }
                         try snapshots.coordinates.put(allocator, local, slot);
                         if (slot.selection != null) {
@@ -657,7 +657,7 @@ pub const ReducedRelocations = struct {
             for (flow.blocks) |block| {
                 if (block.action != .statement) continue;
                 // Boundary discovery must not reject an unreachable call.
-                const cleanup = (cleanupAt(graph, block.action.statement) catch continue) orelse continue;
+                const cleanup = (cleanupAt(graph, &snapshots, block.action.statement) catch continue) orelse continue;
                 const binding = cleanup.ownerBinding() orelse continue;
                 if (cleanup.storage == .binding and ownerRegion(boundary.items, value_ports.items, binding) == null) continue;
                 const entry = try owner_slots.getOrPut(allocator, binding);
@@ -740,7 +740,7 @@ pub const ReducedRelocations = struct {
                         .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
                     };
-                    const destruction = if (statement_site) |site| try cleanupAt(graph, site) else null;
+                    const destruction = if (statement_site) |site| try cleanupAt(graph, &snapshots, site) else null;
                     if (if (write) |update| update.operand else if (destruction == null) statement_site else null) |site| {
                         const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
                         const call_site = projection.site;
@@ -1157,15 +1157,22 @@ pub const ReducedRelocations = struct {
                                 self.failure = .{ .function = function, .site = cleanup_site.operation };
                                 return cleanup_site.deferred.?;
                             }
+                            const receiver_selection = if (publication != null) receiver: {
+                                const signature_fields = graph.function(cleanup.deinit_fn.?).input;
+                                const arguments = try selectedCallArguments(graph, cleanup.input.?, signature_fields);
+                                break :receiver try SelectedAddress.resolve(graph, &snapshots, arguments[0].value);
+                            } else null;
                             if (explicit or block.cleanup == .field and publication != null) {
-                                const arguments = try relocation.completedArguments(graph, cleanup.input.?);
-                                const address = graph.node(arguments[0].value).content;
-                                if (address != .address_of) return error.UnsupportedCleanup;
+                                const address = graph.node(receiver_selection.?.address).content;
                                 const place = try StorageOperand.resolvePlace(graph, address.address_of, .{ .allocator = arena, .reverse = &path });
                                 const base = if (through) blk: {
                                     if (place != .indirect) return error.UnsupportedCleanup;
                                     try path.append(arena, .dereference);
-                                    const parent = try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
+                                    var parent = try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
+                                    if (receiver_selection.?.observation) |observed| {
+                                        if (parent.originProperty() != null) return error.UnsupportedCleanup;
+                                        parent.observation = observed;
+                                    }
                                     try requireObservationAccess(allocator, parent, statement, .{ .value = true }, &sites, &activation_ops);
                                     break :blk place.indirect;
                                 } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
@@ -1173,7 +1180,7 @@ pub const ReducedRelocations = struct {
                                 std.mem.reverse(Projection, path.items);
                                 if (through) try requireIntact(allocator, graph, boundary.items, binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
                                 if (explicit) if (self.annotations) |annotations| {
-                                    try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = arguments[0].value });
+                                    try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = receiver_selection.?.operand });
                                 };
                             }
                             if (explicit and !through) try appendAccessCheck(allocator, &sites, &activation_ops, statement, DiagnosticSite.destroy_occupancy_step, booleanCheck(owner.?[1].region, .value_occupied));
@@ -1203,7 +1210,6 @@ pub const ReducedRelocations = struct {
                             }
                             if (publication) |callee| {
                                 const effects = callee.effects.effects.items;
-                                const arguments = try relocation.completedArguments(graph, cleanup.input.?);
                                 const start = owner_slots.get(binding) orelse return error.UnsupportedCleanup;
                                 const receiver_ports = ports.items[start..][0..owner_slot_width];
                                 const receiver = receiver_ports[0].region;
@@ -1234,7 +1240,7 @@ pub const ReducedRelocations = struct {
                                         slot.* = try propertyCoordinate(ports.items, leaf.property);
                                         continue;
                                     }
-                                    const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, arguments[0].value, formal.projections, true);
+                                    const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, receiver_selection.?.address, formal.projections, true);
                                     if (formal.property.kind == .generation and try projectsAddress(graph, formal))
                                         try validateBacking(checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
@@ -2173,7 +2179,28 @@ pub const ReducedRelocations = struct {
 
         // A selected destructor has the same receiver and effects whether
         // invoked explicitly or by lexical cleanup. Only activation differs.
-        fn cleanupAt(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Graph.AutoDeinit {
+        // Resolve the structural address without substituting it for the
+        // evaluated argument. The latter owns the snapshot and runtime flags.
+        const SelectedAddress = struct {
+            operand: Site,
+            address: Site,
+            observation: ?Property = null,
+
+            fn resolve(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, operand: Site) !SelectedAddress {
+                const node = graph.node(operand).content;
+                if (node == .address_of) return .{ .operand = operand, .address = operand };
+                if (node != .binding_use) return error.UnsupportedCleanup;
+                const slot = snapshots.coordinates.get(node.binding_use) orelse return error.UnsupportedCleanup;
+                const selection = slot.selection orelse return error.UnsupportedCleanup;
+                return .{
+                    .operand = operand,
+                    .address = selection.address,
+                    .observation = .{ .region = slot.region, .kind = .generation_snapshot },
+                };
+            }
+        };
+
+        fn cleanupAt(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, site: Site) !?Graph.AutoDeinit {
             const node = graph.node(site).content;
             if (node == .auto_deinit_binding) return graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
             if (node != .function_call) return null;
@@ -2182,8 +2209,8 @@ pub const ReducedRelocations = struct {
             if (!function.flags.is_deinit) return null;
             if (call.callee_value != null or function.input.len != 1) return error.UnsupportedCleanup;
             const arguments = try selectedCallArguments(graph, call.input, function.input);
-            const address = graph.node(arguments[0].value).content;
-            if (address != .address_of) return error.UnsupportedCleanup;
+            const receiver = try SelectedAddress.resolve(graph, snapshots, arguments[0].value);
+            const address = graph.node(receiver.address).content;
             const target = graph.node(address.address_of).content;
             const storage: @FieldType(Graph.AutoDeinit, "storage") = if (target == .binding_use)
                 .{ .binding = target.binding_use }
@@ -2206,7 +2233,7 @@ pub const ReducedRelocations = struct {
             const graph = self.lowering.graph;
             const function = graph.function(callee);
             if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
-            const arguments = relocation.completedArguments(graph, cleanup.input.?) catch return null;
+            const arguments = selectedCallArguments(graph, cleanup.input.?, function.input) catch return null;
             if (arguments.len != 1) return null;
             const prior_failure = self.failure;
             const publication = self.inferFlow(callee) catch |err| {

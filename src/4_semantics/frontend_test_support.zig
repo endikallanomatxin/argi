@@ -2764,6 +2764,21 @@ test "production compositional safety consumes only the projected owner" {
         .name = "field_cleanup_order",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= alias&.right.digit\n" ++ suffix }},
     }, .{}));
+    const destroy_borrow = declaration ++ "\n    alias ::= $&self&.left\n    deinit(.self = alias)\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "destroy_borrowed_field",
+        .files = &.{.{ .path = "main.rg", .code = destroy_borrow ++ "    read ::= self&.right.digit\n" ++ suffix }},
+    }, .{}));
+    inline for (.{
+        .{ "again", "deinit(.self = $&self&.left)", "cannot destroy a value in an empty slot" },
+        .{ "read", "read ::= alias&.digit", "cannot read an uninitialized value" },
+    }) |case| {
+        _ = try environment.check(.{
+            .name = "destroy_borrowed_field_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = destroy_borrow ++ "    " ++ case[1] ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = case[2] },
+        });
+    }
     const use_projection = "\n    destroy_left(.p = self)\n    read ::= alias&.digit\n" ++ suffix;
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "field_cleanup_borrowed_sibling",
