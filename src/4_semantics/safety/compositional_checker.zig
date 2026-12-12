@@ -83,6 +83,11 @@ pub const Checker = struct {
                     try self.diagnostics.add(location, .semantic, "storage may still have outstanding destruction obligations at this boundary", .{});
                     return error.Reported;
                 }
+                if (err == error.VirtualDependencyNotProven) {
+                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                    try self.diagnostics.add(location, .semantic, "Virtual implementation returns a dependency outside the declared output contract", .{});
+                    return error.Reported;
+                }
                 if (err == error.VirtualOwnershipNotProven) {
                     const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                     try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared output ownership", .{});

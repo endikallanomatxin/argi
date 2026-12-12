@@ -3178,18 +3178,23 @@ pub const ReducedRelocations = struct {
                 if (contract.bounded_access or contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
-                        !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs"))
+                        !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                     }
                 }
-                if (contract.owned_outputs.len == 0 and contract.outcomes.len == 0) continue;
+                const signature = graph.function(implementation);
+                const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
+                const tracked_results = for (results) |result| {
+                    if (value_shape.containsObservation(graph, graph.binding(result).ty) or value_shape.containsCustody(graph, graph.binding(result).ty)) break true;
+                } else false;
+                if (!tracked_results and contract.owned_outputs.len == 0 and contract.outcomes.len == 0 and contract.dependencies.len == 0) continue;
                 const publication = try self.inferFlow(implementation);
                 try self.proveVirtualOwnership(publication, contract.owned_outputs, null);
                 for (contract.outcomes) |outcome| {
                     if (outcome.input_index != null or outcome.input_dereference) return error.UnsupportedVirtual;
                     inline for (@typeInfo(@TypeOf(outcome)).@"struct".fields) |field| {
-                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs")) {
+                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies")) {
                             if (@field(outcome, field.name).len != 0) return error.UnsupportedVirtual;
                         }
                     }
@@ -3202,6 +3207,59 @@ pub const ReducedRelocations = struct {
                             break coordinate;
                     } else return error.UnsupportedVirtual;
                     try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
+                }
+                const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+                try self.proveVirtualResults(publication, inputs, contract);
+            }
+        }
+
+        fn proveVirtualResults(self: *Publisher, publication: *const FlowPublication, inputs: []const Graph.GlobalBindingId, contract: @import("../primitives/schema.zig").MethodSafetyContract) !void {
+            const allocator = self.lowering.allocator;
+            const allowed = try allocator.alloc(bool, publication.inputs.len + publication.outputs.len);
+            defer allocator.free(allowed);
+            for (publication.results, 0..) |result, ordinal| {
+                // Check the complement of declared outcomes too. An omitted
+                // variant inherits only the unconditional permissions.
+                const variants = ownerVariants(self.lowering.graph, self.lowering.graph.binding(result).ty);
+                for (0..@max(1, variants)) |variant| {
+                    @memset(allowed, false);
+                    var active: ?usize = null;
+                    for (publication.outputs, publication.inputs.len..) |port, coordinate| {
+                        if (port.binding != result) continue;
+                        if (port.property.kind == .variant_tag and port.projections[0].variant == variant) active = coordinate;
+                        // A fresh returned region has its own identity. Its
+                        // parent observation is checked below like any leaf.
+                        if (port.property.kind == .generation and Property.isLexicalRegion(port.property.region))
+                            allowed[coordinate] = true;
+                    }
+                    var owns = std.mem.indexOfScalar(u32, contract.owned_outputs, @intCast(ordinal)) != null;
+                    for (contract.outcomes) |outcome| {
+                        if (outcome.output_index != ordinal or outcome.variant_index.? != variant or active == null) continue;
+                        if (std.mem.indexOfScalar(u32, outcome.owned_outputs, @intCast(ordinal)) != null) owns = true;
+                    }
+                    for (publication.inputs, 0..) |port, coordinate| {
+                        for (contract.dependencies) |dep| {
+                            if (dep.output_index == ordinal and inputs[dep.input_index] == port.binding) allowed[coordinate] = true;
+                        }
+                        for (contract.outcomes) |outcome| {
+                            if (outcome.output_index != ordinal or outcome.variant_index.? != variant or active == null) continue;
+                            for (outcome.dependencies) |dep| {
+                                if (dep.output_index == ordinal and inputs[dep.input_index] == port.binding) allowed[coordinate] = true;
+                            }
+                        }
+                    }
+                    for (publication.outputs, publication.inputs.len..) |port, coordinate| {
+                        if (port.binding != result) continue;
+                        for (publication.effects.effects.items) |*effect| {
+                            switch (port.property.kind) {
+                                .reference_origin, .generation_snapshot => if (!try effect.exitUsesOnly(allocator, coordinate, active, allowed))
+                                    return error.VirtualDependencyNotProven,
+                                .value_custody, .custody => if (!owns and !try effect.exitProvesVacantCustody(allocator, coordinate, active))
+                                    return error.VirtualOwnershipNotProven,
+                                else => {},
+                            }
+                        }
+                    }
                 }
             }
         }

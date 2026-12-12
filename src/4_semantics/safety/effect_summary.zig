@@ -3647,16 +3647,32 @@ pub const EffectSummary = struct {
     }
 
     pub fn exitProvesFreshCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
-        return try self.exitCustodyImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], null) != false;
+        return try self.exitImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], .fresh_custody) != false;
+    }
+
+    pub fn exitProvesVacantCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
+        return try self.exitImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], .vacant_custody) != false;
     }
 
     /// null means no reachable obligation. A live backing must be named
     /// by the returned observation under the same control and alias choices.
     pub fn exitExposesBacking(self: *const EffectSummary, allocator: std.mem.Allocator, custody: usize, observation: usize) !?bool {
-        return self.exitCustodyImplies(allocator, self.outputs.items[custody], self.outputs.items[observation], self.ports[custody].region);
+        return self.exitImplies(allocator, self.outputs.items[custody], self.outputs.items[observation], .{ .backing = self.ports[custody].region });
     }
 
-    fn exitCustodyImplies(self: *const EffectSummary, allocator: std.mem.Allocator, condition: Id, consequence: Id, backing: ?u32) !?bool {
+    const ExitPredicate = union(enum) {
+        fresh_custody,
+        vacant_custody,
+        backing: u32,
+        permitted_sources: []const bool,
+    };
+
+    pub fn exitUsesOnly(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize, permitted: []const bool) !bool {
+        if (permitted.len != self.ports.len) return error.InvalidInterface;
+        return try self.exitImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], .{ .permitted_sources = permitted }) != false;
+    }
+
+    fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, condition: Id, consequence: Id, predicate: ExitPredicate) !?bool {
         if (!self.has_normal_exit) return null;
         var reachable = false;
         const Pair = struct { value: Id, guard: Id };
@@ -3671,12 +3687,18 @@ pub const EffectSummary = struct {
         while (pending.pop()) |pair| {
             const value = self.nodes.items[@intFromEnum(pair.value)];
             const guard = self.nodes.items[@intFromEnum(pair.guard)];
-            if (if (backing == null) pair.guard == .no else guard == .vacant_custody) continue;
+            if (if (predicate != .backing) pair.guard == .no else guard == .vacant_custody) continue;
             if (guard != .select) reachable = true;
-            const proven = if (backing) |region|
-                value == .storage_identity and self.ports[value.storage_identity].region == region
-            else
-                value == .fresh_custody;
+            const proven = switch (predicate) {
+                .backing => |region| value == .storage_identity and self.ports[value.storage_identity].region == region,
+                .fresh_custody => value == .fresh_custody,
+                .vacant_custody => value == .vacant_custody,
+                .permitted_sources => |allowed| switch (value) {
+                    .input, .storage_identity => |port| allowed[port],
+                    .absent_observation, .fresh => true,
+                    else => false,
+                },
+            };
             if (proven and guard != .select) continue;
             const entry = try visited.getOrPut(allocator, pair);
             if (entry.found_existing) continue;

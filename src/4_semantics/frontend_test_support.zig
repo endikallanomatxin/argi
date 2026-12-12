@@ -3096,6 +3096,56 @@ test "production compositional safety publishes individually written record fiel
     });
 }
 
+test "production compositional safety bounds Virtual observations by the active outcome" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const interface =
+        \\Factory := (.number: Int32)
+        \\Owner := (.capture: &Factory)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () {}
+        \\)
+        \\Outcome: Type = (..some Owner, ..none)
+        \\Maker#(.T: Type): Contract = (
+        \\    .create: (.self: &T, .other: &Factory, .success: Bool) -> (.result: Outcome) where {
+    ;
+    const implementation =
+        \\    }
+        \\)
+        \\implement Maker#(Factory) (
+        \\    .create = (.self: &Factory, .other: &Factory, .success: Bool) -> (.result: Outcome) {
+        \\        if success {
+        \\            value: Owner = (.capture = other)
+        \\            result = ..some ~value
+        \\        } else {
+        \\            result = ..none
+        \\        }
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    factory: Factory = (.number = 0)
+        \\    handle := Virtual#(Maker)(&factory)
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "virtual_observation_allowed",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..some { owns(result) depends_on(result, other) }\n" ++ implementation }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_observation_does_not_grant_custody",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..some { depends_on(result, other) }\n" ++ implementation }},
+        .diagnostic = .{ .message = "Virtual implementation does not prove the declared output ownership" },
+    });
+    inline for (.{ "on result ..none { depends_on(result, other) } on result ..some { owns(result) }", "on result ..some { owns(result) depends_on(result, self) }", "on result ..some { owns(result) }" }, 0..) |clause, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("virtual_observation_rejected_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        " ++ clause ++ "\n" ++ implementation }},
+            .diagnostic = .{ .message = "Virtual implementation returns a dependency outside the declared output contract" },
+        });
+    }
+}
+
 test "production compositional safety verifies outcome-dependent Virtual custody" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
