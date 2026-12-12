@@ -381,22 +381,70 @@ pub const ReducedRelocations = struct {
                 if (entry.found_existing and entry.value_ptr.* != producer.failure) return error.UnsupportedAcquisition;
                 entry.value_ptr.* = producer.failure;
             }
-            // Publish receipt leaves that are reachable from native results
-            // through a structural constructor. This follows value paths,
-            // independent of the nominal type or spelling of the fields.
+            // Discover linear paths before freezing the result boundary. A
+            // typed move substitutes a path prefix and preserves the suffix.
+            // Every derived path is a subobject of a finite by-value type.
+            const first_leaf = value_ports.items.len;
+            var routes: std.ArrayList(ValueRoute) = .empty;
+            defer routes.deinit(allocator);
             for (flow.blocks) |block| {
+                if (block.action == .switch_case) {
+                    const selected = block.action.switch_case;
+                    const arm = graph.switch_cases.items[@intFromEnum(selected.case)];
+                    if (arm.payload_mode != .move) continue;
+                    const selection = graph.switches.items[@intFromEnum(selected.selection)];
+                    const node = graph.node(selection.expression);
+                    if (node.content != .binding_use) continue;
+                    const variants = @import("../global/types.zig").variants(graph, node.ty orelse return error.UnsupportedBody) orelse continue;
+                    try routes.append(allocator, .{
+                        .from = node.content.binding_use,
+                        .to = arm.payload_binding orelse continue,
+                        .source = try paths.allocator().dupe(Projection, &.{.{ .variant = @intFromEnum(arm.variant) - variants.start }}),
+                    });
+                    continue;
+                }
                 if (block.action != .statement) continue;
                 const statement = graph.node(block.action.statement).content;
-                if (statement != .assignment or std.mem.indexOfScalar(Graph.GlobalBindingId, results, statement.assignment.binding) == null)
-                    continue;
-                const binding = statement.assignment.binding;
+                const binding = switch (statement) {
+                    .binding_declaration => |id| id,
+                    .assignment => |assignment| assignment.binding,
+                    else => continue,
+                };
                 if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
+                const value = if (statement == .assignment) statement.assignment.value else graph.binding(binding).initialization orelse continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
-                try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
-                try self.appendCallReceiptPorts(&snapshots, paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
+                try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, value, binding, &path, &routes, &next_region, &ports, &value_ports);
+                try self.appendCallReceiptPorts(&snapshots, paths.allocator(), value, binding, &next_region, &ports, &value_ports);
             }
-            const value_end = ports.items.len;
+            // Appended ports form the worklist. Copy the port before growing
+            // the list, as only the projection slices have stable addresses.
+            var route_path: std.ArrayList(Projection) = .empty;
+            defer route_path.deinit(allocator);
+            var cursor: usize = 0;
+            while (cursor < input_count + value_ports.items.len) : (cursor += 1) {
+                const leaf = if (cursor < input_count) boundary.items[cursor] else value_ports.items[cursor - input_count];
+                if (leaf.property.kind != .acquisition_receipt) continue;
+                for (routes.items) |route| {
+                    if (route.from != leaf.binding) continue;
+                    const n = route.source.len;
+                    if (leaf.projections.len < n or !FlowPublication.sameProjectionPath(leaf.projections[0..n], route.source)) continue;
+                    route_path.clearRetainingCapacity();
+                    try route_path.appendSlice(allocator, route.destination);
+                    try route_path.appendSlice(allocator, leaf.projections[n..]);
+                    try appendReceiptPort(allocator, paths.allocator(), route.to, route_path.items, &next_region, &ports, &value_ports);
+                }
+            }
+            // Only result paths belong to the public prefix. Local receipt
+            // coordinates follow private storage and are projected at exit.
+            var value_end = input_count + first_leaf;
+            for (value_ports.items[first_leaf..], first_leaf..) |leaf, index| {
+                if (std.mem.indexOfScalar(Graph.GlobalBindingId, results, leaf.binding) == null) continue;
+                std.mem.swap(FlowPublication.Port, &value_ports.items[value_end - input_count], &value_ports.items[index]);
+                std.mem.swap(Property, &ports.items[value_end], &ports.items[input_count + index]);
+                value_end += 1;
+            }
+            const local_receipts = ports.items.len - value_end;
             // One private backing coordinate per establishment site, distinct
             // from the slot containing the copyable address. A repeat must
             // prove vacancy before it can renew this coordinate.
@@ -422,7 +470,8 @@ pub const ReducedRelocations = struct {
                 });
             }
 
-            const backing_end = ports.items.len;
+            const backing_end = ports.items.len - local_receipts;
+            if (local_receipts != 0) std.mem.rotate(Property, ports.items[value_end..], local_receipts);
             // Taking the address of a by-value handle exposes the local
             // argument slot. Its contents retain the caller's observation.
             for (input) |binding| {
@@ -542,12 +591,6 @@ pub const ReducedRelocations = struct {
                         if (owner)
                             try appendOwnerPorts(allocator, node.binding_declaration, paths.allocator(), variantCount(graph, binding.ty), &next_region, &ports, &value_ports);
                         try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .result);
-                        if (owner) if (initializer) |value| {
-                            var path: std.ArrayList(Projection) = .empty;
-                            defer path.deinit(allocator);
-                            try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, value, node.binding_declaration, &path, &next_region, &ports, &value_ports);
-                            try self.appendCallReceiptPorts(&snapshots, paths.allocator(), value, node.binding_declaration, &next_region, &ports, &value_ports);
-                        };
                     }
                     continue;
                 }
@@ -580,55 +623,6 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
 
-            for (flow.blocks) |block| {
-                if (block.action != .switch_case) continue;
-                const selected = block.action.switch_case;
-                const arm = graph.switch_cases.items[@intFromEnum(selected.case)];
-                if (arm.payload_mode != .move) continue;
-                const binding = arm.payload_binding orelse continue;
-                const selection = graph.switches.items[@intFromEnum(selected.selection)];
-                const choice = ownerSwitch(boundary.items, value_ports.items, graph, selection.expression) orelse continue;
-                const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
-                const variants = @import("../global/types.zig").variants(graph, ty) orelse return error.UnsupportedBody;
-                const variant = @intFromEnum(arm.variant) - variants.start;
-                for ([_]bool{ true, false }) |incoming| {
-                    const len = if (incoming) boundary.items.len else value_ports.items.len;
-                    for (0..len) |index| {
-                        const leaf = if (incoming) boundary.items[index] else value_ports.items[index];
-                        if (leaf.binding != choice.binding or leaf.property.kind != .acquisition_receipt or
-                            leaf.projections.len == 0 or !leaf.projections[0].eql(.{ .variant = variant })) continue;
-                        try appendReceiptPort(allocator, paths.allocator(), binding, leaf.projections[1..], &next_region, &ports, &value_ports);
-                    }
-                }
-            }
-            // A whole move preserves the receipt paths of its source.
-            // Propagate layout facts over the moves before publishing effects.
-            var receipt_moves: std.ArrayList(struct { from: Graph.GlobalBindingId, to: Graph.GlobalBindingId }) = .empty;
-            defer receipt_moves.deinit(allocator);
-            for (flow.blocks) |block| {
-                if (block.action != .statement) continue;
-                const statement = graph.node(block.action.statement).content;
-                if (statement != .binding_declaration) continue;
-                const to = statement.binding_declaration;
-                if (!locals.contains(to) or !wholeOwnerResult(graph, graph.binding(to).ty)) continue;
-                const initializer = graph.binding(to).initialization orelse continue;
-                const from = moveBinding(graph, initializer) catch continue;
-                try receipt_moves.append(allocator, .{ .from = from, .to = to });
-            }
-            while (true) {
-                const previous = value_ports.items.len;
-                for (receipt_moves.items) |move| {
-                    for ([_]bool{ true, false }) |incoming| {
-                        const len = if (incoming) boundary.items.len else value_ports.items.len;
-                        for (0..len) |index| {
-                            const leaf = if (incoming) boundary.items[index] else value_ports.items[index];
-                            if (leaf.binding != move.from or leaf.property.kind != .acquisition_receipt) continue;
-                            try appendReceiptPort(allocator, paths.allocator(), move.to, leaf.projections, &next_region, &ports, &value_ports);
-                        }
-                    }
-                }
-                if (previous == value_ports.items.len) break;
-            }
             snapshots.aggregate_ports = value_ports.items;
             var owner_slots: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer owner_slots.deinit(allocator);
@@ -2893,6 +2887,13 @@ pub const ReducedRelocations = struct {
             try values.append(allocator, .{ .binding = binding, .property = property, .projections = try paths.dupe(Projection, path) });
         }
 
+        const ValueRoute = struct {
+            from: Graph.GlobalBindingId,
+            to: Graph.GlobalBindingId,
+            source: []const Projection = &.{},
+            destination: []const Projection = &.{},
+        };
+
         fn discoverReceiptLeaves(
             graph: *const Graph.GlobalSemanticGraph,
             allocator: std.mem.Allocator,
@@ -2901,12 +2902,18 @@ pub const ReducedRelocations = struct {
             value: Site,
             binding: Graph.GlobalBindingId,
             path: *std.ArrayList(Projection),
+            routes: *std.ArrayList(ValueRoute),
             next_region: *usize,
             ports: *std.ArrayList(Property),
             values: *std.ArrayList(FlowPublication.Port),
         ) anyerror!void {
             const node = graph.node(value);
             switch (node.content) {
+                .move_value => try routes.append(allocator, .{
+                    .from = moveBinding(graph, value) catch return,
+                    .to = binding,
+                    .destination = try paths.dupe(Projection, path.items),
+                }),
                 .binding_use => |source| {
                     if (acquisitions.contains(source))
                         try appendReceiptPort(allocator, paths, binding, path.items, next_region, ports, values);
@@ -2920,17 +2927,14 @@ pub const ReducedRelocations = struct {
                         const child = literalField(graph, value, projection) catch continue;
                         try path.append(allocator, projection);
                         defer _ = path.pop();
-                        try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, next_region, ports, values);
+                        try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, routes, next_region, ports, values);
                     }
                 },
                 .choice_literal => |choice| {
                     const child = choice.payload orelse return;
-                    const variants = @import("../global/types.zig").variants(graph, choice.choice_type) orelse return;
-                    const variant = @intFromEnum(choice.variant);
-                    if (variant < variants.start or variant - variants.start >= variants.len) return error.InvalidInterface;
-                    try path.append(allocator, .{ .variant = variant - variants.start });
+                    try path.append(allocator, .{ .variant = try literalVariant(graph, value) });
                     defer _ = path.pop();
-                    try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, next_region, ports, values);
+                    try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, routes, next_region, ports, values);
                 },
                 else => {},
             }

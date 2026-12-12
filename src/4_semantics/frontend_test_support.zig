@@ -679,10 +679,12 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { result = ..error(.reason = ..out_of_memory); return }
-        \\    result = ..ok(._address = address, ._size = 8, ._alignment = 8)
+        \\    local: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
+        \\    result = ..ok ~local
         \\}
         \\test_unpack_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
-        \\    acquired ::= test_pack_acquisition(.ffi = ffi)
+        \\    pending ::= test_pack_acquisition(.ffi = ffi)
+        \\    acquired ::= ~pending
         \\    match acquired {
         \\        ..error _ { return }
         \\        ..ok ~owner {
