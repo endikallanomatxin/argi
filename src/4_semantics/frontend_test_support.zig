@@ -510,7 +510,10 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
         \\    match attempt {
         \\        ..error _ {}
-        \\        ..ok ~owner { _retire_storage(.storage = owner._storage) }
+        \\        ..ok ~owner {
+        \\            owner._slot_extent = ..some(.value = _AllocationSlotExtent(.element_size = 8, .count = 4))
+        \\            _retire_storage(.storage = owner._storage)
+        \\        }
         \\    }
         \\}
         \\test_virtual_early_retirement := (.ffi: $&ForeignFunctionInterface) -> () {

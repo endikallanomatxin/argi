@@ -1511,7 +1511,7 @@ pub const ReducedRelocations = struct {
                                 if (storage == .direct and path.items.len != 0 and graph.node(storage.direct).content == .binding_use) {
                                     const binding = graph.node(storage.direct).content.binding_use;
                                     const ty = graph.node(store.value).ty orelse return error.UnsupportedBody;
-                                    if (valueFact(graph, ty) == .initialization and lexicalBindingRegion(&snapshots, binding) == null) {
+                                    if (value_shape.isPlainValue(graph, ty) and lexicalBindingRegion(&snapshots, binding) == null) {
                                         if (ownerRegion(boundary.items, value_ports.items, binding)) |region| {
                                             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                             defer operations.deinit(allocator);
@@ -1527,7 +1527,7 @@ pub const ReducedRelocations = struct {
                                                     value_shape.Value.fromType(graph, container).observesStorage()) return error.UnsupportedBody;
                                                 container = value_shape.projectedType(graph, container, step) orelse return error.UnsupportedBody;
                                             }
-                                            if (valueFact(graph, container) != .initialization) return error.UnsupportedBody;
+                                            if (!value_shape.isPlainValue(graph, container)) return error.UnsupportedBody;
                                             for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
                                                 for (layout) |leaf| {
                                                     if (leaf.binding != binding or leaf.property.kind != .acquisition_receipt) continue;
