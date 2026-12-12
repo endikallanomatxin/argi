@@ -182,6 +182,7 @@ implement Allocator#(ArenaAllocator) (
                 .base = $&self&.domain
             ).reference
             .deallocator = deallocator
+            .release_size = size, .release_alignment = alignment
         ).allocation
         self&._current_block_offset = aligned_offset + required
 

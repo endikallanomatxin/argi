@@ -13,6 +13,8 @@ raw_pointer := #(.t: Type) (.address: UIntNative) -> (.raw: RawPointer#(.t: t)) 
 _require_byte_subrange := (
     .base: UIntNative, .extent: UIntNative, .address: UIntNative, .size: UIntNative
 ) -> () {
+    if base == 0 and extent != 0 { abort }
+    if base + extent < base { abort }
     if address < base { abort }
     offset ::= address - base
     if offset > extent { abort }
@@ -124,13 +126,13 @@ trusted_mutable_reference_offset := #(.t: Type) (.base: $&t, .elements: UIntNati
 
 -- Consume authorization for the range and open a distinct temporal domain
 -- dependent on root. This does not initialize bytes or choose a deallocator.
--- The guards check representation only. They cannot authenticate the range.
+-- Trusted callers must supply the extent belonging to this address. The
+-- granted prefix cannot include padding hidden by the acquisition provider.
 _establish_storage := (
-    .address: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any
+    .address: UIntNative, .extent: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any
 ) -> (.raw: RawPointer#(.t: UInt8)) {
     _require_allocation_alignment(.alignment = alignment)
-    if address == 0 and size != 0 { abort }
+    _require_byte_subrange(.base = address, .extent = extent, .address = address, .size = size)
     if address % alignment != 0 { abort }
-    if address + size < address { abort }
     raw = raw_pointer#(.t: UInt8)(.address = address).raw
 }

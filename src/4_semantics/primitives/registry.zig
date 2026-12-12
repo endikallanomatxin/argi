@@ -47,7 +47,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: &from) -> (.reference: &to)"} },
     .{ .primitive = .mutable_reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_mutable_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: $&from) -> (.reference: $&to)"} },
     .{ .primitive = .read_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "read_reference", .signatures = &.{"#(.t: Type)(.base: $&t) -> (.reference: &t)"} },
-    .{ .primitive = .establish_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_establish_storage", .signatures = &.{"(.address: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
+    .{ .primitive = .establish_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_establish_storage", .signatures = &.{"(.address: UIntNative, .extent: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
     .{ .primitive = .establish_allocation_slot, .path = "core/memory/heap_allocation/allocation_slots.rg", .name = "trusted_establish_allocation_slot", .signatures = &.{"#(.t: Type)(.allocation: &Allocation, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative = ..none) -> (.reference: $&t)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{ .linux, .macos }, .acquisition_failure = .one, .path = "core/platforms/posix/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{.windows}, .acquisition_failure = .maximum_address, .path = "core/platforms/windows/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
@@ -274,7 +274,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .trusted_concurrent_view => .{ .value = .reference_copy },
         .establish_inherited_reference => .{ .value = .inherited_reference },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 1 }} },
-        .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 3 }} },
+        .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 4 }} },
         .establish_allocation_slot => .{ .value = .allocation_slot, .required_live_inputs = AllocationSlotTransfer.required_live_inputs },
         .trust_disjoint_allocations => .{
             .value = .empty,
@@ -558,6 +558,6 @@ test "compositional storage establishment requires a live parent independently o
     const transfer = forPrimitive(.establish_storage);
     try std.testing.expectEqual(.fresh_storage, transfer.value);
     try std.testing.expectEqual(@as(?u32, 0), transfer.consumes_storage_input);
-    try std.testing.expectEqualDeep(@as([]const safety.InputPath, &.{.{ .input_index = 3 }}), transfer.required_live_inputs);
+    try std.testing.expectEqualDeep(@as([]const safety.InputPath, &.{.{ .input_index = 4 }}), transfer.required_live_inputs);
     try std.testing.expectEqual(0, memoryAccesses(.establish_storage).?.len);
 }

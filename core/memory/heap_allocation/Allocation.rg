@@ -60,10 +60,11 @@ trusted_establish_allocation := (
     ).reference
 ) -> (.allocation: Allocation) {
     data ::= _establish_storage(
-        .address = storage, .size = size, .alignment = alignment, .root = anchor
+        .address = storage, .extent = size, .size = size, .alignment = alignment, .root = anchor
     ).raw
     allocation = _bind_storage_release(
         .data = data, .size = size, .alignment = alignment, .deallocator = deallocator, .anchor = anchor
+        .release_size = size, .release_alignment = alignment
     ).allocation
 }
 
@@ -71,7 +72,8 @@ trusted_establish_allocation := (
 -- backing does not consume a second physical acquisition.
 _bind_storage_release := (
     .data: RawPointer#(.t: UInt8), .size: UIntNative, .alignment: UIntNative,
-    .deallocator: Virtual#(Deallocator), .anchor: &Any
+    .deallocator: Virtual#(Deallocator), .anchor: &Any,
+    .release_size: UIntNative, .release_alignment: UIntNative
 ) -> (.allocation: Allocation) {
     allocation = (
         .data               = data
@@ -81,8 +83,8 @@ _bind_storage_release := (
         ._deallocator       = deallocator
         ._storage_address   = data.address
         ._storage_size      = size
-        ._storage_alignment = alignment
-        ._release_size      = size
+        ._storage_alignment = release_alignment
+        ._release_size      = release_size
         ._slot_extent       = ..none
         ._storage_reference = _observe_allocation_storage(.raw = data, .size = size, .root = anchor)
     )
@@ -100,20 +102,14 @@ establish_allocation := (
         .base = &allocation_static_anchor
     ).reference
 ) -> (.allocation: Allocation) {
-    _require_storage_capability(.address = storage._address)
-    _require_allocation_alignment(.alignment = alignment)
-
-    if size > storage._size { abort }
-    if storage._address % alignment != 0 { abort }
-    allocation = trusted_establish_allocation(
-        .storage     = storage._address
-        .size        = size
-        .alignment   = alignment
-        .deallocator = deallocator
-        .anchor      = anchor
+    data ::= _establish_storage(
+        .address = storage._address, .extent = storage._size,
+        .size = size, .alignment = alignment, .root = anchor
+    ).raw
+    allocation = _bind_storage_release(
+        .data = data, .size = size, .alignment = alignment, .deallocator = deallocator, .anchor = anchor
+        .release_size = storage._size, .release_alignment = storage._alignment
     ).allocation
-    allocation._release_size = storage._size
-    allocation._storage_alignment = storage._alignment
     -- Establishment has consumed the receipt. Hand the remaining value
     -- to lexical cleanup after its authenticated bounds have been read.
     spent_storage ::= ~storage
