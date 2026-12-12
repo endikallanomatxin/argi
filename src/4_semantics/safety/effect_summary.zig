@@ -2404,7 +2404,7 @@ pub const EffectSummary = struct {
                     }
                 }
                 var live = effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
-                    if (err == error.UninitializedLocalValue) return error.ObservableInput;
+                    if (err == error.UninitializedLocalValue or err == error.UnpublishedStorageIdentity) return error.ObservableInput;
                     return err;
                 };
                 defer live.deinit(allocator);
@@ -2657,7 +2657,10 @@ pub const EffectSummary = struct {
                 // A storage identity names a boundary coordinate; it does
                 // not read the previous value occupying that coordinate.
                 const end = if (dependency == .storage_identity) self_.public_count else self_.input_count;
-                if (port >= end) return error.UninitializedLocalValue;
+                if (port >= end) {
+                    if (dependency == .storage_identity) return error.UnpublishedStorageIdentity;
+                    return error.UninitializedLocalValue;
+                }
                 if (self_.selection) |binding| {
                     if (binding[port] == discarded_result) return error.UninitializedLocalValue;
                 }
@@ -2845,14 +2848,35 @@ pub const EffectSummary = struct {
         return closeFlow(allocator, ports, &.{ edges, &.{} }, 0, 1);
     }
 
+    pub const SelectedCall = struct {
+        coordinates: []const u32,
+        origins: []const ?Property,
+        input_count: usize,
+
+        fn apply(call: SelectedCall, allocator: std.mem.Allocator, prefix: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
+            if (call.input_count > callee.ports.len or call.origins.len != call.input_count or call.coordinates.len != callee.ports.len)
+                return error.InvalidInterface;
+            const mapping = try allocator.dupe(u32, call.coordinates);
+            defer allocator.free(mapping);
+            for (call.origins, mapping[0..call.input_count], callee.ports[0..call.input_count]) |source, *slot, formal| {
+                const origin = source orelse continue;
+                const region = (try prefix.selectedStorage(origin)) orelse return error.UnsupportedBody;
+                slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = region, .kind = formal.kind }) orelse return error.UnsupportedBody;
+            }
+            return callee.composeCall(allocator, prefix.ports, mapping, prefix, null, call.input_count, null);
+        }
+    };
+
     pub const FlowEdge = struct {
         target: usize,
         effect: ?*const EffectSummary = null,
+        selected_call: ?SelectedCall = null,
         accesses: []const elementary.Instruction = &.{},
     };
 
     /// Publish all returning effects and reachable failures of a graph.
-    /// Each edge effect includes its own guard and refers to the same interface.
+    /// Edges use the flow interface. A selected call binds its separate
+    /// callee interface to the reaching state before composing.
     pub fn closeFlow(allocator: std.mem.Allocator, ports: []const Property, edges: []const []const FlowEdge, entry: usize, exit: usize) !Closure {
         if (entry >= edges.len or exit >= edges.len or edges[exit].len != 0)
             return error.InvalidInterface;
@@ -2861,9 +2885,9 @@ pub const EffectSummary = struct {
         for (edges) |outgoing| for (outgoing) |edge| {
             if (edge.target >= edges.len) return error.InvalidInterface;
             if (edge.effect) |effect| {
-                if (edge.accesses.len != 0 or !sameInterface(ports, effect.ports))
+                if (edge.accesses.len != 0 or (edge.selected_call == null and !sameInterface(ports, effect.ports)))
                     return error.InvalidInterface;
-            } else if (edge.accesses.len == 0) return error.InvalidInterface;
+            } else if (edge.accesses.len == 0 or edge.selected_call != null) return error.InvalidInterface;
         };
         // A block whose predecessors have all been processed can reduce
         // its incoming alternatives before any successor sees them.
@@ -2940,6 +2964,7 @@ pub const EffectSummary = struct {
             }
             for (edges[visit.block]) |edge| {
                 var next = if (edge.effect) |effect| next: {
+                    if (edge.selected_call) |call| break :next try call.apply(allocator, &prefix, effect);
                     if (prefix.excludesSuccessor(effect)) continue;
                     break :next try prefix.thenCompatible(allocator, effect, null);
                 } else try prefix.thenAccessInstructions(allocator, edge.accesses);
@@ -3375,6 +3400,19 @@ pub const EffectSummary = struct {
             if (!check.expected or left != .input or right != .input) continue;
             if ((left.input == port and right.input == coordinate) or
                 (right.input == port and left.input == coordinate)) return true;
+        }
+        return false;
+    }
+
+    pub fn exitPreservesEntry(self: *const EffectSummary, port: usize) bool {
+        if (self.exitPreservesEntryIdentity(port)) return true;
+        if (!self.has_normal_exit or !self.ports[port].kind.isBoolean()) return false;
+        const output = self.outputs.items[port];
+        if (output != .yes and output != .no) return false;
+        for (self.checks.items) |check| {
+            const operand = self.nodes.items[@intFromEnum(check.operand)];
+            if (check.other == null and check.expected == (output == .yes) and operand == .input and operand.input == port)
+                return true;
         }
         return false;
     }
@@ -7972,12 +8010,12 @@ test "compositional lexical storage identity comes from its position" {
     defer closure.deinit(allocator);
     try closure.effects.ensureUnusedCapacity(allocator, 1);
     closure.effects.appendAssumeCapacity(effect.share());
-    try std.testing.expectError(error.UninitializedLocalValue, closure.projectBoundary(allocator, &.{result}, 0, &.{}));
+    try std.testing.expectError(error.UnpublishedStorageIdentity, closure.projectBoundary(allocator, &.{result}, 0, &.{}));
 
     var output: [2]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 7 }, &.{ .absent_observation, .absent_observation }, &output, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 7 }, output[0]);
-    try std.testing.expectError(error.UninitializedLocalValue, effect.checkLocalProjection(allocator, 1, 0, &.{}, null));
+    try std.testing.expectError(error.UnpublishedStorageIdentity, effect.checkLocalProjection(allocator, 1, 0, &.{}, null));
 }
 
 test "compositional check indexing preserves distinct producers" {

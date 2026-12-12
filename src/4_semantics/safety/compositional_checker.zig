@@ -63,6 +63,11 @@ pub const Checker = struct {
                     self.graph.node(site).source
                 else
                     self.graph.declaration(failed.declaration).source;
+                if (err == error.UnpublishedStorageIdentity) {
+                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                    try self.diagnostics.add(location, .semantic, "observation depends on storage that cannot escape this function", .{});
+                    return error.Reported;
+                }
                 if (err == error.UninitializedLocalValue) {
                     const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                     try self.diagnostics.add(location, .semantic, "compositional safety cannot prove that a local value is initialized", .{});

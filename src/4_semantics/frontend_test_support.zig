@@ -3268,7 +3268,7 @@ test "production compositional safety rejects returning a lexical loan" {
         \\    status_code = borrowed&
         \\}
         }},
-        .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
+        .diagnostic = .{ .message = "observation depends on storage that cannot escape this function" },
     });
 }
 
@@ -3304,6 +3304,20 @@ test "production compositional safety preserves returned lexical loans through c
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
     _ = try environment.check(.{
+        .name = "read_expired_through_returned_loan",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    value :: Int32 = 7
+            \\    vacant :: Int32
+            \\    first := forward(&value)
+            \\    second := forward(first)
+            \\    relocate(.source = $&value, .destination = $&vacant)
+            \\    status_code = read_value(second)
+            \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+    _ = try environment.check(.{
         .name = "escape_lexical_loan_after_forwarding",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
             \\escape := () -> (.result: &Int32) {
@@ -3316,7 +3330,7 @@ test "production compositional safety preserves returned lexical loans through c
             \\    status_code = read_value(loan)
             \\}
         }},
-        .diagnostic = .{ .message = "does not yet support the effects in this function body" },
+        .diagnostic = .{ .message = "observation depends on storage that cannot escape this function" },
     });
 }
 

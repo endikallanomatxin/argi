@@ -731,6 +731,8 @@ pub const ReducedRelocations = struct {
                             const formal_inputs = callee.inputs;
                             const mapping = try allocator.alloc(u32, formal_inputs.len + callee.outputs.len);
                             defer allocator.free(mapping);
+                            var selected_origins: std.ArrayList(?Property) = .empty;
+                            defer selected_origins.deinit(allocator);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
                                 const formal_name = graph.binding(formal.binding).name;
                                 if (invocation.capture) |capture| {
@@ -786,7 +788,25 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, formal);
-                                    slot.* = try referenceCoordinate(ports.items, reference, formal.property.kind);
+                                    const coordinate = referenceCoordinate(ports.items, reference, formal.property.kind);
+                                    // A bundle can be forwarded without its
+                                    // current storage. A formal generation,
+                                    // occupancy or authority needs that storage.
+                                    if (reference.originProperty()) |origin| {
+                                        const needs_storage = for (formal_inputs) |other| {
+                                            if (other.property.region == formal.property.region and other.property.kind == .generation) break true;
+                                        } else false;
+                                        if (needs_storage and formal.property.kind != .generation_snapshot) {
+                                            if (selected_origins.items.len == 0) {
+                                                try selected_origins.resize(allocator, formal_inputs.len);
+                                                @memset(selected_origins.items, null);
+                                            }
+                                            selected_origins.items[port_index] = origin;
+                                            slot.* = EffectSummary.discarded_result;
+                                            continue;
+                                        }
+                                    }
+                                    slot.* = try coordinate;
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -860,6 +880,30 @@ pub const ReducedRelocations = struct {
                                 if (port.property.kind == .acquisition_receipt or port.property.kind == .acquisition_origin)
                                     break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
                             } else null;
+                            if (selected_origins.items.len != 0) {
+                                if (read_effect != null or starts_storage != null or receipt_vacancy != null or block.action == .condition)
+                                    return error.UnsupportedBody;
+                                const arena = edge_arena.allocator();
+                                const selected_call: EffectSummary.SelectedCall = .{
+                                    .coordinates = try arena.dupe(u32, mapping),
+                                    .origins = try arena.dupe(?Property, selected_origins.items),
+                                    .input_count = formal_inputs.len,
+                                };
+                                for (alternatives) |*alternative| {
+                                    if (alternative.has_normal_exit) {
+                                        for (formal_inputs, 0..) |_, port| {
+                                            if (!alternative.exitPreservesEntry(port)) return error.UnsupportedBody;
+                                        }
+                                    }
+                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                    row.transitions.appendAssumeCapacity(.{
+                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = CallDiagnostics.resolve }),
+                                        .selected_call = selected_call,
+                                        .target = edge.destination,
+                                    });
+                                }
+                                continue;
+                            }
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
                                 try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
@@ -1600,6 +1644,7 @@ pub const ReducedRelocations = struct {
                         .target = transition.target,
                         .effect = if (transition.effect) |*effect| effect else null,
                         .accesses = transition.accesses,
+                        .selected_call = transition.selected_call,
                     };
                     if (transition.effect == null or transition.effect.?.has_normal_exit)
                         try pending.append(allocator, transition.target);
@@ -2780,6 +2825,7 @@ pub const ReducedRelocations = struct {
         const Transition = struct {
             effect: ?EffectSummary = null,
             target: usize,
+            selected_call: ?EffectSummary.SelectedCall = null,
             accesses: []const effect_instruction.Instruction = &.{},
         };
 
