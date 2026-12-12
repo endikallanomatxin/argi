@@ -800,9 +800,23 @@ pub const EffectSummary = struct {
             return results.get(condition).?;
         }
 
+        fn readSelectedEntry(self: *Builder, allocator: std.mem.Allocator, caller: *const EffectSummary, prior: *const TermCopy, origin: Property, selection: StorageSelection.Operation) !Id {
+            const coordinates = &caller.interface_owner.?.coordinates.?;
+            const origin_port = coordinates.get(origin) orelse return error.InvalidInterface;
+            const location = prior.root(caller.outputs.items[origin_port]);
+            var cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer cache.deinit(allocator);
+            return mapDecisionLeaves(self, allocator, location, StorageSelection{
+                .selection = selection,
+                .versions = .{ .exits = caller.outputs.items, .copy = prior },
+                .coordinates = coordinates,
+                .missing = null,
+            }, &cache);
+        }
+
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, first_receipt_result: ?usize, prior: ?*const TermCopy) !TermCopy {
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding, prior: ?*const TermCopy) !TermCopy {
             const start = self.effect.nodes.items.len;
             const source_count = source.nodes.items.len;
             const copied_count = if (live) |roots|
@@ -829,6 +843,26 @@ pub const EffectSummary = struct {
                     if (maybe_producer) |producer|
                         node.operandPtr(@intCast(slot)).* = copy.root(producer);
                 }
+                if (call) |options| {
+                    const port: ?u32 = switch (node) {
+                        .input, .storage_identity => |port| port,
+                        .aged_history => |age| age.port,
+                        else => null,
+                    };
+                    if (port) |formal| if (options.origin(formal)) |origin| {
+                        const value = switch (node) {
+                            .input => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .{ .read = source.ports[formal].kind }),
+                            .storage_identity => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .identity),
+                            else => return error.UnsupportedBody,
+                        };
+                        copy.translation.appendAssumeCapacity(value);
+                        continue;
+                    };
+                    // Alias decisions still name coordinates. A selected
+                    // value can replace an entry term, but not a coordinate in a predicate.
+                    if (node == .select and (options.origin(node.select.read) != null or options.origin(node.select.write) != null))
+                        return error.UnsupportedBody;
+                }
                 var changed = false;
                 switch (node) {
                     .aged_history => |*age| {
@@ -846,8 +880,8 @@ pub const EffectSummary = struct {
                         port.* = coordinates[port.*];
                     },
                     .input => |port| {
-                        if (first_receipt_result) |first| {
-                            if (port >= first and source.ports[port].kind == .acquisition_receipt) {
+                        if (call) |options| {
+                            if (port >= options.input_count and source.ports[port].kind == .acquisition_receipt) {
                                 // A result slot belongs to the callee until return.
                                 // Its caller destination is checked at publication.
                                 node = .absent_receipt;
@@ -1645,16 +1679,18 @@ pub const EffectSummary = struct {
     }
 
     pub fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len, null);
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len, null, &.{});
     }
+
+    const symbolic_storage = std.math.maxInt(u32) - 3;
 
     pub const discarded_result = std.math.maxInt(u32) - 2;
 
     pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, input_count, receipt_vacancy);
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, input_count, receipt_vacancy, &.{});
     }
 
-    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId) !EffectSummary {
+    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId, origins: []const ?Property) !EffectSummary {
         if (prefix) |effect| {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
@@ -1679,6 +1715,13 @@ pub const EffectSummary = struct {
                 if (entry.found_existing) return error.InvalidInterface;
             }
         }
+        if (origins.len != 0) {
+            // Backing result vacancy alone does not establish separation
+            // from every alternative of a symbolic input.
+            for (self.ports[input_count..]) |result| {
+                if (result.kind == .acquisition_origin) return error.UnsupportedBody;
+            }
+        }
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
         var receipt_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -1688,6 +1731,13 @@ pub const EffectSummary = struct {
         var history_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer history_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
+            if (ordinal < origins.len and origins[ordinal] != null) {
+                if (ordinal >= input_count or index != symbolic_storage or prefix == null)
+                    return error.InvalidInterface;
+                if (self.has_normal_exit and !self.exitPreservesEntry(ordinal))
+                    return error.UnsupportedBody;
+                continue;
+            }
             if (index == discarded_result) {
                 if (ordinal < input_count or formal.kind.followsStorageAlias() or formal.kind.requiresDisposition())
                     return error.ObservableInput;
@@ -1745,18 +1795,24 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_linear_results) .{
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_linear_results or origins.len != 0) .{
             .input_count = input_count,
             .diagnostic = receipt_vacancy,
+            .origins = origins,
         } else null);
     }
 
-    const LinearResultCheck = struct {
+    const CallBinding = struct {
         input_count: usize,
         diagnostic: ?DiagnosticId,
+        origins: []const ?Property = &.{},
+
+        fn origin(self: CallBinding, port: usize) ?Property {
+            return if (port < self.origins.len) self.origins[port] else null;
+        }
     };
 
-    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, linear_results: ?LinearResultCheck) !EffectSummary {
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding) !EffectSummary {
         var builder = try Builder.init(allocator, ports, prefix);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
@@ -1773,7 +1829,7 @@ pub const EffectSummary = struct {
                 return builder.seal(allocator);
             }
         }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, if (linear_results) |results| results.input_count else null, if (has_prior) &prior else null);
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, call, if (has_prior) &prior else null);
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
@@ -1797,7 +1853,7 @@ pub const EffectSummary = struct {
             }
             return builder.seal(allocator);
         };
-        if (linear_results) |results| {
+        if (call) |results| {
             for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
                 if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) continue;
                 const origin = results.diagnostic orelse return error.MissingReceiptVacancyDiagnostic;
@@ -1840,7 +1896,7 @@ pub const EffectSummary = struct {
         var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
-            if (port == discarded_result or boundControl(port) != null) continue;
+            if (port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
             if (ports[port].kind == .generation_snapshot) {
                 // Two formal observations can be copied from the same
@@ -1857,7 +1913,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, self.outputs.items, 0..) |port, output, formal| {
-                if (port == discarded_result or boundControl(port) != null or !ports[port].kind.followsStorageAlias()) continue;
+                if (port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null) or !ports[port].kind.followsStorageAlias()) continue;
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
                 try changed.getPtr(ports[port].kind).append(allocator, port);
@@ -1989,36 +2045,40 @@ pub const EffectSummary = struct {
     }
 
     const StorageSelection = struct {
-        selection: union(enum) { read: Property.Kind, initialize: u32 },
+        const Operation = union(enum) { read: Property.Kind, identity, initialize: u32 };
+
+        selection: Operation,
         versions: StorageVersions,
         coordinates: *const Coordinates,
-        missing: Id,
+        missing: ?Id,
 
         fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             const selection = self.selection;
             const versions = self.versions;
             const coordinates = self.coordinates;
             const missing = self.missing;
-            const region = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return missing;
+            const region = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return missing orelse error.UnsupportedBody;
             const kind = switch (selection) {
                 .read => |property| property,
+                .identity => .reference_origin,
                 .initialize => .occupancy,
             };
             const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
             switch (selection) {
                 .read => return versions.at(cell),
+                .identity => return builder.intern(allocator, .{ .storage_identity = cell }),
                 .initialize => |destination| {
                     if (cell == destination) return .yes;
                     const overlaps = builder.known_alias.get(
                         builder.effect.ports[destination].region,
                         region,
                     );
-                    if (overlaps) |same| return if (same) .yes else missing;
+                    if (overlaps) |same| return if (same) .yes else missing.?;
                     return try builder.intern(allocator, .{ .select = .{
                         .read = destination,
                         .write = cell,
                         .value = .yes,
-                        .fallback = missing,
+                        .fallback = missing.?,
                     } });
                 },
             }
@@ -2887,16 +2947,25 @@ pub const EffectSummary = struct {
             const prefix = &evaluated;
             const mapping = try allocator.dupe(u32, call.coordinates);
             defer allocator.free(mapping);
-            var regions: std.AutoHashMapUnmanaged(Property, u32) = .empty;
+            const symbolic = try allocator.dupe(?Property, call.origins);
+            defer allocator.free(symbolic);
+            var regions: std.AutoHashMapUnmanaged(Property, ?u32) = .empty;
             defer regions.deinit(allocator);
-            for (call.origins, mapping[0..call.input_count], callee.ports[0..call.input_count]) |source, *slot, formal| {
-                const origin = source orelse continue;
+            var has_symbolic = false;
+            for (symbolic, mapping[0..call.input_count], callee.ports[0..call.input_count]) |*source, *slot, formal| {
+                const origin = source.* orelse continue;
                 const region = try regions.getOrPut(allocator, origin);
                 if (!region.found_existing)
-                    region.value_ptr.* = (try prefix.selectedStorage(allocator, origin)) orelse return error.UnsupportedBody;
-                slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = region.value_ptr.*, .kind = formal.kind }) orelse return error.UnsupportedBody;
+                    region.value_ptr.* = try prefix.selectedStorage(allocator, origin);
+                if (region.value_ptr.*) |concrete| {
+                    slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = concrete, .kind = formal.kind }) orelse return error.UnsupportedBody;
+                    source.* = null;
+                } else {
+                    slot.* = symbolic_storage;
+                    has_symbolic = true;
+                }
             }
-            var bound = try callee.composeCall(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy);
+            var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy, if (has_symbolic) symbolic else &.{});
             defer bound.deinit(allocator);
             if (!bound.has_normal_exit or call.continuation.len == 0) return bound.share();
             return bound.thenAccessInstructions(allocator, call.continuation);

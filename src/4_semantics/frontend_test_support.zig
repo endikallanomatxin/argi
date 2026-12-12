@@ -3390,10 +3390,11 @@ test "production compositional safety reads the selected storage of a returned o
     }, .{}));
     const dynamic_reader = definitions ++ "\n" ++
         \\forward_ref := (.source: &Int32) -> (.result: &Int32) { result = source }
+        \\read_value := (.source: &Int32) -> (.result: Int32) { result = source& }
         \\read_selected := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Int32) {
         \\    selected := relay(left, right, flag)
         \\    alias := forward_ref(selected.reference)
-        \\    result = alias&
+        \\    result = read_value(alias)
         \\}
     ;
     const dynamic_main = dynamic_reader ++ "\n" ++
@@ -3409,6 +3410,21 @@ test "production compositional safety reads the selected storage of a returned o
         .name = "symbolic_origin_read_uninitialized",
         .files = &.{.{ .path = "main.rg", .code = dynamic_main ++ "\n    status_code = read_selected(&left, &right, false)\n}\n" }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    const after_move = dynamic_reader ++ "\n" ++
+        \\probe := (.flag: Bool) -> (.result: Int32) {
+        \\    left: Int32 = 42
+        \\    right :: Int32 = 7
+        \\    vacant :: Int32
+        \\    selected := relay(&left, &right, flag)
+        \\    relocate(.source = $&right, .destination = $&vacant)
+        \\    result = read_value(selected.reference)
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "symbolic_origin_read_expired",
+        .files = &.{.{ .path = "main.rg", .code = after_move ++ "\nmain := () -> (.status_code: Int32) { status_code = probe(false) }\n" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
     const probe = definitions ++ "\n" ++
         \\probe := (.flag: Bool) -> (.status_code: Int32) {
