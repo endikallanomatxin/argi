@@ -80,7 +80,7 @@ pub const ReducedRelocations = struct {
         cache: Cache = .empty,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
         failure: ?LoweringFailure = null,
-        erased_reads: std.AutoHashMapUnmanaged(evidence.Operation, void) = .empty,
+        erased_accesses: std.AutoHashMapUnmanaged(evidence.Operation, Graph.FieldRange) = .empty,
 
         pub const LoweringFailure = struct {
             function: Graph.GlobalFunctionId,
@@ -106,7 +106,7 @@ pub const ReducedRelocations = struct {
                 publication.deinit(allocator);
                 allocator.destroy(publication);
             }
-            self.erased_reads.deinit(allocator);
+            self.erased_accesses.deinit(allocator);
             self.flows.deinit(allocator);
             deinitCache(self.lowering.allocator, &self.cache);
             self.lowering.deinit();
@@ -718,7 +718,7 @@ pub const ReducedRelocations = struct {
                             const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
                             const handle = graph.node(dispatch.handle).content;
                             if (handle == .address_of and graph.node(handle.address_of).content == .struct_field_access) {
-                                const parameters = try self.requireErasedRead(dispatch);
+                                const parameters = try self.requireErasedAccess(dispatch);
                                 const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
@@ -726,7 +726,8 @@ pub const ReducedRelocations = struct {
                                     const ty = graph.fields.items[parameters.start + ordinal].ty;
                                     if (ordinal == dispatch.self_input_index or value_shape.describe(graph, ty) == .reference) {
                                         const pointer = if (ordinal == dispatch.self_input_index) handle.address_of else argument.value;
-                                        try requireStorageRead(allocator, graph, boundary.items, &snapshots, pointer, call_site, &sites, &reads);
+                                        const permission = if (ordinal == dispatch.self_input_index) dispatch.self_permission else value_shape.describe(graph, ty).reference.mutability;
+                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, pointer, call_site, permission == .read_write, &sites, &reads);
                                     } else {
                                         try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     }
@@ -1176,7 +1177,7 @@ pub const ReducedRelocations = struct {
                                         if (access.mode != .read or access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
                                             return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
-                                        try requireStorageRead(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
+                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, false, &sites, &reads);
                                     }
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
@@ -1596,7 +1597,7 @@ pub const ReducedRelocations = struct {
                                     defer operations.deinit(allocator);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
                                     if (base != initializer) {
-                                        try requireReadableObservation(allocator, source, initializer, false, &sites, &operations);
+                                        try requireObservationAccess(allocator, source, initializer, false, false, &sites, &operations);
                                         try transportObservation(allocator, region, source, initializer, &sites, &operations);
                                     } else {
                                         try operations.append(allocator, .{ .operation = .{ .property = .{
@@ -2893,7 +2894,7 @@ pub const ReducedRelocations = struct {
                             .action = .{ .require = true },
                         });
                     },
-                    .dereference => |read| try requireStorageRead(allocator, graph, boundary, snapshots, read.pointer, site, sites, operations),
+                    .dereference => |read| try requireStorageAccess(allocator, graph, boundary, snapshots, read.pointer, site, false, sites, operations),
                     .array_index => |access| {
                         // This summary represents whole-array initialization.
                         // Bounds are checked by the native array operation.
@@ -2944,7 +2945,7 @@ pub const ReducedRelocations = struct {
                         defer path.deinit(allocator);
                         const storage = try StorageOperand.resolvePlace(graph, site, .{ .allocator = allocator, .reverse = &path });
                         if (storage == .indirect) {
-                            try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, site, sites, operations);
+                            try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, site, false, sites, operations);
                             continue;
                         }
                         const base = graph.node(storage.direct).content;
@@ -3020,7 +3021,7 @@ pub const ReducedRelocations = struct {
         fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
             const storage = try StorageOperand.resolvePlace(graph, expression, null);
             if (storage == .indirect)
-                try requireStorageRead(allocator, graph, boundary, snapshots, storage.indirect, expression, sites, operations);
+                try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, expression, false, sites, operations);
         }
 
         const Transition = struct {
@@ -3030,26 +3031,28 @@ pub const ReducedRelocations = struct {
             accesses: []const effect_instruction.Instruction = &.{},
         };
 
-        fn requireStorageRead(
+        fn requireStorageAccess(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
             pointer: Site,
             site: Site,
+            writable: bool,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations);
-            try requireReadableObservation(allocator, reference, site, true, sites, operations);
+            try requireObservationAccess(allocator, reference, site, true, writable, sites, operations);
         }
 
-        fn requireReadableObservation(
+        fn requireObservationAccess(
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
             site: Site,
             requires_value: bool,
+            writable: bool,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
@@ -3060,6 +3063,7 @@ pub const ReducedRelocations = struct {
                     .use = .{ .read = .{
                         .validation = validation,
                         .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
+                        .write_authority = if (writable) try recordDiagnostic(allocator, sites, site, DiagnosticSite.write_authority_step) else null,
                         .occupancy = if (requires_value) try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step) else null,
                     } },
                 } } });
@@ -3068,6 +3072,7 @@ pub const ReducedRelocations = struct {
             try requireLiveObservation(allocator, reference, site, .read, sites, operations);
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
+            if (writable) try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
             if (requires_value)
                 try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
         }
@@ -3213,28 +3218,38 @@ pub const ReducedRelocations = struct {
             capture: ?struct { position: u32, reference: ReferenceOperand, place: ?Site } = null,
         };
 
-        fn requireErasedRead(self: *Publisher, call: Graph.VirtualCall) !Graph.FieldRange {
+        fn requireErasedAccess(self: *Publisher, call: Graph.VirtualCall) !Graph.FieldRange {
             const graph = self.lowering.graph;
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
             const contract = method.safety_contract orelse return error.UnsupportedVirtual;
             const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
             const inputs = @import("../global/types.zig").fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
-            if (call.self_permission != .read_only or method.contract_input_count != inputs.len or
+            if (call.self_permission == .concurrent or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
-            if (!readableSignature(graph, inputs)) return error.UnsupportedVirtual;
+            if (!accessSignature(graph, inputs, inputs)) return error.UnsupportedVirtual;
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
-            try self.erased_reads.put(self.lowering.allocator, operation, {});
+            const requirement = try self.erased_accesses.getOrPut(self.lowering.allocator, operation);
+            if (requirement.found_existing) {
+                if (!accessSignature(graph, requirement.value_ptr.*, inputs)) return error.UnsupportedVirtual;
+            } else requirement.value_ptr.* = inputs;
             return inputs;
         }
 
-        fn readableSignature(graph: *const Graph.GlobalSemanticGraph, inputs: Graph.FieldRange) bool {
-            for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
-                const shape = value_shape.describe(graph, field.ty);
-                if (shape == .reference and shape.reference.mutability == .read_only) continue;
-                if (valueFact(graph, field.ty) != .initialization) return false;
+        // A concrete receiver may change type at erasure. Its permissions
+        // and those of the other arguments must still match the caller.
+        fn accessSignature(graph: *const Graph.GlobalSemanticGraph, contract: Graph.FieldRange, concrete: Graph.FieldRange) bool {
+            if (contract.len != concrete.len) return false;
+            for (0..contract.len) |ordinal| {
+                const expected = value_shape.describe(graph, graph.fields.items[contract.start + ordinal].ty);
+                const ty = graph.fields.items[concrete.start + ordinal].ty;
+                const actual = value_shape.describe(graph, ty);
+                if (expected == .reference) {
+                    if (actual != .reference or actual.reference.mutability == .concurrent or
+                        expected.reference.mutability != actual.reference.mutability) return false;
+                } else if (valueFact(graph, ty) != .initialization) return false;
             }
             return true;
         }
@@ -3244,21 +3259,24 @@ pub const ReducedRelocations = struct {
         pub fn checkErasedRequirements(self: *Publisher, descriptor: Graph.Virtualize) !void {
             const graph = self.lowering.graph;
             for (0..descriptor.methods.len) |index| {
-                if (!self.erased_reads.contains(.{ .contract = descriptor.contract_decl, .index = @intCast(index) })) continue;
+                const contract = self.erased_accesses.get(.{ .contract = descriptor.contract_decl, .index = @intCast(index) }) orelse continue;
                 const implementation = graph.function_refs.items[descriptor.methods.start + index];
                 const entry = self.flows.get(implementation) orelse return error.UnsupportedVirtual;
                 if (entry != .published or descriptor.domains.len != 0) return error.UnsupportedVirtual;
                 const publication = entry.published;
                 const signature = graph.function(implementation);
-                if (!readableSignature(graph, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
+                if (!accessSignature(graph, contract, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
                 // Only direct arguments have been validated by the caller.
                 // A reference stored inside one of them has its own generation.
-                for (publication.inputs) |port| {
-                    if (port.projections.len != 0 or value_shape.describe(graph, graph.binding(port.binding).ty) != .reference)
-                        return error.UnsupportedVirtual;
+                var writable = try std.DynamicBitSetUnmanaged.initEmpty(self.lowering.allocator, publication.inputs.len);
+                defer writable.deinit(self.lowering.allocator);
+                for (publication.inputs, 0..) |port, ordinal| {
+                    const shape = value_shape.describe(graph, graph.binding(port.binding).ty);
+                    if (port.projections.len != 0 or shape != .reference) return error.UnsupportedVirtual;
+                    if (shape.reference.mutability == .read_write) writable.set(ordinal);
                 }
                 for (publication.effects.effects.items) |*effect| {
-                    if (!effect.requiresOnlyReads(publication.inputs.len)) return error.UnsupportedVirtual;
+                    if (!effect.requiresOnlyAccess(&writable)) return error.UnsupportedVirtual;
                     if (!effect.has_normal_exit) continue;
                     for (publication.inputs, 0..) |_, port| {
                         if (!effect.exitPreservesEntry(port)) return error.UnsupportedVirtual;

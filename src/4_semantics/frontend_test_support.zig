@@ -2887,23 +2887,23 @@ test "production compositional safety checks erased arguments through owner clea
     defer environment.deinit();
     const prefix =
         \\Sink#(.T: Type): Contract = (
-        \\    .put: (.self: &T, .item: &Int32, .offset: Int32) -> () where {}
+        \\    .put: (.self: $&T, .item: &Int32, .offset: Int32) -> () where {}
         \\)
         \\Cell := (.number: Int32)
         \\implement Sink#(Cell) (
-        \\    .put = (.self: &Cell, .item: &Int32, .offset: Int32) -> () {
-        \\        value := item& + offset
+        \\    .put = (.self: $&Cell, .item: &Int32, .offset: Int32) -> () {
+        \\        self&.number = item& + offset
         \\    }
         \\)
         \\Owner := (.sink: Virtual#(Sink), .item: &Int32, .offset: Int32)
         \\implement Deinit#(Owner) (
         \\    .deinit = (.self: $&Owner) -> () {
-        \\        put(&self&.sink, self&.item, self&.offset)
+        \\        put($&self&.sink, self&.item, self&.offset)
         \\    }
         \\)
         \\main := () -> () {
-        \\    cell: Cell = (.number = 1)
-        \\    sink := Virtual#(Sink)(&cell)
+        \\    cell :: Cell = (.number = 1)
+        \\    sink := Virtual#(Sink)($&cell)
         \\    item :: Int32 = 42
         \\    owner: Owner = (.sink = sink, .item = &item, .offset = 1)
         \\    moved ::= ~owner

@@ -2337,6 +2337,7 @@ pub const EffectSummary = struct {
             const occupancy_diagnostic = if (commit) access.use.write.projected_occupancy else access.use.read.occupancy;
             const requirements = [_]struct { kind: Property.Kind, diagnostic: ?DiagnosticId }{
                 .{ .kind = authority, .diagnostic = authority_diagnostic },
+                .{ .kind = .authority, .diagnostic = if (commit) null else access.use.read.write_authority },
                 .{ .kind = .occupancy, .diagnostic = occupancy_diagnostic },
             };
             for (requirements) |requirement| {
@@ -3850,22 +3851,23 @@ pub const EffectSummary = struct {
 
     /// The caller supplies readable, initialized input regions.
     /// Check every obligation, including those on paths without an exit.
-    pub fn requiresOnlyReads(self: *const EffectSummary, input_count: usize) bool {
+    pub fn requiresOnlyAccess(self: *const EffectSummary, writable: *const std.DynamicBitSetUnmanaged) bool {
         for (self.checks.items) |check| {
             if (check.origin == null) continue;
             if (!check.expected) return false;
             const term = self.nodes.items[@intFromEnum(check.operand)];
             if (term != .input) return false;
             const property = self.ports[term.input];
-            if (term.input >= input_count) return false;
+            if (term.input >= writable.capacity()) return false;
             if (check.other) |id| {
                 const other = self.nodes.items[@intFromEnum(id)];
                 if (other != .input) return false;
                 const peer = self.ports[other.input];
-                if (other.input >= input_count or peer.region != property.region or !((property.kind == .generation and peer.kind == .generation_snapshot) or
+                if (other.input >= writable.capacity() or peer.region != property.region or !((property.kind == .generation and peer.kind == .generation_snapshot) or
                     (peer.kind == .generation and property.kind == .generation_snapshot))) return false;
             } else switch (property.kind) {
                 .occupancy, .read_authority, .backing_valid => {},
+                .authority => if (!writable.isSet(term.input)) return false,
                 else => return false,
             }
         }
@@ -7926,6 +7928,10 @@ test "compositional storage selection uses current versions and preserves the fr
         .origin = origin,
         .use = .{ .read = .{ .validation = validation, .authority = @enumFromInt(19), .occupancy = @enumFromInt(20) } },
     } } };
+    var borrow = read;
+    borrow.operation.access_observation.use.read.write_authority = @enumFromInt(21);
+    var borrowed = try chosen.thenAccessInstructions(allocator, &.{borrow});
+    defer borrowed.deinit(allocator);
     var written = try chosen.thenAccessInstructions(allocator, &.{
         write,
         read,
@@ -8018,7 +8024,14 @@ test "compositional storage selection uses current versions and preserves the fr
         try std.testing.expect(output[8].boolean == takes_left);
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing }, try retired_access.executeChecked(allocator, &mapping, &input, &output, 1));
         const selected_occupancy: usize = if (takes_left) 13 else 14;
-        input[selected_occupancy] = .{ .boolean = true };
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(20) }, try borrowed.executeChecked(allocator, &mapping, &input, &output, 1));
+        const permission: usize = if (takes_left) 9 else 10;
+        input[permission].boolean = false;
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(21) }, try borrowed.executeChecked(allocator, &mapping, &input, &output, 1));
+        input[permission].boolean = true;
+        input[selected_occupancy].boolean = true;
+        try std.testing.expectEqual(.normal, try borrowed.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqualSlices(EffectSummary.Value, input[2..], output[2..]);
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = retire_diagnostic }, try retired.executeChecked(allocator, &mapping, &input, &output, 1));
         input[selected_occupancy] = .{ .boolean = false };
         const custody = input[retired_custody];

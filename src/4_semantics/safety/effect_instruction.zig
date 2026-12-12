@@ -177,6 +177,7 @@ pub const Instruction = struct {
                 validation: Validation,
                 authority: DiagnosticId,
                 occupancy: ?DiagnosticId,
+                write_authority: ?DiagnosticId = null,
             },
             write: struct {
                 validation: Validation,
