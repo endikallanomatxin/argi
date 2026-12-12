@@ -55,7 +55,7 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -66,6 +66,7 @@ pub const ReducedRelocations = struct {
             error.UnsupportedVirtual => error.UnsupportedVirtual,
             error.UnsupportedForeign => error.UnsupportedForeign,
             error.UnsupportedAcquisition => error.UnsupportedAcquisition,
+            error.UnsupportedStorageEstablishment => error.UnsupportedStorageEstablishment,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -3214,8 +3215,11 @@ pub const ReducedRelocations = struct {
                 const call = node.function_call;
                 if (call.callee_value != null) return null;
                 const primitive = graph.function(call.callee).safety_primitive;
-                if (@import("../primitives/registry.zig").forPrimitive(primitive).value == .raw_storage)
-                    return error.UnsupportedAcquisition;
+                switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
+                    .raw_storage => return error.UnsupportedAcquisition,
+                    .allocation, .inherited_storage => return error.UnsupportedStorageEstablishment,
+                    else => {},
+                }
                 if (primitive != .none) return null;
                 return .{ .callee = call.callee, .input = call.input };
             }

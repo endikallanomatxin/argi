@@ -2262,3 +2262,29 @@ retirement with live aliases, pool reuse followed by a stale access, partial
 cleanup through static projections, and a growing collection that retains
 owners from repeated acquisitions. These exercise the same operations through
 different lifetime and release policies.
+
+### Collection baseline after symbolic storage selection
+
+The Debug frontend at `27502c3d8` was run serially with `--frontend-jobs 1`.
+All three bridge controls stopped at the call to
+`trusted_establish_allocation` in `Allocation.rg`. The control for an expired
+view, `29X_dynamic_array_growth_invalidates_old_alias`, stopped at the same
+call.
+
+| Program | Elapsed | Peak RSS |
+| --- | ---: | ---: |
+| Bridge growth loop | 1.21 s | 122 MiB |
+| Bridge with capacity reserved | 0.73 s | 102 MiB |
+| Bridge straight line | 0.77 s | 102 MiB |
+| Expired view control | 0.85 s | 101 MiB |
+
+These runs measure the path to rejection. They provide no evidence about the
+outcome or cost of analyzing the collection loop or detecting its expired view.
+The missing bridge is from the trusted physical extent to the graph's receipt
+consumption and storage establishment. The legacy call returns an entire
+library owner, whereas the graph operation consumes a receipt and publishes
+facts for one storage region. The language boundary therefore needs to carry
+the authenticated extent and the resulting storage or observation separately
+from the library's release policy. A scalar address and a live anchor alone
+cannot certify that extent. Code generation needs the address and any dynamic
+cleanup state, while the receipt's abstract identity is used by the checker.
