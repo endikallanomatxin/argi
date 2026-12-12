@@ -10435,7 +10435,7 @@ pub const SafetyChecker = struct {
                 .function_call => |call| {
                     const site: facts.Tracker.RootNamespace.ProducerSite = .{ .call = id.* };
                     switch (primitive_transfer.forPrimitive(self.graph.function(call.callee).safety_primitive).value) {
-                        .allocation, .opaque_move_out => {
+                        .opaque_move_out => {
                             _ = try namespace.internProducer(state.tracker.allocator, .{ .site = site, .effect = .primitive_owner });
                         },
                         else => {},
