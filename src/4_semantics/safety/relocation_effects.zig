@@ -1077,7 +1077,9 @@ pub const ReducedRelocations = struct {
                                 const node = graph.node(site).content;
                                 if (node != .binding_declaration) continue;
                                 const region = lexicalBindingRegion(&snapshots, node.binding_declaration) orelse continue;
-                                try operations.append(allocator, booleanWrite(.{ .region = region, .kind = .backing_valid }, false));
+                                try operations.append(allocator, .{
+                                    .operation = .{ .end_storage_lifetime = .{ .region = region, .cause = .scope } },
+                                });
                             }
                             if (operations.items.len == 0) break :blk identity.share();
                             var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };

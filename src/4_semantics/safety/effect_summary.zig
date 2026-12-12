@@ -1555,35 +1555,43 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, observed_backing, .backing_valid, .yes);
                     continue;
                 },
-                .end_storage_lifetime, .retire_storage => |region| {
+                .end_storage_lifetime, .retire_storage => {
                     const retire = instruction.operation == .retire_storage;
-                    const required: Property.Kind = if (retire) .custody else .authority;
-                    const permission = coordinates.get(.{ .region = region, .kind = required }) orelse return error.InvalidInterface;
-                    const vacant = if (retire) try builder.intern(allocator, .vacant_custody) else null;
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, permission, ports),
-                        .other = vacant,
-                        .expected = !retire,
-                        .origin = instruction.diagnostic,
-                    })) return builder.sealTerminal(allocator);
-
-                    // Keep the storage coordinate and historical provenance.
-                    // Ending the lifetime does not dispose of the contents.
-                    if (vacant) |value| {
-                        const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
+                    const region = if (retire) instruction.operation.retire_storage else instruction.operation.end_storage_lifetime.region;
+                    const scope = !retire and instruction.operation.end_storage_lifetime.cause == .scope;
+                    if (scope) {
+                        if (!Property.isLexicalRegion(region)) return error.InvalidProperty;
+                    } else {
+                        const required: Property.Kind = if (retire) .custody else .authority;
+                        const permission = coordinates.get(.{ .region = region, .kind = required }) orelse return error.InvalidInterface;
+                        const vacant = if (retire) try builder.intern(allocator, .vacant_custody) else null;
                         if (!try builder.recordCheck(allocator, .{
-                            .operand = try builder.read(allocator, occupancy, ports),
-                            .expected = false,
+                            .operand = try builder.read(allocator, permission, ports),
+                            .other = vacant,
+                            .expected = !retire,
                             .origin = instruction.diagnostic,
                         })) return builder.sealTerminal(allocator);
-                        try builder.write(allocator, permission, .custody, value);
+                        if (vacant) |value| {
+                            const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
+                            if (!try builder.recordCheck(allocator, .{
+                                .operand = try builder.read(allocator, occupancy, ports),
+                                .expected = false,
+                                .origin = instruction.diagnostic,
+                            })) return builder.sealTerminal(allocator);
+                            try builder.write(allocator, permission, .custody, value);
+                        }
                     }
+
+                    // Closing access neither overwrites contents nor consumes
+                    // custody. Reopening a lexical slot creates a new generation.
                     for ([_]Property.Kind{ .backing_valid, .authority, .read_authority }) |kind| {
                         const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
                         try builder.write(allocator, port, kind, .no);
                     }
-                    const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
-                    try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
+                    if (!scope) {
+                        const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
+                        try builder.write(allocator, generation, .generation, try builder.fresh(allocator));
+                    }
                     continue;
                 },
                 .access_observation, .age_custody => return error.UnsupportedBody,
@@ -8259,7 +8267,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     var retired_projection = try retired.checkLocalProjection(allocator, 0, ports.len, &.{}, null);
     defer retired_projection.deinit(allocator);
     var end_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
-        .operation = .{ .end_storage_lifetime = 0 },
+        .operation = .{ .end_storage_lifetime = .{ .region = 0 } },
         .diagnostic = release_error,
     }} };
     var end = try EffectSummary.publishInstructions(allocator, &ports, &end_stream);
@@ -8481,7 +8489,7 @@ test "compositional storage acquisition closes over historical custody" {
     defer for (&acquisitions) |*acquisition| acquisition.deinit(allocator);
     const establish = [_]elementary.Instruction{
         .{ .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = diagnostic } }, .diagnostic = diagnostic },
-        .{ .operation = .{ .end_storage_lifetime = 0 }, .diagnostic = diagnostic },
+        .{ .operation = .{ .end_storage_lifetime = .{ .region = 0 } }, .diagnostic = diagnostic },
     };
     var establishment_stream: elementary.Instruction.Cursor = .{ .remaining = &establish };
     var established = try initial.publishOnInterface(allocator, &establishment_stream);
@@ -8833,4 +8841,53 @@ test "compositional storage publication checks separation from selected inputs" 
     try std.testing.expectEqualDeep(input[0], output[4]);
     input[12] = .{ .boolean = true };
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = vacancy }, try publication.executeChecked(allocator, &mapping, &input, &output, 1));
+}
+
+test "compositional storage scope exit closes access before lexical reuse" {
+    const allocator = std.testing.allocator;
+    const lexical = Property.lexicalRegion(1);
+    const ports = [_]Property{
+        .{ .region = lexical, .kind = .reference_origin },
+        .{ .region = lexical, .kind = .generation },
+        .{ .region = lexical, .kind = .backing_valid },
+        .{ .region = lexical, .kind = .authority },
+        .{ .region = lexical, .kind = .read_authority },
+        .{ .region = lexical, .kind = .occupancy },
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = 0, .kind = .backing_valid },
+    };
+    const inactive: DiagnosticId = @enumFromInt(17);
+    const expired: DiagnosticId = @enumFromInt(18);
+    const open: elementary.Instruction = .{ .operation = .{ .open_lexical_storage = .{ .region = lexical, .writable = false } } };
+    const close: elementary.Instruction = .{ .operation = .{ .end_storage_lifetime = .{ .region = lexical, .cause = .scope } } };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        open,
+        .{ .operation = .{ .capture_storage = .{ .storage = lexical, .observation = 0 } }, .diagnostic = inactive },
+        close,
+    } };
+    var closed = try EffectSummary.publishInstructions(allocator, &ports, &stream);
+    defer closed.deinit(allocator);
+    const observe: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .origin = ports[6],
+        .use = .{ .observe = .{ .generation = ports[7], .backing = inactive, .temporal = expired } },
+    } } };
+    var inactive_use = try closed.thenAccessInstructions(allocator, &.{observe});
+    defer inactive_use.deinit(allocator);
+    var renewed_use = try closed.thenAccessInstructions(allocator, &.{ open, observe });
+    defer renewed_use.deinit(allocator);
+    const initial: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
+    const input = [_]EffectSummary.Value{
+        .absent_observation,   initial,              .{ .boolean = false }, .{ .boolean = false },
+        .{ .boolean = false }, .{ .boolean = true }, .absent_observation,   .absent_observation,
+        .{ .boolean = false },
+    };
+    const mapping = [_]u32{ 1, 1, 1, 1, 1, 1, 0, 0, 0 };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try closed.executeChecked(allocator, &mapping, &input, &output, 1));
+    try std.testing.expect(!output[2].boolean and !output[3].boolean and !output[4].boolean);
+    try std.testing.expect(output[5].boolean);
+    try std.testing.expectEqualDeep(output[1], output[7]);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = inactive }, try inactive_use.executeChecked(allocator, &mapping, &input, &output, 1));
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = expired }, try renewed_use.executeChecked(allocator, &mapping, &input, &output, 1));
 }
