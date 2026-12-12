@@ -2444,10 +2444,28 @@ test "production compositional safety composes cleanup of a receiver with borrow
         .name = "cleanup_preserves_borrowed_storage",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    .deinit = (.self: $&Owner) -> () { self&.number = 0 }\n" ++ suffix }},
     }, .{}));
-    _ = try environment.check(.{
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "cleanup_requires_borrowed_storage",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    .deinit = (.self: $&Owner) -> () { self&.number = self&.borrow& }\n" ++ suffix }},
-        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects" },
+    }, .{}));
+    const expired =
+        \\)
+        \\main := () -> () {
+        \\    source :: Int32 = 42
+        \\    target :: Int32
+        \\    owner: Owner = (.number = 7, .borrow = &source)
+        \\    moved ::= ~owner
+        \\    relocate(.source = $&source, .destination = $&target)
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "cleanup_ignores_unused_expired_borrow",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    .deinit = (.self: $&Owner) -> () { self&.number = 0 }\n" ++ expired }},
+    });
+    _ = try environment.check(.{
+        .name = "cleanup_reads_expired_borrow",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    .deinit = (.self: $&Owner) -> () { self&.number = self&.borrow& }\n" ++ expired }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
 }
 

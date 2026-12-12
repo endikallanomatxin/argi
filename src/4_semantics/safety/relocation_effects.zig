@@ -802,25 +802,7 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, formal);
-                                    const coordinate = referenceCoordinate(ports.items, reference, formal.property.kind);
-                                    // A bundle can be forwarded without its
-                                    // current storage. A formal generation,
-                                    // occupancy or authority needs that storage.
-                                    if (reference.originProperty()) |origin| {
-                                        const needs_storage = for (formal_inputs) |other| {
-                                            if (other.property.region == formal.property.region and other.property.kind == .generation) break true;
-                                        } else false;
-                                        if (needs_storage and formal.property.kind != .generation_snapshot) {
-                                            if (selected_origins.items.len == 0) {
-                                                try selected_origins.resize(allocator, formal_inputs.len);
-                                                @memset(selected_origins.items, null);
-                                            }
-                                            selected_origins.items[port_index] = origin;
-                                            slot.* = EffectSummary.discarded_result;
-                                            continue;
-                                        }
-                                    }
-                                    slot.* = try coordinate;
+                                    slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, reference, &selected_origins);
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -987,7 +969,8 @@ pub const ReducedRelocations = struct {
                             const binding = cleanup.storage.binding;
                             const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup;
                             const owner = ownerPorts(region);
-                            const publication = try self.cleanupPublication(cleanup);
+                            var cleanup_site = statement;
+                            const publication = try self.cleanupPublication(cleanup, &cleanup_site);
                             if (publication) |callee| {
                                 const effects = callee.effects.effects.items;
                                 if (effects.len == 1 and effects[0].identity) {
@@ -1016,36 +999,47 @@ pub const ReducedRelocations = struct {
                                     .{ .region = receiver, .kind = .custody },
                                     .{ .region = receiver, .kind = .occupancy },
                                 });
-                                var open_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &open };
-                                var prefix = try identity.publishOnInterface(allocator, &open_stream);
-                                defer prefix.deinit(allocator);
-                                // The selected destructor has disposed of the
-                                // value before the backing can be retired.
-                                var close_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                    booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
-                                    .{
-                                        .operation = .{ .retire_storage = receiver },
-                                        .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
-                                    },
-                                } };
-                                var retire = try identity.publishOnInterface(allocator, &close_stream);
-                                defer retire.deinit(allocator);
-                                var mapping: [cleanup_receiver_ports]u32 = undefined;
-                                for (callee.inputs[0..cleanup_receiver_ports], &mapping) |formal, *slot| {
-                                    slot.* = for (receiver_ports, 0..) |actual, offset| {
-                                        if (actual.kind == formal.property.kind) break start + @as(u32, @intCast(offset));
-                                    } else return error.UnsupportedCleanup;
+                                const arena = edge_arena.allocator();
+                                const mapping = try arena.alloc(u32, callee.inputs.len);
+                                var origins: std.ArrayList(?Property) = .empty;
+                                for (callee.inputs, mapping, 0..) |formal, *slot, ordinal| {
+                                    if (formal.projections.len == 0) {
+                                        slot.* = for (receiver_ports, 0..) |actual, offset| {
+                                            if (actual.kind == formal.property.kind) break start + @as(u32, @intCast(offset));
+                                        } else return error.UnsupportedCleanup;
+                                        continue;
+                                    }
+                                    const arguments = try relocation.completedArguments(graph, cleanup.input.?);
+                                    const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, arguments[0].value, formal.projections, true);
+                                    slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
+                                if (origins.items.len == 0) {
+                                    try origins.resize(arena, callee.inputs.len);
+                                    @memset(origins.items, null);
+                                }
+                                // Resolve stored observations only after the occupancy
+                                // guard. A moved receiver has no destructor call.
+                                const call: EffectSummary.SelectedCall = .{
+                                    .input_count = callee.inputs.len,
+                                    .coordinates = mapping,
+                                    .origins = origins.items,
+                                    .arguments = try arena.dupe(effect_instruction.Instruction, &open),
+                                    .continuation = try arena.dupe(effect_instruction.Instruction, &.{
+                                        booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
+                                        .{
+                                            .operation = .{ .retire_storage = receiver },
+                                            .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                        },
+                                    }),
+                                };
                                 try row.transitions.ensureUnusedCapacity(allocator, effects.len + 1);
                                 var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = statement };
                                 for (effects) |*alternative| {
-                                    var bound = try alternative.composeBound(allocator, ports.items, &mapping, &prefix, .{
-                                        .context = &context,
-                                        .resolve = CallDiagnostics.resolve,
+                                    row.transitions.appendAssumeCapacity(.{
+                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = CallDiagnostics.resolve }),
+                                        .selected_call = call,
+                                        .target = edge.destination,
                                     });
-                                    defer bound.deinit(allocator);
-                                    const complete = try bound.then(allocator, &retire);
-                                    row.transitions.appendAssumeCapacity(.{ .effect = complete, .target = edge.destination });
                                 }
                                 const vacant = try publishGuard(allocator, &identity, owner[1], false);
                                 row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
@@ -1056,7 +1050,7 @@ pub const ReducedRelocations = struct {
                                     null;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                const diagnostic = try recordDiagnostic(allocator, &sites, statement, unsupported_cleanup_step);
+                                const diagnostic = try recordDiagnostic(allocator, &sites, cleanup_site, unsupported_cleanup_step);
                                 if (variants) |range| {
                                     var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner[1], false)} };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -1795,8 +1789,11 @@ pub const ReducedRelocations = struct {
                 // proved the slot vacant at every reachable activation.
                 for (effect.checks.items) |check| {
                     if (check.origin) |origin| {
-                        if (sites.items[@intFromEnum(origin)].step == unsupported_cleanup_step)
+                        const diagnostic = sites.items[@intFromEnum(origin)];
+                        if (diagnostic.step == unsupported_cleanup_step) {
+                            self.failure = .{ .function = function, .site = diagnostic.operation };
                             return error.UnsupportedCleanup;
+                        }
                     }
                 }
                 if (!effect.has_normal_exit) continue;
@@ -1961,7 +1958,7 @@ pub const ReducedRelocations = struct {
 
         const cleanup_receiver_ports = semantics.properties_per_region + 3;
 
-        fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit) !?*const FlowPublication {
+        fn cleanupPublication(self: *Publisher, cleanup: Graph.AutoDeinit, failure_site: *Site) !?*const FlowPublication {
             const callee = cleanup.deinit_fn orelse return null;
             if (cleanup.fields.len != 0 or cleanup.self_field_index != 0 or cleanup.input == null) return null;
             const graph = self.lowering.graph;
@@ -1972,6 +1969,7 @@ pub const ReducedRelocations = struct {
             const prior_failure = self.failure;
             const publication = self.inferFlow(callee) catch |err| {
                 if (unsupportedFlow(err) != null) {
+                    if (self.failure) |failure| failure_site.* = failure.site orelse failure_site.*;
                     self.failure = prior_failure;
                     return null;
                 }
@@ -1979,10 +1977,20 @@ pub const ReducedRelocations = struct {
             };
             const effects = publication.effects.effects.items;
             if (effects.len == 1 and effects[0].identity) return publication;
-            if (publication.outputs.len != 0 or publication.inputs.len != cleanup_receiver_ports) return null;
+            if (publication.outputs.len != 0) return null;
             const receiver = graph.binding_refs.items[function.input_bindings.start];
-            for (publication.inputs[0..cleanup_receiver_ports]) |port| {
-                if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return null;
+            for (publication.inputs, 0..) |port, ordinal| {
+                if (port.binding != receiver) return null;
+                if (port.projections.len == 0) {
+                    if (port.property.region != 0) return null;
+                    continue;
+                }
+                // Consumption of the receiver grants no right to consume
+                // or replace the referents of its fields.
+                if (port.projections[0] != .dereference) return null;
+                for (effects) |*effect| {
+                    if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
+                }
             }
             return publication;
         }
@@ -3457,6 +3465,24 @@ pub const ReducedRelocations = struct {
                     continue;
                 return error.UnsupportedBody;
             }
+        }
+
+        fn bindReference(allocator: std.mem.Allocator, ports: []const Property, inputs: []const FlowPublication.Port, ordinal: usize, reference: ReferenceOperand, origins: *std.ArrayList(?Property)) !u32 {
+            const formal = inputs[ordinal].property;
+            // Bind the snapshot directly. Resolve the referent against the
+            // reaching storage versions only if the callee needs them.
+            if (reference.originProperty()) |origin| {
+                if (formal.kind != .generation_snapshot) for (inputs) |other| {
+                    if (other.property.region != formal.region or other.property.kind != .generation) continue;
+                    if (origins.items.len == 0) {
+                        try origins.resize(allocator, inputs.len);
+                        @memset(origins.items, null);
+                    }
+                    origins.items[ordinal] = origin;
+                    return EffectSummary.discarded_result;
+                };
+            }
+            return referenceCoordinate(ports, reference, formal.kind);
         }
 
         fn referenceCoordinate(ports: []const Property, reference: ReferenceOperand, kind: Property.Kind) !u32 {
