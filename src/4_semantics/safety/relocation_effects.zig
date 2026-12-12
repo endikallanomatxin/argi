@@ -891,10 +891,28 @@ pub const ReducedRelocations = struct {
                                 };
                                 for (alternatives) |*alternative| {
                                     if (alternative.has_normal_exit) {
-                                        for (formal_inputs, 0..) |_, port| {
-                                            if (selected_origins.items[port] != null) {
-                                                if (!alternative.supportsSelectedInput(port)) return error.UnsupportedBody;
-                                            } else if (!alternative.exitPreservesEntry(port)) return error.UnsupportedBody;
+                                        for (formal_inputs, 0..) |formal, port| {
+                                            if (alternative.exitPreservesEntry(port)) continue;
+                                            if (selected_origins.items[port] != null and alternative.supportsSelectedInput(port)) {
+                                                if (formal.property.kind == .generation) {
+                                                    var ty = graph.binding(formal.binding).ty;
+                                                    for (formal.projections) |step|
+                                                        ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
+                                                    const pointer = graph.semanticType(ty);
+                                                    if (pointer != .pointer or !value_shape.isPlainValue(graph, pointer.pointer.child))
+                                                        return error.UnsupportedBody;
+                                                }
+                                                continue;
+                                            }
+                                            if (formal.property.kind == .generation_snapshot) {
+                                                for (formal_inputs, 0..) |current, generation| {
+                                                    if (selected_origins.items[generation] != null and
+                                                        current.property.kind == .generation and current.property.region == formal.property.region and
+                                                        alternative.exitRenewsObservation(generation, port)) break;
+                                                } else return error.UnsupportedBody;
+                                                continue;
+                                            }
+                                            return error.UnsupportedBody;
                                         }
                                     }
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);

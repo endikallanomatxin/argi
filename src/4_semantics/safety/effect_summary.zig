@@ -1981,6 +1981,32 @@ pub const EffectSummary = struct {
                 try changed.getPtr(ports[port].kind).append(allocator, port);
             }
         }
+        const SelectedWrite = struct { property: Property, location: Id, value: Id };
+        var selected_writes: std.ArrayList(SelectedWrite) = .empty;
+        defer selected_writes.deinit(allocator);
+        if (call) |options| if (options.origins.len != 0) {
+            const caller = prefix.?;
+            const coordinates = &caller.interface_owner.?.coordinates.?;
+            for (options.origins, 0..) |maybe_origin, formal| {
+                const origin = maybe_origin orelse continue;
+                if (self.exitPreservesEntry(formal)) continue;
+                const property = self.ports[formal];
+                if (property.kind == .generation) {
+                    // Distinct renewals need their relative order when
+                    // selections alias. The reduced exits alone cannot supply it.
+                    for (self.ports, 0..) |other, ordinal| {
+                        if (other.kind == .generation and ordinal != formal and !self.exitPreservesEntry(ordinal))
+                            return error.UnsupportedBody;
+                    }
+                }
+                const source = coordinates.get(origin) orelse return error.InvalidInterface;
+                try selected_writes.append(allocator, .{
+                    .property = property,
+                    .location = prior.root(caller.outputs.items[source]),
+                    .value = try builder.reduceDecisionRoot(allocator, imported.root(self.outputs.items[formal])),
+                });
+            }
+        };
         var selection_cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer selection_cache.deinit(allocator);
         for (ports, 0..) |property, index| {
@@ -2002,25 +2028,18 @@ pub const EffectSummary = struct {
                 }
                 break :build value;
             };
-            if (property.kind == .occupancy) if (call) |options| {
-                for (options.origins, 0..) |maybe_origin, formal| {
-                    const origin = maybe_origin orelse continue;
-                    if (self.ports[formal].kind != .occupancy or self.exitPreservesEntry(formal)) continue;
-                    std.debug.assert(self.exitIsBooleanConstant(formal, true));
-                    const caller = prefix.?;
-                    const coordinates = &caller.interface_owner.?.coordinates.?;
-                    const origin_port = coordinates.get(origin) orelse return error.InvalidInterface;
-                    const versions: StorageVersions = .{ .exits = caller.outputs.items, .copy = &prior };
-                    output = try mapDecisionLeaves(&builder, allocator, versions.at(origin_port), StorageSelection{
-                        .selection = .{ .initialize = @intCast(index) },
-                        .versions = versions,
-                        .coordinates = coordinates,
-                        .missing = output,
-                        .require_storage = true,
-                    }, &selection_cache);
-                    selection_cache.clearRetainingCapacity();
-                }
-            };
+            for (selected_writes.items) |write| {
+                if (write.property.kind != property.kind) continue;
+                const caller = prefix.?;
+                output = try mapDecisionLeaves(&builder, allocator, write.location, StorageSelection{
+                    .selection = .{ .write = .{ .destination = @intCast(index), .value = write.value } },
+                    .versions = .{ .exits = caller.outputs.items, .copy = &prior },
+                    .coordinates = &caller.interface_owner.?.coordinates.?,
+                    .missing = output,
+                    .require_storage = true,
+                }, &selection_cache);
+                selection_cache.clearRetainingCapacity();
+            }
             try builder.appendOutput(allocator, output);
         }
         return builder.seal(allocator);
@@ -2128,7 +2147,7 @@ pub const EffectSummary = struct {
     }
 
     const StorageSelection = struct {
-        const Operation = union(enum) { read: Property.Kind, identity, initialize: u32 };
+        const Operation = union(enum) { read: Property.Kind, identity, write: struct { destination: u32, value: Id } };
 
         selection: Operation,
         versions: StorageVersions,
@@ -2148,23 +2167,24 @@ pub const EffectSummary = struct {
             const kind = switch (selection) {
                 .read => |property| property,
                 .identity => .reference_origin,
-                .initialize => .occupancy,
+                .write => |write| builder.effect.ports[write.destination].kind,
             };
             const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
             switch (selection) {
                 .read => return versions.at(cell),
                 .identity => return builder.intern(allocator, .{ .storage_identity = cell }),
-                .initialize => |destination| {
-                    if (cell == destination) return .yes;
+                .write => |write| {
+                    const destination = write.destination;
+                    if (cell == destination) return write.value;
                     const overlaps = builder.known_alias.get(
                         builder.effect.ports[destination].region,
                         region,
                     );
-                    if (overlaps) |same| return if (same) .yes else missing.?;
+                    if (overlaps) |same| return if (same) write.value else missing.?;
                     return try builder.intern(allocator, .{ .select = .{
                         .read = destination,
                         .write = cell,
-                        .value = .yes,
+                        .value = write.value,
                         .fallback = missing.?,
                     } });
                 },
@@ -2275,7 +2295,7 @@ pub const EffectSummary = struct {
         for (self.ports, 0..) |property, port| {
             const value = versions.at(port);
             const output = if (initialize and property.kind == .occupancy) updated: {
-                const selected = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .initialize = @intCast(port) }, .versions = versions, .coordinates = coordinates, .missing = value }, &resolved);
+                const selected = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .write = .{ .destination = @intCast(port), .value = .yes } }, .versions = versions, .coordinates = coordinates, .missing = value }, &resolved);
                 resolved.clearRetainingCapacity();
                 break :updated selected;
             } else value;
@@ -3609,11 +3629,19 @@ pub const EffectSummary = struct {
         return false;
     }
 
-    // A selected initialization is monotone and can reuse the same
-    // occupancy update as an indirect assignment.
     pub fn supportsSelectedInput(self: *const EffectSummary, port: usize) bool {
-        return self.exitPreservesEntry(port) or
-            (self.ports[port].kind == .occupancy and self.exitIsBooleanConstant(port, true));
+        if (self.exitPreservesEntry(port)) return true;
+        return switch (self.ports[port].kind) {
+            .occupancy => self.exitIsBooleanConstant(port, true),
+            .generation => self.has_normal_exit and self.nodes.items[@intFromEnum(self.outputs.items[port])] == .fresh,
+            else => false,
+        };
+    }
+
+    pub fn exitRenewsObservation(self: *const EffectSummary, generation: usize, snapshot: usize) bool {
+        if (!self.has_normal_exit) return false;
+        const output = self.outputs.items[generation];
+        return self.nodes.items[@intFromEnum(output)] == .fresh and output == self.outputs.items[snapshot];
     }
 
     pub fn exitPreservesEntryControl(self: *const EffectSummary, output: usize, input: usize) bool {
@@ -7710,10 +7738,11 @@ test "compositional storage selection uses current versions and preserves the fr
     const right: Property = .{ .region = 2, .kind = .reference_origin };
     const left_generation: Property = .{ .region = 1, .kind = .generation };
     const right_generation: Property = .{ .region = 2, .kind = .generation };
+    const saved: Property = .{ .region = 4, .kind = .generation_snapshot };
     const ports = [_]Property{
         origin,                                   observed,                                 flag,                                 left,                                 right,                                     left_generation,                           right_generation,
         .{ .region = 1, .kind = .backing_valid }, .{ .region = 2, .kind = .backing_valid }, .{ .region = 1, .kind = .authority }, .{ .region = 2, .kind = .authority }, .{ .region = 1, .kind = .read_authority }, .{ .region = 2, .kind = .read_authority }, .{ .region = 1, .kind = .occupancy },
-        .{ .region = 2, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },     saved,
     };
     var arms: [2]EffectSummary = undefined;
     var count: usize = 0;
@@ -7748,8 +7777,33 @@ test "compositional storage selection uses current versions and preserves the fr
         .origin = origin,
         .use = .{ .read = .{ .validation = validation, .authority = @enumFromInt(19), .occupancy = @enumFromInt(20) } },
     } } };
-    var written = try chosen.thenAccessInstructions(allocator, &.{ write, read });
+    var written = try chosen.thenAccessInstructions(allocator, &.{
+        write,
+        read,
+        .{ .operation = .{ .property = .{ .target = saved, .source = observed, .action = .copy } } },
+    });
     defer written.deinit(allocator);
+    const formal_generation: Property = .{ .region = 0, .kind = .generation };
+    const formal_snapshot: Property = .{ .region = 0, .kind = .generation_snapshot };
+    var renewal: InstructionList = .{};
+    defer renewal.deinit(allocator);
+    try renewal.emit(allocator, formal_generation, .fresh);
+    var invalidate = try EffectSummary.publish(allocator, &renewal, &.{ formal_generation, formal_snapshot });
+    defer invalidate.deinit(allocator);
+    try renewal.emitFrom(allocator, formal_snapshot, formal_generation, .copy);
+    var renew = try EffectSummary.publish(allocator, &renewal, &.{ formal_generation, formal_snapshot });
+    defer renew.deinit(allocator);
+    const call: EffectSummary.SelectedCall = .{
+        .coordinates = &.{ EffectSummary.discarded_result, 1 },
+        .origins = &.{ origin, null },
+        .input_count = 2,
+        .continuation = &.{read},
+    };
+    var invalidated_by_call = try call.apply(allocator, &written, &invalidate);
+    defer invalidated_by_call.deinit(allocator);
+    var renewed_by_call = try call.apply(allocator, &written, &renew);
+    defer renewed_by_call.deinit(allocator);
+
     var stale = try written.thenAccessInstructions(allocator, &.{
         .{ .operation = .{ .property = .{ .target = right_generation, .action = .fresh } } },
         read,
@@ -7775,7 +7829,7 @@ test "compositional storage selection uses current versions and preserves the fr
     defer diverging.deinit(allocator);
 
     const generation: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
-    const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 };
+    const mapping = [_]u32{ 0, 0, 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 4 };
     for ([_]bool{ false, true }) |takes_left| {
         const input = [_]EffectSummary.Value{
             .absent_observation,        generation,                 .{ .boolean = takes_left },
@@ -7783,11 +7837,20 @@ test "compositional storage selection uses current versions and preserves the fr
             generation,                 .{ .boolean = true },       .{ .boolean = true },
             .{ .boolean = true },       .{ .boolean = true },       .{ .boolean = true },
             .{ .boolean = true },       .{ .boolean = false },      .{ .boolean = false },
+            .absent_observation,
         };
         var output: [ports.len]EffectSummary.Value = undefined;
         try std.testing.expectEqual(.normal, try written.executeChecked(allocator, &mapping, &input, &output, 1));
         try std.testing.expectEqual(takes_left, output[13].boolean);
         try std.testing.expectEqual(!takes_left, output[14].boolean);
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.temporal }, try invalidated_by_call.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqual(.normal, try renewed_by_call.executeChecked(allocator, &mapping, &input, &output, 1));
+        const changed_generation: usize = if (takes_left) 5 else 6;
+        const unchanged_generation: usize = if (takes_left) 6 else 5;
+        try std.testing.expectEqualDeep(output[changed_generation], output[1]);
+        try std.testing.expect(!std.meta.eql(generation, output[changed_generation]));
+        try std.testing.expectEqualDeep(generation, output[unchanged_generation]);
+        try std.testing.expectEqualDeep(generation, output[15]);
         const expected: EffectSummary.Outcome = if (takes_left) .normal else .{ .failure = validation.temporal };
         var reached_temporal_failure = false;
         for (closed.effects.items) |*effect| {
