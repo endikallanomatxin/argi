@@ -73,17 +73,19 @@ pub fn describe(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalType
 pub const Value = struct {
     shape: Shape,
     requires_custody: bool,
+    carries_address: bool = false,
 
     pub fn fromType(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) Value {
         return .{
             .shape = describe(semantic, ty),
             .requires_custody = types.hasDestructor(semantic, ty),
+            .carries_address = c_abi.isRawPointer(semantic, ty),
         };
     }
 
     /// Does this leaf carry an observation of storage outside the value?
     pub fn observesStorage(self: Value) bool {
-        return self.shape == .reference or self.shape == .virtual;
+        return self.shape == .reference or self.shape == .virtual or self.carries_address;
     }
 };
 
@@ -155,6 +157,8 @@ pub fn containsCustody(semantic: *const graph.GlobalSemanticGraph, ty: graph.Glo
 }
 
 pub fn containsObservation(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    // An address can carry a lifetime dependency without being a reference.
+    if (c_abi.isRawPointer(semantic, ty)) return true;
     const shape = describe(semantic, ty);
     switch (shape) {
         .reference, .virtual => return true,
@@ -206,9 +210,10 @@ pub fn isPlainExecutionStorage(semantic: *const graph.GlobalSemanticGraph, ty: g
 const PlainUse = enum { payload, execution, unsigned_record };
 
 fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, comptime use: PlainUse, depth: usize) bool {
+    if (c_abi.isRawPointer(semantic, ty)) return false;
     if (use == .execution) {
         if (depth > 128 or types.hasDestructor(semantic, ty)) return false;
-        if (c_abi.isRawPointer(semantic, ty) or c_abi.isFunctionPointer(semantic, ty)) return false;
+        if (c_abi.isFunctionPointer(semantic, ty)) return false;
     }
     const next_depth = if (use == .execution) depth + 1 else 0;
     return switch (describe(semantic, ty)) {

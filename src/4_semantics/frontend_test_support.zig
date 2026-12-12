@@ -1256,6 +1256,11 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    if address == 0 { return }
         \\    trusted_establish_inherited_storage(.address = address, .root = root)
         \\}
+        \\test_inherit := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> (.raw: RawPointer#(UInt8)) {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { abort }
+        \\    raw = trusted_establish_inherited_storage(.address = address, .root = root).raw
+        \\}
         \\test_reattach := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
@@ -1321,6 +1326,34 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_attach(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
         \\}
         }},
+    });
+    _ = try environment.check(.{
+        .name = "retain",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    result ::= test_inherit(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "escape_inherited_address",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\forward_address := (.input: RawPointer#(UInt8)) -> (.raw: RawPointer#(UInt8)) {
+        \\    raw = input
+        \\}
+        \\escape := (.ffi: $&ForeignFunctionInterface) -> (.raw: RawPointer#(UInt8)) {
+        \\    parent: UInt8 = 0
+        \\    borrowed ::= test_inherit(.ffi = ffi, .root = erase_reference#(UInt8)(.base = &parent).reference).raw
+        \\    raw = forward_address(.input = borrowed).raw
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    result ::= escape(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .message = "observation depends on storage that cannot escape this function" },
     });
     _ = try environment.check(.{
         .name = "attach_expired_parent",
