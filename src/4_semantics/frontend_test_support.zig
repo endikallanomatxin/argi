@@ -2881,6 +2881,77 @@ test "production compositional safety checks storage preservation before Virtual
     });
 }
 
+test "production compositional safety checks erased receiver requirements at dispatch" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Reader#(.T: Type): Contract = (
+        \\    .read: (.self: &T) -> (.result: Int32) where {}
+        \\)
+        \\Box := (.reader: Virtual#(Reader))
+        \\use := (.box: &Box) -> (.result: Int32) { result = read(&box&.reader) }
+    ;
+    const direct = prefix ++ "\n" ++
+        \\Cell := (.number: Int32)
+        \\implement Reader#(Cell) (
+        \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number }
+        \\)
+        \\main := () -> (.status_code: Int32) {
+        \\    cell :: Cell = (.number = 42)
+        \\    reader := Virtual#(Reader)(&cell)
+        \\    box: Box = (.reader = reader)
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "erased_live",
+        .files = &.{.{ .path = "main.rg", .code = direct ++ "\n    status_code = use(&box)\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "erased_stale",
+        .files = &.{.{ .path = "main.rg", .code = direct ++ "\n    target :: Cell\n    relocate(.source = $&cell, .destination = $&target)\n    status_code = use(&box)\n}" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+    const cleanup = prefix ++ "\n" ++
+        \\Owner := (.reader: Virtual#(Reader))
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () { value := read(&self&.reader) }
+        \\)
+        \\Cell := (.number: Int32)
+        \\implement Reader#(Cell) (
+        \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number }
+        \\)
+        \\main := () -> () {
+        \\    cell :: Cell = (.number = 42)
+        \\    reader := Virtual#(Reader)(&cell)
+        \\    owner: Owner = (.reader = reader)
+        \\    moved ::= ~owner
+    ;
+    inline for (.{ false, true }) |expired| {
+        _ = try environment.check(.{
+            .name = if (expired) "erased_stale_cleanup" else "erased_live_cleanup",
+            .files = &.{.{ .path = "main.rg", .code = cleanup ++ (if (expired) "\n    target :: Cell\n    relocate(.source = $&cell, .destination = $&target)" else "") ++ "\n}" }},
+            .diagnostic = if (expired) .{ .message = "reference observes an expired storage generation" } else null,
+        });
+    }
+    _ = try environment.check(.{
+        .name = "erased_hidden_requirement",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\Cell := (.number: &Int32)
+            \\implement Reader#(Cell) (
+            \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number& }
+            \\)
+            \\main := () -> (.status_code: Int32) {
+            \\    number :: Int32 = 42
+            \\    cell: Cell = (.number = &number)
+            \\    reader := Virtual#(Reader)(&cell)
+            \\    box: Box = (.reader = reader)
+            \\    status_code = use(&box)
+            \\}
+        }},
+        .diagnostic = .{ .message = "compositional safety does not yet support the hidden requirements of this Virtual implementation" },
+    });
+}
+
 test "production compositional safety checks dependencies inside a Virtual receiver" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

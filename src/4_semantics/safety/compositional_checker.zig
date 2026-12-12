@@ -140,6 +140,13 @@ pub const Checker = struct {
             self.stats.functions += 1;
             self.stats.alternatives += publication.effects.effects.items.len;
         }
+        var descriptors = unit.virtualizes.keyIterator();
+        while (descriptors.next()) |id| {
+            const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
+            self.publisher.checkErasedRequirements(descriptor) catch |err| switch (err) {
+                error.UnsupportedVirtual => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
+            };
+        }
     }
 
     pub fn analyzeProgram(self: *Checker, selection: ?[]const u8, unit: ?*const reachability.FunctionSet) !void {

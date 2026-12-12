@@ -75,10 +75,12 @@ pub const ReducedRelocations = struct {
 
     /// One publication session per immutable Semantic Graph.
     pub const Publisher = struct {
+        const evidence = @import("../global/contract_evidence.zig");
         lowering: relocation.RelocationSummaries,
         cache: Cache = .empty,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
         failure: ?LoweringFailure = null,
+        erased_reads: std.AutoHashMapUnmanaged(evidence.Operation, void) = .empty,
 
         pub const LoweringFailure = struct {
             function: Graph.GlobalFunctionId,
@@ -104,6 +106,7 @@ pub const ReducedRelocations = struct {
                 publication.deinit(allocator);
                 allocator.destroy(publication);
             }
+            self.erased_reads.deinit(allocator);
             self.flows.deinit(allocator);
             deinitCache(self.lowering.allocator, &self.cache);
             self.lowering.deinit();
@@ -710,6 +713,25 @@ pub const ReducedRelocations = struct {
                                 continue;
                             }
                         };
+                        const call_node = graph.node(call_site).content;
+                        if (call_node == .virtual_call) {
+                            const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
+                            const handle = graph.node(dispatch.handle).content;
+                            if (handle == .address_of and graph.node(handle.address_of).content == .struct_field_access) {
+                                try self.requireErasedRead(dispatch);
+                                var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer reads.deinit(allocator);
+                                try requireStorageRead(allocator, graph, boundary.items, &snapshots, handle.address_of, call_site, &sites, &reads);
+                                if (write) |update| {
+                                    const target = ports.items[update.target];
+                                    if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
+                                    try reads.append(allocator, booleanWrite(target, true));
+                                }
+                                const accesses = try edge_arena.allocator().dupe(effect_instruction.Instruction, reads.items);
+                                try row.transitions.append(allocator, .{ .accesses = accesses, .target = edge.destination });
+                                continue;
+                            }
+                        }
                         if (try self.resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
@@ -2223,7 +2245,7 @@ pub const ReducedRelocations = struct {
                         .{ .region = region, .kind = .read_authority },
                         .{ .region = region, .kind = .backing_valid },
                     };
-                    const properties: []const Property = if (side == .result or shape != .reference) &observation else &referent;
+                    const properties: []const Property = if (side == .result or (shape != .reference and !(side == .pointee and shape == .virtual))) &observation else &referent;
                     for (properties) |property| {
                         try self.ports.append(self.allocator, property);
                         try self.boundary.append(self.allocator, .{
@@ -3181,6 +3203,45 @@ pub const ReducedRelocations = struct {
             input: Site,
             capture: ?struct { position: u32, reference: ReferenceOperand, place: ?Site } = null,
         };
+
+        fn requireErasedRead(self: *Publisher, call: Graph.VirtualCall) !void {
+            const graph = self.lowering.graph;
+            const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
+            const contract = method.safety_contract orelse return error.UnsupportedVirtual;
+            const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
+            if (call.self_permission != .read_only or method.contract_input_count != 1 or call.self_input_index != 0 or
+                outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
+                contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
+                return error.UnsupportedVirtual;
+            const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
+            try self.erased_reads.put(self.lowering.allocator, operation, {});
+        }
+
+        /// Link erased entry requirements once, after all roots have been
+        /// lowered. A concrete call still applies the full implementation.
+        pub fn checkErasedRequirements(self: *Publisher, descriptor: Graph.Virtualize) !void {
+            const graph = self.lowering.graph;
+            for (0..descriptor.methods.len) |index| {
+                if (!self.erased_reads.contains(.{ .contract = descriptor.contract_decl, .index = @intCast(index) })) continue;
+                const implementation = graph.function_refs.items[descriptor.methods.start + index];
+                const entry = self.flows.get(implementation) orelse return error.UnsupportedVirtual;
+                if (entry != .published or descriptor.domains.len != 0) return error.UnsupportedVirtual;
+                const publication = entry.published;
+                const signature = graph.function(implementation);
+                if (signature.input.len != 1 or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
+                const receiver = graph.semanticType(graph.fields.items[signature.input.start].ty);
+                if (receiver != .pointer or receiver.pointer.mutability != .read_only) return error.UnsupportedVirtual;
+                for (publication.effects.effects.items) |*effect| {
+                    if (!effect.requiresOnlyReceiverRead(0)) return error.UnsupportedVirtual;
+                    if (!effect.has_normal_exit) continue;
+                    for (publication.inputs, 0..) |_, port| {
+                        if (!effect.exitPreservesEntry(port)) return error.UnsupportedVirtual;
+                    }
+                    if (publication.outputs.len != 0 and
+                        !effect.exitIsBooleanConstant(publication.inputs.len, true)) return error.UnsupportedVirtual;
+                }
+            }
+        }
 
         fn verifyVirtualDescriptor(self: *Publisher, descriptor: Graph.Virtualize) !void {
             const graph = self.lowering.graph;
