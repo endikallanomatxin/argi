@@ -1856,8 +1856,14 @@ pub const EffectSummary = struct {
                 continue;
             }
             if (index >= ports.len) return error.InvalidInterface;
-            if (Property.isLexicalRegion(formal.region) and !std.meta.eql(formal, ports[index]))
-                return error.InvalidInterface;
+            if (Property.isLexicalRegion(formal.region) and !std.meta.eql(formal, ports[index])) {
+                // A returned backing is fresh in the caller's private frame.
+                // Ordinary lexical identities must never escape or be renamed.
+                if (ordinal < input_count or !Property.isLexicalRegion(ports[index].region)) return error.InvalidInterface;
+                for (self.ports[input_count..]) |output| {
+                    if (output.region == formal.region and output.kind == .acquisition_origin) break;
+                } else return error.InvalidInterface;
+            }
             const actual = ports[index].kind;
             const binds_initialization = formal.kind == .local_control and actual == .occupancy and
                 Property.isLexicalRegion(ports[index].region);

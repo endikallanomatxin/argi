@@ -328,7 +328,34 @@ pub const ReducedRelocations = struct {
                 try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
                 try self.appendCallReceiptPorts(paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
             }
-            const public_count = ports.items.len;
+            const value_end = ports.items.len;
+            // One private backing coordinate per establishment site, distinct
+            // from the slot containing the copyable address. A repeat must
+            // prove vacancy before it can renew this coordinate.
+            var storage_sites = body_nodes.keyIterator();
+            while (storage_sites.next()) |site| {
+                const node = graph.node(site.*).content;
+                if (node != .function_call or node.function_call.callee_value != null) continue;
+                const function_info = graph.function(node.function_call.callee);
+                if (function_info.safety_primitive != .establish_storage) {
+                    if (function_info.safety_primitive != .none) continue;
+                    for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
+                        if (wholeOwnerResult(graph, graph.binding(result).ty)) break;
+                    } else continue;
+                    const callee = try self.discoverFlow(node.function_call.callee) orelse continue;
+                    for (callee.outputs) |output| {
+                        if (output.property.kind == .acquisition_origin) break;
+                    } else continue;
+                }
+                const region = try privateBacking(graph, site.*);
+                try appendStoragePorts(allocator, &ports, region);
+                try ports.appendSlice(allocator, &.{
+                    .{ .region = region, .kind = .acquisition_origin },
+                    .{ .region = region, .kind = .reference_origin },
+                });
+            }
+
+            const backing_end = ports.items.len;
             var snapshots: Snapshots = .{};
             defer snapshots.deinit(allocator);
             var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, bool) = .empty;
@@ -573,21 +600,6 @@ pub const ReducedRelocations = struct {
                 entry.value_ptr.* = @intCast(ports.items.len);
                 const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge);
                 try appendStoragePorts(allocator, &ports, region);
-            }
-
-            // One private backing coordinate per establishment site, distinct
-            // from the slot containing the copyable address. A repeat must
-            // prove vacancy before it can renew this coordinate.
-            var storage_sites = body_nodes.keyIterator();
-            while (storage_sites.next()) |site| {
-                const node = graph.node(site.*).content;
-                if (node != .function_call or graph.function(node.function_call.callee).safety_primitive != .establish_storage) continue;
-                const region = try privateBacking(graph, site.*);
-                try appendStoragePorts(allocator, &ports, region);
-                try ports.appendSlice(allocator, &.{
-                    .{ .region = region, .kind = .acquisition_origin },
-                    .{ .region = region, .kind = .reference_origin },
-                });
             }
 
             const Row = struct {
@@ -835,6 +847,13 @@ pub const ReducedRelocations = struct {
                                         const destination = update.binding orelse return error.UnsupportedBody;
                                         if (!@import("../global/types.zig").equal(graph, graph.binding(destination).ty, graph.binding(formal.binding).ty))
                                             return error.UnsupportedBody;
+                                        if (Property.isLexicalRegion(formal.property.region)) {
+                                            const region = try privateBacking(graph, call_site);
+                                            for (ports.items[value_end..backing_end], value_end..) |candidate, coordinate| {
+                                                if (candidate.region == region and candidate.kind == formal.property.kind) break :blk @intCast(coordinate);
+                                            }
+                                            return error.InvalidInterface;
+                                        }
                                         const property = for (value_ports.items) |actual| {
                                             if (actual.binding == destination and actual.property.kind == formal.property.kind and
                                                 FlowPublication.sameProjectionPath(actual.projections, formal.projections))
@@ -1145,7 +1164,7 @@ pub const ReducedRelocations = struct {
                                     }
                                     if (retire) {
                                         const operand = try primitiveArgument(graph, formals, arguments, 0);
-                                        const address = try resolveReference(graph, allocator, boundary.items, &snapshots, operand, &.{});
+                                        const address = try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads);
                                         try reads.append(allocator, .{
                                             .operation = .{ .retire_observed = .{
                                                 .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
@@ -1759,11 +1778,32 @@ pub const ReducedRelocations = struct {
                     if (port.property.kind == .value_occupied and !effect.exitIsBooleanConstant(coordinate, false))
                         return error.UnsupportedBody;
                 }
-                for (ports.items[public_count..], public_count..) |port, coordinate| {
+                for (ports.items[value_end..], value_end..) |port, coordinate| {
                     if (port.kind == .value_occupied and !effect.exitIsBooleanConstant(coordinate, false) and
                         !effect.exitForwardsEntry(coordinate))
                         return error.UnsupportedBody;
                 }
+            }
+            // Export a private region only through a returned owner that
+            // observes it on every normal exit. The address itself remains
+            // copyable. The associated storage ports occur exactly once.
+            var public_count = value_end;
+            var outputs: std.ArrayList(FlowPublication.Port) = .empty;
+            defer outputs.deinit(allocator);
+            try outputs.appendSlice(allocator, value_ports.items[0 .. value_end - input_count]);
+            while (public_count < backing_end) {
+                const region = ports.items[public_count].region;
+                const owner = for (value_ports.items[0 .. value_end - input_count]) |leaf| {
+                    if (leaf.property.kind != .reference_origin or !wholeOwnerResult(graph, graph.binding(leaf.binding).ty)) continue;
+                    var reachable = false;
+                    for (effects.effects.items) |*effect| {
+                        if (!effect.has_normal_exit) continue;
+                        reachable = true;
+                        if (try effect.selectedStorage(allocator, leaf.property) != region) break;
+                    } else if (reachable) break leaf.binding;
+                } else break;
+                while (public_count < backing_end and ports.items[public_count].region == region) : (public_count += 1)
+                    try outputs.append(allocator, .{ .binding = owner, .property = ports.items[public_count] });
             }
             const framed = try allocator.alloc(bool, boundary.items.len);
             defer allocator.free(framed);
@@ -1816,15 +1856,15 @@ pub const ReducedRelocations = struct {
             }
             const inputs = try boundary.toOwnedSlice(allocator);
             errdefer allocator.free(inputs);
-            const outputs = try allocator.dupe(FlowPublication.Port, value_ports.items[0 .. public_count - input_count]);
-            errdefer allocator.free(outputs);
+            const published = try outputs.toOwnedSlice(allocator);
+            errdefer allocator.free(published);
             return .{
                 .effects = effects,
                 .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items),
                 .inputs = inputs,
                 .paths = paths,
                 .results = results,
-                .outputs = outputs,
+                .outputs = published,
             };
         }
 
@@ -2222,8 +2262,8 @@ pub const ReducedRelocations = struct {
                     try transportObservation(allocator, reference.region, reference, expression, sites, reads);
                 },
                 .struct_field_access => {
-                    if (value_shape.describe(graph, ty) != .reference) return error.UnsupportedBody;
-                    _ = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
+                    if (!value_shape.Value.fromType(graph, ty).observesStorage()) return error.UnsupportedBody;
+                    _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads);
                     try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                 },
                 .struct_value_literal => |record| {

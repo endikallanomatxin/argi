@@ -357,6 +357,21 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\TestStorageOwner := (.pointer: RawPointer#(.t: UInt8), .alias: RawPointer#(.t: UInt8))
+        \\implement Deinit#(TestStorageOwner) (
+        \\    .deinit = (.self: $&TestStorageOwner) -> () {}
+        \\)
+        \\test_make_region := (.address: UIntNative, .root: &Any) -> (.owner: TestStorageOwner) {
+        \\    raw ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
+        \\    owner = (.pointer = raw, .alias = raw)
+        \\}
+        \\test_export := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    owner ::= test_make_region(.address = address, .root = root).owner
+        \\    _retire_storage(.storage = owner.pointer)
+        \\    if twice { _retire_storage(.storage = owner.alias) }
+        \\}
         \\test_region := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
@@ -460,6 +475,19 @@ test "compositional safety checks deferred native acquisition outcomes" {
     core_file.code = extended;
     defer core_file.code = original;
 
+    inline for ([_]bool{ false, true }) |twice| {
+        const invocation = if (twice) "true" else "false";
+        _ = try environment.check(.{
+            .name = if (twice) "export_storage_twice" else "export_storage",
+            .files = &.{.{ .path = "main.rg", .code = (
+                \\main := () -> () {
+                \\    ffi ::= ForeignFunctionInterface()
+                \\    parent: UInt8 = 0
+                \\    test_export(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference, .twice =
+            ) ++ invocation ++ ")\n}" }},
+            .diagnostic = if (twice) .{ .origin = .bundled_core, .message = "reference requires live backing storage" } else null,
+        });
+    }
     _ = try environment.check(.{
         .name = "retire_region",
         .files = &.{.{ .path = "main.rg", .code =
