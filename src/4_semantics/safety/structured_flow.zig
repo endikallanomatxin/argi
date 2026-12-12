@@ -23,6 +23,7 @@ pub const Flow = struct {
             switch_case: struct { selection: graph.GlobalSwitchId, case: graph.GlobalSwitchCaseId },
         };
         action: Action,
+        cleanup: union(enum) { whole, field: u32, finish } = .whole,
         prepared_move: ?graph.GlobalNodeId = null,
         // Tests have matching and nonmatching destinations in that order.
         successors: [2]?usize,
@@ -191,9 +192,40 @@ const Builder = struct {
         return next;
     }
 
+    // Expand only complete, unconditionally selected records. A destructor
+    // supersedes its partial-storage fallback. Branching and repeated plans
+    // must keep their discriminant or element guards.
+    fn lowerFields(self: *Builder, id: graph.GlobalNodeId, fields: primitives.Range(graph.GlobalAutoDeinitFieldId), next: usize) anyerror!?usize {
+        var entry = next;
+        var index = fields.start + fields.len;
+        while (index > fields.start) {
+            index -= 1;
+            const field = self.semantic.auto_deinit_fields.items[index];
+            if (field.is_variant or field.repeat_count != null) return null;
+            if (field.deinit_fn == null) {
+                if (field.fields.len == 0) return null;
+                entry = try self.lowerFields(id, field.fields, entry) orelse return null;
+            } else {
+                entry = try self.append(.{ .action = .{ .statement = id }, .cleanup = .{ .field = index }, .successors = .{ entry, null } });
+            }
+        }
+        return entry;
+    }
+
     fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const node = self.semantic.node(id);
         switch (node.content) {
+            .auto_deinit_binding => |cleanup_id| {
+                const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
+                const tail = try self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+                if (!self.expand_sequences or cleanup.deinit_fn != null or cleanup.fields.len == 0) return tail;
+                const entry = try self.lowerFields(id, cleanup.fields, tail) orelse {
+                    self.blocks.shrinkRetainingCapacity(tail + 1);
+                    return tail;
+                };
+                self.blocks.items[tail].cleanup = .finish;
+                return entry;
+            },
             .while_statement, .for_statement => {
                 const loop = SemanticLoop.fromNode(node);
                 const header = try self.append(.{ .action = .none, .successors = .{ null, null } });

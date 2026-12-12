@@ -2693,6 +2693,48 @@ test "production compositional safety requires a live opaque anchor without reti
     });
 }
 
+test "production compositional safety composes nested field cleanup in declaration order" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "nested_cleanup_order",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Item := (.counter: $&Int32, .digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
+        \\    self&.counter& = self&.counter& * 10 + self&.digit
+        \\})
+        \\Child := (.item: Item)
+        \\Pair := (.left: Child, .right: Child)
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    if true {
+        \\        pair: Pair = (.left = (.item = (.counter = $&count, .digit = 4)), .right = (.item = (.counter = $&count, .digit = 2)))
+        \\        moved ::= ~pair
+        \\    }
+        \\    status_code = count
+        \\}
+        }},
+    }, .{}));
+
+    const prefix =
+        \\Item := (.n: &Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () { read ::= self&.n& })
+        \\Child := (.item: Item)
+        \\Pair := (.left: Child, .right: Child)
+        \\main := () -> () {
+        \\    a :: Int32 = 1
+        \\    b :: Int32 = 2
+        \\    pair: Pair = (.left = (.item = (.n = &a)), .right = (.item = (.n = &b)))
+    ;
+    inline for (.{ "a", "b" }) |source| {
+        _ = try environment.check(.{
+            .name = "nested_cleanup_expired_" ++ source,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    c :: Int32\n    relocate(.source = $&" ++ source ++ ", .destination = $&c)\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "& })" },
+        });
+    }
+}
+
 test "production compositional safety transports independent owners through a choice and a call" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

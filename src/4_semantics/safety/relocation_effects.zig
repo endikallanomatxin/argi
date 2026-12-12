@@ -1085,39 +1085,61 @@ pub const ReducedRelocations = struct {
                     if (statement_site) |statement| {
                         const node = graph.node(statement).content;
                         if (node == .auto_deinit_binding) {
-                            const cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+                            var cleanup = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
                             if (cleanup.storage != .binding or cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
                             const binding = cleanup.storage.binding;
                             const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup;
                             const owner = ownerPorts(region);
+                            if (block.cleanup == .field) {
+                                const field = graph.auto_deinit_fields.items[block.cleanup.field];
+                                cleanup.deinit_fn = field.deinit_fn;
+                                cleanup.input = field.input;
+                                cleanup.self_field_index = field.self_field_index;
+                            }
                             var cleanup_site = statement;
                             const publication = try self.cleanupPublication(cleanup, &cleanup_site);
-                            if (publication) |callee| {
-                                const effects = callee.effects.effects.items;
-                                if (effects.len == 1 and effects[0].identity) {
-                                    var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                    defer operations.deinit(allocator);
+                            const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
+                            if (block.cleanup == .finish or trivial) {
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                if (block.cleanup != .field) {
                                     try operations.appendSlice(allocator, &clearOwner(owner, false));
                                     try dischargeFields(allocator, boundary.items, value_ports.items, binding, &operations);
-                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                    row.transitions.appendAssumeCapacity(.{
-                                        .effect = try identity.publishOnInterface(allocator, &stream),
-                                        .target = edge.destination,
-                                    });
-                                    continue;
                                 }
+                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                row.transitions.appendAssumeCapacity(.{
+                                    .effect = try identity.publishOnInterface(allocator, &stream),
+                                    .target = edge.destination,
+                                });
+                                continue;
+                            }
+                            if (publication) |callee| {
+                                const effects = callee.effects.effects.items;
+                                const arena = edge_arena.allocator();
+                                const arguments = try relocation.completedArguments(graph, cleanup.input.?);
+                                const custody = if (block.cleanup == .field) projected: {
+                                    const address = graph.node(arguments[0].value).content;
+                                    if (address != .address_of) return error.UnsupportedCleanup;
+                                    var path: std.ArrayList(Projection) = .empty;
+                                    const place = try StorageOperand.resolvePlace(graph, address.address_of, .{ .allocator = arena, .reverse = &path });
+                                    if (place != .direct or path.items.len == 0) return error.UnsupportedCleanup;
+                                    const root = graph.node(place.direct).content;
+                                    if (root != .binding_use or root.binding_use != binding) return error.UnsupportedCleanup;
+                                    std.mem.reverse(Projection, path.items);
+                                    const source = ValueSource{ .site = place.direct, .path = path.items };
+                                    break :projected try source.property(graph, boundary.items, value_ports.items, .value_custody);
+                                } else owner[0];
                                 const start = owner_slots.get(binding) orelse return error.UnsupportedCleanup;
                                 const receiver_ports = ports.items[start..][0..owner_slot_width];
                                 const receiver = receiver_ports[0].region;
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
                                 const open = [_]effect_instruction.Instruction{guardInstruction(owner[1], true)} ++
-                                    openReceiver(receiver, true) ++ moveCustody(owner, .{
+                                    openReceiver(receiver, true) ++ moveCustody(custody, .{
                                     .{ .region = receiver, .kind = .custody },
                                     .{ .region = receiver, .kind = .occupancy },
                                 });
-                                const arena = edge_arena.allocator();
                                 var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 try arguments_ops.appendSlice(arena, &open);
                                 const mapping = try arena.alloc(u32, callee.inputs.len);
@@ -1129,7 +1151,6 @@ pub const ReducedRelocations = struct {
                                         } else return error.UnsupportedCleanup;
                                         continue;
                                     }
-                                    const arguments = try relocation.completedArguments(graph, cleanup.input.?);
                                     const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, arguments[0].value, formal.projections, true);
                                     if (formal.property.kind == .generation and try projectsAddress(graph, formal))
                                         try validateBacking(graph, boundary.items, allocator, arena, reference, statement, &sites, &arguments_ops);
@@ -1142,7 +1163,10 @@ pub const ReducedRelocations = struct {
                                 // Resolve stored observations only after the occupancy
                                 // guard. A moved receiver has no destructor call.
                                 var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                try dischargeFields(arena, boundary.items, value_ports.items, binding, &retirement);
+                                if (block.cleanup != .field) {
+                                    try retirement.append(arena, booleanWrite(owner[1], false));
+                                    try dischargeFields(arena, boundary.items, value_ports.items, binding, &retirement);
+                                }
                                 try retirement.appendSlice(arena, &.{
                                     booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
                                     .{ .operation = .{ .retire_storage = receiver }, .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step) },
@@ -2152,11 +2176,12 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn moveCustody(source: [2]Property, destination: [2]Property) [4]effect_instruction.Instruction {
+        fn moveCustody(source: Property, destination: [2]Property) [3]effect_instruction.Instruction {
             return [_]effect_instruction.Instruction{
-                .{ .operation = .{ .property = .{ .target = destination[0], .source = source[0], .action = .copy } } },
+                .{ .operation = .{ .property = .{ .target = destination[0], .source = source, .action = .copy } } },
                 booleanWrite(destination[1], true),
-            } ++ clearOwner(source, false);
+                .{ .operation = .{ .property = .{ .target = source, .action = .clear_custody } } },
+            };
         }
 
         fn variantTag(inputs: []const FlowPublication.Port, values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, variant: u32) ?Property {
