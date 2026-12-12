@@ -2985,6 +2985,11 @@ test "acquired slot indices use verified inputs and survive execution" {
         try graph.strings.appendSlice(a, name);
         try graph.fields.append(a, .{ .name = .{ .start = start, .len = @intCast(name.len) }, .ty = @enumFromInt(0), .source = source });
     }
+    graph.fields.items[6].ty = @enumFromInt(7);
+    try graph.types.append(a, .{ .structural = .{ .fields = .{ .start = 14, .len = 1 } } });
+    const address_name: u32 = @intCast(graph.strings.items.len);
+    try graph.strings.appendSlice(a, "address");
+    try graph.fields.append(a, .{ .name = .{ .start = address_name, .len = 7 }, .ty = @enumFromInt(0), .source = source });
     try graph.variants.appendSlice(a, &.{
         .{ .name = .{ .start = 0, .len = 0 }, .source = source, .value = 0 },
         .{ .name = .{ .start = 0, .len = 0 }, .source = source, .value = 1, .payload_type = @enumFromInt(3) },
@@ -2998,11 +3003,12 @@ test "acquired slot indices use verified inputs and survive execution" {
     };
     const functions = [_]b.Function{.{ .slots = &.{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(2), @enumFromInt(5) }, .inputs = &.{ 5, 0, 2, 3 }, .outputs = &.{4}, .code = &code }};
     const entry_code = [_]b.Instruction{
-        .{ .source = source, .op = .{ .record = .{ .dst = 5, .fields = &.{ 1, 2, 3, 1, 2, 3, 3, 2 } } } },
+        .{ .source = source, .op = .{ .record = .{ .dst = 8, .fields = &.{1} } } },
+        .{ .source = source, .op = .{ .record = .{ .dst = 5, .fields = &.{ 8, 2, 3, 1, 2, 3, 3, 2 } } } },
         .{ .source = source, .op = .{ .call = .{ .function = @enumFromInt(0), .args = &.{ 5, 0, 3, 4 }, .outputs = &.{7} } } },
         .{ .source = source, .op = .{ .ret = &.{7} } },
     };
-    const entry: b.Function = .{ .slots = &.{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(2) }, .inputs = &.{ 0, 1, 2, 3, 4 }, .outputs = &.{7}, .code = &entry_code };
+    const entry: b.Function = .{ .slots = &.{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(0), @enumFromInt(4), @enumFromInt(5), @enumFromInt(6), @enumFromInt(2), @enumFromInt(7) }, .inputs = &.{ 0, 1, 2, 3, 4 }, .outputs = &.{7}, .code = &entry_code };
     const program: b.Program = .{ .graph = &graph, .functions = &functionEntries(&functions), .expression = &entry };
     try b.verify(a, program);
     var executor = try vm.Vm.init(a, program, .{});
@@ -3025,6 +3031,10 @@ test "acquired slot indices use verified inputs and survive execution" {
     acquired_instruction.receipt = 2;
     try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
     acquired_instruction = original;
+    // A numeric address has the same width but loses the backing observation.
+    graph.fields.items[6].ty = @enumFromInt(0);
+    try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
+    graph.fields.items[6].ty = @enumFromInt(7);
     const original_name = graph.fields.items[6].name;
     graph.fields.items[6].name = graph.fields.items[7].name;
     try std.testing.expectError(error.InvalidBytecode, b.verify(a, program));
@@ -3342,6 +3352,7 @@ test "registered core allocation metadata executes through ordinary generic spec
     const metadata_source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "core/memory/heap_allocation/allocation_metadata.rg", a, .limited(64 * 1024));
     const files = [_]sf.SourceFile{
         .{ .path = "app/main.rg", .code = "main := () -> (.result: UIntNative)  { result = metadata_probe#(.t: [3]&Int32)() }" },
+        .{ .path = "core/memory/heap_allocation/probe_pointer.rg", .origin = .bundled_core, .code = "RawPointer := #(.t: Type) (.address: UIntNative)" },
         .{ .path = "core/memory/heap_allocation/allocation_metadata.rg", .origin = .bundled_core, .code = metadata_source },
         .{ .path = "core/memory/heap_allocation/probe.rg", .origin = .bundled_core, .code =
         \\metadata_probe := #(.t: Type) () -> (.count: UIntNative)  {
@@ -3379,6 +3390,7 @@ test "allocation metadata retains generic cleanup evidence without checking unus
     const files = [_]sf.SourceFile{
         .{ .path = "app/main.rg", .code = "Box := #(.T: Type) (.value: T)\nimplement#(.T: Type) Deinit#(Box#(T)) (.deinit = (.self: $&Box#(T)) -> () { unknown_unused_destructor_body() })\nmain := () -> (.result: UIntNative)  { result = metadata_probe#(.t: Box#(Int32))() }" },
         .{ .path = "core/memory/Deinit.rg", .origin = .bundled_core, .code = "Deinit#(.T: Type): Contract = (.deinit: (.self: $&T) -> () where consumes(self))" },
+        .{ .path = "core/memory/heap_allocation/probe_pointer.rg", .origin = .bundled_core, .code = "RawPointer := #(.t: Type) (.address: UIntNative)" },
         .{ .path = "core/memory/heap_allocation/allocation_metadata.rg", .origin = .bundled_core, .code = metadata_source },
         .{ .path = "core/memory/heap_allocation/probe.rg", .origin = .bundled_core, .code =
         \\metadata_probe := #(.t: Type) () -> (.count: UIntNative)  {
@@ -3416,13 +3428,14 @@ test "prepared acquisition verifies bytecode descriptors and emits exact native 
     const files = [_]sf.SourceFile{
         .{ .path = "app/main.rg", .code = "main := () -> (.result: UIntNative) { result = 0 }" },
         .{ .path = "core/memory/Deinit.rg", .origin = .bundled_core, .code = "Deinit#(.T: Type): Contract = (.deinit: (.self: $&T) -> () where consumes(self))" },
+        .{ .path = "core/memory/heap_allocation/probe_pointer.rg", .origin = .bundled_core, .code = "RawPointer := #(.t: Type) (.address: UIntNative)" },
         .{ .path = "core/memory/heap_allocation/allocation_metadata.rg", .origin = .bundled_core, .code = metadata_source },
         .{ .path = "core/memory/heap_allocation/probe.rg", .origin = .bundled_core, .code =
         \\ProbeElement := (.id: UIntNative, .reference: &Int32)
         \\implement Deinit#(ProbeElement) (.deinit = (.self: $&ProbeElement) -> () {})
         \\reserve_probe := () -> (.status_code: Int32)  {
         \\    value: _StorageWindow = (
-        \\        .base = 0, .extent = 0, .alignment = 8, .start = 0, .length = 0,
+        \\        .base = (.address = 0), .extent = 0, .alignment = 8, .start = 0, .length = 0,
         \\        .token = 0, .stride = 0, .count = 0
         \\    )
         \\    state := _prepare_storage_metadata#(.t: ProbeElement)(.window = value).state

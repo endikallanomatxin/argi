@@ -136,7 +136,7 @@ _storage_window := (.allocation: &Allocation) -> (.window: _StorageWindow) {
         }
     }
     window = (
-        .base = allocation&._storage.address
+        .base = allocation&._storage
         .extent = allocation&._storage_size
         .alignment = allocation&._storage_alignment
         .start = allocation&.data.address

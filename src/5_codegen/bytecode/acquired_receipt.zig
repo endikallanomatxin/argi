@@ -11,7 +11,14 @@ pub fn validate(graph: *const g.GlobalSemanticGraph, ty: g.GlobalTypeId) !void {
     if (fields.len != std.meta.fields(Field).len) return error.InvalidAcquiredReceipt;
     inline for (std.meta.fields(Field), 0..) |expected, index| {
         const field = graph.fields.items[fields.start + index];
-        if (!types.isBuiltin(graph, field.ty, .UIntNative) or !std.mem.eql(u8, graph.text(field.name), expected.name))
+        if (!std.mem.eql(u8, graph.text(field.name), expected.name)) return error.InvalidAcquiredReceipt;
+        if (index == @intFromEnum(Field.base)) {
+            const pointer = types.fields(graph, field.ty) orelse return error.InvalidAcquiredReceipt;
+            if (pointer.len != 1) return error.InvalidAcquiredReceipt;
+            const address = graph.fields.items[pointer.start];
+            if (!std.mem.eql(u8, graph.text(address.name), "address") or !types.isBuiltin(graph, address.ty, .UIntNative))
+                return error.InvalidAcquiredReceipt;
+        } else if (!types.isBuiltin(graph, field.ty, .UIntNative))
             return error.InvalidAcquiredReceipt;
     }
 }
@@ -52,6 +59,12 @@ pub fn decodeState(value: @import("value.zig").Value) !State {
 
 fn word(value: @import("value.zig").Value, field: Field) !usize {
     const index = @intFromEnum(field);
-    if (value != .record or index >= value.record.len or value.record[index] != .integer) return error.ExecutionInvalidAcquisition;
-    return std.math.cast(usize, value.record[index].integer) orelse error.ExecutionInvalidAcquisition;
+    if (value != .record or index >= value.record.len) return error.ExecutionInvalidAcquisition;
+    var operand = value.record[index];
+    if (field == .base) {
+        if (operand != .record or operand.record.len != 1) return error.ExecutionInvalidAcquisition;
+        operand = operand.record[0];
+    }
+    if (operand != .integer) return error.ExecutionInvalidAcquisition;
+    return std.math.cast(usize, operand.integer) orelse error.ExecutionInvalidAcquisition;
 }

@@ -2573,7 +2573,7 @@ pub const ReducedRelocations = struct {
             ports: []const Property,
             sites: *std.ArrayList(DiagnosticSite),
             reads: *std.ArrayList(effect_instruction.Instruction),
-        ) !void {
+        ) anyerror!void {
             const expression = try self.forwardedObservationOperand(root);
             const operand = graph.node(expression);
             const ty = operand.ty orelse return error.UnsupportedBody;
@@ -3334,6 +3334,9 @@ pub const ReducedRelocations = struct {
                                 // Argument evaluation remains observable.
                                 const element = try @import("../global/types.zig").storageParticipant(graph, call.callee);
                                 if (!value_shape.isPlainValue(graph, element)) return error.UnsupportedBody;
+                                for (try relocation.completedArguments(graph, call.input)) |argument|
+                                    try self.lowerArgument(allocator, graph, argument.value, inputs, boundary, snapshots, locals, ports, sites, operations);
+                                continue;
                             },
                             else => return error.UnsupportedBody,
                         }

@@ -21,9 +21,11 @@ _allocation_metadata_layout := #(.t: Type) () -> (.layout: _AllocationMetadataLa
 }
 
 -- Transient operands for the executor. The window has no ownership or
--- authority. It is never stored alongside the payload.
+-- authority. It is never stored alongside the payload. Preserve the backing
+-- observation until execution extracts the address. The numeric start only
+-- narrows the range and cannot establish storage.
 _StorageWindow := (
-    .base: UIntNative
+    .base: RawPointer#(.t: UInt8)
     .extent: UIntNative
     .alignment: UIntNative
     .start: UIntNative

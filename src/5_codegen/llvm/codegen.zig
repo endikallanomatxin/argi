@@ -2165,7 +2165,11 @@ pub const CodeGenerator = struct {
         var input: MetadataInput = undefined;
         inline for (std.meta.fields(MetadataInput)) |field| {
             const index = @intFromEnum(@field(abi.Field, field.name));
-            @field(input, field.name) = c.LLVMBuildExtractValue(self.builder, window.value_ref, index, "metadata." ++ field.name);
+            const operand = c.LLVMBuildExtractValue(self.builder, window.value_ref, index, "metadata." ++ field.name);
+            @field(input, field.name) = if (index == @intFromEnum(abi.Field.base))
+                c.LLVMBuildExtractValue(self.builder, operand, 0, "metadata.address")
+            else
+                operand;
         }
         return input;
     }
