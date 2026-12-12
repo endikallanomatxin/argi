@@ -3196,7 +3196,7 @@ pub const ReducedRelocations = struct {
                 const primitive = graph.function(call.callee).safety_primitive;
                 switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
                     .raw_storage => return error.UnsupportedAcquisition,
-                    .allocation, .inherited_storage => return error.UnsupportedStorageEstablishment,
+                    .fresh_storage, .inherited_storage => return error.UnsupportedStorageEstablishment,
                     else => {},
                 }
                 if (primitive != .none) return null;

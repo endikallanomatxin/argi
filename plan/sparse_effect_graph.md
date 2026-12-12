@@ -2290,3 +2290,25 @@ the authenticated extent and the resulting storage or observation separately
 from the library's release policy. A scalar address and a live anchor alone
 cannot certify that extent. Code generation needs the address and any dynamic
 cleanup state, while the receipt's abstract identity is used by the checker.
+
+### Establishment and release policy
+
+The compiler boundary for independent storage is now the private
+`_establish_storage(address, size, alignment, root)`. Its result is a raw
+pointer. The range guards in its body reject invalid representations. The
+registry requires a live parent and consumption of the address receipt.
+Neither the parent nor a successful arithmetic check proves containment.
+
+Argi packages a selected range with a release operation in
+`_bind_storage_release`. An arena selects from existing backing and passes
+its domain as parent. The independent path passes the pointer returned by
+establishment. Both use the same parent for the optional backing observation.
+The library still has to justify that selection and match the release policy.
+Packaging alone cannot establish storage.
+
+Lowering still rejects establishment. Before enabling it, tie the requested
+extent to the authenticated acquisition, preserve the parent generation and
+retain the resulting custody on the region. Copying a raw pointer may carry
+its origin but must never duplicate custody or authorization. The separate
+legacy typed slot interface still projects the backing observation from an
+Allocation and remains to be replaced together with its backend consumers.

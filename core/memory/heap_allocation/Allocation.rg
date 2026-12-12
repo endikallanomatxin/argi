@@ -48,12 +48,8 @@ Allocation := (
 -- deallocator of this particular allocation.
 implement StructurallyTransferable#(Allocation) ()
 
--- Compiler-owned temporal boundary used after a physical allocator has
--- returned backing storage. Each allocation owns a fresh temporal root.
--- Region-backed storage also retains the generation of its backing anchor.
--- The allocator certifies acquisition and containment; these scalar arguments
--- are not themselves evidence that storage was acquired. Private bounds keep
--- that assertion intact when the receipt crosses ordinary caller code.
+-- Library policy binds an established range to its release operation.
+-- The caller certifies the physical extent and matching cleanup strategy.
 trusted_establish_allocation := (
     .storage     : UIntNative,
     .size        : UIntNative,
@@ -63,23 +59,32 @@ trusted_establish_allocation := (
         .base = &allocation_static_anchor
     ).reference
 ) -> (.allocation: Allocation) {
-    _require_allocation_alignment(.alignment = alignment)
+    data ::= _establish_storage(
+        .address = storage, .size = size, .alignment = alignment, .root = anchor
+    ).raw
+    allocation = _bind_storage_release(
+        .data = data, .size = size, .alignment = alignment, .deallocator = deallocator, .anchor = anchor
+    ).allocation
+}
 
-    if storage == 0 and size != 0 { abort }
-    if storage % alignment != 0 { abort }
-    if storage + size < storage { abort }
+-- Package an already selected range. A child range selected from live
+-- backing does not consume a second physical acquisition.
+_bind_storage_release := (
+    .data: RawPointer#(.t: UInt8), .size: UIntNative, .alignment: UIntNative,
+    .deallocator: Virtual#(Deallocator), .anchor: &Any
+) -> (.allocation: Allocation) {
     allocation = (
-        .data               = raw_pointer#(.t: UInt8)(.address = storage).raw
+        .data               = data
         .size               = size
         .alignment          = alignment
         .anchor             = anchor
         ._deallocator       = deallocator
-        ._storage_address   = storage
+        ._storage_address   = data.address
         ._storage_size      = size
         ._storage_alignment = alignment
         ._release_size      = size
         ._slot_extent       = ..none
-        ._storage_reference = _observe_allocation_storage(.address = storage, .size = size)
+        ._storage_reference = _observe_allocation_storage(.raw = data, .size = size, .root = anchor)
     )
 }
 
@@ -129,11 +134,10 @@ implement Deinit#(Allocation) (
 
 -- Called only after acquisition or arena range validation. This observation
 -- describes backing without reading its bytes or authorizing their use.
-_observe_allocation_storage := (.address: UIntNative, .size: UIntNative) -> (.reference: ?&UInt8) {
+_observe_allocation_storage := (.raw: RawPointer#(.t: UInt8), .size: UIntNative, .root: &Any) -> (.reference: ?&UInt8) {
     if size == 0 { reference = ..none; return }
-    raw ::= raw_pointer#(.t: UInt8)(.address = address).raw
     observed ::= trusted_establish_inherited_reference#(.t: UInt8)(
-        .raw = raw, .root = erase_reference#(.t: UInt8)(.base = &allocation_static_anchor).reference
+        .raw = raw, .root = root
     ).reference
     reference = ..some(.value = read_reference#(.t: UInt8)(.base = observed).reference)
 }

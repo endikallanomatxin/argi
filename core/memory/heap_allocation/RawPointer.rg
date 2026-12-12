@@ -121,3 +121,16 @@ trusted_mutable_reference_offset := #(.t: Type) (.base: $&t, .elements: UIntNati
     ).result
     reference = __trusted_reference_from_address#(.to: $&t)(.address = address)
 }
+
+-- Consume authorization for the range and open a distinct temporal domain
+-- dependent on root. This does not initialize bytes or choose a deallocator.
+-- The guards check representation only. They cannot authenticate the range.
+_establish_storage := (
+    .address: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any
+) -> (.raw: RawPointer#(.t: UInt8)) {
+    _require_allocation_alignment(.alignment = alignment)
+    if address == 0 and size != 0 { abort }
+    if address % alignment != 0 { abort }
+    if address + size < address { abort }
+    raw = raw_pointer#(.t: UInt8)(.address = address).raw
+}

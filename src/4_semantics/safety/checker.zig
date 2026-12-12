@@ -3692,46 +3692,7 @@ pub const SafetyChecker = struct {
                     .dependencies = values[1].dependencies,
                 };
             },
-            .allocation => blk: {
-                const root = try self.establishProducedRoot(state, .primitive_owner);
-                state.tracker.roots.items[@intFromEnum(root)].owned_resource = true;
-                const shape = primitive_transfer.AllocationTransfer;
-                const layout = try shape.resultFields(self.graph, callee);
-                const fields = try self.allocator.alloc(facts.FieldFacts, layout.len);
-                const origins = if (values.len > shape.origin_input) try self.acquisitionOrigins(values[shape.origin_input]) else &.{};
-                for (fields, 0..) |*field, index| {
-                    const value = try self.allocator.create(facts.ValueFacts);
-                    const backing = shape.backingField(index);
-                    value.* = switch (backing) {
-                        .reference => .{ .variants = try self.allocator.dupe(facts.VariantFacts, &.{.{ .index = 1, .value = try self.allocationBackingReference(root, origins) }}) },
-                        .address, .observed_address => .{ .dependencies = try self.oneDependency(root), .acquisition_origins = origins },
-                        .none => .{},
-                    };
-                    if (backing == .observed_address) {
-                        const data_type = self.graph.fields.items[layout.start + index].ty;
-                        if (@import("../global/c_abi.zig").isRawPointer(self.graph, data_type)) {
-                            const address = try self.allocator.create(facts.ValueFacts);
-                            address.* = value.*;
-                            address.owned_backing = root;
-                            value.fields = try self.allocator.dupe(facts.FieldFacts, &.{.{ .index = 0, .value = address }});
-                        }
-                    }
-                    for (shape.borrowed_fields) |borrowed| if (index == borrowed.field) {
-                        value.* = values[borrowed.input];
-                        value.owned_roots = &.{};
-                        value.intrinsic_backing_owner = null;
-                    };
-                    field.* = .{ .index = @intCast(index), .value = value };
-                }
-                var result: facts.ValueFacts = .{ .owned_roots = try self.oneRoot(root) };
-                for (fields) |field| result = try self.mergeValueFacts(result, field.value.*);
-                result.fields = fields;
-                result.intrinsic_backing_owner = root;
-                result.variants = &.{};
-                result.known_choice_variant = null;
-                result.explicit_dependency = false;
-                break :blk result;
-            },
+            .fresh_storage => error.UnsupportedStorageEstablishment,
             .reference_copy => if (values.len != 0) values[0].referenceCopy() else .{},
             .reference_view => blk: {
                 if (values.len == 0) break :blk .{};
@@ -3786,21 +3747,6 @@ pub const SafetyChecker = struct {
             // communicated explicitly by mark_empty and by summaries.
             .opaque_drop => .{},
         };
-    }
-
-    fn allocationBackingReference(self: *SafetyChecker, root: facts.ValidityRootId, origins: []const facts.StorageCapabilityId) !*facts.ValueFacts {
-        const pointer = try self.allocator.create(facts.ValueFacts);
-        pointer.* = .{ .owned_backing = root, .dependencies = try self.oneDependency(root), .acquisition_origins = origins };
-        const payload = try self.allocator.create(facts.ValueFacts);
-        payload.* = .{ .dependencies = pointer.dependencies, .fields = try self.allocator.dupe(facts.FieldFacts, &.{.{ .index = 0, .value = pointer }}) };
-        return payload;
-    }
-
-    fn acquisitionOrigins(self: *SafetyChecker, value: facts.ValueFacts) ![]const facts.StorageCapabilityId {
-        var origins = std.array_list.Managed(facts.StorageCapabilityId).init(self.allocator);
-        try origins.appendSlice(value.acquisition_origins);
-        for (value.storage_capabilities) |origin| try appendCapabilityFact(&origins, origin);
-        return origins.toOwnedSlice();
     }
 
     fn require_storage_authorization(self: *SafetyChecker, source: primitives.SourceRef, value: facts.ValueFacts) !void {
@@ -14569,7 +14515,7 @@ test "choice outputs keep lazily materialized input storage alive" {
     }
 }
 
-fn allocationPrimitiveTestGraph(allocator: std.mem.Allocator, count: u32) !graph_mod.GlobalSemanticGraph {
+fn aggregateResultTestGraph(allocator: std.mem.Allocator, count: u32) !graph_mod.GlobalSemanticGraph {
     var graph: graph_mod.GlobalSemanticGraph = .{};
     errdefer graph.deinit(allocator);
     try graph.types.append(allocator, .{ .builtin = .UIntNative });
@@ -14580,9 +14526,7 @@ fn allocationPrimitiveTestGraph(allocator: std.mem.Allocator, count: u32) !graph
     });
     try graph.types.append(allocator, .{ .structural = .{ .fields = .{ .start = 0, .len = count } } });
     try graph.fields.append(allocator, .{ .name = .{ .start = 0, .len = 0 }, .ty = @enumFromInt(1), .source = .{ .file_index = 0, .offset = 0 } });
-    try graph.functions.append(allocator, .{ .declaration = @enumFromInt(0), .input = .{ .start = 0, .len = 0 }, .output = .{ .start = count, .len = 1 }, .safety_primitive = .establish_allocation });
-    // The caller deliberately has no outputs. Allocation shape belongs to
-    // the selected callee, independently of its enclosing function's signature.
+    try graph.functions.append(allocator, .{ .declaration = @enumFromInt(0), .input = .{ .start = 0, .len = 0 }, .output = .{ .start = count, .len = 1 } });
     try graph.functions.append(allocator, .{ .declaration = @enumFromInt(0), .input = .{ .start = 0, .len = 0 }, .output = .{ .start = 0, .len = 0 } });
     return graph;
 }
@@ -14619,59 +14563,6 @@ test "safety direct primitive calls identify their own producer site" {
     try std.testing.expectEqual(producer, state.tracker.roots.items[@intFromEnum(second.owned_roots[0])].producer.?);
     try std.testing.expect(producer != state.tracker.roots.items[@intFromEnum(other.owned_roots[0])].producer.?);
     try std.testing.expectEqual(@as(graph_mod.GlobalNodeId, @enumFromInt(5)), checker.active_root_producer_site.?.call);
-}
-
-test "allocation primitive agrees with instantiated symbolic transfer" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var graph = try allocationPrimitiveTestGraph(allocator, 12);
-    defer graph.deinit(allocator);
-    var checker = SafetyChecker.init(allocator, undefined, &graph);
-    defer checker.deinit();
-    var direct_state = SafetyChecker.FunctionState.init(allocator);
-    defer direct_state.deinit();
-    var summary_state = SafetyChecker.FunctionState.init(allocator);
-    defer summary_state.deinit();
-    const deallocator_root = try direct_state.tracker.establish(.fresh);
-    const anchor_root = try direct_state.tracker.establish(.fresh);
-    _ = try summary_state.tracker.establish(.fresh);
-    _ = try summary_state.tracker.establish(.fresh);
-    const arguments = [_]facts.ValueFacts{
-        .{},                                                                                                                                          .{},                                               .{},
-        .{ .explicit_dependency = true, .dependencies = &.{.{ .root = deallocator_root }}, .concurrent_receiver = true, .virtual_no_access = &.{1} }, .{ .dependencies = &.{.{ .root = anchor_root }} },
-    };
-    var engine = summary_engine.Engine.init(allocator);
-    defer engine.deinit();
-    var infer = summary_infer.Infer.init(allocator, &graph, &engine);
-    defer infer.deinit();
-    const effect = try infer.primitiveValueEffect(.establish_allocation, 1, @enumFromInt(0));
-    const symbolic = try checker.instantiateOutput(effect, &arguments, &summary_state);
-    const direct = try checker.evaluatePrimitive(@enumFromInt(1), @enumFromInt(0), .establish_allocation, &.{}, &arguments, &direct_state, .{ .file_index = 0, .offset = 0 });
-    try std.testing.expect(valueFactsEqual(direct, symbolic));
-    try std.testing.expectEqual(@as(usize, 12), direct.fields.len);
-    const shape = primitive_transfer.AllocationTransfer;
-    for (direct.fields[shape.storage_address_field + 1 .. shape.backing_reference_field]) |field| {
-        try std.testing.expectEqual(@as(usize, 0), field.value.dependencies.len);
-        try std.testing.expectEqual(@as(usize, 0), field.value.owned_roots.len);
-    }
-    try std.testing.expectEqual(@as(usize, 1), direct.owned_roots.len);
-    const backing_root = direct.owned_roots[0];
-    const address = try checker.projectValueFacts(direct, &.{.{ .field = shape.storage_address_field }});
-    try std.testing.expect(valueDependsOnRoot(address, backing_root));
-    try std.testing.expect(valueDependsOnRoot(direct, deallocator_root));
-    try std.testing.expect(valueDependsOnRoot(direct, anchor_root));
-    const deallocator = try checker.projectValueFacts(direct, &.{.{ .field = 4 }});
-    try std.testing.expect(valueDependsOnRoot(deallocator, deallocator_root));
-    const backing = try checker.projectValueFacts(direct, &.{
-        .{ .field = shape.backing_reference_field }, .{ .variant = 1 }, .{ .field = 0 },
-    });
-    try std.testing.expectEqual(@as(usize, 0), backing.owned_roots.len);
-    try std.testing.expect(valueDependsOnRoot(backing, backing_root));
-    try std.testing.expectEqual(backing_root, backing.owned_backing.?);
-    try std.testing.expectEqual(backing_root, direct.intrinsic_backing_owner.?);
-    try std.testing.expect(!valueDependsOnRoot(backing, anchor_root));
-    try std.testing.expect(!valueDependsOnRoot(backing, deallocator_root));
 }
 
 test "new borrows after joined reinitialization do not revive old generations" {
@@ -14742,11 +14633,12 @@ test "storage capability consumption agrees between primitives and summaries" {
     const allocator = arena.allocator();
     var diags = try diagnostics.Diagnostics.init(&allocator, &.{});
     defer diags.deinit();
-    var graph = try allocationPrimitiveTestGraph(allocator, 12);
+    var graph = try aggregateResultTestGraph(allocator, 12);
     defer graph.deinit(allocator);
     var checker = SafetyChecker.init(allocator, &diags, &graph);
     defer checker.deinit();
-    inline for (.{ primitives.SafetyPrimitive.establish_inherited_storage, primitives.SafetyPrimitive.establish_allocation }) |primitive| {
+    {
+        const primitive = primitives.SafetyPrimitive.establish_inherited_storage;
         var direct = SafetyChecker.FunctionState.init(allocator);
         defer direct.deinit();
         try direct.storage_capabilities.append(.available);
@@ -14755,10 +14647,7 @@ test "storage capability consumption agrees between primitives and summaries" {
         defer symbolic.deinit();
         const anchor = facts.ValueFacts{ .dependencies = &.{.{ .root = root }} };
         const address = facts.ValueFacts{ .storage_capabilities = &.{@enumFromInt(0)} };
-        const arguments: []const facts.ValueFacts = if (primitive == .establish_inherited_storage)
-            &.{ address, anchor }
-        else
-            &.{ address, .{}, .{}, .{}, anchor };
+        const arguments: []const facts.ValueFacts = &.{ address, anchor };
         _ = try checker.evaluatePrimitive(@enumFromInt(0), @enumFromInt(0), primitive, &.{}, arguments, &direct, .{ .file_index = 0, .offset = 0 });
         const index = primitive_transfer.forPrimitive(primitive).consumes_storage_input.?;
         try checker.applySummaryEffects(.{ .file_index = 0, .offset = 0 }, .{
@@ -17311,68 +17200,22 @@ test "allocation acquisition origin survives consumption without restoring permi
     const a = arena.allocator();
     var diags = try diagnostics.Diagnostics.init(&a, &.{});
     defer diags.deinit();
-    var graph = try allocationPrimitiveTestGraph(a, 12);
+    var graph = try aggregateResultTestGraph(a, 12);
     defer graph.deinit(a);
     var checker = SafetyChecker.init(a, &diags, &graph);
     defer checker.deinit();
     var state = SafetyChecker.FunctionState.init(a);
     defer state.deinit();
     const origin = try state.establishCapability();
-    const shape = primitive_transfer.AllocationTransfer;
-    const provider_root = try state.tracker.establish(.fresh);
-    const anchor_root = try state.tracker.establish(.fresh);
-    var arguments = [_]facts.ValueFacts{ .{ .storage_capabilities = &.{origin} }, .{}, .{}, .{}, .{} };
-    arguments[shape.borrowed_fields[0].input].dependencies = try checker.oneDependency(anchor_root);
-    arguments[shape.borrowed_fields[1].input].dependencies = try checker.oneDependency(provider_root);
-    const value = try checker.evaluatePrimitive(@enumFromInt(0), @enumFromInt(0), .establish_allocation, &.{}, &arguments, &state, .{ .file_index = 0, .offset = 0 });
-    const data = try checker.projectValueFacts(value, &.{.{ .field = primitive_transfer.AllocationTransfer.data_field }});
+    state.storage_capabilities.items[0] = .consumed;
+    const data = facts.ValueFacts{ .acquisition_origins = &.{origin}, .dependencies = try checker.oneDependency(try state.tracker.establish(.fresh)) };
     var engine = summary_engine.Engine.init(a);
     defer engine.deinit();
     var inference = summary_infer.Infer.init(a, &graph, &engine);
     defer inference.deinit();
-    const effect = try inference.primitiveValueEffect(.establish_allocation, 1, @enumFromInt(0));
-    const summarized = try checker.instantiateOutput(effect, &arguments, &state);
-    const storage: facts.Place = .{ .root = @enumFromInt(0) };
-    try state.setPlace(storage, .initialized, value);
-    const slot_anchor = try state.tracker.establish(.fresh);
-    const slot_args = [_]facts.ValueFacts{ .{ .referenced_place = storage }, .{}, .{
-        .dependencies = try checker.oneDependency(slot_anchor),
-    }, .{} };
-    const direct_slot = try checker.evaluatePrimitive(@enumFromInt(0), @enumFromInt(0), .establish_allocation_slot, &.{}, &slot_args, &state, .{ .file_index = 0, .offset = 0 });
-    try state.setPlace(storage, .initialized, summarized);
-    const slot_effect = try inference.primitiveValueEffect(.establish_allocation_slot, 2, null);
-    const summarized_slot = try checker.instantiateOutput(slot_effect, &slot_args, &state);
-    for ([_]facts.ValueFacts{ direct_slot, summarized_slot }, [_]facts.ValueFacts{ value, summarized }) |slot, allocation| {
-        for ([_]facts.ValidityRootId{ allocation.owned_roots[0], anchor_root, provider_root, slot_anchor }) |root|
-            try std.testing.expect(valueDependsOnRoot(slot, root));
-        try std.testing.expectEqual(@as(usize, 0), slot.owned_roots.len);
-        try std.testing.expectEqualSlices(facts.StorageCapabilityId, &.{origin}, slot.acquisition_origins);
-        try std.testing.expectEqual(@as(usize, 0), slot.storage_capabilities.len);
-        try std.testing.expect(!hasReferenceTarget(slot));
-    }
-    const summary_data = try checker.projectValueFacts(summarized, &.{.{ .field = primitive_transfer.AllocationTransfer.data_field }});
-    for ([_]facts.ValueFacts{ value, summarized }) |allocation| {
-        try std.testing.expectEqual(@as(usize, 1), allocation.owned_roots.len);
-        for (shape.borrowed_fields, [_]facts.ValidityRootId{ anchor_root, provider_root }) |borrowed, root_id| {
-            const dependency = try checker.projectValueFacts(allocation, &.{.{ .field = borrowed.field }});
-            try std.testing.expect(valueDependsOnRoot(dependency, root_id));
-            try std.testing.expectEqual(@as(usize, 0), dependency.owned_roots.len);
-        }
-        const release_address = try checker.projectValueFacts(allocation, &.{.{ .field = primitive_transfer.AllocationTransfer.storage_address_field }});
-        try std.testing.expectEqualSlices(facts.StorageCapabilityId, &.{origin}, release_address.acquisition_origins);
-        try std.testing.expectEqual(@as(usize, 0), release_address.storage_capabilities.len);
-        try std.testing.expectEqual(@as(usize, 0), release_address.owned_roots.len);
-        try std.testing.expect(!hasReferenceTarget(release_address));
-    }
-    try std.testing.expectEqualSlices(facts.StorageCapabilityId, data.acquisition_origins, summary_data.acquisition_origins);
-    try std.testing.expectEqual(@as(usize, 0), summary_data.storage_capabilities.len);
-    try std.testing.expectEqualSlices(facts.StorageCapabilityId, &.{origin}, data.acquisition_origins);
-    try std.testing.expectEqual(@as(usize, 0), data.storage_capabilities.len);
-    try std.testing.expectEqual(SafetyChecker.StorageCapabilityState.consumed, state.capabilityState(origin));
     const anchor_origin = try state.establishCapability();
     const dependency = try inference.primitiveValueEffect(.depend_on, 0, null);
-    const release = try checker.projectValueFacts(summarized, &.{.{ .field = primitive_transfer.AllocationTransfer.storage_address_field }});
-    const restrict_arguments = [_]facts.ValueFacts{ release, .{
+    const restrict_arguments = [_]facts.ValueFacts{ data, .{
         .acquisition_origins = &.{anchor_origin},
         .storage_capabilities = &.{anchor_origin},
     } };
@@ -17435,7 +17278,7 @@ test "erased ownership and lifetime output guarantees do not manufacture acquisi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var graph = try allocationPrimitiveTestGraph(a, 12);
+    var graph = try aggregateResultTestGraph(a, 12);
     defer graph.deinit(a);
     var checker = SafetyChecker.init(a, undefined, &graph);
     defer checker.deinit();

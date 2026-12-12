@@ -174,21 +174,15 @@ implement Allocator#(ArenaAllocator) (
         deallocator :: Virtual#(Deallocator) = Virtual#(.contract: Deallocator)(
             .value = self
         )
-        allocation :: Allocation = (
+        allocation ::= _bind_storage_release(
             .data      = raw_pointer#(.t: UInt8)(.address = address).raw
             .size      = size
             .alignment = alignment
             .anchor    = erase_mutable_reference#(.t: ArenaDomain)(
                 .base = $&self&.domain
             ).reference
-            ._deallocator       = deallocator
-            ._storage_address   = address
-            ._storage_size      = size
-            ._storage_alignment = alignment
-            ._release_size      = size
-            ._slot_extent       = ..none
-            ._storage_reference = _observe_allocation_storage(.address = address, .size = size)
-        )
+            .deallocator = deallocator
+        ).allocation
         self&._current_block_offset = aligned_offset + required
 
         result = ..ok ~allocation

@@ -9233,58 +9233,13 @@ pub const Infer = struct {
             },
             .empty, .relocate, .opaque_move, .opaque_relocate, .opaque_drop, .opaque_mark_empty, .execution_lend, .execution_complete, .execution_input => .{},
             .inherited_reference, .inherited_storage => self.validityOnlyEffect(try self.inputValueEffect(1, &.{})),
-            .allocation => self.ownedAllocationEffect(source, callee orelse return error.InvalidAllocationPrimitive),
+            .fresh_storage => error.UnsupportedStorageEstablishment,
             .raw_storage => .{ .foreign_storage = true, .fresh_storage_capabilities = try self.oneFresh(source) },
             .opaque_move_out => .{
                 .opaque_storage_dependencies = try self.oneInputPath(0, &.{}),
                 .fresh_owned_roots = try self.oneFresh(source),
             },
         };
-    }
-
-    fn ownedAllocationEffect(self: *Infer, source: facts.FreshEffectSource, callee: graph_mod.GlobalFunctionId) !facts.ValueEffect {
-        // Keep this structural effect in the same order as Allocation. Raw
-        // data carries the fresh lifetime. A backing-region anchor is copied
-        // from the input without transferring ownership from the allocator.
-        const shape = primitive_transfer.AllocationTransfer;
-        const layout = try shape.resultFields(self.graph, callee);
-        const fields = try self.allocator.alloc(facts.OutputFieldEffect, layout.len);
-        const empty = try self.allocator.create(facts.ValueEffect);
-        empty.* = .{};
-        for (fields, 0..) |*field, index| field.* = .{ .index = @intCast(index), .value = empty };
-        const data = try self.allocator.create(facts.ValueEffect);
-        data.* = .{ .fresh_dependencies = try self.oneFresh(source), .input_acquisition_origins = try self.oneInputPath(shape.origin_input, &.{}) };
-        fields[shape.data_field].value = data;
-        if (@import("../global/c_abi.zig").isRawPointer(self.graph, self.graph.fields.items[layout.start + shape.data_field].ty)) {
-            const address = try self.allocator.create(facts.ValueEffect);
-            address.* = data.*;
-            address.observes_fresh_backing = true;
-            const raw = try self.allocator.create(facts.ValueEffect);
-            raw.* = data.*;
-            raw.fields = try self.allocator.dupe(facts.OutputFieldEffect, &.{.{ .index = 0, .value = address }});
-            fields[shape.data_field].value = raw;
-        }
-        // The private release address observes the same acquisition. Its
-        // provenance grants neither another receipt nor release authority.
-        if (fields.len > shape.storage_address_field) fields[shape.storage_address_field].value = data;
-        if (fields.len > shape.backing_reference_field) {
-            const observation = try self.allocator.create(facts.ValueEffect);
-            observation.* = data.*;
-            observation.observes_fresh_backing = true;
-            const payload = try self.allocator.create(facts.ValueEffect);
-            payload.* = .{ .fields = try self.allocator.dupe(facts.OutputFieldEffect, &.{.{ .index = 0, .value = observation }}) };
-            const backing = try self.allocator.create(facts.ValueEffect);
-            backing.* = .{ .variants = try self.allocator.dupe(facts.OutputVariantEffect, &.{.{ .index = 1, .value = payload }}) };
-            fields[shape.backing_reference_field].value = backing;
-        }
-        for (shape.borrowed_fields) |borrowed| {
-            const value = try self.allocator.create(facts.ValueEffect);
-            value.* = try self.withoutOwnershipTransfer(try self.inputValueEffect(borrowed.input, &.{}));
-            if (borrowed.field == shape.deallocator_field)
-                value.virtual_receiver_input = .{ .input_index = borrowed.input };
-            fields[borrowed.field].value = value;
-        }
-        return .{ .fresh_owned_roots = try self.oneFresh(source), .owns_fresh_backing = true, .fields = fields };
     }
 
     fn oneFresh(self: *Infer, source: facts.FreshEffectSource) ![]const facts.FreshEffectSource {

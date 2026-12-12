@@ -47,7 +47,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: &from) -> (.reference: &to)"} },
     .{ .primitive = .mutable_reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_mutable_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: $&from) -> (.reference: $&to)"} },
     .{ .primitive = .read_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "read_reference", .signatures = &.{"#(.t: Type)(.base: $&t) -> (.reference: &t)"} },
-    .{ .primitive = .establish_allocation, .path = "core/memory/heap_allocation/Allocation.rg", .name = "trusted_establish_allocation", .signatures = &.{"(.storage: UIntNative, .size: UIntNative, .alignment: UIntNative, .deallocator: Virtual#(Deallocator), .anchor: &Any = erase_reference#(.t: UInt8)(.base = &allocation_static_anchor).reference) -> (.allocation: Allocation)"} },
+    .{ .primitive = .establish_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_establish_storage", .signatures = &.{"(.address: UIntNative, .size: UIntNative, .alignment: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
     .{ .primitive = .establish_allocation_slot, .path = "core/memory/heap_allocation/allocation_slots.rg", .name = "trusted_establish_allocation_slot", .signatures = &.{"#(.t: Type)(.allocation: &Allocation, .slot: RawPointer#(.t: t), .anchor: &Any, .index: ?UIntNative = ..none) -> (.reference: $&t)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{ .linux, .macos }, .acquisition_failure = .one, .path = "core/platforms/posix/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative, .ffi: $&ForeignFunctionInterface) -> (.address: UIntNative)"} },
     .{ .primitive = .native_allocated_storage, .operating_systems = &.{.windows}, .acquisition_failure = .maximum_address, .path = "core/platforms/windows/page_mapping.rg", .name = "_memory_acquire_aligned", .signatures = &.{"(.length: UIntNative, .alignment: UIntNative) -> (.address: UIntNative)"}, .declaration = .extern_function },
@@ -230,7 +230,7 @@ pub const Transfer = struct {
         raw_storage,
         inherited_reference,
         inherited_storage,
-        allocation,
+        fresh_storage,
         allocation_slot,
         reference_copy,
         reference_view,
@@ -274,7 +274,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .trusted_concurrent_view => .{ .value = .reference_copy },
         .establish_inherited_reference => .{ .value = .inherited_reference },
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0 },
-        .establish_allocation => .{ .value = .allocation, .consumes_storage_input = AllocationTransfer.origin_input },
+        .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 3 }} },
         .establish_allocation_slot => .{ .value = .allocation_slot, .required_live_inputs = AllocationSlotTransfer.required_live_inputs },
         .trust_disjoint_allocations => .{
             .value = .empty,
@@ -338,7 +338,7 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         .reinterpret_reference,
         .mutable_reinterpret_reference,
         .read_reference,
-        .establish_allocation,
+        .establish_storage,
         .restrict_reference,
         .depend_on,
         .execution_lend,
@@ -427,7 +427,7 @@ pub const AllocationSlotTransfer = struct {
     pub const observation: safety.ReferenceRelation = .{
         .source = .{
             .input_index = backing_input,
-            .projections = &.{ .dereference, .{ .field = AllocationTransfer.backing_reference_field }, .{ .variant = 1 }, .{ .field = 0 } },
+            .projections = &.{ .dereference, .{ .field = 11 }, .{ .variant = 1 }, .{ .field = 0 } },
         },
         .grade = .checked_backing,
     };
@@ -439,44 +439,6 @@ pub const AllocationSlotTransfer = struct {
         },
         .input_owned_roots = &.{.{ .input_index = backing_input }},
         .reference_relation = observation,
-    };
-};
-
-/// Allocation establishment publishes one fresh storage root and borrows its
-/// anchor and virtual deallocator. Both interpreters use this field mapping;
-/// raw byte ownership must not erase the deallocator's receiver lifetime.
-pub const AllocationTransfer = struct {
-    /// Establishment consumes the permission, while the resulting observations
-    /// retain its identity. The new owner root is a separate lifetime role.
-    pub const origin_input = 0;
-
-    pub const BackingField = enum { none, address, observed_address, reference };
-
-    pub fn backingField(index: usize) BackingField {
-        return switch (index) {
-            data_field => .observed_address,
-            storage_address_field => .address,
-            backing_reference_field => .reference,
-            else => .none,
-        };
-    }
-
-    pub fn resultFields(graph: *const @import("../global/graph.zig").GlobalSemanticGraph, callee: @import("../global/graph.zig").GlobalFunctionId) !@import("../global/graph.zig").FieldRange {
-        const function = graph.function(callee);
-        if (function.output.len != 1) return error.InvalidAllocationPrimitive;
-        const output = graph.fields.items[function.output.start].ty;
-        const fields = @import("../global/types.zig").fields(graph, output) orelse return error.InvalidAllocationPrimitive;
-        if (fields.len <= data_field) return error.InvalidAllocationPrimitive;
-        for (borrowed_fields) |borrowed| if (fields.len <= borrowed.field) return error.InvalidAllocationPrimitive;
-        return fields;
-    }
-    pub const data_field = 0;
-    pub const deallocator_field = 4;
-    pub const storage_address_field = 5;
-    pub const backing_reference_field = 11;
-    pub const borrowed_fields = [_]struct { field: u32, input: u32 }{
-        .{ .field = 3, .input = 4 }, // anchor
-        .{ .field = deallocator_field, .input = 3 },
     };
 };
 
@@ -590,4 +552,12 @@ test "reference identity classification excludes offsets and representation chan
 test "fresh native page acquisition has no caller storage footprint" {
     try std.testing.expectEqual(@as(usize, 0), memoryAccesses(.native_allocated_storage).?.len);
     try std.testing.expect(memoryAccesses(.raw_released_storage) == null);
+}
+
+test "compositional storage establishment requires a live parent independently of receipt consumption" {
+    const transfer = forPrimitive(.establish_storage);
+    try std.testing.expectEqual(.fresh_storage, transfer.value);
+    try std.testing.expectEqual(@as(?u32, 0), transfer.consumes_storage_input);
+    try std.testing.expectEqualDeep(@as([]const safety.InputPath, &.{.{ .input_index = 3 }}), transfer.required_live_inputs);
+    try std.testing.expectEqual(0, memoryAccesses(.establish_storage).?.len);
 }

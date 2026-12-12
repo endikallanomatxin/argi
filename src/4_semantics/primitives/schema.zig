@@ -155,7 +155,7 @@ pub const SafetyPrimitive = enum {
     establish_inherited_reference,
     establish_inherited_storage,
     require_storage_capability,
-    establish_allocation,
+    establish_storage,
     native_allocated_storage,
     establish_allocation_slot,
     raw_allocated_storage,
