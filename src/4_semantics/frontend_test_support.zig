@@ -425,6 +425,15 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        ..ok ~owner { _retire_storage(.storage = owner._storage) }
         \\    }
         \\}
+        \\test_virtual_early_retirement := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    heap :: CAllocator = (.ffi = ffi)
+        \\    provider ::= Virtual#(Allocator)($&heap)
+        \\    attempt ::= provider.allocate(.size = 32, .alignment = 8)
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner { _retire_storage(.storage = owner._storage) }
+        \\    }
+        \\}
         \\TestStorageOwner := (.pointer: RawPointer#(.t: UInt8), .alias: RawPointer#(.t: UInt8))
         \\implement Deinit#(TestStorageOwner) (
         \\    .deinit = (.self: $&TestStorageOwner) -> () {}
@@ -613,6 +622,37 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\main := () -> () {
         \\    ffi ::= ForeignFunctionInterface()
         \\    test_early_retirement(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
+    });
+
+    _ = try environment.check(.{
+        .name = "virtual_heap_cleanup_loop",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    original ::= Virtual#(Allocator)($&heap)
+        \\    provider ::= original
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= provider.allocate(.size = 32, .alignment = 8)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {}
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_heap_retired_before_cleanup",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_virtual_early_retirement(.ffi = $&ffi)
         \\}
         }},
         .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },

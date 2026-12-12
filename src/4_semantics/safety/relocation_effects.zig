@@ -299,67 +299,6 @@ pub const ReducedRelocations = struct {
                     try value_ports.append(allocator, .{ .binding = result, .property = property });
                 }
             }
-            // The producer can assign into a local declared before a
-            // branch. Its outcome and receipt follow the destination slot.
-            var acquisition_sources: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure) = .empty;
-            defer acquisition_sources.deinit(allocator);
-            for (flow.blocks) |block| {
-                if (block.action != .statement) continue;
-                const statement = graph.node(block.action.statement).content;
-                const binding = switch (statement) {
-                    .binding_declaration => |binding| binding,
-                    .assignment => |assignment| assignment.binding,
-                    else => continue,
-                };
-                const value = if (statement == .assignment) statement.assignment.value else graph.binding(binding).initialization orelse continue;
-                const producer = nativeAcquisition(graph, value) orelse continue;
-                const entry = try acquisition_sources.getOrPut(allocator, binding);
-                if (entry.found_existing and entry.value_ptr.* != producer.failure) return error.UnsupportedAcquisition;
-                entry.value_ptr.* = producer.failure;
-            }
-            // Publish receipt leaves that are reachable from native results
-            // through a structural constructor. This follows value paths,
-            // independent of the nominal type or spelling of the fields.
-            for (flow.blocks) |block| {
-                if (block.action != .statement) continue;
-                const statement = graph.node(block.action.statement).content;
-                if (statement != .assignment or std.mem.indexOfScalar(Graph.GlobalBindingId, results, statement.assignment.binding) == null)
-                    continue;
-                const binding = statement.assignment.binding;
-                if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
-                var path: std.ArrayList(Projection) = .empty;
-                defer path.deinit(allocator);
-                try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
-                try self.appendCallReceiptPorts(paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
-            }
-            const value_end = ports.items.len;
-            // One private backing coordinate per establishment site, distinct
-            // from the slot containing the copyable address. A repeat must
-            // prove vacancy before it can renew this coordinate.
-            var storage_sites = body_nodes.keyIterator();
-            while (storage_sites.next()) |site| {
-                const node = graph.node(site.*).content;
-                if (node != .function_call or node.function_call.callee_value != null) continue;
-                const function_info = graph.function(node.function_call.callee);
-                if (function_info.safety_primitive != .establish_storage) {
-                    if (function_info.safety_primitive != .none) continue;
-                    for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
-                        if (wholeOwnerResult(graph, graph.binding(result).ty)) break;
-                    } else continue;
-                    const callee = try self.discoverFlow(node.function_call.callee) orelse continue;
-                    for (callee.outputs) |output| {
-                        if (output.property.kind == .acquisition_origin) break;
-                    } else continue;
-                }
-                const region = try privateBacking(graph, site.*);
-                try appendStoragePorts(allocator, &ports, region);
-                try ports.appendSlice(allocator, &.{
-                    .{ .region = region, .kind = .acquisition_origin },
-                    .{ .region = region, .kind = .reference_origin },
-                });
-            }
-
-            const backing_end = ports.items.len;
             var snapshots: Snapshots = .{};
             defer snapshots.deinit(allocator);
             var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, bool) = .empty;
@@ -384,6 +323,81 @@ pub const ReducedRelocations = struct {
                     else => {},
                 }
             }
+            // The producer can assign into a local declared before a
+            // branch. Its outcome and receipt follow the destination slot.
+            var acquisition_sources: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure) = .empty;
+            defer acquisition_sources.deinit(allocator);
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const statement = graph.node(block.action.statement).content;
+                const binding = switch (statement) {
+                    .binding_declaration => |binding| binding,
+                    .assignment => |assignment| assignment.binding,
+                    else => continue,
+                };
+                const value = if (statement == .assignment) statement.assignment.value else graph.binding(binding).initialization orelse continue;
+                // Resolve stable dispatch before sizing the result boundary.
+                // Only the descriptor is static. The receiver is read at the call.
+                if (statement == .binding_declaration) {
+                    const slot = graph.binding(binding);
+                    if (@intFromEnum(slot.ty) >= graph.types.items.len) return error.UnsupportedBody;
+                    if (!slot.deferred_initialization and value_shape.describe(graph, slot.ty) == .virtual) {
+                        if (slot.mutability != .constant and ((addressed.get(binding) orelse false) or reassigned.contains(binding))) continue;
+                        const expression = graph.node(value).content;
+                        if (expression != .virtualize and expression != .binding_use and
+                            graph.node(callProjection(graph, value).site).content != .function_call) continue;
+                        const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(binding))) orelse return error.GraphTooLarge;
+                        try snapshots.coordinates.put(allocator, binding, region);
+                        continue;
+                    }
+                }
+                const producer = nativeAcquisition(graph, value) orelse continue;
+                const entry = try acquisition_sources.getOrPut(allocator, binding);
+                if (entry.found_existing and entry.value_ptr.* != producer.failure) return error.UnsupportedAcquisition;
+                entry.value_ptr.* = producer.failure;
+            }
+            // Publish receipt leaves that are reachable from native results
+            // through a structural constructor. This follows value paths,
+            // independent of the nominal type or spelling of the fields.
+            for (flow.blocks) |block| {
+                if (block.action != .statement) continue;
+                const statement = graph.node(block.action.statement).content;
+                if (statement != .assignment or std.mem.indexOfScalar(Graph.GlobalBindingId, results, statement.assignment.binding) == null)
+                    continue;
+                const binding = statement.assignment.binding;
+                if (!wholeOwnerResult(graph, graph.binding(binding).ty)) continue;
+                var path: std.ArrayList(Projection) = .empty;
+                defer path.deinit(allocator);
+                try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, statement.assignment.value, binding, &path, &next_region, &ports, &value_ports);
+                try self.appendCallReceiptPorts(&snapshots, paths.allocator(), statement.assignment.value, binding, &next_region, &ports, &value_ports);
+            }
+            const value_end = ports.items.len;
+            // One private backing coordinate per establishment site, distinct
+            // from the slot containing the copyable address. A repeat must
+            // prove vacancy before it can renew this coordinate.
+            var storage_sites = body_nodes.keyIterator();
+            while (storage_sites.next()) |site| {
+                const target_fn = try self.discoverTarget(&snapshots, site.*) orelse continue;
+                const function_info = graph.function(target_fn);
+                if (function_info.safety_primitive != .establish_storage) {
+                    if (function_info.safety_primitive != .none) continue;
+                    for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
+                        if (wholeOwnerResult(graph, graph.binding(result).ty)) break;
+                    } else continue;
+                    const callee = try self.discoverFlow(target_fn) orelse continue;
+                    for (callee.outputs) |output| {
+                        if (output.property.kind == .acquisition_origin) break;
+                    } else continue;
+                }
+                const region = try privateBacking(graph, site.*);
+                try appendStoragePorts(allocator, &ports, region);
+                try ports.appendSlice(allocator, &.{
+                    .{ .region = region, .kind = .acquisition_origin },
+                    .{ .region = region, .kind = .reference_origin },
+                });
+            }
+
+            const backing_end = ports.items.len;
             var acquisitions: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition) = .empty;
             defer acquisitions.deinit(allocator);
             var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
@@ -460,24 +474,14 @@ pub const ReducedRelocations = struct {
                     }
                 }
                 const initializer = binding.initialization;
-                if (initializer) |value| {
-                    const expression = graph.node(value).content;
-                    const local = node.binding_declaration;
-                    const stable_handle = binding.mutability == .constant or
-                        (!(addressed.get(local) orelse false) and !reassigned.contains(local));
-                    if (value_shape.describe(graph, binding.ty) == .virtual and !binding.deferred_initialization and
-                        stable_handle and (expression == .virtualize or expression == .binding_use or
-                        graph.node(callProjection(graph, value).site).content == .function_call))
-                    {
-                        if (!snapshots.coordinates.contains(local)) {
-                            const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
-                            try snapshots.coordinates.put(allocator, local, region);
-                            if (expression != .virtualize and expression != .binding_use)
-                                try locals.put(allocator, local, @intCast(ports.items.len));
-                            for (referencePorts(region)) |property| {
-                                try ports.append(allocator, property);
-                                try value_ports.append(allocator, .{ .binding = local, .property = property });
-                            }
+                if (snapshots.coordinates.get(node.binding_declaration)) |region| {
+                    if (value_shape.describe(graph, binding.ty) == .virtual) {
+                        const expression = graph.node(initializer orelse return error.InvalidInterface).content;
+                        if (expression != .virtualize and expression != .binding_use)
+                            try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
+                        for (referencePorts(region)) |property| {
+                            try ports.append(allocator, property);
+                            try value_ports.append(allocator, .{ .binding = node.binding_declaration, .property = property });
                         }
                         continue;
                     }
@@ -508,7 +512,7 @@ pub const ReducedRelocations = struct {
                             var path: std.ArrayList(Projection) = .empty;
                             defer path.deinit(allocator);
                             try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, value, node.binding_declaration, &path, &next_region, &ports, &value_ports);
-                            try self.appendCallReceiptPorts(paths.allocator(), value, node.binding_declaration, &next_region, &ports, &value_ports);
+                            try self.appendCallReceiptPorts(&snapshots, paths.allocator(), value, node.binding_declaration, &next_region, &ports, &value_ports);
                         };
                     }
                     continue;
@@ -2785,6 +2789,7 @@ pub const ReducedRelocations = struct {
 
         fn appendCallReceiptPorts(
             self: *Publisher,
+            snapshots: *Snapshots,
             paths: std.mem.Allocator,
             value: Site,
             binding: Graph.GlobalBindingId,
@@ -2794,9 +2799,7 @@ pub const ReducedRelocations = struct {
         ) anyerror!void {
             const graph = self.lowering.graph;
             const projection = callProjection(graph, value);
-            const node = graph.node(projection.site).content;
-            if (node != .function_call or node.function_call.callee_value != null) return;
-            const function = node.function_call.callee;
+            const function = try self.discoverTarget(snapshots, projection.site) orelse return;
             if (graph.function(function).safety_primitive != .none) return;
             const callee = try self.discoverFlow(function) orelse return;
             if (projection.index >= callee.results.len) return;
@@ -3665,22 +3668,30 @@ pub const ReducedRelocations = struct {
             return .{ .binding = binding, .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 
-        fn resolveCall(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
+        const Dispatch = struct {
+            callee: Graph.GlobalFunctionId,
+            handle: Site,
+            receiver: Site,
+        };
+
+        // Discovery is speculative. Reachable calls repeat selection against
+        // the cached descriptor and report unsupported dispatch at the use.
+        fn discoverTarget(self: *Publisher, snapshots: *Snapshots, site: Site) !?Graph.GlobalFunctionId {
+            const graph = self.lowering.graph;
             const node = graph.node(site).content;
-            if (node == .function_call) {
-                const call = node.function_call;
-                if (call.callee_value != null) return null;
-                const primitive = graph.function(call.callee).safety_primitive;
-                switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
-                    .raw_storage => return error.UnsupportedAcquisition,
-                    .selected_storage => return error.UnsupportedStorageEstablishment,
-                    else => {},
-                }
-                if (primitive != .none) return null;
-                return .{ .callee = call.callee, .input = call.input };
-            }
+            if (node == .function_call and node.function_call.callee_value == null) return node.function_call.callee;
             if (node != .virtual_call) return null;
-            const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
+            const previous = self.failure;
+            defer self.failure = previous;
+            const dispatch = self.selectDispatch(snapshots, graph.virtual_calls.items[@intFromEnum(node.virtual_call)]) catch |err| {
+                if (unsupportedFlow(err) != null) return null;
+                return err;
+            };
+            return dispatch.callee;
+        }
+
+        fn selectDispatch(self: *Publisher, snapshots: *Snapshots, call: Graph.VirtualCall) !Dispatch {
+            const graph = self.lowering.graph;
             const address = graph.node(call.handle).content;
             if (address != .address_of) return error.UnsupportedVirtual;
             const handle = graph.node(address.address_of).content;
@@ -3702,19 +3713,39 @@ pub const ReducedRelocations = struct {
             if (receiver != .pointer or captured != .pointer or
                 (receiver.pointer.mutability == .read_write and captured.pointer.mutability != .read_write))
                 return error.UnsupportedVirtual;
+            return .{ .callee = callee, .handle = address.address_of, .receiver = descriptor.value };
+        }
+
+        fn resolveCall(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const FlowPublication.Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
+            const node = graph.node(site).content;
+            if (node == .function_call) {
+                const call = node.function_call;
+                if (call.callee_value != null) return null;
+                const primitive = graph.function(call.callee).safety_primitive;
+                switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
+                    .raw_storage => return error.UnsupportedAcquisition,
+                    .selected_storage => return error.UnsupportedStorageEstablishment,
+                    else => {},
+                }
+                if (primitive != .none) return null;
+                return .{ .callee = call.callee, .input = call.input };
+            }
+            if (node != .virtual_call) return null;
+            const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
+            const dispatch = try self.selectDispatch(snapshots, call);
             // The descriptor selects code. Only the handle carries the receiver
             // origin and generation captured when the value was constructed.
-            const reference = try resolveReference(graph, allocator, boundary, snapshots, address.address_of, &.{});
+            const reference = try resolveReference(graph, allocator, boundary, snapshots, dispatch.handle, &.{});
             return .{
-                .callee = callee,
+                .callee = dispatch.callee,
                 .input = call.input,
                 .capture = .{
                     .position = call.self_input_index,
                     .reference = reference,
                     // An explicit address fixes a place, never its contents.
                     // A computed pointer cannot be evaluated again at dispatch.
-                    .place = switch (graph.node(descriptor.value).content) {
-                        .address_of => |target| if (graph.node(target).content == .binding_use) descriptor.value else null,
+                    .place = switch (graph.node(dispatch.receiver).content) {
+                        .address_of => |target| if (graph.node(target).content == .binding_use) dispatch.receiver else null,
                         else => null,
                     },
                 },
