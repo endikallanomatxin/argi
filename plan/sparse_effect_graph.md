@@ -2378,3 +2378,29 @@ It does not prove typed selection, cleanup through an erased provider or
 arena suballocation. In particular an inherited parent cannot stand in for
 a separately acquired child. Physical release still relies on the trusted
 provider to use the correct address.
+
+### Selection and dependencies of an unresolved position
+
+The typed selector consumes a checked window and an independent anchor.
+The window's raw base retains its original observation. The registry names
+the base by an input projection. The address and optional index still
+participate in the explicit Argi range and geometry checks.
+
+The result carries a product of the backing and anchor observations. Its
+origin and snapshot each use the same binary DAG constructor. Rebinding
+substitutes both operands, and dead output elimination drops both edges.
+At a call boundary the caller validates the acquisition and its parent for
+a projected raw input. A forwarded copy still has to match the formal's
+entry generation. This does not let the copy retire the formal's storage.
+
+Equal products can denote different positions, including zero-sized
+elements at the same address. Interning a product therefore proves no
+position equality. A product alone cannot discharge a generation
+comparison, grant authority or supply occupancy. The scalar execution
+oracle reports an unresolved output and rejects it as concrete input.
+The remaining obligation for element access is to represent the selected
+position and its own current generation independently of both lifetimes.
+
+The typed heap loop checks selection and owner cleanup on repeated
+success and failure. It does not initialize, move out or destroy a stored
+element. The collection destructor reaches the opaque move out operation.

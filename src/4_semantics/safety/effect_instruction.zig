@@ -211,6 +211,9 @@ pub const Instruction = struct {
             storage: u32,
             observation: u32,
         },
+        /// Constrain a derived observation by a second, independent lifetime.
+        /// Both operands are snapshots, never permissions to access a parent.
+        derive_storage: struct { target: u32, backing: u32 },
         /// End temporal access. A frame can close its own lexical storage;
         /// explicit termination requires authority over the region.
         /// Values and custody remain until explicitly disposed.
@@ -223,7 +226,7 @@ pub const Instruction = struct {
         retire_storage: u32,
         /// Resolve the selected region against the reaching graph before
         /// validating its parent and optionally committing retirement.
-        observe_storage: struct { retire: bool, origin: Property, validation: ObservationAccess.Validation },
+        observe_storage: struct { retire: bool, origin: Property, validation: ObservationAccess.Validation, checked_inputs: []const u32 = &.{} },
         access_observation: ObservationAccess,
         age_custody: struct {
             recent: Property,

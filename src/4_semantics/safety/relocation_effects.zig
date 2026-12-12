@@ -653,6 +653,14 @@ pub const ReducedRelocations = struct {
             }
             var edge_arena = std.heap.ArenaAllocator.init(allocator);
             defer edge_arena.deinit();
+            // The caller validates the acquisition and its parent at every
+            // projected raw input. Copies retain that input's storage identity.
+            var checked_inputs: std.ArrayList(u32) = .empty;
+            defer checked_inputs.deinit(allocator);
+            for (boundary.items) |port| {
+                if (port.property.kind == .generation and try projectsAddress(graph, port))
+                    try checked_inputs.append(allocator, port.property.region);
+            }
             const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1);
             defer allocator.free(edges);
             var sites: std.ArrayList(DiagnosticSite) = .empty;
@@ -928,7 +936,7 @@ pub const ReducedRelocations = struct {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, selection, ownerBorrow(graph, &owner_slots, ports.items, argument));
                                     if (formal.property.kind == .generation and try projectsAddress(graph, formal))
-                                        try validateBacking(graph, boundary.items, allocator, allocator, reference, call_site, &sites, &reads);
+                                        try validateBacking(checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, reference, &selected_origins);
                                     continue;
                                 }
@@ -1199,7 +1207,7 @@ pub const ReducedRelocations = struct {
                                     }
                                     const reference = try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, arguments[0].value, formal.projections, true);
                                     if (formal.property.kind == .generation and try projectsAddress(graph, formal))
-                                        try validateBacking(graph, boundary.items, allocator, arena, reference, statement, &sites, &arguments_ops);
+                                        try validateBacking(checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
                                 if (origins.items.len == 0) {
@@ -1308,7 +1316,8 @@ pub const ReducedRelocations = struct {
                                 const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.guard;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const fresh = transfer.value == .fresh_storage;
-                                const attach = (fresh or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
+                                const derived = transfer.value == .selected_storage;
+                                const attach = (fresh or derived or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
                                 // Hidden stores are still unsupported, so an empty-domain
@@ -1367,12 +1376,18 @@ pub const ReducedRelocations = struct {
                                             .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_available = true },
                                         });
                                     }
-                                    if (transfer.observed_storage_input) |ordinal| {
-                                        const operand = try primitiveArgument(graph, formals, arguments, ordinal);
-                                        const address = try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads);
+                                    var backing: ?u32 = null;
+                                    if (transfer.observed_storage_input) |path| {
+                                        if (path.storage_domain != null) return error.UnsupportedBody;
+                                        const operand = try primitiveArgument(graph, formals, arguments, path.input_index);
+                                        const address = if (path.projections.len == 0)
+                                            try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads)
+                                        else
+                                            try resolveReference(graph, allocator, boundary.items, &snapshots, operand, path.projections);
+                                        backing = address.bundle_region;
                                         if (address.originProperty() == null) {
                                             // Only a formal backing can defer its provenance proof to the caller.
-                                            try requireFormalBacking(graph, boundary.items, address);
+                                            try requireFormalBacking(checked_inputs.items, address);
                                             try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &reads);
                                             try requireLiveObservation(allocator, address, statement, .observe, &sites, &reads);
                                             // Retirement must leave independent borrowed capabilities intact.
@@ -1392,6 +1407,7 @@ pub const ReducedRelocations = struct {
                                         } else try reads.append(allocator, .{
                                             .operation = .{ .observe_storage = .{
                                                 .retire = retire,
+                                                .checked_inputs = if (retire) &.{} else checked_inputs.items,
                                                 .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
                                                 .validation = try observationValidation(allocator, address, statement, .observe, &sites),
                                             } },
@@ -1404,11 +1420,15 @@ pub const ReducedRelocations = struct {
                                         const target = ports.items[update.target];
                                         if (target.kind != .reference_origin or update.field != null) return error.UnsupportedStorageEstablishment;
                                         const result = value_shape.Value.fromType(graph, graph.binding(update.binding orelse return error.UnsupportedBody).ty);
-                                        if (if (transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
+                                        if (if (derived or transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
                                             return error.UnsupportedStorageEstablishment;
                                         const source = dependency orelse return error.InvalidInterface;
-                                        if (fresh) {
+                                        if (fresh or derived) {
                                             try transportObservation(allocator, target.region, source, statement, &sites, &reads);
+                                            if (derived) try reads.append(allocator, .{ .operation = .{ .derive_storage = .{
+                                                .target = target.region,
+                                                .backing = backing orelse return error.UnsupportedStorageEstablishment,
+                                            } } });
                                         } else {
                                             if (source.bundle_region != null) return error.UnsupportedStorageEstablishment;
                                             const destination = referencePorts(target.region);
@@ -2709,7 +2729,9 @@ pub const ReducedRelocations = struct {
                 return resolveReference(graph, allocator, boundary, snapshots, try readBorrowBase(graph, argument), &.{});
             const operand = graph.node(argument).content;
             const moved = operand == .move_value and wholeOwnerResult(graph, graph.binding(formal.binding).ty);
-            return resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) operand.move_value else argument, formal.projections, moved or borrow != null);
+            // lowerArgument already checked the enclosing owner's occupancy
+            // before loading a field. Binding its ports must not load it again.
+            return resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) operand.move_value else argument, formal.projections, moved or borrow != null or operand == .struct_field_access);
         }
 
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
@@ -4096,7 +4118,7 @@ pub const ReducedRelocations = struct {
                 const primitive = graph.function(call.callee).safety_primitive;
                 switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
                     .raw_storage => return error.UnsupportedAcquisition,
-                    .selected_storage => return error.UnsupportedStorageEstablishment,
+
                     else => {},
                 }
                 if (primitive != .none) return null;
@@ -4146,17 +4168,15 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn requireFormalBacking(graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, address: ReferenceOperand) !void {
-            for (boundary) |port| {
-                if (port.property.region == address.region and port.property.kind == .generation and try projectsAddress(graph, port)) return;
-            }
-            return error.UnsupportedStorageEstablishment;
+        fn requireFormalBacking(inputs: []const u32, address: ReferenceOperand) !void {
+            if (std.mem.indexOfScalar(u32, inputs, address.region) == null) return error.UnsupportedStorageEstablishment;
         }
 
-        fn validateBacking(graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            const origin = reference.originProperty() orelse return requireFormalBacking(graph, boundary, reference);
+        fn validateBacking(inputs: []const u32, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            const origin = reference.originProperty() orelse return requireFormalBacking(inputs, reference);
             try operations.append(arena, .{ .operation = .{ .observe_storage = .{
                 .origin = origin,
+                .checked_inputs = inputs,
                 .validation = try observationValidation(allocator, reference, site, .observe, sites),
                 .retire = false,
             } } });
@@ -4261,7 +4281,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
-                .inherited_reference, .inherited_storage, .fresh_storage => {},
+                .inherited_reference, .inherited_storage, .fresh_storage, .selected_storage => {},
                 else => return null,
             }
             return node.function_call;

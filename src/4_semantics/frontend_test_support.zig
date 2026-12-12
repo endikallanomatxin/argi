@@ -4320,3 +4320,40 @@ test "production compositional safety evaluates completed record fields under le
         }},
     }, .{}));
 }
+
+test "compositional typed selection in a heap loop does not initialize its elements" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    i :: UIntNative = 0
+        \\    while i < 10000 {
+        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&heap, .count = 4)
+        \\        match attempt {
+        \\            ..error _ {}
+        \\            ..ok ~owner {
+        \\                raw ::= raw_pointer#(.t: UIntNative)(.address = owner.data.address).raw
+        \\                index: ?UIntNative = ..some(.value = 0)
+        \\                selected ::= trusted_establish_allocation_slot#(.t: UIntNative)(
+        \\                    .allocation = &owner, .slot = raw, .anchor = owner.anchor, .index = index
+        \\                ).reference
+    ;
+    const suffix =
+        \\            }
+        \\        }
+        \\        i = i + 1
+        \\    }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "typed_heap_selection",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "uninitialized_typed_heap_selection",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nread ::= selected&\n" ++ suffix }},
+        .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+    });
+}
