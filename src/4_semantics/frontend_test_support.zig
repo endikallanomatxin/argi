@@ -524,6 +524,50 @@ test "production compositional safety inherits a lifetime without selecting the 
     });
 }
 
+test "production compositional safety distinguishes projected reads from escaping storage identity" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "projected_read_constructed_result",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Handle := (.raw: RawPointer#(UInt8), .index: UIntNative)
+        \\Part := (.index: UIntNative)
+        \\Box := (.part: Part, .other: UIntNative)
+        \\pack := (.source: &Part) -> (.slot: Handle) {
+        \\    slot = (.raw = raw_pointer#(.t: UInt8)(.address = 16).raw, .index = source&.index)
+        \\}
+        \\read := (.box: &Box) -> (.result: UIntNative) {
+        \\    slot ::= pack(.source = &box&.part)
+        \\    result = slot.index
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    box: Box = (.part = (.index = 42), .other = 3)
+        \\    value ::= read(.box = &box)
+        \\    if value == 42 { status_code = 42 } else { status_code = 0 }
+        \\}
+        }},
+    }, .{}));
+    // Until the field has its own storage identity, substituting the
+    // enclosing region for an escaping reference would be unsound.
+    _ = try environment.check(.{
+        .name = "projected_reference_escape",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Part := (.index: UIntNative)
+        \\Box := (.part: Part, .other: UIntNative)
+        \\forward := (.p: &Part) -> (.r: &Part) { r = p }
+        \\read := (.box: &Box) -> (.result: UIntNative) {
+        \\    selected ::= forward(.p = &box&.part)
+        \\    result = selected&.index
+        \\}
+        \\main := () -> () {
+        \\    box: Box = (.part = (.index = 42), .other = 3)
+        \\    value ::= read(.box = &box)
+        \\}
+        }},
+        .diagnostic = .{ .message = "does not yet support the effects in this function body" },
+    });
+}
+
 test "compositional safety checks deferred native acquisition outcomes" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
@@ -534,12 +578,16 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\PhysicalHandle := (.raw: RawPointer#(UInt8), .offset: UIntNative)
+        \\test_pack_bits := (.address: UIntNative) -> (.handle: PhysicalHandle) {
+        \\    handle = (.raw = raw_pointer#(.t: UInt8)(.address = address).raw, .offset = 0)
+        \\}
         \\test_rebuilt_address := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
         \\    storage ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
-        \\    rebuilt ::= raw_pointer#(.t: UInt8)(.address = address).raw
-        \\    alias ::= rebuilt
+        \\    rebuilt ::= test_pack_bits(.address = address)
+        \\    alias ::= rebuilt.raw
         \\    _retire_storage(.storage = alias)
         \\    _retire_storage(.storage = storage)
         \\}

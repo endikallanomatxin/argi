@@ -3895,6 +3895,10 @@ pub const EffectSummary = struct {
             self.nodes.items[@intFromEnum(self.outputs.items[port])] == .absent_receipt;
     }
 
+    pub fn exitIsAbsentObservation(self: *const EffectSummary, port: usize) bool {
+        return self.has_normal_exit and self.nodes.items[@intFromEnum(self.outputs.items[port])] == .absent_observation;
+    }
+
     pub fn exitIsBooleanConstant(self: *const EffectSummary, port: usize, value: bool) bool {
         return self.has_normal_exit and self.outputs.items[port] == (if (value) Id.yes else Id.no);
     }
