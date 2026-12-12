@@ -2350,6 +2350,34 @@ test "production compositional safety checks local owner field occupancy" {
     });
 }
 
+test "production compositional safety constructs a borrowed owner directly in a result" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32, .borrow: &Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () {}
+        \\)
+        \\make := (.source: &Int32) -> (.result: Owner) {
+        \\    result = (.number = 7, .borrow = source)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    source: Int32 = 42
+        \\    original := make(&source)
+        \\    moved ::= ~original
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "owner_result_observation",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = moved.borrow&\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "owner_result_moved",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = original.borrow&\n}" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
 test "production compositional safety composes cleanup of a receiver with borrowed fields" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

@@ -1172,15 +1172,20 @@ pub const ReducedRelocations = struct {
                             if (write) |update| {
                                 const target = ports.items[update.target];
                                 if (update.kind == .owner) {
-                                    const site_node = graph.node(statement).content;
-                                    if (site_node == .binding_declaration and ownerRecordLiteral(graph, graph.binding(site_node.binding_declaration).ty, update.operand)) {
+                                    if (update.field != null) return error.UnsupportedBody;
+                                    const binding = update.binding orelse return error.UnsupportedBody;
+                                    if (ownerRecordLiteral(graph, graph.binding(binding).ty, update.operand)) {
                                         var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                         defer operations.deinit(allocator);
+                                        try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.cleanup_retirement_step, .{
+                                            .target = ownerPorts(target.region)[1],
+                                            .action = .{ .require = false },
+                                        });
                                         const literal = graph.node(update.operand).content.struct_value_literal;
                                         for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len]) |field|
                                             try self.lowerArgument(allocator, graph, field.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
-                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, site_node.binding_declaration, update.operand, &.{}, false, &sites, &operations);
-                                        _ = try transferReceiptLeaves(graph, allocator, &acquisitions, value_ports.items, site_node.binding_declaration, update.operand, &sites, &operations);
+                                        try appendObservationCopies(graph, allocator, boundary.items, value_ports.items, &snapshots, binding, update.operand, &.{}, false, &sites, &operations);
+                                        _ = try transferReceiptLeaves(graph, allocator, &acquisitions, value_ports.items, binding, update.operand, &sites, &operations);
                                         const destination = ownerPorts(target.region);
                                         try operations.appendSlice(allocator, &.{
                                             .{ .operation = .{ .property = .{ .target = destination[0], .action = .acquire_custody } } },
@@ -1191,7 +1196,6 @@ pub const ReducedRelocations = struct {
                                     }
                                     const operand = graph.node(update.operand).content;
                                     if (operand == .choice_literal) {
-                                        const binding = update.binding orelse return error.UnsupportedBody;
                                         const variants = @import("../global/types.zig").variants(graph, operand.choice_literal.choice_type) orelse return error.UnsupportedBody;
                                         const variant_id = @intFromEnum(operand.choice_literal.variant);
                                         if (variant_id < variants.start or variant_id - variants.start >= variants.len) return error.UnsupportedBody;
@@ -1245,11 +1249,6 @@ pub const ReducedRelocations = struct {
                                         .operation = .{ .property = .{ .target = source[1], .action = .{ .require = true } } },
                                         .diagnostic = diagnostic,
                                     });
-                                    const binding = switch (graph.node(statement).content) {
-                                        .assignment => |assignment| assignment.binding,
-                                        .binding_declaration => |binding| binding,
-                                        else => return error.UnsupportedBody,
-                                    };
                                     for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
                                         for (layout) |origin| {
                                             if (origin.binding != from or origin.property.kind != .acquisition_receipt) continue;
@@ -1714,7 +1713,7 @@ pub const ReducedRelocations = struct {
             }
             var entry_operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer entry_operations.deinit(allocator);
-            for (ports.items[public_count..]) |property| {
+            for (ports.items[input_count..]) |property| {
                 switch (property.kind) {
                     .reference_origin => if (Property.isLexicalRegion(property.region)) {
                         try entry_operations.append(allocator, .{
@@ -1736,10 +1735,6 @@ pub const ReducedRelocations = struct {
                     }),
                     else => {},
                 }
-            }
-            for (ports.items[input_count..public_count]) |property| {
-                if (property.kind == .acquisition_receipt)
-                    try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_receipt } } });
             }
             var entry_stream: effect_instruction.Instruction.Cursor = .{ .remaining = entry_operations.items };
             var entry_effect = try identity.publishOnInterface(allocator, &entry_stream);
@@ -2269,7 +2264,7 @@ pub const ReducedRelocations = struct {
             binding: Graph.GlobalBindingId,
             operand: Site,
             prefix: []const Projection,
-            owner_move: bool,
+            owner_checked: bool,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
@@ -2283,7 +2278,7 @@ pub const ReducedRelocations = struct {
                     try path.appendSlice(allocator, leaf.projections);
                     break :projected path.items;
                 };
-                const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, operand, projections, owner_move);
+                const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, operand, projections, owner_checked);
                 try transportObservation(allocator, leaf.property.region, reference, operand, sites, operations);
             }
         }
@@ -2375,7 +2370,7 @@ pub const ReducedRelocations = struct {
             return resolveReferenceValue(graph, allocator, boundary, snapshots, expression, fields, false);
         }
 
-        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_move: bool) !ReferenceOperand {
+        fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_checked: bool) !ReferenceOperand {
             var reverse: std.ArrayList(Projection) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
@@ -2409,7 +2404,7 @@ pub const ReducedRelocations = struct {
                     current = try literalField(graph, current, projection);
                 },
                 .binding_use => |binding| {
-                    if (!owner_move and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
+                    if (!owner_checked and wholeOwnerResult(graph, graph.binding(binding).ty)) return error.UnsupportedBody;
 
                     for ([_][]const FlowPublication.Port{ boundary, boundary, snapshots.aggregate_ports }, [_]Property.Kind{ .generation, .reference_origin, .reference_origin }) |candidates, kind| {
                         for (candidates) |port| {
@@ -2566,11 +2561,14 @@ pub const ReducedRelocations = struct {
         // own unsupported effects when the flow is lowered.
         fn discoverFlow(self: *Publisher, function: Graph.GlobalFunctionId) anyerror!?*const FlowPublication {
             const previous = self.failure;
-            defer self.failure = previous;
-            return self.inferFlow(function) catch |err| {
-                if (unsupportedFlow(err) != null) return null;
-                return err;
+            const publication = self.inferFlow(function) catch |err| {
+                // Keep the callee location for failures that escape discovery.
+                if (unsupportedFlow(err) == null) return err;
+                self.failure = previous;
+                return null;
             };
+            self.failure = previous;
+            return publication;
         }
 
         fn appendCallReceiptPorts(
@@ -2926,7 +2924,7 @@ pub const ReducedRelocations = struct {
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
-            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
+            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations);
             try requireReadableObservation(allocator, reference, site, true, sites, operations);
         }
 
@@ -3011,7 +3009,7 @@ pub const ReducedRelocations = struct {
         ) anyerror!ReferenceOperand {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = switch (mode) {
-                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer),
+                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations),
                 .observe, .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
             };
             try requireLiveObservation(allocator, reference, site, mode, sites, operations);
@@ -3024,8 +3022,18 @@ pub const ReducedRelocations = struct {
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
             pointer: Site,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
         ) !ReferenceOperand {
             const base = try readBorrowBase(graph, pointer);
+            const place = try StorageOperand.resolvePlace(graph, base, null);
+            if (place == .direct and graph.node(place.direct).content == .binding_use) {
+                const binding = graph.node(place.direct).content.binding_use;
+                if (ownerRegion(boundary, snapshots.aggregate_ports, binding)) |region| {
+                    try appendAccessCheck(allocator, sites, operations, pointer, DiagnosticSite.read_occupancy_step, booleanCheck(region, .value_occupied));
+                    return resolveReferenceValue(graph, allocator, boundary, snapshots, base, &.{}, true);
+                }
+            }
             if (graph.node(base).content == .binding_use) {
                 const binding = graph.node(base).content.binding_use;
                 if (snapshots.coordinates.get(binding)) |region| {
