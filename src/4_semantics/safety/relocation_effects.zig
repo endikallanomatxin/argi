@@ -39,7 +39,13 @@ pub const ReducedRelocations = struct {
     };
 
     const Snapshots = struct {
-        coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty,
+        const Slot = struct {
+            region: u32,
+            // A stable reference can select within the observed storage.
+            // Keep the path in leaf-to-root order for further projection.
+            selection: ?struct { base: Site, reverse: []const Projection } = null,
+        };
+        coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Slot) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
         aggregate_ports: []const FlowPublication.Port = &.{},
 
@@ -50,7 +56,7 @@ pub const ReducedRelocations = struct {
     };
 
     fn snapshot(snapshots: *const Snapshots, binding: Graph.GlobalBindingId, region: u32) Property {
-        return .{ .region = snapshots.coordinates.get(binding) orelse region, .kind = .generation_snapshot };
+        return .{ .region = if (snapshots.coordinates.get(binding)) |slot| slot.region else region, .kind = .generation_snapshot };
     }
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
@@ -378,7 +384,7 @@ pub const ReducedRelocations = struct {
                         if (expression != .virtualize and expression != .binding_use and
                             graph.node(callProjection(graph, value).site).content != .function_call) continue;
                         const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(binding))) orelse return error.GraphTooLarge;
-                        try snapshots.coordinates.put(allocator, binding, region);
+                        try snapshots.coordinates.put(allocator, binding, .{ .region = region });
                         continue;
                     }
                 }
@@ -493,7 +499,7 @@ pub const ReducedRelocations = struct {
             for (input) |binding| {
                 if (!addressed.contains(binding) or value_shape.describe(graph, graph.binding(binding).ty) != .virtual) continue;
                 const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge);
-                try snapshots.coordinates.put(allocator, binding, region);
+                try snapshots.coordinates.put(allocator, binding, .{ .region = region });
                 try appendStoragePorts(allocator, &ports, region);
                 try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
             }
@@ -549,7 +555,7 @@ pub const ReducedRelocations = struct {
                     if (!locals.contains(local)) {
                         const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(local)) orelse return error.GraphTooLarge);
                         try locals.put(allocator, local, @intCast(ports.items.len));
-                        try snapshots.coordinates.put(allocator, local, region);
+                        try snapshots.coordinates.put(allocator, local, .{ .region = region });
                         try appendStoragePorts(allocator, &ports, region);
                         try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
                         if (borrowed_record or addressed_handle) {
@@ -575,7 +581,8 @@ pub const ReducedRelocations = struct {
                     }
                 }
                 const initializer = binding.initialization;
-                if (snapshots.coordinates.get(node.binding_declaration)) |region| {
+                if (snapshots.coordinates.get(node.binding_declaration)) |slot| {
+                    const region = slot.region;
                     if (value_shape.describe(graph, binding.ty) == .virtual) {
                         try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
                         for (referencePorts(region)) |property| {
@@ -615,10 +622,16 @@ pub const ReducedRelocations = struct {
                     const local = node.binding_declaration;
                     if (!snapshots.coordinates.contains(local)) {
                         const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
-                        try snapshots.coordinates.put(allocator, local, region);
                         const value = binding.initialization.?;
-                        const borrow = readBorrowBase(graph, value) catch value;
-                        if (borrow != value) {
+                        var slot: Snapshots.Slot = .{ .region = region };
+                        var reverse: std.ArrayList(Projection) = .empty;
+                        defer reverse.deinit(allocator);
+                        const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
+                        if (base != value) {
+                            slot.selection = .{ .base = base, .reverse = try paths.allocator().dupe(Projection, reverse.items) };
+                        }
+                        try snapshots.coordinates.put(allocator, local, slot);
+                        if (slot.selection != null) {
                             try ports.appendSlice(allocator, &referencePorts(region));
                         } else {
                             try ports.append(allocator, snapshot(&snapshots, local, region));
@@ -1418,7 +1431,7 @@ pub const ReducedRelocations = struct {
                                         if (path.storage_domain != null) return error.UnsupportedBody;
                                         const operand = try primitiveArgument(graph, formals, arguments, path.input_index);
                                         const address = if (path.projections.len == 0)
-                                            try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads)
+                                            try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads, null)
                                         else
                                             try resolveReference(graph, allocator, boundary.items, &snapshots, operand, path.projections);
                                         backing = address.bundle_region;
@@ -1756,9 +1769,10 @@ pub const ReducedRelocations = struct {
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &stream };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
                                 }
-                                if (snapshots.coordinates.get(local)) |region| {
+                                if (snapshots.coordinates.get(local)) |slot| {
+                                    const region = slot.region;
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
-                                    const base = try readBorrowBase(graph, initializer);
+                                    const base = if (slot.selection) |selection| selection.base else initializer;
                                     const source = try resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{});
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
@@ -2236,7 +2250,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn lexicalBindingRegion(snapshots: *const Snapshots, binding: Graph.GlobalBindingId) ?u32 {
-            const region = snapshots.coordinates.get(binding) orelse return null;
+            const region = (snapshots.coordinates.get(binding) orelse return null).region;
             return if (Property.isLexicalRegion(region)) region else null;
         }
 
@@ -2663,7 +2677,7 @@ pub const ReducedRelocations = struct {
                 },
                 .struct_field_access => {
                     if (!value_shape.Value.fromType(graph, ty).observesStorage()) return error.UnsupportedBody;
-                    _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads);
+                    _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads, null);
                     try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                 },
                 .choice_literal => |literal| {
@@ -2688,6 +2702,8 @@ pub const ReducedRelocations = struct {
             // A transported observation retains its own origin and backing
             // values independently of any known destination of a dereference.
             bundle_region: ?u32 = null,
+            // Only used to check overlapping fields, never as the target.
+            container: ?u32 = null,
 
             fn originProperty(self: ReferenceOperand) ?Property {
                 const bundle = self.bundle_region orelse return null;
@@ -3580,13 +3596,14 @@ pub const ReducedRelocations = struct {
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
-            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations);
+            var path: std.ArrayList(Projection) = .empty;
+            defer path.deinit(allocator);
+            const capture: ProjectionBuffer = .{ .allocator = allocator, .reverse = &path };
+            _ = try StorageOperand.resolvePlace(graph, site, capture);
+            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations, capture);
             try requireObservationAccess(allocator, reference, site, .{ .value = writable }, sites, operations);
             for (boundary) |root| {
-                if (root.property.region != reference.region or root.property.kind != .generation or root.projections.len != 0) continue;
-                var path: std.ArrayList(Projection) = .empty;
-                defer path.deinit(allocator);
-                _ = try StorageOperand.resolvePlace(graph, site, .{ .allocator = allocator, .reverse = &path });
+                if (root.property.region != (reference.container orelse reference.region) or root.property.kind != .generation or root.projections.len != 0) continue;
                 std.mem.reverse(Projection, path.items);
                 try requireIntact(allocator, graph, boundary, root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
                 break;
@@ -3684,7 +3701,7 @@ pub const ReducedRelocations = struct {
         ) anyerror!ReferenceOperand {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = switch (mode) {
-                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations),
+                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations, null),
                 .observe, .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
             };
             try requireLiveObservation(allocator, reference, site, mode, sites, operations);
@@ -3699,8 +3716,10 @@ pub const ReducedRelocations = struct {
             pointer: Site,
             sites: *std.ArrayList(DiagnosticSite),
             operations: *std.ArrayList(effect_instruction.Instruction),
+            capture: ?ProjectionBuffer,
         ) !ReferenceOperand {
-            const base = try readBorrowBase(graph, pointer);
+            const base = try borrowRoot(graph, pointer, .read_only, capture);
+            if (base != pointer and capture == null) return error.UnsupportedBody;
             const place = try StorageOperand.resolvePlace(graph, base, null);
             if (place == .direct and graph.node(place.direct).content == .binding_use) {
                 const binding = graph.node(place.direct).content.binding_use;
@@ -3711,32 +3730,39 @@ pub const ReducedRelocations = struct {
             }
             if (graph.node(base).content == .binding_use) {
                 const binding = graph.node(base).content.binding_use;
-                if (snapshots.coordinates.get(binding)) |region| {
-                    const initializer = graph.binding(binding).initialization orelse return error.UnsupportedBody;
-                    if (try readBorrowBase(graph, initializer) != initializer) return .{
-                        .region = region,
-                        .observation = snapshot(snapshots, binding, region),
-                        .bundle_region = region,
-                    };
+                if (snapshots.coordinates.get(binding)) |slot| {
+                    if (slot.selection) |selection| {
+                        const root = try resolveReference(graph, allocator, boundary, snapshots, selection.base, &.{});
+                        // A consumer that cannot retain the projection must
+                        // not interpret this observation as the container.
+                        const path = capture orelse return error.UnsupportedBody;
+                        try path.reverse.appendSlice(path.allocator, selection.reverse);
+                        return .{
+                            .region = slot.region,
+                            .observation = snapshot(snapshots, binding, slot.region),
+                            .bundle_region = slot.region,
+                            .container = root.region,
+                        };
+                    }
                 }
             }
             return resolveReference(graph, allocator, boundary, snapshots, base, &.{});
         }
 
-        fn readBorrowBase(graph: *const Graph.GlobalSemanticGraph, pointer: Site) !Site {
-            return borrowFootprint(graph, pointer, .read_only);
-        }
-
         // A whole-place footprint suffices for checking access. It cannot
         // identify the selected field for mutation or observation transport.
         fn borrowFootprint(graph: *const Graph.GlobalSemanticGraph, pointer: Site, permission: @import("../primitives/schema.zig").PointerMutability) !Site {
+            return borrowRoot(graph, pointer, permission, null);
+        }
+
+        fn borrowRoot(graph: *const Graph.GlobalSemanticGraph, pointer: Site, permission: ?@import("../primitives/schema.zig").PointerMutability, capture: ?ProjectionBuffer) !Site {
             var base = pointer;
             while (graph.node(base).content == .address_of) {
-                const storage = try StorageOperand.resolvePlace(graph, graph.node(base).content.address_of, null);
+                const storage = try StorageOperand.resolvePlace(graph, graph.node(base).content.address_of, capture);
                 if (storage != .indirect) break;
                 const ty = graph.node(base).ty orelse return error.UnsupportedBody;
                 const shape = value_shape.describe(graph, ty);
-                if (shape != .reference or shape.reference.mutability != permission) return error.UnsupportedBody;
+                if (shape != .reference or (permission != null and shape.reference.mutability != permission.?)) return error.UnsupportedBody;
                 base = storage.indirect;
             }
             return base;

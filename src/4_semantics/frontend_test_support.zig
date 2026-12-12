@@ -2736,7 +2736,7 @@ test "production compositional safety requires a live opaque anchor without reti
 test "production compositional safety consumes only the projected owner" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
-    const prefix =
+    const declaration =
         \\Item := (.counter: $&Int32, .digit: Int32)
         \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
         \\    self&.counter& = self&.counter& * 10 + self&.digit
@@ -2744,9 +2744,8 @@ test "production compositional safety consumes only the projected owner" {
         \\Pair := (.left: Item, .right: Item)
         \\destroy_left := (.p: $&Pair) -> () { deinit(.self = $&p&.left) }
         \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
-        \\    alias ::= self
-        \\    destroy_left(.p = self)
     ;
+    const prefix = declaration ++ "\n    alias ::= self\n    destroy_left(.p = self)";
     const suffix =
         \\    deinit(.self = $&self&.right)
         \\})
@@ -2765,6 +2764,18 @@ test "production compositional safety consumes only the projected owner" {
         .name = "field_cleanup_order",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= alias&.right.digit\n" ++ suffix }},
     }, .{}));
+    const use_projection = "\n    destroy_left(.p = self)\n    read ::= alias&.digit\n" ++ suffix;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "field_cleanup_borrowed_sibling",
+        .files = &.{.{ .path = "main.rg", .code = declaration ++ "\n    alias ::= &self&.right" ++ use_projection }},
+    }, .{}));
+    inline for (.{ .{ "readonly", "&" }, .{ "mutable", "$&" } }) |borrow| {
+        _ = try environment.check(.{
+            .name = "field_cleanup_borrowed_" ++ borrow[0],
+            .files = &.{.{ .path = "main.rg", .code = declaration ++ "\n    alias ::= " ++ borrow[1] ++ "self&.left" ++ use_projection }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
     inline for (.{
         .{ "double", "deinit(.self = $&self&.left)", "cannot destroy a value in an empty slot" },
         .{ "read", "read ::= alias&.left.digit", "cannot read an uninitialized value" },
