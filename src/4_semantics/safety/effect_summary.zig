@@ -1734,7 +1734,7 @@ pub const EffectSummary = struct {
             if (ordinal < origins.len and origins[ordinal] != null) {
                 if (ordinal >= input_count or index != symbolic_storage or prefix == null)
                     return error.InvalidInterface;
-                if (self.has_normal_exit and !self.exitPreservesEntry(ordinal))
+                if (self.has_normal_exit and !self.supportsSelectedInput(ordinal))
                     return error.UnsupportedBody;
                 continue;
             }
@@ -1919,8 +1919,10 @@ pub const EffectSummary = struct {
                 try changed.getPtr(ports[port].kind).append(allocator, port);
             }
         }
+        var selection_cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+        defer selection_cache.deinit(allocator);
         for (ports, 0..) |property, index| {
-            const output = exits[index] orelse build: {
+            var output = exits[index] orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
                 var value = if (prefix) |effect|
                     prior.root(effect.outputs.items[index])
@@ -1937,6 +1939,25 @@ pub const EffectSummary = struct {
                     } });
                 }
                 break :build value;
+            };
+            if (property.kind == .occupancy) if (call) |options| {
+                for (options.origins, 0..) |maybe_origin, formal| {
+                    const origin = maybe_origin orelse continue;
+                    if (self.ports[formal].kind != .occupancy or self.exitPreservesEntry(formal)) continue;
+                    std.debug.assert(self.exitIsBooleanConstant(formal, true));
+                    const caller = prefix.?;
+                    const coordinates = &caller.interface_owner.?.coordinates.?;
+                    const origin_port = coordinates.get(origin) orelse return error.InvalidInterface;
+                    const versions: StorageVersions = .{ .exits = caller.outputs.items, .copy = &prior };
+                    output = try mapDecisionLeaves(&builder, allocator, versions.at(origin_port), StorageSelection{
+                        .selection = .{ .initialize = @intCast(index) },
+                        .versions = versions,
+                        .coordinates = coordinates,
+                        .missing = output,
+                        .require_storage = true,
+                    }, &selection_cache);
+                    selection_cache.clearRetainingCapacity();
+                }
             };
             try builder.appendOutput(allocator, output);
         }
@@ -2051,13 +2072,17 @@ pub const EffectSummary = struct {
         versions: StorageVersions,
         coordinates: *const Coordinates,
         missing: ?Id,
+        require_storage: bool = false,
 
         fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             const selection = self.selection;
             const versions = self.versions;
             const coordinates = self.coordinates;
             const missing = self.missing;
-            const region = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return missing orelse error.UnsupportedBody;
+            const region = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse {
+                if (self.require_storage) return error.UnsupportedBody;
+                return missing orelse error.UnsupportedBody;
+            };
             const kind = switch (selection) {
                 .read => |property| property,
                 .identity => .reference_origin,
@@ -3520,6 +3545,13 @@ pub const EffectSummary = struct {
                 return true;
         }
         return false;
+    }
+
+    // A selected initialization is monotone and can reuse the same
+    // occupancy update as an indirect assignment.
+    pub fn supportsSelectedInput(self: *const EffectSummary, port: usize) bool {
+        return self.exitPreservesEntry(port) or
+            (self.ports[port].kind == .occupancy and self.exitIsBooleanConstant(port, true));
     }
 
     pub fn exitPreservesEntryControl(self: *const EffectSummary, output: usize, input: usize) bool {

@@ -3952,6 +3952,41 @@ test "production compositional safety writes through a selected observation" {
     });
 }
 
+test "production compositional safety initializes storage selected by a call argument" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Handle := (.reference: $&Int32)
+        \\select_handle := (.left: $&Int32, .right: $&Int32, .flag: Bool) -> (.result: Handle) {
+        \\    if flag { result = (.reference = left) } else { result = (.reference = right) }
+        \\}
+        \\initialize := (.target: $&Int32) -> () { target& = 42 }
+        \\probe := (.flag: Bool) -> (.result: Int32) {
+        \\    left :: Int32
+        \\    right :: Int32
+        \\    selected := select_handle($&left, $&right, flag)
+    ;
+    const initialize = "\n    initialize(selected.reference)";
+    const entry = "\n}\nmain := () -> (.status_code: Int32) { status_code = probe(false) }\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "initialize_selected_storage_through_call",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ initialize ++ "\n    result = selected.reference&" ++ entry }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "selected_call_does_not_initialize_unselected_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ initialize ++ "\n    result = left" ++ entry }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "selected_call_cannot_initialize_expired_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ initialize ++
+            "\n    destination :: Int32\n    relocate(.source = $&right, .destination = $&destination)" ++
+            initialize ++ "\n    result = 0" ++ entry }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety evaluates completed record fields under lexical assumptions" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

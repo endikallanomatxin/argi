@@ -892,7 +892,9 @@ pub const ReducedRelocations = struct {
                                 for (alternatives) |*alternative| {
                                     if (alternative.has_normal_exit) {
                                         for (formal_inputs, 0..) |_, port| {
-                                            if (!alternative.exitPreservesEntry(port)) return error.UnsupportedBody;
+                                            if (selected_origins.items[port] != null) {
+                                                if (!alternative.supportsSelectedInput(port)) return error.UnsupportedBody;
+                                            } else if (!alternative.exitPreservesEntry(port)) return error.UnsupportedBody;
                                         }
                                     }
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
