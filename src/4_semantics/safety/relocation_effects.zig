@@ -2919,7 +2919,7 @@ pub const ReducedRelocations = struct {
             const accesses = registry.memoryAccesses(function.safety_primitive) orelse return null;
             if ((transfer.value != .reference_copy and transfer.value != .reference_view) or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
                 !registry.preservesReferenceStorage(graph, function)) return null;
-            const arguments = relocation.completedArguments(graph, call.input) catch return null;
+            const arguments = selectedCallArguments(graph, call.input, function.input) catch return null;
             return if (arguments.len == 1) arguments[0].value else null;
         }
 
@@ -3205,8 +3205,8 @@ pub const ReducedRelocations = struct {
                         const reference = if (source) |src| resolved: {
                             const projection = callProjection(graph, src.site);
                             const producer = graph.node(projection.site).content;
-                            if (producer == .function_call and projection.index == 0 and graph.function(producer.function_call.callee).safety_primitive == .none) {
-                                try self.requireConstructedResult(producer.function_call.callee);
+                            if (producer == .function_call and graph.function(producer.function_call.callee).safety_primitive == .none) {
+                                try self.requireConstructedResult(producer.function_call.callee, projection.index);
                                 break :resolved null;
                             }
                             break :resolved try resolveStoredObservation(graph, allocator, boundary, snapshots, src.site, src.path, prefix.len != 0 or wholeOwnerResult(graph, graph.binding(binding).ty));
@@ -3299,10 +3299,19 @@ pub const ReducedRelocations = struct {
         // A closed result needs no temporary storage when all reachable
         // checks are discharged and its ports have the construction defaults.
         // In particular a numeric address cannot synthesize an observation.
-        fn requireConstructedResult(self: *Publisher, function: Graph.GlobalFunctionId) !void {
+        fn requireConstructedResult(self: *Publisher, function: Graph.GlobalFunctionId, selected: ?u32) !void {
             const publication = try self.inferFlow(function);
-            if (publication.inputs.len != 0 or publication.results.len != 1 or publication.outputs.len == 0)
+            if (publication.inputs.len != 0 or publication.results.len == 0 or publication.outputs.len == 0)
                 return error.UnsupportedBody;
+            // Only a destination receiving this result can take custody.
+            // A plain read evaluates all arguments but receives no resources.
+            const destination = if (selected) |index| blk: {
+                if (index >= publication.results.len) return error.UnsupportedBody;
+                break :blk publication.results[index];
+            } else null;
+            for (publication.outputs) |port| {
+                if (port.binding != destination and port.property.kind.requiresDisposition()) return error.UnsupportedBody;
+            }
             var returns = false;
             for (publication.effects.effects.items) |*effect| {
                 if (effect.checks.items.len != 0) return error.UnsupportedBody;
@@ -3330,11 +3339,11 @@ pub const ReducedRelocations = struct {
         ) !void {
             const projection = callProjection(graph, expression);
             const node = graph.node(projection.site).content;
-            if (projection.index != 0 or node != .function_call) return error.UnsupportedBody;
+            if (node != .function_call) return error.UnsupportedBody;
             const call = node.function_call;
             if (call.callee_value != null or graph.function(call.callee).safety_primitive != .none) return error.UnsupportedBody;
-            try self.requireConstructedResult(call.callee);
-            for (try relocation.completedArguments(graph, call.input)) |argument|
+            try self.requireConstructedResult(call.callee, projection.index);
+            for (try selectedCallArguments(graph, call.input, graph.function(call.callee).input)) |argument|
                 try self.requirePlainValue(allocator, graph, argument.value, inputs, boundary, snapshots, locals, ports, sites, operations);
         }
 
@@ -3401,21 +3410,21 @@ pub const ReducedRelocations = struct {
                             _ = try selectedCallArguments(graph, call.input, callee.input);
                             continue;
                         }
-                        if (callee.output.len != 1) return error.UnsupportedBody;
+                        if (callee.output.len == 0) return error.UnsupportedBody;
                         switch (callee.safety_primitive) {
-                            .none => try self.requireConstructedResult(call.callee),
+                            .none => try self.requireConstructedResult(call.callee, null),
                             .prepare_storage_metadata => {
                                 // Both backends return zero without accessing memory.
                                 // Argument evaluation remains observable.
                                 const element = try @import("../global/types.zig").storageParticipant(graph, call.callee);
                                 if (!value_shape.isPlainValue(graph, element)) return error.UnsupportedBody;
-                                for (try relocation.completedArguments(graph, call.input)) |argument|
+                                for (try selectedCallArguments(graph, call.input, callee.input)) |argument|
                                     try self.lowerArgument(allocator, graph, argument.value, inputs, boundary, snapshots, locals, ports, sites, operations);
                                 continue;
                             },
                             else => return error.UnsupportedBody,
                         }
-                        const arguments = try relocation.completedArguments(graph, call.input);
+                        const arguments = try selectedCallArguments(graph, call.input, callee.input);
                         var remaining = arguments.len;
                         while (remaining != 0) {
                             remaining -= 1;

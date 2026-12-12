@@ -4458,3 +4458,26 @@ test "compositional moves consume by-value argument slots exactly once" {
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
 }
+
+test "compositional result projections evaluate selected arguments under lexical assumptions" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\main := () -> () {
+        \\    value :: UIntNative = 1
+        \\    assume value
+    ;
+    const suffix =
+        \\    if source == integer_limits(.value = value).maximum { abort }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "project_numeric_limits",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    source ::= value\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "project_limits_after_move",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    source ::= ~value\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
