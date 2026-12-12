@@ -1171,6 +1171,27 @@ pub const EffectSummary = struct {
             try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
         }
 
+        fn callEntry(self: *Builder, allocator: std.mem.Allocator, prefix: ?*const EffectSummary, prior: *const TermCopy, port: u32) !Id {
+            if (prefix) |effect| return prior.root(effect.outputs.items[port]);
+            return self.intern(allocator, .{ .input = port });
+        }
+
+        fn requireVacantStorage(self: *Builder, allocator: std.mem.Allocator, backing: Id, occupancy: Id, custody: Id, diagnostic: DiagnosticId) !bool {
+            for ([_]Id{ backing, occupancy }) |term| {
+                if (!try self.recordCheck(allocator, .{
+                    .operand = term,
+                    .expected = false,
+                    .origin = diagnostic,
+                })) return false;
+            }
+            return self.recordCheck(allocator, .{
+                .operand = custody,
+                .other = try self.intern(allocator, .vacant_custody),
+                .expected = true,
+                .origin = diagnostic,
+            });
+        }
+
         fn openStorage(self: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, region: u32, writable: bool) !void {
             const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
             try self.write(allocator, generation, .generation, try self.fresh(allocator));
@@ -1465,19 +1486,13 @@ pub const EffectSummary = struct {
                     const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
                     if (!try builder.checkReceipt(allocator, receipt, true, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
-                    for ([_]u32{ backing, occupancy }) |slot| {
-                        if (!try builder.recordCheck(allocator, .{
-                            .operand = try builder.read(allocator, slot, ports),
-                            .expected = false,
-                            .origin = storage.vacant,
-                        })) return builder.sealTerminal(allocator);
-                    }
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = try builder.read(allocator, custody, ports),
-                        .other = try builder.intern(allocator, .vacant_custody),
-                        .expected = true,
-                        .origin = storage.vacant,
-                    })) return builder.sealTerminal(allocator);
+                    if (!try builder.requireVacantStorage(
+                        allocator,
+                        try builder.read(allocator, backing, ports),
+                        try builder.read(allocator, occupancy, ports),
+                        try builder.read(allocator, custody, ports),
+                        storage.vacant,
+                    )) return builder.sealTerminal(allocator);
 
                     // Retain the identity in a non-consumable property
                     // before clearing the slot that granted authorization.
@@ -1916,39 +1931,37 @@ pub const EffectSummary = struct {
             return builder.seal(allocator);
         };
         if (call) |results| {
+            var scratch: ?Coordinates = null;
+            defer if (scratch) |*index| index.deinit(allocator);
             for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
                 if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) continue;
                 const origin = results.diagnostic orelse return error.MissingReceiptVacancyDiagnostic;
-                const kind = if (formal.kind == .acquisition_receipt) Property.Kind.acquisition_receipt else .custody;
-                const property: Property = .{ .region = ports[actual].region, .kind = kind };
-                const slot = if (kind == .acquisition_receipt) actual else for (ports, 0..) |candidate, index| {
-                    if (std.meta.eql(property, candidate)) break @as(u32, @intCast(index));
-                } else return error.InvalidInterface;
-                if (kind == .custody) for ([_]Property.Kind{ .backing_valid, .occupancy }) |required| {
-                    const coordinate = for (ports, 0..) |candidate, index| {
-                        if (candidate.region == property.region and candidate.kind == required)
-                            break @as(u32, @intCast(index));
-                    } else return error.InvalidInterface;
-                    const valid = if (prefix) |effect|
-                        prior.root(effect.outputs.items[coordinate])
-                    else
-                        try builder.intern(allocator, .{ .input = coordinate });
+                if (formal.kind == .acquisition_receipt) {
+                    const entry = try builder.callEntry(allocator, prefix, &prior, actual);
                     if (!try builder.recordCheck(allocator, .{
-                        .operand = valid,
-                        .expected = false,
+                        .operand = entry,
+                        .other = try builder.intern(allocator, .absent_receipt),
+                        .expected = true,
                         .origin = origin,
                     })) return builder.sealTerminal(allocator);
-                };
-                const entry = if (prefix) |effect|
-                    prior.root(effect.outputs.items[slot])
-                else
-                    try builder.intern(allocator, .{ .input = slot });
-                if (!try builder.recordCheck(allocator, .{
-                    .operand = entry,
-                    .other = try builder.intern(allocator, if (kind == .acquisition_receipt) .absent_receipt else .vacant_custody),
-                    .expected = true,
-                    .origin = origin,
-                })) return builder.sealTerminal(allocator);
+                } else {
+                    const kinds = [_]Property.Kind{ .backing_valid, .occupancy, .custody };
+                    var terms: [kinds.len]Id = undefined;
+                    const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
+                        if (owner.coordinates == null)
+                            owner.coordinates = try indexPorts(owner.lifetime.allocator, ports);
+                        break :indexed &owner.coordinates.?;
+                    } else transient: {
+                        if (scratch == null) scratch = try indexPorts(allocator, ports);
+                        break :transient &scratch.?;
+                    };
+                    for (kinds, &terms) |kind, *term| {
+                        const port = coordinates.get(.{ .region = ports[actual].region, .kind = kind }) orelse return error.InvalidInterface;
+                        term.* = try builder.callEntry(allocator, prefix, &prior, port);
+                    }
+                    if (!try builder.requireVacantStorage(allocator, terms[0], terms[1], terms[2], origin))
+                        return builder.sealTerminal(allocator);
+                }
             }
         }
         const exits = try allocator.alloc(?Id, ports.len);
@@ -8144,6 +8157,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = result_vacancy }, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
     caller_input[binding[4]] = .{ .boolean = false };
     caller_input[binding[3]] = .{ .boolean = true };
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = result_vacancy }, try publishing_call.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
 
     var renewal = try EffectSummary.publish(allocator, &renew, &ports);
