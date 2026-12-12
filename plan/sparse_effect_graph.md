@@ -2436,7 +2436,16 @@ preserves the captured versions. Loading through it compares those versions
 with current storage before checking occupancy and access authority.
 
 For a stable borrow into an owned field, the graph now carries both the
-parent observation and a field version. A descendant such as left.digit
+parent snapshot and a pair of terms for the selected owner. Its origin
+names the field's version coordinate. Its observed version holds the
+value read from that coordinate at capture. Copies transport the pair
+from their producer. At a use with a statically resolved target, the
+graph checks the expected position and version independently. Matching
+tokens alone cannot establish that the consumer selected the right field.
+The position check reduces by the same identity rules as other graph
+checks, including after substitution.
+
+A descendant such as left.digit
 depends on left. A move transfers custody without transferring the place's
 version. Reinitializing a vacant field produces a fresh version and updates
 only the writing observation. An older observation must fail even though
@@ -2457,4 +2466,4 @@ identity reduces to a constant. A path through a stored reference loads
 its observation before continuing. Substitution may identify two bases,
 so independent field writes require layout evidence or a symbolic overlap
 condition. Once these terms are available, remove the saved selection
-paths and the separate resolution of destructor receiver addresses.
+paths. Destructor dependencies and custody already use the same path.

@@ -1918,7 +1918,9 @@ pub const ReducedRelocations = struct {
                                         else
                                             selection.source orelse return error.UnsupportedBody;
                                         if (slot.copy_from == null) try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
-                                        if (selection.owner) |field| source.field_version = slot.copy_from orelse field.region;
+                                        if (slot.copy_from == null) {
+                                            if (selection.owner) |field| source.projection = fieldVersion(field.region);
+                                        }
                                         try transportObservation(allocator, region, source, initializer, &sites, &operations);
                                     } else {
                                         const source = try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{});
@@ -2483,6 +2485,11 @@ pub const ReducedRelocations = struct {
 
         fn checkSelection(allocator: std.mem.Allocator, slot: Snapshots.Slot, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const field = slot.selection.?.owner orelse return;
+            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, .{
+                .target = .{ .region = slot.region, .kind = .reference_origin },
+                .other = fieldVersion(field.region),
+                .action = .require_location,
+            });
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, .{
                 .target = fieldVersion(field.region),
                 .other = fieldVersion(slot.region),

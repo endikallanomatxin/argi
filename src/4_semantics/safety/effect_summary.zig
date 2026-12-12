@@ -1587,17 +1587,25 @@ pub const EffectSummary = struct {
 
                     // Read the complete source before replacing any destination
                     // component. Even self-assignment preserves an old version.
-                    const origin = if (source.originProperty()) |property|
-                        try builder.read(allocator, coordinates.get(property) orelse return error.InvalidInterface, ports)
-                    else
-                        try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .generation }) orelse return error.InvalidInterface });
-                    const version = try builder.read(allocator, coordinates.get(source.observation) orelse return error.InvalidInterface, ports);
                     const field = coordinates.get(.{ .region = destination, .kind = .value_generation });
-                    if ((field != null) != (source.field_version != null)) return error.InvalidInterface;
-                    if (field) |target| {
-                        const observed = coordinates.get(.{ .region = source.field_version.?, .kind = .value_generation }) orelse return error.InvalidInterface;
-                        try builder.write(allocator, target, .value_generation, try builder.read(allocator, observed, ports));
-                    }
+                    const version = try builder.read(allocator, coordinates.get(source.observation) orelse return error.InvalidInterface, ports);
+                    var selected: ?u32 = null;
+                    const origin = if (source.originProperty()) |property| copy: {
+                        if (source.projection != null) return error.InvalidProperty;
+                        selected = coordinates.get(.{ .region = property.region, .kind = .value_generation });
+                        break :copy try builder.read(allocator, coordinates.get(property) orelse return error.InvalidInterface, ports);
+                    } else name: {
+                        // A projection names its own position. The parent
+                        // snapshot still bounds its lifetime independently.
+                        const position = source.projection orelse Property{ .region = source.region, .kind = .generation };
+                        if (source.projection != null and position.kind != .value_generation) return error.InvalidProperty;
+                        const cell = coordinates.get(position) orelse return error.InvalidInterface;
+                        if (source.projection != null) selected = cell;
+                        break :name try builder.intern(allocator, .{ .storage_identity = cell });
+                    };
+                    if ((field != null) != (selected != null)) return error.InvalidInterface;
+                    if (field) |target|
+                        try builder.write(allocator, target, .value_generation, try builder.read(allocator, selected.?, ports));
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ origin, version, if (capture) .yes else live }) |kind, value| {
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
                         try builder.write(allocator, target, kind, value);
@@ -1769,14 +1777,16 @@ pub const EffectSummary = struct {
                     if (operation.action == .consume_receipt)
                         try builder.write(allocator, port, property.kind, try builder.intern(allocator, .absent_receipt));
                 },
-                .require_identity => |expected| {
+                .require_identity, .require_location => {
+                    const location = operation.action == .require_location;
+                    const expected = location or operation.action.require_identity;
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const other = coordinates.get(operation.other.?) orelse return error.InvalidInterface;
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.read(allocator, port, ports),
                         .expected = expected,
                         .origin = instruction.diagnostic,
-                        .other = try builder.read(allocator, other, ports),
+                        .other = if (location) try builder.intern(allocator, .{ .storage_identity = other }) else try builder.read(allocator, other, ports),
                     })) return builder.sealTerminal(allocator);
                 },
             }
@@ -2641,7 +2651,7 @@ pub const EffectSummary = struct {
             if (staged and current.has_normal_exit) {
                 for (access.use.write.operands) |operand| switch (operand.operation) {
                     .property => |property| switch (property.action) {
-                        .require, .require_identity, .require_available => {},
+                        .require, .require_identity, .require_location, .require_available => {},
                         else => return error.UnsupportedProjection,
                     },
                     .access_observation => |nested| if (nested.use == .write) return error.UnsupportedProjection,
@@ -3189,7 +3199,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_identity, .require_available => {},
+                .require, .require_identity, .require_location, .require_available => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -9442,5 +9452,45 @@ test "compositional projection reconstructs all reflected writes under late alia
         var result: [3]bool = undefined;
         try std.testing.expectEqual(null, restored.apply(&regions, &.{ true, true, true }, &result));
         try std.testing.expectEqual([3]bool{ false, false, regions[2] == 2 }, result);
+    }
+}
+
+test "compositional projected observations distinguish position from version across copies" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation_snapshot }, .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 1, .kind = .value_generation },    .{ .region = 2, .kind = .value_generation },
+        .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
+        .{ .region = 3, .kind = .backing_valid },       .{ .region = 3, .kind = .value_generation },
+        .{ .region = 4, .kind = .reference_origin },    .{ .region = 4, .kind = .generation_snapshot },
+        .{ .region = 4, .kind = .backing_valid },       .{ .region = 4, .kind = .value_generation },
+    };
+    const wrong: DiagnosticId = @enumFromInt(0);
+    const stale: DiagnosticId = @enumFromInt(1);
+    var use: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .observe = .{ .source = .stored(3), .destination = 4 } } },
+        .{ .operation = .{ .property = .{ .target = ports[8], .action = .require_location, .other = ports[2] } }, .diagnostic = wrong },
+        .{ .operation = .{ .property = .{ .target = ports[11], .action = .{ .require_identity = true }, .other = ports[2] } }, .diagnostic = stale },
+    } };
+    var consumer = try EffectSummary.publishInstructions(a, &ports, &use);
+    defer consumer.deinit(a);
+    const token: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const live: EffectSummary.Value = .{ .boolean = true };
+    const input = [_]EffectSummary.Value{ token, live, token, token, .absent_observation, token, live, token, .absent_observation, token, live, token };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    for (0..4) |bits| {
+        const sibling = bits & 1 != 0;
+        const renew = bits & 2 != 0;
+        const capture = [_]elementary.Instruction{
+            .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[0], .projection = ports[if (sibling) 3 else 2] }, .destination = 3 } } },
+            .{ .operation = .{ .property = .{ .target = ports[2], .action = .fresh } } },
+        };
+        var stream: elementary.Instruction.Cursor = .{ .remaining = capture[0..if (renew) @as(usize, 2) else 1] };
+        var producer = try EffectSummary.publishInstructions(a, &ports, &stream);
+        defer producer.deinit(a);
+        var effect = try producer.then(a, &consumer);
+        defer effect.deinit(a);
+        const expected: EffectSummary.Outcome = if (sibling) .{ .failure = wrong } else if (renew) .{ .failure = stale } else .normal;
+        try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &.{ 0, 0, 1, 2, 3, 3, 3, 3, 4, 4, 4, 4 }, &input, &output, 1));
     }
 }

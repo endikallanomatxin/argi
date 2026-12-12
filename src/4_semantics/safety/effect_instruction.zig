@@ -107,7 +107,8 @@ pub const ObservationSource = struct {
     region: u32,
     observation: Property,
     bundle_region: ?u32 = null,
-    field_version: ?u32 = null,
+    /// Only for a new selection. Copies inherit both identity and version.
+    projection: ?Property = null,
 
     pub fn originProperty(self: ObservationSource) ?Property {
         return .{ .region = self.bundle_region orelse return null, .kind = .reference_origin };
@@ -142,6 +143,7 @@ pub const Action = union(enum) {
     clear_custody,
     set_historical_custody: HistoricalCustody,
     require_identity: bool,
+    require_location,
 };
 
 pub const Instruction = struct {
@@ -168,9 +170,11 @@ pub const Instruction = struct {
         pub fn validate(self: PropertyOperation) error{InvalidProperty}!void {
             const target = self.target.kind;
             const source = self.operand().kind;
-            if ((self.action == .require_identity) != (self.other != null))
+            if ((self.action == .require_identity or self.action == .require_location) != (self.other != null))
                 return error.InvalidProperty;
             switch (self.action) {
+                .require_location => if (target != .reference_origin or self.source != null or
+                    (self.other.?.kind != .generation and self.other.?.kind != .value_generation)) return error.InvalidProperty,
                 .require_identity => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
                 .fresh => if (target != source or (target != .generation and target != .value_generation and target != .acquisition_receipt)) return error.InvalidProperty,
