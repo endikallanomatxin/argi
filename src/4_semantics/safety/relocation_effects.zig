@@ -237,12 +237,40 @@ pub const ReducedRelocations = struct {
 
             var receipt_nodes = body_nodes.keyIterator();
             while (receipt_nodes.next()) |site| {
-                const demand = (try storageCapabilityOperand(graph, site.*)) orelse continue;
+                const node = graph.node(site.*).content;
+                if (node != .function_call or node.function_call.callee_value != null) continue;
+                const call = node.function_call;
+                const callee = graph.function(call.callee);
+                const transfer = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
+                const demand = transfer.requires_storage_input orelse transfer.consumes_storage_input;
+                if (demand == null and callee.safety_primitive != .none) continue;
+                const arguments = selectedCallArguments(graph, call.input, callee.input) catch continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
-                const binding = (try capabilityPlace(graph, allocator, demand, &path)) orelse continue;
-                if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) == null) continue;
-                try appendReceiptPort(allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
+                var publication: ?*const FlowPublication = null;
+                for (arguments, 0..) |argument, index| {
+                    if (demand != null and demand.? != index) continue;
+                    path.clearRetainingCapacity();
+                    const binding = (try capabilityPlace(graph, allocator, argument.value, &path)) orelse continue;
+                    if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) == null) continue;
+                    if (demand != null) {
+                        try appendReceiptPort(allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
+                        continue;
+                    }
+                    // Pull only demanded linear leaves through the actual argument.
+                    // A plain scalar copy does not itself mint a receipt.
+                    const ty = graph.node(argument.value).ty orelse continue;
+                    if (value_shape.describe(graph, ty) == .reference) continue;
+                    if (publication == null) publication = try self.discoverFlow(call.callee) orelse break;
+                    const prefix = path.items.len;
+                    for (publication.?.inputs) |formal| {
+                        if (formal.property.kind != .acquisition_receipt) continue;
+                        if (!std.mem.eql(u8, graph.text(graph.binding(formal.binding).name), graph.text(argument.name))) continue;
+                        path.shrinkRetainingCapacity(prefix);
+                        try path.appendSlice(allocator, formal.projections);
+                        try appendReceiptPort(allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
+                    }
+                }
             }
             const input_count = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
@@ -736,11 +764,9 @@ pub const ReducedRelocations = struct {
                                     continue;
                                 }
                                 if (formal.property.kind == .acquisition_receipt) {
-                                    const moved = try moveBinding(graph, argument);
-                                    const actual = findValuePort(value_ports.items, moved, formal.projections, .acquisition_receipt) orelse
-                                        findValuePort(boundary.items, moved, formal.projections, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
+                                    const actual = try resolveCapability(graph, allocator, argument, formal.projections, &acquisitions, boundary.items, value_ports.items);
                                     slot.* = for (ports.items, 0..) |property, coordinate| {
-                                        if (std.meta.eql(property, actual.property)) break @intCast(coordinate);
+                                        if (std.meta.eql(property, actual)) break @intCast(coordinate);
                                     } else return error.InvalidInterface;
                                     continue;
                                 }
@@ -1086,7 +1112,7 @@ pub const ReducedRelocations = struct {
                                     }
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
-                                        const receipt = try resolveCapability(graph, allocator, demand, &acquisitions, boundary.items, value_ports.items);
+                                        const receipt = try resolveCapability(graph, allocator, demand, &.{}, &acquisitions, boundary.items, value_ports.items);
                                         try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.receipt_required_step, .{
                                             .target = receipt,
                                             .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_receipt = true },
@@ -2492,6 +2518,17 @@ pub const ReducedRelocations = struct {
             return valueFact(graph, ty) == .initialization;
         }
 
+        // Boundary discovery is speculative. Reachable calls report their
+        // own unsupported effects when the flow is lowered.
+        fn discoverFlow(self: *Publisher, function: Graph.GlobalFunctionId) anyerror!?*const FlowPublication {
+            const previous = self.failure;
+            defer self.failure = previous;
+            return self.inferFlow(function) catch |err| {
+                if (unsupportedFlow(err) != null) return null;
+                return err;
+            };
+        }
+
         fn appendCallReceiptPorts(
             self: *Publisher,
             paths: std.mem.Allocator,
@@ -2507,14 +2544,7 @@ pub const ReducedRelocations = struct {
             if (node != .function_call or node.function_call.callee_value != null) return;
             const function = node.function_call.callee;
             if (graph.function(function).safety_primitive != .none) return;
-            const previous_failure = self.failure;
-            const callee = self.inferFlow(function) catch |err| {
-                if (unsupportedFlow(err) == null) return err;
-                // The ordinary call path reports unsupported reachable calls.
-                self.failure = previous_failure;
-                return;
-            };
-            self.failure = previous_failure;
+            const callee = try self.discoverFlow(function) orelse return;
             if (projection.index >= callee.results.len) return;
             const selected = callee.results[projection.index];
             for (callee.outputs) |port| {
@@ -3113,6 +3143,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
+            if (graph.node(operand).content == .move_value) return moveBinding(graph, operand) catch return null;
             const base = try peelFields(graph, operand, .{ .allocator = allocator, .reverse = path });
             const root = graph.node(base).content;
             if (root != .binding_use) return null;
@@ -3124,6 +3155,7 @@ pub const ReducedRelocations = struct {
             graph: *const Graph.GlobalSemanticGraph,
             allocator: std.mem.Allocator,
             operand: Site,
+            suffix: []const Projection,
             acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
             inputs: []const FlowPublication.Port,
             values: []const FlowPublication.Port,
@@ -3131,25 +3163,13 @@ pub const ReducedRelocations = struct {
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
             const binding = (try capabilityPlace(graph, allocator, operand, &path)) orelse return error.UnsupportedAcquisition;
+            try path.appendSlice(allocator, suffix);
             if (path.items.len == 0) {
                 if (acquisitions.get(binding)) |acquisition| return acquisition.receipt;
             }
             const port = findValuePort(values, binding, path.items, .acquisition_receipt) orelse
                 findValuePort(inputs, binding, path.items, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
             return port.property;
-        }
-
-        fn storageCapabilityOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Site {
-            const node = graph.node(site).content;
-            if (node != .function_call or node.function_call.callee_value != null) return null;
-            const call = node.function_call;
-            const function = graph.function(call.callee);
-            const registry = @import("../primitives/registry.zig");
-            const transfer = registry.forPrimitive(function.safety_primitive);
-            const ordinal = transfer.requires_storage_input orelse transfer.consumes_storage_input orelse return null;
-            const arguments = try selectedCallArguments(graph, call.input, function.input);
-            const formals = graph.fields.items[function.input.start..][0..function.input.len];
-            return try primitiveArgument(graph, formals, arguments, ordinal);
         }
 
         const AcquisitionFailure = @import("../primitives/schema.zig").AcquisitionFailure;

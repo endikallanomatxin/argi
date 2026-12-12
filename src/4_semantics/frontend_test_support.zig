@@ -1251,10 +1251,25 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\test_consume := (.address: UIntNative, .root: &Any) -> () {
+        \\    trusted_establish_inherited_storage(.address = address, .root = root)
+        \\}
+        \\test_forward := (.root: &Any, .source: UIntNative) -> () {
+        \\    test_consume(.address = source, .root = root)
+        \\}
+        \\test_pair := (.a: UIntNative, .b: UIntNative, .root: &Any) -> () {
+        \\    test_consume(.address = a, .root = root)
+        \\    test_consume(.address = b, .root = root)
+        \\}
+        \\test_alias := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    test_pair(.a = address, .b = address, .root = root)
+        \\}
         \\test_attach := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
-        \\    trusted_establish_inherited_storage(.address = address, .root = root)
+        \\    test_forward(.source = address, .root = root)
         \\}
         \\test_inherit := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> (.raw: RawPointer#(UInt8)) {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -1264,7 +1279,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\test_reattach := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
-        \\    trusted_establish_inherited_storage(.address = address, .root = root)
+        \\    test_forward(.source = address, .root = root)
         \\    trusted_establish_inherited_storage(.address = address, .root = root) -- Already consumed.
         \\}
         \\test_deferred_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
@@ -1326,6 +1341,17 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_attach(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
         \\}
         }},
+    });
+    _ = try environment.check(.{
+        .name = "alias",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_alias(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "cannot bind one storage acquisition receipt to multiple linear inputs" },
     });
     _ = try environment.check(.{
         .name = "retain",
