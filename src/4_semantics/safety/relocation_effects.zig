@@ -2444,10 +2444,19 @@ pub const ReducedRelocations = struct {
             var reverse: std.ArrayList(Projection) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
-            var suffix = fields;
+            // Formal and expression projections form one path to the leaf.
+            try reverse.appendSlice(allocator, fields);
+            std.mem.reverse(Projection, reverse.items);
             while (true) switch (graph.node(current).content) {
                 .address_of => |target| {
-                    if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
+                    // A callee's first dereference of an explicit address
+                    // selects the caller's place. Remaining projections
+                    // select its stored value, preserving its own snapshot.
+                    if (reverse.pop()) |step| {
+                        if (step != .dereference) return error.UnsupportedBody;
+                        current = target;
+                        continue;
+                    }
                     const place = graph.node(target).content;
                     if (place != .binding_use) return error.UnsupportedBody;
                     const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
@@ -2461,16 +2470,11 @@ pub const ReducedRelocations = struct {
                     current = try peelFields(graph, current, .{ .allocator = allocator, .reverse = &reverse });
                 },
                 .function_call => |call| {
-                    if (reverse.items.len != 0 or suffix.len != 0 or call.callee_value != null) return error.UnsupportedBody;
+                    if (reverse.items.len != 0 or call.callee_value != null) return error.UnsupportedBody;
                     current = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
                 },
                 .struct_value_literal => {
-                    const projection = reverse.pop() orelse index: {
-                        if (suffix.len == 0) return error.UnsupportedBody;
-                        const first = suffix[0];
-                        suffix = suffix[1..];
-                        break :index first;
-                    };
+                    const projection = reverse.pop() orelse return error.UnsupportedBody;
                     current = try literalField(graph, current, projection);
                 },
                 .binding_use => |binding| {
@@ -2478,12 +2482,9 @@ pub const ReducedRelocations = struct {
 
                     for ([_][]const FlowPublication.Port{ boundary, boundary, snapshots.aggregate_ports }, [_]Property.Kind{ .generation, .reference_origin, .reference_origin }) |candidates, kind| {
                         for (candidates) |port| {
-                            if (port.property.kind != kind or port.binding != binding or port.projections.len != reverse.items.len + suffix.len) continue;
+                            if (port.property.kind != kind or port.binding != binding or port.projections.len != reverse.items.len) continue;
                             for (port.projections, 0..) |projection, index| {
-                                const expected = if (index < reverse.items.len)
-                                    reverse.items[reverse.items.len - 1 - index]
-                                else
-                                    suffix[index - reverse.items.len];
+                                const expected = reverse.items[reverse.items.len - 1 - index];
                                 if (!projection.eql(expected)) break;
                             } else {
                                 if (kind == .reference_origin) return .{
@@ -2495,7 +2496,7 @@ pub const ReducedRelocations = struct {
                             }
                         }
                     }
-                    if (reverse.items.len != 0 or suffix.len != 0) return error.UnsupportedBody;
+                    if (reverse.items.len != 0) return error.UnsupportedBody;
                     var origin = binding;
                     for (0..graph.bindings.items.len) |_| {
                         const declaration = graph.binding(origin);

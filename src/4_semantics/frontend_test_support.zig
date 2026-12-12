@@ -3005,7 +3005,35 @@ test "production compositional safety transports a local borrow in a record argu
             \\    status_code = read(escaped)
             \\}
         }},
-        .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
+        .diagnostic = .{ .message = "observation depends on storage that cannot escape this function" },
+    });
+}
+
+test "production compositional safety selects the stored borrow through a record address" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "borrowed_record_argument",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Record := (.reference: &Int32)
+        \\read := (.input: &Record) -> (.result: Int32) { result = input&.reference& }
+        \\main := () -> (.status_code: Int32) {
+        \\    source: Int32 = 42
+        \\    record: Record = (.reference = &source)
+        \\    status_code = read(&record)
+        \\}
+        }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "heap_allocator_contract",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    allocator ::= Virtual#(Allocator)($&heap)
+        \\}
+        }},
     });
 }
 

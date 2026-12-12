@@ -72,6 +72,8 @@ _allocate_c_storage := (
         ..ok ~storage {
             allocation ::= establish_allocation(
                 .storage = ~storage, .size = size, .alignment = alignment, .deallocator = deallocator
+                -- The allocation retains the authorization used for physical release.
+                .anchor = erase_reference#(ForeignFunctionInterface)(.base = ffi).reference
             )
             result = ..ok ~allocation
         }
