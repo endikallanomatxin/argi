@@ -1909,12 +1909,10 @@ pub const EffectSummary = struct {
         }
         var regions: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer regions.deinit(allocator);
-        var receipt_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer receipt_slots.deinit(allocator);
         var backing_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer backing_slots.deinit(allocator);
-        var history_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer history_slots.deinit(allocator);
+        var independent_slots: std.AutoHashMapUnmanaged(u64, bool) = .empty;
+        defer independent_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (ordinal < origins.len and origins[ordinal] != null) {
                 if (ordinal >= input_count or index != symbolic_storage or prefix == null)
@@ -1954,12 +1952,25 @@ pub const EffectSummary = struct {
                 Property.isLexicalRegion(ports[index].region);
             if (formal.kind != actual and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
                 return error.InvalidInterface;
-            // Distinct linear slots cannot be instantiated from one
-            // authorization. Doing so could let two independent checks
-            // consume the same receipt before either observes the clear.
-            if (formal.kind == .acquisition_receipt) {
-                const slot = try receipt_slots.getOrPut(allocator, index);
-                if (slot.found_existing) return error.ConflictingReceiptBindings;
+            // Value slots do not reflect writes through aliases. Coalescing
+            // two reads is safe, but taking the last output of a changed
+            // pair would lose a renewal or consume one owner twice.
+            switch (formal.kind) {
+                .acquisition_receipt, .historical_custody, .value_custody, .value_generation => {
+                    // Return destinations are written after argument consumption.
+                    // A moved input can be its own result destination.
+                    const result = ordinal >= input_count and (formal.kind == .value_custody or formal.kind == .value_generation);
+                    const key = @as(u64, index) | (@as(u64, @intFromBool(result)) << 32);
+                    const slot = try independent_slots.getOrPut(allocator, key);
+                    const changed = self.exitEntryCoordinate(ordinal) != @as(u32, @intCast(ordinal));
+                    if (slot.found_existing) switch (formal.kind) {
+                        .acquisition_receipt => return error.ConflictingReceiptBindings,
+                        .historical_custody => return error.ConflictingHistoricalCustodyBindings,
+                        else => if (changed or slot.value_ptr.*) return error.UnsupportedProjection,
+                    };
+                    slot.value_ptr.* = changed;
+                },
+                else => {},
             }
             if (has_linear_results) {
                 const backing_result = ordinal >= input_count and formal.kind == .acquisition_origin;
@@ -1971,10 +1982,6 @@ pub const EffectSummary = struct {
                     const slot = try backing_slots.getOrPut(allocator, ports[index].region);
                     if (backing_result and slot.found_existing) return error.ConflictingBackingBindings;
                 }
-            }
-            if (formal.kind == .historical_custody) {
-                const slot = try history_slots.getOrPut(allocator, index);
-                if (slot.found_existing) return error.ConflictingHistoricalCustodyBindings;
             }
             if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .acquisition_receipt) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
@@ -2318,14 +2325,16 @@ pub const EffectSummary = struct {
                 },
                 else => return error.UnsupportedInheritedAccess,
             } else node;
-            if (selection == .read and (selection.read == .value_generation or selection.read == .value_custody)) {
+            const kind = switch (selection) {
+                .read => |property| property,
+                .identity, .lifetime => .generation,
+                .write => |write| builder.effect.ports[write.destination].kind,
+            };
+            const region = if (kind == .value_generation or kind == .value_custody) projected: {
                 if (location != .storage_identity or builder.effect.ports[location.storage_identity].kind != .value_generation)
                     return error.UnsupportedProjection;
-                const position = builder.effect.ports[location.storage_identity];
-                const cell = coordinates.get(.{ .region = position.region, .kind = selection.read }) orelse return error.InvalidInterface;
-                return versions.at(cell);
-            }
-            const region = selectedStorageRegion(builder.effect.ports, coordinates, location) orelse {
+                break :projected builder.effect.ports[location.storage_identity].region;
+            } else selectedStorageRegion(builder.effect.ports, coordinates, location) orelse {
                 if (self.require_storage) return error.UnsupportedBody;
                 return missing orelse error.UnsupportedBody;
             };
@@ -2337,11 +2346,6 @@ pub const EffectSummary = struct {
                     if (selection.read == .reference_origin) return builder.intern(allocator, location);
                 }
             }
-            const kind = switch (selection) {
-                .read => |property| property,
-                .identity, .lifetime => .generation,
-                .write => |write| builder.effect.ports[write.destination].kind,
-            };
             const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
             switch (selection) {
                 .read => return versions.at(cell),
@@ -2350,6 +2354,9 @@ pub const EffectSummary = struct {
                 .write => |write| {
                     const destination = write.destination;
                     if (cell == destination) return write.value;
+                    // Independent value slots include saved observations.
+                    // Reflecting a write onto them would refresh stale copies.
+                    if (!kind.followsStorageAlias()) return missing.?;
                     const overlaps = builder.known_alias.get(
                         builder.effect.ports[destination].region,
                         region,
@@ -2484,21 +2491,32 @@ pub const EffectSummary = struct {
         defer resolved.deinit(allocator);
         var location = versions.at(origin);
         const opaque_inputs = if (access.use == .read) access.use.read.opaque_inputs else null;
-        if (access.use == .available) {
-            const check = access.use.available;
-            if (phase != .complete or access.origin.kind != .reference_origin or !check.kind.isCustody()) return error.InvalidProperty;
+        const move = if (access.use == .initialize) access.use.initialize else null;
+        var prepared: ?struct { source: u32, writer: u32, generation: Id } = null;
+        if (access.use == .available or move != null) {
+            const kind: Property.Kind = if (move != null) .value_custody else access.use.available.kind;
+            if (phase != .complete or access.origin.kind != .reference_origin or !kind.isCustody()) return error.InvalidProperty;
             // An unknown selection proves neither vacancy nor responsibility.
             const value = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{
-                .selection = .{ .read = check.kind },
+                .selection = .{ .read = kind },
                 .versions = versions,
                 .coordinates = coordinates,
                 .missing = null,
             }, &resolved);
-            if (!try builder.checkAvailability(allocator, value, check.kind, check.expected, check.diagnostic))
+            resolved.clearRetainingCapacity();
+            if (move) |transfer| {
+                if (transfer.source.kind != .value_custody) return error.InvalidProperty;
+                const source = coordinates.get(transfer.source) orelse return error.InvalidInterface;
+                const writer = coordinates.get(.{ .region = access.origin.region, .kind = .value_generation }) orelse return error.InvalidInterface;
+                if (!try builder.checkAvailability(allocator, value, kind, false, transfer.occupied) or
+                    !try builder.checkAvailability(allocator, versions.at(source), kind, true, transfer.empty_source))
+                    return builder.sealTerminal(allocator);
+                prepared = .{ .source = source, .writer = writer, .generation = try builder.fresh(allocator) };
+            } else if (!try builder.checkAvailability(allocator, value, kind, access.use.available.expected, access.use.available.diagnostic))
                 return builder.sealTerminal(allocator);
         } else if (phase != .commit) {
             const validation = switch (access.use) {
-                .available => unreachable,
+                .available, .initialize => unreachable,
                 .observe => |observe| observe,
                 .read => |read| read.validation,
                 .write => |write| write.validation,
@@ -2544,14 +2562,28 @@ pub const EffectSummary = struct {
         }
         for (self.ports, 0..) |property, port| {
             const value = versions.at(port);
-            const output = if (initialize and property.kind == .occupancy) updated: {
-                const selected = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .write = .{ .destination = @intCast(port), .value = .yes } }, .versions = versions, .coordinates = coordinates, .missing = value }, &resolved);
+            const update: ?Id = if (prepared) |transfer| switch (property.kind) {
+                .value_custody => versions.at(transfer.source),
+                .value_generation => transfer.generation,
+                else => null,
+            } else if (initialize and property.kind == .occupancy) .yes else null;
+            const output = if (update) |replacement| updated: {
+                if (prepared) |transfer| {
+                    if (port == transfer.source) break :updated try builder.intern(allocator, .vacant_custody);
+                    if (port == transfer.writer) break :updated transfer.generation;
+                }
+                const selected = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{
+                    .selection = .{ .write = .{ .destination = @intCast(port), .value = replacement } },
+                    .versions = versions,
+                    .coordinates = coordinates,
+                    .missing = value,
+                }, &resolved);
                 resolved.clearRetainingCapacity();
                 break :updated selected;
             } else value;
             try builder.appendOutput(allocator, output);
         }
-        builder.effect.checks_only = self.checks_only and !initialize;
+        builder.effect.checks_only = self.checks_only and !initialize and move == null;
         return builder.seal(allocator);
     }
 
@@ -2689,7 +2721,7 @@ pub const EffectSummary = struct {
                         .require, .require_identity, .require_location, .require_available => {},
                         else => return error.UnsupportedProjection,
                     },
-                    .access_observation => |nested| if (nested.use == .write) return error.UnsupportedProjection,
+                    .access_observation => |nested| if (nested.use == .write or nested.use == .initialize) return error.UnsupportedProjection,
                     else => return error.UnsupportedProjection,
                 };
                 var evaluated = try current.thenAccessInstructions(allocator, access.use.write.operands);
@@ -9538,7 +9570,9 @@ test "compositional version and custody checks follow only the selected field af
         .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
         .{ .region = 3, .kind = .backing_valid },       .{ .region = 3, .kind = .value_generation },
         .{ .region = 0, .kind = .control },             .{ .region = 1, .kind = .value_custody },
-        .{ .region = 2, .kind = .value_custody },
+        .{ .region = 2, .kind = .value_custody },       .{ .region = 4, .kind = .value_custody },
+        .{ .region = 5, .kind = .reference_origin },    .{ .region = 5, .kind = .generation_snapshot },
+        .{ .region = 5, .kind = .backing_valid },       .{ .region = 5, .kind = .value_generation },
     };
     var arms: [2]EffectSummary = undefined;
     var count: usize = 0;
@@ -9565,7 +9599,8 @@ test "compositional version and custody checks follow only the selected field af
     const yes: EffectSummary.Value = .{ .boolean = true };
     var output: [ports.len]EffectSummary.Value = undefined;
     const missing: DiagnosticId = @enumFromInt(8);
-    const mapping = [_]u32{ 0, 0, 1, 2, 3, 3, 3, 3, 0, 1, 2 };
+    const mapping = [_]u32{ 0, 0, 1, 2, 3, 3, 3, 3, 0, 1, 2, 4, 5, 5, 5, 5 };
+    const initial = [_]EffectSummary.Value{ left, yes, left, right, .absent_observation, left, yes, left, yes, .{ .custody = null }, .{ .custody = null }, .{ .custody = 33 }, .absent_observation, left, yes, left };
     for (0..2) |renew| for ([_]bool{ false, true }) |required| {
         var checked = try joined.effects.items[0].thenAccessInstructions(a, &.{
             .{ .operation = .{ .property = .{ .target = ports[2 + renew], .action = .fresh } } },
@@ -9574,11 +9609,59 @@ test "compositional version and custody checks follow only the selected field af
         });
         defer checked.deinit(a);
         for (0..2) |selected| for (0..4) |owners| {
-            const input = [_]EffectSummary.Value{ left, yes, left, right, .absent_observation, left, yes, left, .{ .boolean = selected == 1 }, .{ .custody = if (owners & 1 != 0) 11 else null }, .{ .custody = if (owners & 2 != 0) 22 else null } };
+            var input = initial;
+            input[8] = .{ .boolean = selected == 1 };
+            input[9] = .{ .custody = if (owners & 1 != 0) 11 else null };
+            input[10] = .{ .custody = if (owners & 2 != 0) 22 else null };
             const held = (owners & (@as(usize, 1) << @intCast(selected))) != 0;
             const expected: EffectSummary.Outcome = if (selected == renew) .{ .failure = stale } else if (held != required) .{ .failure = missing } else .normal;
             try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
             if (expected == .normal) try std.testing.expectEqualDeep(input[9..11].*, output[9..11].*);
         };
+    };
+
+    const occupied: DiagnosticId = @enumFromInt(9);
+    var moved = try joined.effects.items[0].thenAccessInstructions(a, &.{
+        .{ .operation = .{ .observe = .{ .source = .stored(3), .destination = 5 } } },
+        .{ .operation = .{ .access_observation = .{ .origin = ports[4], .use = .{ .initialize = .{
+            .source = ports[11],
+            .occupied = occupied,
+            .empty_source = missing,
+        } } } } },
+        .{ .operation = .{ .access_observation = .{ .origin = ports[4], .use = .{ .observe = .{ .generation = ports[7], .backing = null, .temporal = stale } } } } },
+    });
+    defer moved.deinit(a);
+    var old = try moved.thenAccessInstructions(a, &.{
+        .{ .operation = .{ .access_observation = .{ .origin = ports[12], .use = .{ .observe = .{ .generation = ports[15], .backing = null, .temporal = stale } } } } },
+    });
+    defer old.deinit(a);
+    const shared = [_]u32{ 0, 1, 2, 2, 4, 5, 6, 7, 8, 9, 9, 11, 12, 13, 14, 15 };
+    var read_only = try joined.effects.items[0].rebind(a, &ports, &shared);
+    defer read_only.deinit(a);
+    try std.testing.expectError(error.UnsupportedProjection, moved.rebind(a, &ports, &shared));
+    var caller = try EffectSummary.publishIdentity(a, &ports);
+    defer caller.deinit(a);
+    var swapped = try caller.thenBound(a, &moved, &.{ 0, 1, 3, 2, 4, 5, 6, 7, 8, 10, 9, 11, 12, 13, 14, 15 });
+    defer swapped.deinit(a);
+    for (0..2) |selected| for (0..8) |owners| {
+        var input = initial;
+        input[8] = .{ .boolean = selected == 1 };
+        for (0..3) |n| input[9 + n] = .{ .custody = if (owners & (@as(usize, 1) << @intCast(n)) != 0) 11 * (n + 1) else null };
+        const expected: EffectSummary.Outcome = if (input[9 + selected].custody != null) .{ .failure = occupied } else if (input[11].custody == null) .{ .failure = missing } else .normal;
+        try std.testing.expectEqualDeep(expected, try moved.executeChecked(a, &mapping, &input, &output, 1));
+        var caller_input = input;
+        caller_input[8].boolean = !input[8].boolean;
+        var caller_output: [ports.len]EffectSummary.Value = undefined;
+        try std.testing.expectEqualDeep(expected, try swapped.executeChecked(a, &mapping, &caller_input, &caller_output, 1));
+        if (expected != .normal) continue;
+        caller_output[8] = output[8];
+        try std.testing.expectEqualDeep(output, caller_output);
+        try std.testing.expectEqualDeep(input[11], output[9 + selected]);
+        try std.testing.expect(output[11].custody == null);
+        try std.testing.expectEqualDeep(input[10 - selected], output[10 - selected]);
+        try std.testing.expectEqualDeep(input[3 - selected], output[3 - selected]);
+        try std.testing.expectEqualDeep(output[7], output[2 + selected]);
+        try std.testing.expectEqualDeep(input[2 + selected], output[15]);
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = stale }, try old.executeChecked(a, &mapping, &input, &output, 1));
     };
 }

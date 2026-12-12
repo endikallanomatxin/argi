@@ -851,11 +851,15 @@ pub const ReducedRelocations = struct {
                                 if (leaf.binding == binding and leaf.projections.len != 0) return error.UnsupportedReplacement;
                             }
                             try appendAccessCheck(allocator, &sites, &operations, prepared, DiagnosticSite.move_occupancy_step, booleanCheck(source[1].region, .value_occupied));
-                            try appendAccessCheck(allocator, &sites, &operations, prepared, DiagnosticSite.move_occupancy_step, .{ .target = source[0], .action = .{ .require_available = true } });
-                            try operations.appendSlice(allocator, &moveCustody(source[0], custody));
+                            try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                                .origin = .{ .region = slot.region, .kind = .reference_origin },
+                                .use = .{ .initialize = .{
+                                    .source = source[0],
+                                    .occupied = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
+                                    .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
+                                } },
+                            } } });
                             try operations.append(allocator, booleanWrite(source[1], false));
-                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = fieldVersion(field), .action = .fresh } } });
-                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = fieldVersion(slot.region), .source = fieldVersion(field), .action = .copy } } });
                             if (self.annotations) |annotations| try annotations.recordInitialization(allocator, write_site, true);
                         }
                         if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;

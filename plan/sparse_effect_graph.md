@@ -2493,3 +2493,29 @@ The frontend uses this query for the observed owner on reads, destruction
 and vacancy checks before replacement. Overlapping ancestors and descendants
 remain separate obligations. Mutation still requires the structural target
 and its location proof.
+
+## Committing through a selected position
+
+A prepared owner enters a vacant field under the same decision that
+selected its version and custody. The commit checks the reaching vacancy
+and source token, clears the source, and writes the token and a single
+fresh generation to the selected position. Only the writer receives the
+new snapshot. The preceding access checks are still responsible for
+validating the old observation and the parent's authority. The graph
+does not run cleanup or establish authority as a side effect of a move.
+
+This uses the ordinary decision-leaf write operation. Value coordinates
+are independent slots, including saved snapshots. Only storage properties
+that follow aliasing reflect a write to other coordinates. Consequently,
+when binding a call, merging two independent field coordinates with an
+update cannot be implemented by taking the last output. Until the graph
+can resolve such interactions it reports UnsupportedProjection unless
+both outputs forward their own inputs. This applies within one phase
+of a call. Consuming an input and later publishing the result to that
+same place is ordered and remains valid. This is a precision limit, not
+a language-level exclusivity rule.
+
+The joined-field test varies both destinations and all eight combinations
+of source and destination custody. It checks the original graph and a call
+with swapped field coordinates. The frontend still needs a stable path to
+establish the parent, check overlap and select old-value cleanup.

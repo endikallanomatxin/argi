@@ -204,6 +204,9 @@ pub const Instruction = struct {
             observe: Validation,
             /// Query a linear obligation without acquiring or consuming it.
             available: struct { kind: Property.Kind, expected: bool, diagnostic: DiagnosticId },
+            /// Commit a prepared owner into a vacant position. The caller
+            /// establishes parent access and the selected observation first.
+            initialize: struct { source: Property, occupied: DiagnosticId, empty_source: DiagnosticId },
             read: struct {
                 validation: Validation,
                 authority: DiagnosticId,
