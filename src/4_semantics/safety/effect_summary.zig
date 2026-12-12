@@ -3647,37 +3647,54 @@ pub const EffectSummary = struct {
     }
 
     pub fn exitProvesFreshCustody(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize) !bool {
-        if (!self.has_normal_exit) return true;
-        const Pair = struct { custody: Id, guard: Id };
+        return try self.exitCustodyImplies(allocator, if (active) |tag| self.outputs.items[tag] else .yes, self.outputs.items[port], null) != false;
+    }
+
+    /// null means no reachable obligation. A live backing must be named
+    /// by the returned observation under the same control and alias choices.
+    pub fn exitExposesBacking(self: *const EffectSummary, allocator: std.mem.Allocator, custody: usize, observation: usize) !?bool {
+        return self.exitCustodyImplies(allocator, self.outputs.items[custody], self.outputs.items[observation], self.ports[custody].region);
+    }
+
+    fn exitCustodyImplies(self: *const EffectSummary, allocator: std.mem.Allocator, condition: Id, consequence: Id, backing: ?u32) !?bool {
+        if (!self.has_normal_exit) return null;
+        var reachable = false;
+        const Pair = struct { value: Id, guard: Id };
         var pending: std.ArrayList(Pair) = .empty;
         defer pending.deinit(allocator);
         var visited: std.AutoHashMapUnmanaged(Pair, void) = .empty;
         defer visited.deinit(allocator);
         try pending.append(allocator, .{
-            .custody = self.outputs.items[port],
-            .guard = if (active) |tag| self.outputs.items[tag] else .yes,
+            .value = consequence,
+            .guard = condition,
         });
         while (pending.pop()) |pair| {
-            const custody = self.nodes.items[@intFromEnum(pair.custody)];
-            if (pair.guard == .no or custody == .fresh_custody) continue;
+            const value = self.nodes.items[@intFromEnum(pair.value)];
+            const guard = self.nodes.items[@intFromEnum(pair.guard)];
+            if (if (backing == null) pair.guard == .no else guard == .vacant_custody) continue;
+            if (guard != .select) reachable = true;
+            const proven = if (backing) |region|
+                value == .storage_identity and self.ports[value.storage_identity].region == region
+            else
+                value == .fresh_custody;
+            if (proven and guard != .select) continue;
             const entry = try visited.getOrPut(allocator, pair);
             if (entry.found_existing) continue;
-            const guard = self.nodes.items[@intFromEnum(pair.guard)];
-            if (custody != .select) {
+            if (value != .select) {
                 if (guard != .select) return false;
                 try pending.appendSlice(allocator, &.{
-                    .{ .custody = pair.custody, .guard = guard.select.value },
-                    .{ .custody = pair.custody, .guard = guard.select.fallback },
+                    .{ .value = pair.value, .guard = guard.select.value },
+                    .{ .value = pair.value, .guard = guard.select.fallback },
                 });
                 continue;
             }
-            const aligned = guard == .select and predicateKey(self.ports, guard.select) == predicateKey(self.ports, custody.select);
+            const aligned = guard == .select and predicateKey(self.ports, guard.select) == predicateKey(self.ports, value.select);
             try pending.appendSlice(allocator, &.{
-                .{ .custody = custody.select.value, .guard = if (aligned) guard.select.value else pair.guard },
-                .{ .custody = custody.select.fallback, .guard = if (aligned) guard.select.fallback else pair.guard },
+                .{ .value = value.select.value, .guard = if (aligned) guard.select.value else pair.guard },
+                .{ .value = value.select.fallback, .guard = if (aligned) guard.select.fallback else pair.guard },
             });
         }
-        return true;
+        return if (reachable) true else null;
     }
 
     pub fn exitForwardsEntry(self: *const EffectSummary, port: usize) bool {

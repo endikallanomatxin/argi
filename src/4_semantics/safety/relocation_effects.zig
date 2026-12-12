@@ -718,6 +718,9 @@ pub const ReducedRelocations = struct {
                                 if (invocation.capture) |capture| {
                                     if (argument_index == capture.position) continue;
                                 }
+                                errdefer if (self.failure == null) {
+                                    self.failure = .{ .function = function, .site = argument.value };
+                                };
                                 const operand = graph.node(argument.value);
                                 if (operand.content == .move_value) {
                                     const ty = operand.ty orelse return error.UnsupportedBody;
@@ -754,6 +757,9 @@ pub const ReducedRelocations = struct {
                                     }
                                 }
                                 const argument = try namedArgument(graph, arguments, formal_name);
+                                errdefer if (self.failure == null) {
+                                    self.failure = .{ .function = function, .site = argument };
+                                };
                                 if (formal.property.kind == .control) {
                                     const operand = graph.node(argument).content;
                                     if (operand == .binding_use) {
@@ -1396,13 +1402,23 @@ pub const ReducedRelocations = struct {
                                 if (storage == .direct and path.items.len != 0 and graph.node(storage.direct).content == .binding_use) {
                                     const binding = graph.node(storage.direct).content.binding_use;
                                     const ty = graph.node(store.value).ty orelse return error.UnsupportedBody;
-                                    if (valueFact(graph, ty) == .initialization and !addressed.contains(binding)) {
+                                    if (valueFact(graph, ty) == .initialization and lexicalBindingRegion(&snapshots, binding) == null) {
                                         if (ownerRegion(boundary.items, value_ports.items, binding)) |region| {
                                             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                             defer operations.deinit(allocator);
                                             try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .value_occupied));
                                             try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                             std.mem.reverse(Projection, path.items);
+                                            // A direct field store can take the owner's address
+                                            // transiently. Only independent payload bytes are
+                                            // untracked. Never overwrite an observation's encoding.
+                                            var container = graph.binding(binding).ty;
+                                            for (path.items) |step| {
+                                                if (step != .field or !recordHasIndependentFields(graph, container) or
+                                                    value_shape.Value.fromType(graph, container).observesStorage()) return error.UnsupportedBody;
+                                                container = value_shape.projectedType(graph, container, step) orelse return error.UnsupportedBody;
+                                            }
+                                            if (valueFact(graph, container) != .initialization) return error.UnsupportedBody;
                                             for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
                                                 for (layout) |leaf| {
                                                     if (leaf.binding != binding or leaf.property.kind != .acquisition_receipt) continue;
@@ -1732,17 +1748,27 @@ pub const ReducedRelocations = struct {
             }
             var entry_operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer entry_operations.deinit(allocator);
-            for (ports.items[input_count..]) |property| {
+            for (ports.items[input_count..], input_count..) |property, coordinate| {
+                // Inactive alternatives must publish a complete vacant region.
+                // No output may depend on the caller's previous backing state.
+                if (coordinate >= value_end and coordinate < backing_end) {
+                    const action: effect_instruction.Action = switch (property.kind) {
+                        .generation => .fresh,
+                        .reference_origin, .generation_snapshot => .clear_observation,
+                        .acquisition_origin => .clear_receipt,
+                        .custody => .clear_custody,
+                        .authority, .read_authority, .occupancy, .backing_valid => .{ .set = false },
+                        else => return error.InvalidInterface,
+                    };
+                    try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = action } } });
+                    continue;
+                }
                 switch (property.kind) {
                     .reference_origin => if (Property.isLexicalRegion(property.region)) {
                         try entry_operations.append(allocator, .{
                             .operation = .{ .property = .{ .target = property, .action = .name_lexical_storage } },
                         });
                     },
-                    .acquisition_origin => try entry_operations.appendSlice(allocator, &.{
-                        booleanWrite(.{ .region = property.region, .kind = .backing_valid }, false),
-                        booleanWrite(.{ .region = property.region, .kind = .occupancy }, false),
-                    }),
                     .acquisition_receipt => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
                     }),
@@ -1785,7 +1811,7 @@ pub const ReducedRelocations = struct {
                 }
             }
             // Export a private region only through a returned owner that
-            // observes it on every normal exit. The address itself remains
+            // observes it whenever custody survives. The address itself remains
             // copyable. The associated storage ports occur exactly once.
             var public_count = value_end;
             var outputs: std.ArrayList(FlowPublication.Port) = .empty;
@@ -1793,13 +1819,17 @@ pub const ReducedRelocations = struct {
             try outputs.appendSlice(allocator, value_ports.items[0 .. value_end - input_count]);
             while (public_count < backing_end) {
                 const region = ports.items[public_count].region;
-                const owner = for (value_ports.items[0 .. value_end - input_count]) |leaf| {
+                const custody = for (ports.items[public_count..backing_end], public_count..) |property, index| {
+                    if (property.region != region) return error.InvalidInterface;
+                    if (property.kind == .custody) break index;
+                } else return error.InvalidInterface;
+                const owner = for (value_ports.items[0 .. value_end - input_count], input_count..) |leaf, observation| {
                     if (leaf.property.kind != .reference_origin or !wholeOwnerResult(graph, graph.binding(leaf.binding).ty)) continue;
                     var reachable = false;
                     for (effects.effects.items) |*effect| {
-                        if (!effect.has_normal_exit) continue;
+                        const exposed = try effect.exitExposesBacking(allocator, custody, observation) orelse continue;
+                        if (!exposed) break;
                         reachable = true;
-                        if (try effect.selectedStorage(allocator, leaf.property) != region) break;
                     } else if (reachable) break leaf.binding;
                 } else break;
                 while (public_count < backing_end and ports.items[public_count].region == region) : (public_count += 1)

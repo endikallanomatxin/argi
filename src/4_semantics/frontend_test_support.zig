@@ -365,12 +365,24 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    raw ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
         \\    owner = (.pointer = raw, .alias = raw)
         \\}
-        \\test_export := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
+        \\test_try_region := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> (.result: Errable#(TestStorageOwner, (..out_of_memory))) {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
-        \\    if address == 0 { return }
+        \\    if address == 0 {
+        \\        result = ..error(.reason = ..out_of_memory)
+        \\        return
+        \\    }
         \\    owner ::= test_make_region(.address = address, .root = root).owner
-        \\    _retire_storage(.storage = owner.pointer)
-        \\    if twice { _retire_storage(.storage = owner.alias) }
+        \\    result = ..ok ~owner
+        \\}
+        \\test_export := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
+        \\    attempt ::= test_try_region(.ffi = ffi, .root = root).result
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner {
+        \\            _retire_storage(.storage = owner.pointer)
+        \\            if twice { _retire_storage(.storage = owner.alias) }
+        \\        }
+        \\    }
         \\}
         \\test_region := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
