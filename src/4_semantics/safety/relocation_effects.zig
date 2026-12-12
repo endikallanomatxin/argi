@@ -707,6 +707,7 @@ pub const ReducedRelocations = struct {
                     const statement_site = if (block.action == .statement) block.action.statement else null;
                     errdefer if (self.failure == null) {
                         const site = switch (block.action) {
+                            .capture_destination => |write| write,
                             .statement => |statement| statement,
                             .condition => |condition| condition.expression,
                             .switch_value => |selection| graph.switches.items[@intFromEnum(selection)].expression,
@@ -1300,6 +1301,7 @@ pub const ReducedRelocations = struct {
                     }
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                     const effect = switch (block.action) {
+                        .capture_destination => return error.UnsupportedReplacement,
                         .none => identity.share(),
                         .leave_scope => |scope| blk: {
                             const block_nodes = graph.blocks.items[@intFromEnum(scope)].nodes;

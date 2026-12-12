@@ -149,6 +149,7 @@ fn inferRelocationBody(
                 if (!result.has_normal_exit) break;
             },
             .leave_scope => {},
+            .capture_destination => return error.UnsupportedReplacement,
             .condition, .switch_value, .switch_case => return error.UnsupportedBody,
         }
         current = block.successors[0] orelse return error.UnsupportedBody;

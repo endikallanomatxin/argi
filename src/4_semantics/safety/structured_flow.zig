@@ -13,6 +13,9 @@ pub const Flow = struct {
         pub const Action = union(enum) {
             none,
             statement: graph.GlobalNodeId,
+            // Evaluate the destination once, before preparing the RHS. The
+            // write site identifies the same selection at cleanup and commit.
+            capture_destination: graph.GlobalNodeId,
             leave_scope: graph.GlobalBlockId,
             condition: struct {
                 expression: graph.GlobalNodeId,
@@ -250,8 +253,6 @@ const Builder = struct {
                 if (!self.expand_sequences)
                     return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
                 const replacement = try @import("../global/replacement.zig").plan(self.semantic, id);
-                if (self.semantic.node(replacement.write).content != .assignment)
-                    return error.UnsupportedReplacement;
                 const preparation = self.semantic.node(replacement.value).content.value_sequence;
                 const block = self.semantic.blocks.items[@intFromEnum(preparation)];
                 const nodes = self.semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
@@ -269,7 +270,12 @@ const Builder = struct {
                     .successors = .{ tail, null },
                 });
                 const cleanup = try self.lowerNode(nodes[1], commit, on_return, parent);
-                return self.lowerNode(nodes[0], cleanup, on_return, parent);
+                const prepare = try self.lowerNode(nodes[0], cleanup, on_return, parent);
+                if (self.semantic.node(replacement.write).content == .assignment) return prepare;
+                return self.append(.{
+                    .action = .{ .capture_destination = replacement.write },
+                    .successors = .{ prepare, null },
+                });
             },
             .break_statement => return (parent orelse return error.InvalidLoopControl).on_break,
             .continue_statement => return (parent orelse return error.InvalidLoopControl).on_continue,

@@ -181,6 +181,11 @@ test "checked replacement owns its destination preparation cleanup and commit" {
     graph.auto_deinits.items[0].storage = .{ .indirect = indirect };
     graph.nodes.items[@intFromEnum(write)].content.pointer_assignment.cleanup_target = indirect;
     _ = try plan(&graph, replacement);
+    const body: g.GlobalBlockId = @enumFromInt(graph.blocks.items.len);
+    const start: u32 = @intCast(graph.node_refs.items.len);
+    try graph.node_refs.append(a, replacement);
+    try graph.blocks.append(a, .{ .nodes = .{ .start = start, .len = 1 }, .ret_val = null });
+    try expectCaptureOrder(a, &graph, body, try plan(&graph, replacement));
     graph.nodes.items[@intFromEnum(indirect)].content.dereference.pointer = other;
     try std.testing.expectError(error.InvalidReplacementDestination, plan(&graph, replacement));
     graph.nodes.items[@intFromEnum(indirect)].content.dereference.pointer = pointer;
@@ -202,6 +207,7 @@ test "checked replacement owns its destination preparation cleanup and commit" {
         .cleanup_target = field_target,
     } };
     _ = try plan(&graph, replacement);
+    try expectCaptureOrder(a, &graph, body, try plan(&graph, replacement));
     graph.nodes.items[@intFromEnum(write)].content.struct_field_store.field_index = 1;
     try std.testing.expectError(error.InvalidReplacementDestination, plan(&graph, replacement));
     graph.nodes.items[@intFromEnum(write)].content.struct_field_store.field_index = 0;
@@ -226,4 +232,19 @@ test "checked replacement owns its destination preparation cleanup and commit" {
     graph.nodes.items[6].content.auto_deinit_binding = @enumFromInt(1);
     graph.auto_deinits.items[0].storage = .{ .binding = @enumFromInt(1) };
     try std.testing.expectError(error.InvalidReplacementPlan, plan(&graph, replacement));
+}
+
+fn expectCaptureOrder(a: @import("std").mem.Allocator, graph: *const g.GlobalSemanticGraph, body: g.GlobalBlockId, transition: Plan) !void {
+    const testing = @import("std").testing;
+    const flow = try @import("../safety/structured_flow.zig").Flow.lowerEffects(a, graph, body);
+    defer flow.deinit(a);
+    const capture = flow.blocks[flow.entry];
+    try testing.expectEqual(transition.write, capture.action.capture_destination);
+    const prepare = flow.blocks[capture.successors[0].?];
+    try testing.expectEqual(transition.prepared, graph.node(prepare.action.statement).content.binding_declaration);
+    const cleanup = flow.blocks[prepare.successors[0].?];
+    try testing.expectEqual(transition.cleanup, graph.node(cleanup.action.statement).content.auto_deinit_binding);
+    const commit = flow.blocks[cleanup.successors[0].?];
+    try testing.expectEqual(transition.write, commit.action.statement);
+    try testing.expectEqual(transition.result, commit.prepared_move.?);
 }
