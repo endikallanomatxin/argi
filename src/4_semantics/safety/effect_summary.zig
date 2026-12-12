@@ -931,6 +931,22 @@ pub const EffectSummary = struct {
                     if (maybe_producer) |producer|
                         node.operandPtr(@intCast(slot)).* = copy.root(producer);
                 }
+                // Inactive payloads have no location. Substitute the same
+                // empty observations as a local choice write. An alias
+                // predicate still requiring a target cannot be instantiated.
+                if (binding) |coordinates| switch (node) {
+                    .input, .storage_identity, .lifetime_root => |port| if (coordinates[port] == absent_input) {
+                        const value = if (node != .input) Node.absent_observation else switch (source.ports[port].kind) {
+                            .generation, .generation_snapshot, .reference_origin => Node.absent_observation,
+                            .backing_valid, .authority, .read_authority, .occupancy => Node{ .constant = false },
+                            else => return error.UnsupportedBody,
+                        };
+                        copy.translation.appendAssumeCapacity(try self.intern(allocator, value));
+                        continue;
+                    },
+                    .select => |select| if (coordinates[select.read] == absent_input or coordinates[select.write] == absent_input) return error.UnsupportedBody,
+                    else => {},
+                };
                 if (call) |options| {
                     const port: ?u32 = switch (node) {
                         .input, .lifetime_root, .storage_identity => |port| port,
@@ -1804,6 +1820,7 @@ pub const EffectSummary = struct {
         return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len, null, &.{});
     }
 
+    pub const absent_input = std.math.maxInt(u32) - 4;
     const symbolic_storage = std.math.maxInt(u32) - 3;
 
     pub const discarded_result = std.math.maxInt(u32) - 2;
@@ -1851,6 +1868,14 @@ pub const EffectSummary = struct {
                     return error.InvalidInterface;
                 if (self.has_normal_exit and !self.supportsSelectedInput(ordinal))
                     return error.UnsupportedBody;
+                continue;
+            }
+            if (index == absent_input) {
+                if (ordinal >= input_count) return error.UnsupportedBody;
+                switch (formal.kind) {
+                    .generation, .generation_snapshot, .reference_origin, .occupancy, .backing_valid, .authority, .read_authority => {},
+                    else => return error.UnsupportedBody,
+                }
                 continue;
             }
             if (index == discarded_result) {
@@ -2018,7 +2043,7 @@ pub const EffectSummary = struct {
         var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
-            if (port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
+            if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
             if (ports[port].kind == .generation_snapshot) {
                 // Two formal observations can be copied from the same
@@ -2035,7 +2060,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, 0..) |port, formal| {
-                if (port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null) or !ports[port].kind.followsStorageAlias()) continue;
+                if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null) or !ports[port].kind.followsStorageAlias()) continue;
                 if (self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
                 // second write. Its producer already reaches every alias.

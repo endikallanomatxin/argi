@@ -358,6 +358,49 @@ test "safety checks discarded and unused typed slots" {
     });
 }
 
+test "production compositional safety transports nonowning choice payloads through calls" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\read := (.input: ?&Int32) -> (.result: Int32) {
+        \\    match input {
+        \\        ..some item { result = item.value& }
+        \\        ..none { result = 0 }
+        \\    }
+        \\}
+        \\wrap := (.input: ?&Int32) -> (.result: Int32) { result = read(.input = input) }
+        \\main := () -> (.status_code: Int32) {
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "forward_some",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\    number: Int32 = 42
+            \\    status_code = wrap(.input = ..some(.value = &number))
+            \\}
+        ) }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "forward_none",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\    number: Int32 = 42
+            \\    status_code = wrap(.input = ..none)
+            \\}
+        ) }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "forward_stale",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\    number :: Int32 = 42
+            \\    other :: Int32
+            \\    old ::= &number
+            \\    relocate(.source = $&number, .destination = $&other)
+            \\    status_code = wrap(.input = ..some(.value = old))
+            \\}
+        ) }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety checks byte reservations across both result variants" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
