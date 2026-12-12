@@ -748,15 +748,18 @@ pub const ReducedRelocations = struct {
                             defer selected_origins.deinit(allocator);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
                                 const formal_name = graph.binding(formal.binding).name;
-                                if (invocation.capture) |capture| {
-                                    const field = graph.fields.items[graph.function(invocation.callee).input.start + capture.position];
-                                    if (std.mem.eql(u8, graph.text(formal_name), graph.text(field.name))) {
-                                        if (formal.projections.len != 0) return error.UnsupportedVirtual;
-                                        slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, capture.reference, &selected_origins);
-                                        continue;
+                                const argument = argument: {
+                                    if (invocation.capture) |capture| {
+                                        const field = graph.fields.items[graph.function(invocation.callee).input.start + capture.position];
+                                        if (std.mem.eql(u8, graph.text(formal_name), graph.text(field.name))) {
+                                            if (formal.projections.len != 0)
+                                                break :argument capture.place orelse return error.UnsupportedVirtual;
+                                            slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, capture.reference, &selected_origins);
+                                            continue;
+                                        }
                                     }
-                                }
-                                const argument = try namedArgument(graph, arguments, formal_name);
+                                    break :argument try namedArgument(graph, arguments, formal_name);
+                                };
                                 errdefer if (self.failure == null) {
                                     self.failure = .{ .function = function, .site = argument };
                                 };
@@ -3173,7 +3176,7 @@ pub const ReducedRelocations = struct {
         const ResolvedCall = struct {
             callee: Graph.GlobalFunctionId,
             input: Site,
-            capture: ?struct { position: u32, reference: ReferenceOperand } = null,
+            capture: ?struct { position: u32, reference: ReferenceOperand, place: ?Site } = null,
         };
 
         fn verifyVirtualDescriptor(self: *Publisher, descriptor: Graph.Virtualize) !void {
@@ -3448,7 +3451,16 @@ pub const ReducedRelocations = struct {
             return .{
                 .callee = callee,
                 .input = call.input,
-                .capture = .{ .position = call.self_input_index, .reference = reference },
+                .capture = .{
+                    .position = call.self_input_index,
+                    .reference = reference,
+                    // An explicit address fixes a place, never its contents.
+                    // A computed pointer cannot be evaluated again at dispatch.
+                    .place = switch (graph.node(descriptor.value).content) {
+                        .address_of => |target| if (graph.node(target).content == .binding_use) descriptor.value else null,
+                        else => null,
+                    },
+                },
             };
         }
 

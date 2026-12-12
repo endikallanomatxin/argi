@@ -409,6 +409,8 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    if twice { _require_storage_range(.storage = raw, .extent = 4, .address = address, .size = 4) }
         \\}
         \\test_region_loop := (.ffi: $&ForeignFunctionInterface, .root: &Any, .count: UIntNative) -> () {
+        \\    heap :: CAllocator = (.ffi = ffi)
+        \\    release ::= Virtual#(Deallocator)($&heap)
         \\    i :: UIntNative = 0
         \\    while i < count {
         \\        address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -416,7 +418,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        raw ::= _establish_storage(.address = address, .extent = 8, .size = 8, .alignment = 8, .root = root).raw
         \\        _require_storage_range(.storage = raw, .extent = 8, .address = address + 2, .size = 4)
         \\        _retire_storage(.storage = raw)
-        \\        _release_c_storage(.address = address, .ffi = ffi)
+        \\        release._deallocate(.data = raw, .size = 8, .alignment = 8)
         \\        i = i + 1
         \\    }
         \\}
@@ -2873,6 +2875,44 @@ test "production compositional safety checks storage preservation before Virtual
         }},
         .diagnostic = .{ .message = "Virtual implementation does not preserve input storage as required by the contract" },
     });
+}
+
+test "production compositional safety checks dependencies inside a Virtual receiver" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Reader#(.T: Type): Contract = (
+        \\    .read: (.self: &T) -> (.result: Int32) where {}
+        \\)
+        \\Cell := (.number: &Int32)
+        \\implement Reader#(Cell) (
+        \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number& }
+        \\)
+        \\main := () -> (.status_code: Int32) {
+        \\    number :: Int32 = 42
+        \\    cell :: Cell = (.number = &number)
+        \\    reader := Virtual#(Reader)(&cell)
+        \\    copy := reader
+    ;
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "virtual_retargeted_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    replacement: Int32 = 7
+            \\    cell.number = &replacement
+            \\    target :: Int32
+            \\    relocate(.source = $&number, .destination = $&target)
+            \\    status_code = read(&copy)
+            \\}
+        }},
+    }, .{}));
+    inline for (.{ false, true }) |expired| {
+        _ = try environment.check(.{
+            .name = if (expired) "virtual_expired_field" else "virtual_live_field",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ (if (expired) "\n    target :: Int32\n    relocate(.source = $&number, .destination = $&target)" else "") ++ "\n    status_code = read(&copy)\n}" }},
+            .diagnostic = if (expired) .{ .message = "reference observes an expired storage generation" } else null,
+        });
+    }
 }
 
 test "production compositional safety binds known Virtual receiver effects" {
