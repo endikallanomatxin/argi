@@ -35,6 +35,16 @@ pub const Shape = union(enum) {
     virtual: graph.GlobalTypeId,
     unresolved_payload: graph.GlobalTypeId,
     opaque_value,
+
+    /// The semantic graph constructs the unit value with an empty literal.
+    /// This does not make arbitrary zero-sized values interchangeable.
+    pub fn literalFields(self: Shape) ?graph.FieldRange {
+        return switch (self) {
+            .record => |fields| fields,
+            .scalar => |builtin| if (builtin == .Void) .{ .start = 0, .len = 0 } else null,
+            else => null,
+        };
+    }
 };
 
 pub fn describe(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) Shape {

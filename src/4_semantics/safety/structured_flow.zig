@@ -22,7 +22,8 @@ pub const Flow = struct {
                 statement: graph.GlobalNodeId,
                 choice_test: ?primitives.ChoiceTagTest(graph.Ids) = null,
             },
-            switch_value: graph.GlobalSwitchId,
+            choice_value: graph.GlobalNodeId,
+            propagate: graph.GlobalNodeId,
             switch_case: struct { selection: graph.GlobalSwitchId, case: graph.GlobalSwitchCaseId },
         };
         action: Action,
@@ -42,7 +43,7 @@ pub const Flow = struct {
     pub fn edges(self: Flow, index: usize, buffer: *[2]Edge) []const Edge {
         const block = self.blocks[index];
         const conditional = switch (block.action) {
-            .condition, .switch_case => true,
+            .condition, .switch_case, .propagate => true,
             else => false,
         };
         var len: usize = 0;
@@ -215,6 +216,17 @@ const Builder = struct {
         return entry;
     }
 
+    fn returnCleanup(self: *Builder, nodes: primitives.Range(graph.GlobalNodeId), on_return: usize, parent: ?LoopTargets) anyerror!usize {
+        var target = on_return;
+        const cleanup = self.semantic.node_refs.items[nodes.start..][0..nodes.len];
+        var remaining = cleanup.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            target = try self.lowerNode(cleanup[remaining], target, on_return, parent);
+        }
+        return target;
+    }
+
     fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const node = self.semantic.node(id);
         switch (node.content) {
@@ -286,16 +298,18 @@ const Builder = struct {
             .return_statement => |ret| {
                 if (!self.expand_sequences)
                     return self.append(.{ .action = .{ .statement = id }, .successors = .{ on_return, null } });
-                var target = on_return;
-                const cleanup = self.semantic.node_refs.items[ret.cleanup.start..][0..ret.cleanup.len];
-                var remaining = cleanup.len;
-                while (remaining != 0) {
-                    remaining -= 1;
-                    target = try self.lowerNode(cleanup[remaining], target, on_return, parent);
-                }
+                var target = try self.returnCleanup(ret.cleanup, on_return, parent);
                 if (ret.expression) |expression|
                     target = try self.lowerNode(expression, target, on_return, parent);
                 return target;
+            },
+            .error_propagation => |index| {
+                if (!self.expand_sequences)
+                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+                const propagation = self.semantic.error_propagations.items[@intFromEnum(index)];
+                const failure = try self.returnCleanup(propagation.cleanup_nodes, on_return, parent);
+                const branch = try self.append(.{ .action = .{ .propagate = id }, .successors = .{ failure, next } });
+                return self.append(.{ .action = .{ .choice_value = propagation.errable_value }, .successors = .{ branch, null } });
             },
             .abort_statement => return self.append(.{ .action = .{ .statement = id }, .successors = .{ self.abort_exit, null } }),
             .switch_statement => |selection| return self.lowerSwitch(selection, next, on_return, parent),
@@ -400,7 +414,7 @@ const Builder = struct {
                 .successors = .{ matched, unmatched },
             });
         }
-        return self.append(.{ .action = .{ .switch_value = id }, .successors = .{ unmatched, null } });
+        return self.append(.{ .action = .{ .choice_value = selection.expression }, .successors = .{ unmatched, null } });
     }
 };
 
@@ -552,7 +566,7 @@ test "safety structured switch preserves case identity and evaluates its subject
     defer flow.deinit(a);
     const entry = flow.blocks[flow.entry];
     const case = flow.blocks[entry.successors[0].?];
-    try std.testing.expectEqual(@as(graph.GlobalSwitchId, @enumFromInt(0)), entry.action.switch_value);
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(0)), entry.action.choice_value);
     try std.testing.expectEqual(@as(graph.GlobalSwitchCaseId, @enumFromInt(0)), case.action.switch_case.case);
     var edge_buffer: [2]Flow.Edge = undefined;
     const dispatch_edges = flow.edges(flow.entry, &edge_buffer);

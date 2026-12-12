@@ -3815,6 +3815,60 @@ test "production compositional safety binds known Virtual receiver effects" {
     });
 }
 
+test "production compositional safety propagates errors through cleanup and guards the continuation" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Guard := (.counter: $&Int32)
+        \\implement Deinit#(Guard) (.deinit = (.self: $&Guard) -> () { self&.counter& = self&.counter& + 100 })
+        \\attempt := (.fail: Bool, .count: $&Int32) -> (.result: Errable#(Void, (..denied))) {
+        \\    count& = count& + 1
+        \\    if fail {
+        \\        result = ..error(.reason = ..denied)
+        \\        return
+        \\    }
+        \\    result = ..ok Void()
+        \\}
+        \\forward := (.fail: Bool, .count: $&Int32) -> (.result: Errable#(Void, (..denied))) {
+        \\    guard: Guard = (.counter = count)
+        \\    attempt(.fail = fail, .count = count)!
+    ;
+    const both =
+        \\    count& = count& + 10
+        \\    result = ..ok Void()
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    match forward(.fail = true, .count = $&count) { ..error _ {} ..ok _ { abort } }
+        \\    match forward(.fail = false, .count = $&count) { ..error _ { abort } ..ok _ {} }
+        \\    status_code = count
+        \\}
+    ;
+    // Two calls, two cleanups and one successful continuation.
+    try std.testing.expectEqual(@as(i128, 212), try environment.execute(.{
+        .name = "propagate_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ both }},
+    }, .{}));
+    const repeated = prefix ++ "\n" ++
+        \\    deinit(.self = $&guard)
+        \\    deinit(.self = $&guard)
+        \\    result = ..ok Void()
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+    ;
+    const suffix = ", .count = $&count) { ..error _ {} ..ok _ {} }\n    status_code = count\n}";
+    try std.testing.expectEqual(@as(i128, 101), try environment.execute(.{
+        .name = "propagate_skip_destroy",
+        .files = &.{.{ .path = "main.rg", .code = repeated ++ "\n    match forward(.fail = true" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "propagate_reachable_double_destroy",
+        .files = &.{.{ .path = "main.rg", .code = repeated ++ "\n    match forward(.fail = false" ++ suffix }},
+        .diagnostic = .{ .message = "cannot destroy a value in an empty slot" },
+    });
+}
+
 test "production compositional safety preserves preparation order for owner replacement" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

@@ -532,7 +532,7 @@ pub const ReducedRelocations = struct {
             defer captured_results.deinit(allocator);
             for (flow.blocks) |block| {
                 const capture: ?struct { site: Site, kind: ValueFact } = switch (block.action) {
-                    .switch_value => |id| .{ .site = graph.switches.items[@intFromEnum(id)].expression, .kind = .choice_tag },
+                    .choice_value => |expression| .{ .site = expression, .kind = .choice_tag },
                     .condition => |condition| .{ .site = condition.expression, .kind = .boolean },
                     else => null,
                 };
@@ -804,7 +804,7 @@ pub const ReducedRelocations = struct {
                             .capture_destination => |write| write,
                             .statement => |statement| statement,
                             .condition => |condition| condition.expression,
-                            .switch_value => |selection| graph.switches.items[@intFromEnum(selection)].expression,
+                            .choice_value, .propagate => |site| site,
                             .switch_case => |case| graph.switches.items[@intFromEnum(case.selection)].expression,
                             else => null,
                         };
@@ -875,7 +875,7 @@ pub const ReducedRelocations = struct {
                             commit.operand = prepared;
                             break :replacement commit;
                         } else try valueWrite(allocator, graph, site, &locals, ports.items, value_ports.items),
-                        .switch_value => |id| captureWrite(&captured_results, graph.switches.items[@intFromEnum(id)].expression, .choice_tag),
+                        .choice_value => |expression| captureWrite(&captured_results, expression, .choice_tag),
                         .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
                     };
@@ -1998,31 +1998,51 @@ pub const ReducedRelocations = struct {
                             };
                             break :blk try publishGuard(allocator, &identity, property, expected);
                         },
-                        .switch_value => |selection_id| blk: {
-                            const selection = graph.switches.items[@intFromEnum(selection_id)];
-                            if (ownerSwitch(boundary.items, value_ports.items, graph, selection.expression)) |choice| {
-                                const diagnostic = try recordDiagnostic(allocator, &sites, selection.expression, DiagnosticSite.read_occupancy_step);
+                        .propagate => |site| blk: {
+                            const propagation = graph.error_propagations.items[@intFromEnum(graph.node(site).content.error_propagation)];
+                            const expression = propagation.errable_value;
+                            const ty = graph.node(expression).ty orelse return error.UnsupportedBody;
+                            // A tag alone transports the entire safety state only
+                            // when neither payload has observations or custody.
+                            if (results.len != 1 or valueFact(graph, ty) != .choice_tag or
+                                valueFact(graph, graph.binding(results[0]).ty) != .choice_tag) return error.UnsupportedBody;
+                            const failed = edge.outcome == .matched;
+                            const tag = try choiceTag(graph, ty, propagation.error_variant);
+                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer operations.deinit(allocator);
+                            if (try choicePredicate(graph, expression, &captured_results, &locals, boundary.items, ports.items)) |predicate|
+                                try operations.append(allocator, guardInstruction(predicate, failed == tag));
+                            if (failed) {
+                                const target = ports.items[locals.get(results[0]) orelse return error.InvalidInterface];
+                                try operations.append(allocator, booleanWrite(target, try choiceTag(graph, propagation.propagated_errable_type, propagation.propagated_error_variant)));
+                            }
+                            var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                            break :blk try identity.publishOnInterface(allocator, &stream);
+                        },
+                        .choice_value => |expression| blk: {
+                            if (ownerSwitch(boundary.items, value_ports.items, graph, expression)) |choice| {
+                                const diagnostic = try recordDiagnostic(allocator, &sites, expression, DiagnosticSite.read_occupancy_step);
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
                                     .operation = .{ .property = .{ .target = ownerPorts(choice.region)[1], .action = .{ .require = true } } },
                                     .diagnostic = diagnostic,
                                 }} };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
                             }
-                            const selected = graph.node(selection.expression).content;
+                            const selected = graph.node(expression).content;
                             if (selected == .binding_use and variantTag(boundary.items, value_ports.items, selected.binding_use, 0) != null)
                                 break :blk identity.share();
-                            if (plainProjectedChoice(graph, selection.expression)) {
+                            if (plainProjectedChoice(graph, expression)) {
                                 // The runtime reads the discriminant from the
                                 // current storage. Retain the read obligations
                                 // and admit either tag on each evaluation.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, selection.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                try self.requirePlainValue(allocator, graph, expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 if (try appendAccessTransitions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions)) continue;
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
                             }
-                            _ = try switchCoordinate(graph, selection.expression, &locals, boundary.items);
+                            _ = try switchCoordinate(graph, expression, &locals, boundary.items);
                             break :blk identity.share();
                         },
                         .switch_case => |selection_case| blk: {
@@ -2036,10 +2056,8 @@ pub const ReducedRelocations = struct {
                             const active = if (selected == .binding_use) variantTag(boundary.items, value_ports.items, selected.binding_use, variant) else null;
                             const property: ?Property = if (active) |predicate|
                                 predicate
-                            else if (plainProjectedChoice(graph, selection.expression))
-                                null
                             else
-                                ports.items[captured_results.get(selection.expression) orelse try switchCoordinate(graph, selection.expression, &locals, boundary.items)];
+                                try choicePredicate(graph, selection.expression, &captured_results, &locals, boundary.items, ports.items);
                             const tag = if (active != null) true else try choiceTag(graph, ty, arm.variant);
                             const matched = edge.outcome == .matched;
                             if (matched) {
@@ -2443,8 +2461,8 @@ pub const ReducedRelocations = struct {
 
         fn ownerRecordLiteral(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
             const literal = graph.node(initializer).content;
-            if (literal != .struct_value_literal or literal.struct_value_literal.assumed_fields.len != 0) return false;
-            const fields = @import("../global/types.zig").fields(graph, ty) orelse return false;
+            if (literal != .struct_value_literal) return false;
+            const fields = value_shape.describe(graph, ty).literalFields() orelse return false;
             if (fields.len != literal.struct_value_literal.fields.len or !recordHasIndependentFields(graph, ty)) return false;
             for (graph.fields.items[fields.start..][0..fields.len]) |field| {
                 if (transportableResult(graph, field.ty)) continue;
@@ -2875,8 +2893,8 @@ pub const ReducedRelocations = struct {
                     if (literal.payload) |payload| try self.lowerArgument(allocator, graph, payload, inputs, boundary, snapshots, locals, ports, sites, reads);
                 },
                 .struct_value_literal => |record| {
-                    const shape = value_shape.describe(graph, ty);
-                    if (shape != .record or record.assumed_fields.len != 0 or shape.record.len != record.fields.len or
+                    const fields = value_shape.describe(graph, ty).literalFields() orelse return error.UnsupportedBody;
+                    if (fields.len != record.fields.len or
                         value_shape.containsCustody(graph, ty))
                         return error.UnsupportedBody;
                     for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
@@ -3148,6 +3166,12 @@ pub const ReducedRelocations = struct {
         fn plainProjectedChoice(graph: *const Graph.GlobalSemanticGraph, expression: Site) bool {
             const node = graph.node(expression);
             return node.content == .struct_field_access and valueFact(graph, node.ty orelse return false) == .choice_tag;
+        }
+
+        fn choicePredicate(graph: *const Graph.GlobalSemanticGraph, expression: Site, captures: *const std.AutoHashMapUnmanaged(Site, u32), locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), inputs: []const FlowPublication.Port, ports: []const Property) !?Property {
+            if (captures.get(expression)) |coordinate| return ports[coordinate];
+            if (plainProjectedChoice(graph, expression)) return null;
+            return ports[try switchCoordinate(graph, expression, locals, inputs)];
         }
 
         // Reading a lexical tag has no intervening effects between tests
@@ -3429,11 +3453,10 @@ pub const ReducedRelocations = struct {
             const node = graph.node(site);
             if (node.content != .struct_value_literal or projection != .field) return error.UnsupportedBody;
             const literal = node.content.struct_value_literal;
-            if (literal.assumed_fields.len != 0) return error.UnsupportedBody;
-            const shape = value_shape.describe(graph, node.ty orelse return error.UnsupportedBody);
-            if (shape != .record or projection.field >= shape.record.len) return error.UnsupportedBody;
-            const name = graph.fields.items[shape.record.start + projection.field].name;
-            return namedArgument(graph, graph.value_fields.items[literal.fields.start..][0..literal.fields.len], name);
+            const fields = value_shape.describe(graph, node.ty orelse return error.UnsupportedBody).literalFields() orelse return error.UnsupportedBody;
+            if (projection.field >= fields.len or literal.fields.len != fields.len) return error.UnsupportedBody;
+            const name = graph.fields.items[fields.start + projection.field].name;
+            return @import("../global/record_literals.zig").suppliedField(graph, literal, projection.field, graph.text(name)) orelse error.UnsupportedBody;
         }
 
         fn requireProjectedPlainValue(
@@ -3649,7 +3672,7 @@ pub const ReducedRelocations = struct {
                         }
                     },
                     .struct_value_literal => |record| {
-                        const fields = @import("../global/types.zig").fields(graph, ty) orelse return error.UnsupportedBody;
+                        const fields = value_shape.describe(graph, ty).literalFields() orelse return error.UnsupportedBody;
                         // Lexical candidates are resolved by sema. The
                         // runtime record evaluates only its completed fields.
                         if (record.fields.len != fields.len) return error.UnsupportedBody;
