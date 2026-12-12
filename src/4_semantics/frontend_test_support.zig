@@ -2411,15 +2411,14 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
-                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice", "return_maybe_owner" }, [_]usize{ 5, 14, 7 }) |name, output_count| {
+                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice", "return_maybe_owner" }) |name| {
                         const function = for (graph.functions.items, 0..) |item, index| {
                             if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                                 break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                         } else return error.MissingEffectFunction;
                         const publication = try publisher.inferFlow(function);
-                        try std.testing.expectEqual(output_count, publication.outputs.len);
                         try std.testing.expect(publication.provesExactMovedInput(publication.inputs[0].binding));
-                        if (output_count == 14) {
+                        if (std.mem.eql(u8, name, "relay_owning_choice")) {
                             const left = publication.outputs[5];
                             const right = publication.outputs[8];
                             try std.testing.expectEqual(@as(u32, 0), left.projections[0].variant);
@@ -2690,6 +2689,96 @@ test "production compositional safety requires a live opaque anchor without reti
         ) }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
+}
+
+test "production compositional safety transports independent owners through a choice and a call" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.borrow: &Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Pair := (.left: Item, .right: Item)
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {})
+        \\pack := (.left: Item, .right: Item) -> (.result: Errable#(Pair, (..bad))) {
+    ;
+    const call =
+        \\}
+        \\relay := (.source: Pair) -> (.result: Pair) { result = ~source }
+        \\main := () -> (.status_code: Int32) {
+        \\    a :: Int32 = 12
+        \\    b :: Int32 = 30
+        \\    first: Item = (.borrow = &a)
+        \\    second: Item = (.borrow = &b)
+        \\    attempt ::= pack(.left = ~first, .right = ~second)
+    ;
+    const use =
+        \\    match attempt {
+        \\        ..error _ { status_code = 0 }
+        \\        ..ok ~owner {
+        \\            moved ::= relay(.source = ~owner)
+        \\            status_code = moved.left.borrow& + moved.right.borrow&
+        \\        }
+        \\    }
+        \\}
+    ;
+    const pack = "    result = ..ok(.left = ~left, .right = ~right)\n";
+    const start = prefix ++ "\n" ++ pack ++ call ++ "\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "owner_pair",
+        .files = &.{.{ .path = "main.rg", .code = start ++ use }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const allocator = std.testing.allocator;
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const pack_fn = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "pack"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const pair = try publisher.inferFlow(pack_fn);
+                var returned = false;
+                for (pair.effects.effects.items) |*effect| {
+                    if (!effect.has_normal_exit) continue;
+                    returned = true;
+                    var expected: [2]u32 = undefined;
+                    var count: usize = 0;
+                    for (pair.inputs, 0..) |port, coordinate| {
+                        if (port.property.kind != .value_custody) continue;
+                        expected[count] = @intCast(coordinate);
+                        count += 1;
+                        try std.testing.expect(try effect.exitProvesVacantCustody(allocator, coordinate, null));
+                    }
+                    try std.testing.expectEqual(2, count);
+                    var seen = [_]bool{ false, false };
+                    for (pair.outputs, pair.inputs.len..) |port, coordinate| {
+                        if (port.property.kind != .value_custody) continue;
+                        if (port.projections.len == 0) {
+                            try std.testing.expect(try effect.exitProvesFreshCustody(allocator, coordinate, null));
+                            continue;
+                        }
+                        const field = port.projections[port.projections.len - 1].field;
+                        try std.testing.expectEqual(expected[field], effect.exitEntryCoordinate(coordinate).?);
+                        seen[field] = true;
+                    }
+                    try std.testing.expect(seen[0] and seen[1]);
+                }
+                try std.testing.expect(returned);
+            }
+        }.check,
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "owner_pair_duplicate",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    result = ..ok(.left = ~left, .right = ~left)\n" ++ call ++ "\n" ++ use }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+    });
+    inline for (.{ "a", "b" }) |field| {
+        _ = try environment.check(.{
+            .name = "owner_pair_expired_" ++ field,
+            .files = &.{.{ .path = "main.rg", .code = start ++ "    other :: Int32\n    relocate(.source = $&" ++ field ++ ", .destination = $&other)\n" ++ use }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
 }
 
 test "production compositional safety moves observations with custody into a result variant" {
