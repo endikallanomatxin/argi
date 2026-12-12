@@ -329,8 +329,8 @@ pub const ReducedRelocations = struct {
             defer snapshots.deinit(allocator);
             var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, bool) = .empty;
             defer addressed.deinit(allocator);
-            var reassigned: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
-            defer reassigned.deinit(allocator);
+            var mutated: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
+            defer mutated.deinit(allocator);
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -345,7 +345,12 @@ pub const ReducedRelocations = struct {
                             use.value_ptr.* = may_write or (use.found_existing and use.value_ptr.*);
                         }
                     },
-                    .assignment => |assignment| try reassigned.put(allocator, assignment.binding, {}),
+                    .move_value => {
+                        const binding = moveBinding(graph, site.*) catch continue;
+                        if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null)
+                            try mutated.put(allocator, binding, {});
+                    },
+                    .assignment => |assignment| try mutated.put(allocator, assignment.binding, {}),
                     else => {},
                 }
             }
@@ -368,7 +373,7 @@ pub const ReducedRelocations = struct {
                     const slot = graph.binding(binding);
                     if (@intFromEnum(slot.ty) >= graph.types.items.len) return error.UnsupportedBody;
                     if (!slot.deferred_initialization and value_shape.describe(graph, slot.ty) == .virtual) {
-                        if (slot.mutability != .constant and ((addressed.get(binding) orelse false) or reassigned.contains(binding))) continue;
+                        if (slot.mutability != .constant and ((addressed.get(binding) orelse false) or mutated.contains(binding))) continue;
                         const expression = graph.node(value).content;
                         if (expression != .virtualize and expression != .binding_use and
                             graph.node(callProjection(graph, value).site).content != .function_call) continue;
@@ -473,6 +478,16 @@ pub const ReducedRelocations = struct {
 
             const backing_end = ports.items.len - local_receipts;
             if (local_receipts != 0) std.mem.rotate(Property, ports.items[value_end..], local_receipts);
+            // A by-value parameter starts in an initialized local slot.
+            // Materialize it only when its occupancy can change.
+            for (input) |binding| {
+                if (!mutated.contains(binding) or locals.contains(binding)) continue;
+                const ty = graph.binding(binding).ty;
+                if (value_shape.describe(graph, ty) != .scalar or valueFact(graph, ty) != .initialization) continue;
+                if (addressed.contains(binding)) return error.UnsupportedBody;
+                try locals.put(allocator, binding, @intCast(ports.items.len));
+                try ports.append(allocator, .{ .region = @intFromEnum(binding), .kind = .local_control });
+            }
             // Taking the address of a by-value handle exposes the local
             // argument slot. Its contents retain the caller's observation.
             for (input) |binding| {
@@ -526,7 +541,7 @@ pub const ReducedRelocations = struct {
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
                 const shape = value_shape.describe(graph, binding.ty);
                 const borrowed_record = referenceResult(graph, binding.ty) and shape == .record;
-                const addressed_handle = shape == .virtual and !reassigned.contains(node.binding_declaration);
+                const addressed_handle = shape == .virtual and !mutated.contains(node.binding_declaration);
                 if (addressed.contains(node.binding_declaration) and
                     (valueFact(graph, binding.ty) == .initialization or borrowed_record or addressed_handle))
                 {
@@ -573,7 +588,7 @@ pub const ReducedRelocations = struct {
                 // A reference slot with no writes or address uses retains
                 // its declaration-time observation even if declared mutable.
                 const stable_slot = binding.mutability == .constant or
-                    (!addressed.contains(node.binding_declaration) and !reassigned.contains(node.binding_declaration));
+                    (!addressed.contains(node.binding_declaration) and !mutated.contains(node.binding_declaration));
                 const captures_copy = stable_slot and
                     (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = wholeOwnerResult(graph, binding.ty);
@@ -832,9 +847,7 @@ pub const ReducedRelocations = struct {
                                     try close_borrows.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = borrow.region, .cause = .scope } } });
                                     continue;
                                 }
-                                if (operand.content == .move_value) {
-                                    const ty = operand.ty orelse return error.UnsupportedBody;
-                                    if (!wholeOwnerResult(graph, ty)) return error.UnsupportedBody;
+                                if (operand.content == .move_value and wholeOwnerResult(graph, operand.ty orelse return error.UnsupportedBody)) {
                                     const binding = try moveBinding(graph, argument.value);
                                     const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedBody;
                                     const occupied = ownerPorts(region)[1];
@@ -1947,6 +1960,11 @@ pub const ReducedRelocations = struct {
                 }
             }
             for (input) |binding| {
+                if (locals.get(binding)) |coordinate| {
+                    const slot = ports.items[coordinate];
+                    if (slot.kind == .local_control and valueFact(graph, graph.binding(binding).ty) == .initialization)
+                        try entry_operations.append(allocator, booleanWrite(slot, true));
+                }
                 const region = lexicalBindingRegion(&snapshots, binding) orelse continue;
                 try entry_operations.appendSlice(allocator, &startLexicalStorage(region, graph.binding(binding).mutability != .constant));
                 try entry_operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, true));
@@ -3356,7 +3374,7 @@ pub const ReducedRelocations = struct {
                         try operations.append(allocator, booleanWrite(occupied, false));
                     },
                     .binding_use => |binding| {
-                        if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) != null) continue;
+                        if (!locals.contains(binding) and std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) != null) continue;
                         const coordinate = locals.get(binding) orelse return error.UnsupportedBody;
                         // Boolean slots retain their actual value. Their
                         // initialization requires a separate fact.

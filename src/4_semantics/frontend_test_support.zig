@@ -4430,3 +4430,31 @@ test "compositional array acquisition and cleanup close over both allocation out
         }},
     });
 }
+
+test "compositional moves consume by-value argument slots exactly once" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\sink := (.item: UIntNative) -> () {}
+        \\consume := (.value: UIntNative) -> () {
+        \\    copy ::= ~value
+    ;
+    const suffix =
+        \\}
+        \\main := () -> () { consume(.value = 1) }
+    ;
+    _ = try environment.check(.{
+        .name = "move_argument_forward",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    sink(.item = ~copy)\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "move_argument_again",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    sink(.item = ~value)\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+    });
+    _ = try environment.check(.{
+        .name = "read_consumed_argument",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    sink(.item = value)\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
