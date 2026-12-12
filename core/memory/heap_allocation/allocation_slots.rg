@@ -51,19 +51,20 @@ trusted_establish_allocation_slot := #(.t: Type) (
     .anchor     : &Any,
     .index      : ?UIntNative         = ..none
 ) -> (.reference: $&t) {
-    _require_allocation_slot_range(
-        .allocation = allocation
+    window ::= _storage_window(.allocation = allocation).window
+    _require_window_range(
+        .window     = &window
         .address    = slot.address
         .size       = size_of(.type = t)
         .alignment  = alignment_of(.type = t)
     )
     match index {
         ..some selection {
-            _require_allocation_slot_index#(.t: t)(
-                .allocation = allocation, .index = selection.value
+            _require_window_index#(.t: t)(
+                .window = &window, .index = selection.value
             )
             expected ::= _reference_offset_address(
-                .address      = allocation&.data.address
+                .address      = window.start
                 .elements     = selection.value
                 .element_size = size_of(.type = t)
             ).result
@@ -72,7 +73,7 @@ trusted_establish_allocation_slot := #(.t: Type) (
         ..none {}
     }
     reference = _select_storage#(.t: t)(
-        .window = _storage_window(.allocation = allocation).window
+        .window = window
         .slot = slot
         .anchor = anchor
         .index = index
@@ -89,15 +90,15 @@ _select_storage := #(.t: Type) (
 
 -- Range validation grants bytes only. It never asserts initialized contents
 -- or publishes a reference, so checked slot selection can share these guards.
-_require_allocation_slot_range := (
-    .allocation: &Allocation, .address: UIntNative, .size: UIntNative, .alignment: UIntNative
+_require_window_range := (
+    .window: &_StorageWindow, .address: UIntNative, .size: UIntNative, .alignment: UIntNative
 ) -> () {
     _require_storage_range(
-        .storage = allocation&._storage, .extent = allocation&._storage_size,
+        .storage = window&.base, .extent = window&.extent,
         .address = address, .size = size
     )
     _require_byte_subrange(
-        .base = allocation&.data.address, .extent = allocation&.size,
+        .base = window&.start, .extent = window&.length,
         .address = address, .size = size
     )
     if alignment == 0 { abort }
@@ -107,17 +108,13 @@ _require_allocation_slot_range := (
 -- Byte extents cannot bound zero-sized slots. Typed requests retain their
 -- logical count privately; raw byte allocations have no such logical extent.
 -- Nonzero reinterpretations still use the checked physical byte range.
-_require_allocation_slot_index := #(.t: Type) (.allocation: &Allocation, .index: UIntNative) -> (
-) {
+_require_window_index := #(.t: Type) (.window: &_StorageWindow, .index: UIntNative) -> () {
     element_size ::= size_of(.type = t)
-    match allocation&._slot_extent {
-        ..some extent {
-            if extent.value.element_size == element_size {
-                if index >= extent.value.count { abort }
-            } else {
-                if element_size == 0 { abort }
-            }
-        }
-        ..none { if element_size == 0 { abort } }
+    -- An untyped window has zero stride and zero count. No zero-sized
+    -- position can pass its count check.
+    if window&.stride == element_size {
+        if index >= window&.count { abort }
+    } else {
+        if element_size == 0 { abort }
     }
 }

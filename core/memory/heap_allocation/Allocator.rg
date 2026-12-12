@@ -26,8 +26,9 @@ allocate_bytes := #(.SelfType: Type: Allocator#(SelfType)) (
             allocation ::= ~payload
             -- An abstract provider must satisfy the complete reservation before
             -- any caller writes headers, element metadata or payload bytes.
-            _require_allocation_slot_range(
-                .allocation = &allocation, .address = allocation.data.address,
+            window ::= _storage_window(.allocation = &allocation).window
+            _require_window_range(
+                .window = &window, .address = window.start,
                 .size = size, .alignment = alignment
             )
             result = ..ok ~allocation
@@ -142,18 +143,8 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
             allocation.data.address = allocation.data.address + prefix
             allocation.size = bytes
             if prefix != 0 {
-                allocation._slot_state = _prepare_storage_metadata#(.t: t)(
-                    .window = (
-                        .base = allocation._storage
-                        .extent = allocation._storage_size
-                        .alignment = allocation._storage_alignment
-                        .start = allocation.data.address
-                        .length = bytes
-                        .token = allocation._slot_state
-                        .stride = element_size
-                        .count = count
-                    )
-                ).state
+                window ::= _storage_window(.allocation = &allocation).window
+                allocation._slot_state = _prepare_storage_metadata#(.t: t)(.window = window).state
             }
             result = ..ok ~allocation
         }

@@ -657,10 +657,15 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
         \\    raw ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
+        \\    window: _StorageWindow = (
+        \\        .base = raw, .extent = 8, .alignment = 4, .start = address, .length = 4,
+        \\        .token = 0, .stride = 4, .count = 1
+        \\    )
+        \\    _require_window_range(.window = &window, .address = address, .size = 4, .alignment = 4)
         \\    range: TestRange = (.original = raw)
         \\    selected ::= test_original(.range = &range).pointer
         \\    _retire_storage(.storage = selected)
-        \\    if twice { _require_storage_range(.storage = raw, .extent = 4, .address = address, .size = 4) }
+        \\    if twice { _require_window_range(.window = &window, .address = address, .size = 4, .alignment = 4) }
         \\}
         \\test_forward_release := (.provider: Virtual#(Deallocator)) -> (.result: Virtual#(Deallocator)) {
         \\    result = provider
@@ -1094,63 +1099,50 @@ test "compositional safety executes explicit byte extent checks" {
     }, .{}));
 }
 
-test "safety publishes checked slot range and address effects" {
+test "compositional safety checks logical positions independently of byte addresses" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);
     defer environment.deinit();
-    _ = try environment.inspectModule(a, "tests/feature_tests/execution/168_acquired_logical_slot", null, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            var publisher = @import("safety/relocation_effects.zig").ReducedRelocations.Publisher.init(std.testing.allocator, graph);
-            defer publisher.deinit();
-            const id = for (graph.functions.items, 0..) |function, index| {
-                if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "uninit_slot_address"))
-                    break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-            } else return error.MissingEffectFunction;
-            const publication = try publisher.inferFlow(id);
-            try std.testing.expectEqual(@as(usize, 0), publication.inputs.len);
-            try std.testing.expectEqual(@as(usize, 1), publication.outputs.len);
-            try std.testing.expectEqual(@as(usize, 1), publication.effects.effects.items.len);
-            const effect = &publication.effects.effects.items[0];
-            try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
-            try std.testing.expect(effect.exitIsBooleanConstant(0, true));
-            for ([_][]const u8{ "_require_allocation_slot_range", "_require_allocation_slot_index" }) |name| {
-                const guard = for (graph.functions.items, 0..) |function, index| {
-                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), name))
-                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-                } else return error.MissingEffectFunction;
-                const checked = try publisher.inferFlow(guard);
-                try std.testing.expectEqual(@as(usize, 7), checked.inputs.len);
-                try std.testing.expectEqual(@as(usize, 0), checked.outputs.len);
-                const Effect = @import("safety/effect_summary.zig").EffectSummary;
-                const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
-                const valid: [7]Effect.Value = .{ .{ .boolean = true }, .{ .boolean = false }, generation, .{ .custody = null }, generation, .{ .boolean = true }, .{ .boolean = true } };
-                const binding = [_]u32{0} ** valid.len;
-                var returns = false;
-                var rejects = false;
-                for (checked.effects.effects.items) |*alternative| {
-                    var out: [7]Effect.Value = undefined;
-                    if (try alternative.executeChecked(std.testing.allocator, &binding, &valid, &out, 1) == .normal) {
-                        returns = true;
-                        try std.testing.expectEqualDeep(valid, out);
-                    }
-                    var expired = valid;
-                    expired[6] = .{ .boolean = false };
-                    switch (try alternative.executeChecked(std.testing.allocator, &binding, &expired, &out, 1)) {
-                        .normal => return error.AcceptedExpiredAllocation,
-                        .failure => |diagnostic| {
-                            rejects = true;
-                            try std.testing.expectEqual(
-                                @import("safety/relocation_effects.zig").ReducedRelocations.DiagnosticSite.read_backing_step,
-                                checked.diagnostic_sites[@intFromEnum(diagnostic)].step,
-                            );
-                        },
-                        .disabled => {},
-                    }
-                }
-                try std.testing.expect(returns and rejects);
-            }
-        }
-    }.check);
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/MaybeUninit.rg")) break candidate;
+    } else return error.MissingCoreMaybeUninit;
+    const original = file.code;
+    const extended = try std.mem.concat(a, u8, &.{
+        original, "\n",
+        \\TestEmpty: Type = ()
+        \\test_position := (.index: UIntNative, .count: UIntNative) -> (.address: UIntNative) {
+        \\    raw ::= raw_pointer#(.t: UInt8)(.address = 16).raw
+        \\    window: _StorageWindow = (
+        \\        .base = raw, .extent = 0, .alignment = 1, .start = 16, .length = 0,
+        \\        .token = 0, .stride = 0, .count = count
+        \\    )
+        \\    _require_window_index#(.t: TestEmpty)(.window = &window, .index = index)
+        \\    slot: MaybeUninit#(TestEmpty) = (
+        \\        ._raw = raw_pointer#(.t: TestEmpty)(.address = window.start).raw, ._index = index
+        \\    )
+        \\    address = uninit_slot_address(.slot = slot).address
+        \\}
+    });
+    defer a.free(extended);
+    file.code = extended;
+    defer file.code = original;
+
+    for ([_][2]usize{ .{ 0, 2 }, .{ 1, 2 }, .{ 2, 2 }, .{ 0, 0 } }) |pair| {
+        const source = try std.fmt.allocPrint(a,
+            \\main := () -> (.status_code: Int32) {{
+            \\    address ::= test_position(.index = {d}, .count = {d}).address
+            \\    if address == 16 {{ status_code = 42 }} else {{ status_code = 0 }}
+            \\}}
+        , .{ pair[0], pair[1] });
+        defer a.free(source);
+        const result = environment.execute(.{
+            .name = "zero_sized_window_selection",
+            .files = &.{.{ .path = "main.rg", .code = source }},
+        }, .{});
+        if (pair[0] < pair[1]) {
+            try std.testing.expectEqual(@as(i128, 42), try result);
+        } else try std.testing.expectError(error.ExecutionAborted, result);
+    }
 }
 
 test "safety effect graph infers retirement from the real relocation implementation" {

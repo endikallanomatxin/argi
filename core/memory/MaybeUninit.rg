@@ -14,14 +14,15 @@ MaybeUninit := #(.t: Type) (
 allocation_slot := #(.t: Type) (.allocation: &Allocation, .index: UIntNative) -> (
     .slot : MaybeUninit#(.t: t)
 ) {
-    _require_allocation_slot_index#(.t: t)(.allocation = allocation, .index = index)
+    window ::= _storage_window(.allocation = allocation).window
+    _require_window_index#(.t: t)(.window = &window, .index = index)
     address ::= _reference_offset_address(
-        .address      = allocation&.data.address
+        .address      = window.start
         .elements     = index
         .element_size = size_of(.type = t)
     ).result
-    _require_allocation_slot_range(
-        .allocation = allocation
+    _require_window_range(
+        .window     = &window
         .address    = address
         .size       = size_of(.type = t)
         .alignment  = alignment_of(.type = t)
