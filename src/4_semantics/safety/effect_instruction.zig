@@ -217,6 +217,9 @@ pub const Instruction = struct {
         /// Commit a release after its implementation and access obligations
         /// have been checked. The selected storage must still have custody.
         retire_storage: u32,
+        /// Resolve the selected region against the reaching graph before
+        /// validating its parent and applying ordinary storage retirement.
+        retire_observed: struct { origin: Property, validation: ObservationAccess.Validation },
         access_observation: ObservationAccess,
         age_custody: struct {
             recent: Property,

@@ -1593,7 +1593,7 @@ pub const EffectSummary = struct {
                     }
                     continue;
                 },
-                .access_observation, .age_custody => return error.UnsupportedBody,
+                .access_observation, .retire_observed, .age_custody => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -2454,7 +2454,7 @@ pub const EffectSummary = struct {
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
             switch (instruction.operation) {
-                .access_observation, .age_custody => {},
+                .access_observation, .retire_observed, .age_custody => {},
                 else => continue,
             }
             try current.applyInstructionSegment(allocator, operations[start..position]);
@@ -2462,6 +2462,27 @@ pub const EffectSummary = struct {
             if (instruction.operation == .age_custody) {
                 const age = instruction.operation.age_custody;
                 try current.ageCustody(allocator, age.recent, age.history);
+                continue;
+            }
+            if (instruction.operation == .retire_observed) {
+                if (!current.has_normal_exit) continue;
+                const selected = instruction.operation.retire_observed;
+                const region = try current.selectedStorage(allocator, selected.origin) orelse return error.UnsupportedStorageEstablishment;
+                const coordinates = &current.interface_owner.?.coordinates.?;
+                if (!coordinates.contains(.{ .region = region, .kind = .acquisition_origin }))
+                    return error.UnsupportedStorageEstablishment;
+                var parent = selected.validation;
+                parent.generation = .{ .region = region, .kind = .generation_snapshot };
+                // A raw address observes the region. The region in turn
+                // retains the observation of the domain that bounds it.
+                var validated = try current.thenAccessInstructions(allocator, &.{
+                    .{ .operation = .{ .access_observation = .{ .origin = selected.origin, .use = .{ .observe = selected.validation } } } },
+                    .{ .operation = .{ .access_observation = .{ .origin = .{ .region = region, .kind = .reference_origin }, .use = .{ .observe = parent } } } },
+                });
+                defer validated.deinit(allocator);
+                try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
+                current.deinit(allocator);
+                current = validated.share();
                 continue;
             }
             const access = instruction.operation.access_observation;

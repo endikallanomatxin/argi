@@ -3692,7 +3692,7 @@ pub const SafetyChecker = struct {
                     .dependencies = values[1].dependencies,
                 };
             },
-            .fresh_storage => error.UnsupportedStorageEstablishment,
+            .fresh_storage, .retire_storage => error.UnsupportedStorageEstablishment,
             .reference_copy => if (values.len != 0) values[0].referenceCopy() else .{},
             .reference_view => blk: {
                 if (values.len == 0) break :blk .{};

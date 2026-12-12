@@ -357,6 +357,28 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\test_region := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    raw ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
+        \\    _retire_storage(.storage = raw)
+        \\    if twice { _retire_storage(.storage = raw) }
+        \\}
+        \\test_region_loop := (.ffi: $&ForeignFunctionInterface, .root: &Any, .count: UIntNative) -> () {
+        \\    i :: UIntNative = 0
+        \\    while i < count {
+        \\        address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\        if address == 0 { return }
+        \\        raw ::= _establish_storage(.address = address, .extent = 8, .size = 8, .alignment = 8, .root = root).raw
+        \\        _retire_storage(.storage = raw)
+        \\        i = i + 1
+        \\    }
+        \\}
+        \\test_lost_region := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root)
+        \\}
         \\test_consume := (.address: UIntNative, .root: &Any) -> () {
         \\    trusted_establish_inherited_storage(.address = address, .root = root)
         \\}
@@ -438,6 +460,48 @@ test "compositional safety checks deferred native acquisition outcomes" {
     core_file.code = extended;
     defer core_file.code = original;
 
+    _ = try environment.check(.{
+        .name = "retire_region",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_region(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference, .twice = false)
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "region_loop",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_region_loop(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference, .count = 3)
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "retire_region_twice",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_region(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference, .twice = true)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
+    });
+    _ = try environment.check(.{
+        .name = "discard_region_custody",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_lost_region(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "storage may still have outstanding destruction obligations at this boundary" },
+    });
     _ = try environment.check(.{
         .name = "attach",
         .files = &.{.{ .path = "main.rg", .code =

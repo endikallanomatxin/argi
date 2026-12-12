@@ -9229,7 +9229,7 @@ pub const Infer = struct {
             },
             .empty, .relocate, .opaque_move, .opaque_relocate, .opaque_drop, .opaque_mark_empty, .execution_lend, .execution_complete, .execution_input => .{},
             .inherited_reference, .inherited_storage => self.validityOnlyEffect(try self.inputValueEffect(1, &.{})),
-            .fresh_storage => error.UnsupportedStorageEstablishment,
+            .fresh_storage, .retire_storage => error.UnsupportedStorageEstablishment,
             .raw_storage => .{ .foreign_storage = true, .fresh_storage_capabilities = try self.oneFresh(source) },
             .opaque_move_out => .{
                 .opaque_storage_dependencies = try self.oneInputPath(0, &.{}),

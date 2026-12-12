@@ -136,3 +136,7 @@ _establish_storage := (
     if address % alignment != 0 { abort }
     raw = raw_pointer#(.t: UInt8)(.address = address).raw
 }
+
+-- End the selected temporal region after its contents have been removed.
+-- Physical release is a separate operation chosen by the provider.
+_retire_storage := (.storage: RawPointer#(.t: UInt8)) -> () {}

@@ -575,6 +575,21 @@ pub const ReducedRelocations = struct {
                 try appendStoragePorts(allocator, &ports, region);
             }
 
+            // One private backing coordinate per establishment site, distinct
+            // from the slot containing the copyable address. A repeat must
+            // prove vacancy before it can renew this coordinate.
+            var storage_sites = body_nodes.keyIterator();
+            while (storage_sites.next()) |site| {
+                const node = graph.node(site.*).content;
+                if (node != .function_call or graph.function(node.function_call.callee).safety_primitive != .establish_storage) continue;
+                const region = try privateBacking(graph, site.*);
+                try appendStoragePorts(allocator, &ports, region);
+                try ports.appendSlice(allocator, &.{
+                    .{ .region = region, .kind = .acquisition_origin },
+                    .{ .region = region, .kind = .reference_origin },
+                });
+            }
+
             const Row = struct {
                 transitions: std.ArrayList(Transition) = .empty,
             };
@@ -1079,9 +1094,11 @@ pub const ReducedRelocations = struct {
                                 const transfer = registry.forPrimitive(primitive);
                                 const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.normal_return_fact != null;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
-                                const attach = transfer.value == .inherited_storage and function_info.output.len == 1;
+                                const fresh = transfer.value == .fresh_storage;
+                                const attach = (fresh or transfer.value == .inherited_storage) and function_info.output.len == 1;
+                                const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
-                                if ((guard or receipt_check or attach) and transfer.input == .none and transfer.opaque_state == .none) {
+                                if ((guard or receipt_check or attach or retire) and transfer.input == .none and transfer.opaque_state == .none) {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try relocation.completedArguments(graph, call.input);
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1108,9 +1125,33 @@ pub const ReducedRelocations = struct {
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
                                         const receipt = try resolveCapability(graph, allocator, demand, &.{}, &acquisitions, boundary.items, value_ports.items);
-                                        try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.receipt_required_step, .{
+                                        if (fresh) {
+                                            const site = if (write) |update| callProjection(graph, update.operand).site else statement;
+                                            const region = try privateBacking(graph, site);
+                                            try reads.append(allocator, .{
+                                                .operation = .{ .establish_storage = .{
+                                                    .receipt = receipt,
+                                                    .region = region,
+                                                    .vacant = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                                } },
+                                                .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.receipt_required_step),
+                                            });
+                                            try transportObservation(allocator, region, dependency orelse return error.InvalidInterface, statement, &sites, &reads);
+                                            dependency = .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
+                                        } else try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.receipt_required_step, .{
                                             .target = receipt,
                                             .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_receipt = true },
+                                        });
+                                    }
+                                    if (retire) {
+                                        const operand = try primitiveArgument(graph, formals, arguments, 0);
+                                        const address = try resolveReference(graph, allocator, boundary.items, &snapshots, operand, &.{});
+                                        try reads.append(allocator, .{
+                                            .operation = .{ .retire_observed = .{
+                                                .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
+                                                .validation = try observationValidation(allocator, address, statement, .observe, &sites),
+                                            } },
+                                            .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
                                         });
                                     }
                                     // Only the observation travels with the address.
@@ -1680,6 +1721,10 @@ pub const ReducedRelocations = struct {
                             .operation = .{ .property = .{ .target = property, .action = .name_lexical_storage } },
                         });
                     },
+                    .acquisition_origin => try entry_operations.appendSlice(allocator, &.{
+                        booleanWrite(.{ .region = property.region, .kind = .backing_valid }, false),
+                        booleanWrite(.{ .region = property.region, .kind = .occupancy }, false),
+                    }),
                     .acquisition_receipt => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
                     }),
@@ -1875,6 +1920,10 @@ pub const ReducedRelocations = struct {
                 if (port.binding != receiver or port.property.region != 0 or port.projections.len != 0) return null;
             }
             return publication;
+        }
+
+        fn privateBacking(graph: *const Graph.GlobalSemanticGraph, site: Site) !u32 {
+            return Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + @as(usize, @intFromEnum(site))) orelse return error.GraphTooLarge);
         }
 
         fn appendStoragePorts(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32) !void {
@@ -2930,7 +2979,7 @@ pub const ReducedRelocations = struct {
             transitions: *std.ArrayList(Transition),
         ) !bool {
             for (operations) |instruction| {
-                if (instruction.operation == .access_observation) break;
+                if (instruction.operation == .access_observation or instruction.operation == .retire_observed) break;
             } else return false;
             const accesses = try arena.dupe(effect_instruction.Instruction, operations);
             for (accesses) |*instruction| {
@@ -3212,7 +3261,7 @@ pub const ReducedRelocations = struct {
                 const primitive = graph.function(call.callee).safety_primitive;
                 switch (@import("../primitives/registry.zig").forPrimitive(primitive).value) {
                     .raw_storage => return error.UnsupportedAcquisition,
-                    .fresh_storage, .selected_storage => return error.UnsupportedStorageEstablishment,
+                    .selected_storage => return error.UnsupportedStorageEstablishment,
                     else => {},
                 }
                 if (primitive != .none) return null;
@@ -3263,7 +3312,7 @@ pub const ReducedRelocations = struct {
                     else => continue,
                 }
                 const local: Graph.GlobalBindingId = @enumFromInt(Property.lexicalOrdinal(actual.region));
-                if (!referenceResult(graph, graph.binding(local).ty)) continue;
+                if (@intFromEnum(local) >= graph.bindings.items.len or !referenceResult(graph, graph.binding(local).ty)) continue;
                 // The field ports have their own values. Until replacement
                 // transports all of them, a call must preserve whole storage.
                 if (effect.exitPreservesEntryIdentity(formal)) continue;
@@ -3337,7 +3386,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
-                .inherited_storage => {},
+                .inherited_storage, .fresh_storage => {},
                 else => return null,
             }
             return node.function_call;
