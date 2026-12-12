@@ -219,8 +219,8 @@ pub const Instruction = struct {
         /// have been checked. The selected storage must still have custody.
         retire_storage: u32,
         /// Resolve the selected region against the reaching graph before
-        /// validating its parent and applying ordinary storage retirement.
-        retire_observed: struct { origin: Property, validation: ObservationAccess.Validation },
+        /// validating its parent and optionally committing retirement.
+        observe_storage: struct { retire: bool, origin: Property, validation: ObservationAccess.Validation },
         access_observation: ObservationAccess,
         age_custody: struct {
             recent: Property,

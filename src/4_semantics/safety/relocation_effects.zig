@@ -1111,13 +1111,13 @@ pub const ReducedRelocations = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
-                                const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.normal_return_fact != null;
+                                const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.guard;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const fresh = transfer.value == .fresh_storage;
                                 const attach = (fresh or transfer.value == .inherited_storage) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
-                                if ((guard or receipt_check or attach or retire) and transfer.input == .none and transfer.opaque_state == .none) {
+                                if ((guard or receipt_check or attach or transfer.observed_storage_input != null) and transfer.input == .none and transfer.opaque_state == .none) {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try relocation.completedArguments(graph, call.input);
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1162,11 +1162,12 @@ pub const ReducedRelocations = struct {
                                             .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_receipt = true },
                                         });
                                     }
-                                    if (retire) {
-                                        const operand = try primitiveArgument(graph, formals, arguments, 0);
+                                    if (transfer.observed_storage_input) |ordinal| {
+                                        const operand = try primitiveArgument(graph, formals, arguments, ordinal);
                                         const address = try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads);
                                         try reads.append(allocator, .{
-                                            .operation = .{ .retire_observed = .{
+                                            .operation = .{ .observe_storage = .{
+                                                .retire = retire,
                                                 .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
                                                 .validation = try observationValidation(allocator, address, statement, .observe, &sites),
                                             } },
@@ -3056,7 +3057,7 @@ pub const ReducedRelocations = struct {
             transitions: *std.ArrayList(Transition),
         ) !bool {
             for (operations) |instruction| {
-                if (instruction.operation == .access_observation or instruction.operation == .retire_observed) break;
+                if (instruction.operation == .access_observation or instruction.operation == .observe_storage) break;
             } else return false;
             const accesses = try arena.dupe(effect_instruction.Instruction, operations);
             for (accesses) |*instruction| {

@@ -229,18 +229,6 @@ test "safety preserves argument reads at registered range checks" {
         \\    _require_disjoint_byte_ranges(.first = address&, .first_size = 1, .second = 2, .second_size = 1)
         \\}
         \\
-        \\effect_test_allocation_trust := (.first: &Allocation, .second: &Allocation) -> () {
-        \\    _trust_disjoint_allocations(.first = first, .second = second)
-        \\}
-        \\
-        \\effect_test_discard_slot := (.allocation: &Allocation, .raw: RawPointer#(.t: UIntNative), .anchor: &Any) -> () {
-        \\    trusted_establish_allocation_slot#(.t: UIntNative)(.allocation = allocation, .slot = raw, .anchor = anchor, .index = ..none)
-        \\}
-        \\
-        \\effect_test_unused_slot := (.allocation: &Allocation, .raw: RawPointer#(.t: UIntNative), .anchor: &Any) -> () {
-        \\    unused := trusted_establish_allocation_slot#(.t: UIntNative)(.allocation = allocation, .slot = raw, .anchor = anchor, .index = ..none).reference
-        \\}
-        \\
         ,
     });
     defer a.free(source);
@@ -252,23 +240,6 @@ test "safety preserves argument reads at registered range checks" {
         \\main := () -> () {
         \\    address: UIntNative = 0
         \\    effect_test_range_guard(&address)
-        \\    assume ffi ::= $&ForeignFunctionInterface()
-        \\    allocator ::= CAllocator(.ffi = ffi)
-        \\    first ::= allocate_bytes(.self = $&allocator, .size = 8, .alignment = 8)
-        \\    match first {
-        \\        ..error _ { abort }
-        \\        ..ok ~left {
-        \\            handle := allocation_slot#(.t: UIntNative)(.allocation = &left, .index = 0).slot
-        \\            raw := raw_pointer#(.t: UIntNative)(.address = uninit_slot_address(.slot = handle)).raw
-        \\            effect_test_discard_slot(&left, raw, left.anchor)
-        \\            effect_test_unused_slot(&left, raw, left.anchor)
-        \\            second ::= allocate_bytes(.self = $&allocator, .size = 8, .alignment = 8)
-        \\            match second {
-        \\                ..error _ { abort }
-        \\                ..ok ~right { effect_test_allocation_trust(&left, &right) }
-        \\            }
-        \\        }
-        \\    }
         \\}
         }},
         .check_graph = struct {
@@ -295,20 +266,60 @@ test "safety preserves argument reads at registered range checks" {
                     .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, publication.diagnostic_sites[@intFromEnum(diagnostic)].step),
                     else => return error.AcceptedExpiredArgument,
                 }
-                const trusted = for (graph.functions.items, 0..) |function, index| {
-                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "effect_test_allocation_trust"))
-                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-                } else return error.MissingEffectFunction;
-                const trust = try publisher.inferFlow(trusted);
-                try std.testing.expectEqual(@as(usize, 1), trust.effects.effects.items.len);
-                const trust_effect = &trust.effects.effects.items[0];
-                try std.testing.expectEqual(@as(usize, 4), trust_effect.checks.items.len);
-                for (trust_effect.checks.items) |check_effect| {
-                    switch (trust.diagnostic_sites[@intFromEnum(check_effect.origin.?)].step) {
-                        Reduced.DiagnosticSite.read_backing_step, Reduced.DiagnosticSite.read_generation_step => {},
-                        else => return error.UnexpectedDiagnostic,
-                    }
-                }
+            }
+        }.check,
+    });
+}
+
+test "safety checks discarded and unused typed slots" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/heap_allocation/RawPointer.rg")) break candidate;
+    } else return error.MissingCoreRawPointer;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{
+        original,
+        \\
+        \\effect_test_discard_slot := (.allocation: &Allocation, .raw: RawPointer#(.t: UIntNative), .anchor: &Any) -> () {
+        \\    trusted_establish_allocation_slot#(.t: UIntNative)(.allocation = allocation, .slot = raw, .anchor = anchor, .index = ..none)
+        \\}
+        \\
+        \\effect_test_unused_slot := (.allocation: &Allocation, .raw: RawPointer#(.t: UIntNative), .anchor: &Any) -> () {
+        \\    unused := trusted_establish_allocation_slot#(.t: UIntNative)(.allocation = allocation, .slot = raw, .anchor = anchor, .index = ..none).reference
+        \\}
+        \\
+        ,
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    _ = try environment.check(.{
+        .name = "unused_typed_slot_effect",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    assume ffi ::= $&ForeignFunctionInterface()
+        \\    allocator ::= CAllocator(.ffi = ffi)
+        \\    first ::= allocate_bytes(.self = $&allocator, .size = 8, .alignment = 8)
+        \\    match first {
+        \\        ..error _ { abort }
+        \\        ..ok ~left {
+        \\            handle := allocation_slot#(.t: UIntNative)(.allocation = &left, .index = 0).slot
+        \\            raw := raw_pointer#(.t: UIntNative)(.address = uninit_slot_address(.slot = handle)).raw
+        \\            effect_test_discard_slot(&left, raw, left.anchor)
+        \\            effect_test_unused_slot(&left, raw, left.anchor)
+        \\        }
+        \\    }
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                defer publisher.deinit();
+                const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                 for ([_][]const u8{ "effect_test_discard_slot", "effect_test_unused_slot" }) |name| {
                     const discard_slot = for (graph.functions.items, 0..) |function, index| {
                         if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), name))
@@ -395,7 +406,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    range: TestRange = (.original = raw)
         \\    selected ::= test_original(.range = &range).pointer
         \\    _retire_storage(.storage = selected)
-        \\    if twice { _retire_storage(.storage = raw) }
+        \\    if twice { _require_storage_range(.storage = raw, .extent = 4, .address = address, .size = 4) }
         \\}
         \\test_region_loop := (.ffi: $&ForeignFunctionInterface, .root: &Any, .count: UIntNative) -> () {
         \\    i :: UIntNative = 0
@@ -403,7 +414,9 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\        if address == 0 { return }
         \\        raw ::= _establish_storage(.address = address, .extent = 8, .size = 8, .alignment = 8, .root = root).raw
+        \\        _require_storage_range(.storage = raw, .extent = 8, .address = address + 2, .size = 4)
         \\        _retire_storage(.storage = raw)
+        \\        _release_c_storage(.address = address, .ffi = ffi)
         \\        i = i + 1
         \\    }
         \\}
@@ -527,7 +540,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         }},
     });
     _ = try environment.check(.{
-        .name = "retire_region_twice",
+        .name = "select_retired_region",
         .files = &.{.{ .path = "main.rg", .code =
         \\main := () -> () {
         \\    ffi ::= ForeignFunctionInterface()

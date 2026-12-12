@@ -137,6 +137,15 @@ _establish_storage := (
     raw = raw_pointer#(.t: UInt8)(.address = address).raw
 }
 
+-- Validate the temporal observation before checking physical containment.
+-- The caller supplies the authenticated extent. This grants neither
+-- initialization nor a new authorization to retire a subrange.
+_require_storage_range := (
+    .storage: RawPointer#(.t: UInt8), .extent: UIntNative, .address: UIntNative, .size: UIntNative
+) -> () {
+    _require_byte_subrange(.base = storage.address, .extent = extent, .address = address, .size = size)
+}
+
 -- End the selected temporal region after its contents have been removed.
 -- Physical release is a separate operation chosen by the provider.
 _retire_storage := (.storage: RawPointer#(.t: UInt8)) -> () {}

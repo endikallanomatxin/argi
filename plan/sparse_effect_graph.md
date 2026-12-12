@@ -2357,3 +2357,24 @@ longer run. Independent observation, executor and compositional graph tests
 remain. The heap prefix, arena baseline and bridge controls still fail at
 independent establishment. Backend validation alone does not verify these
 programs.
+
+### Checking a range before typed selection
+
+The physical interval and its temporal observation must travel together up
+to the range check. A numeric base alone cannot distinguish reuse after
+retirement. The library passes its original raw observation to
+`_require_storage_range`. The graph follows the same two observations as
+retirement (region and parent) without consuming custody. Ordinary Argi
+code checks containment against the supplied extent. The extent remains a
+trusted input from the provider. Neither operation creates an initialized
+element or authorizes dereferencing a raw address.
+
+The native loop probe uses the real zeroed C heap acquisition and release,
+with an eight-byte reservation and a four-byte subrange. The range at
+offset two succeeds and the range at offset six aborts. The frontend also
+rejects selecting through an alias after retirement. The probe injects the
+loop into a private copy of bundled core so it can call private operations.
+It does not prove typed selection, cleanup through an erased provider or
+arena suballocation. In particular an inherited parent cannot stand in for
+a separately acquired child. Physical release still relies on the trusted
+provider to use the correct address.

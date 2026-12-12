@@ -1593,7 +1593,7 @@ pub const EffectSummary = struct {
                     }
                     continue;
                 },
-                .access_observation, .retire_observed, .age_custody => return error.UnsupportedBody,
+                .access_observation, .observe_storage, .age_custody => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -2460,7 +2460,7 @@ pub const EffectSummary = struct {
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
             switch (instruction.operation) {
-                .access_observation, .retire_observed, .age_custody => {},
+                .access_observation, .observe_storage, .age_custody => {},
                 else => continue,
             }
             try current.applyInstructionSegment(allocator, operations[start..position]);
@@ -2470,9 +2470,9 @@ pub const EffectSummary = struct {
                 try current.ageCustody(allocator, age.recent, age.history);
                 continue;
             }
-            if (instruction.operation == .retire_observed) {
+            if (instruction.operation == .observe_storage) {
                 if (!current.has_normal_exit) continue;
-                const selected = instruction.operation.retire_observed;
+                const selected = instruction.operation.observe_storage;
                 const region = try current.selectedStorage(allocator, selected.origin) orelse return error.UnsupportedStorageEstablishment;
                 const coordinates = &current.interface_owner.?.coordinates.?;
                 if (!coordinates.contains(.{ .region = region, .kind = .acquisition_origin }))
@@ -2486,7 +2486,7 @@ pub const EffectSummary = struct {
                     .{ .operation = .{ .access_observation = .{ .origin = .{ .region = region, .kind = .reference_origin }, .use = .{ .observe = parent } } } },
                 });
                 defer validated.deinit(allocator);
-                try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
+                if (selected.retire) try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
                 current.deinit(allocator);
                 current = validated.share();
                 continue;

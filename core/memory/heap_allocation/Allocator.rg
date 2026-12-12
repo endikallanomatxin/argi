@@ -57,10 +57,6 @@ _require_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> 
     }
 }
 
--- Assume the evaluated live reservations have disjoint storage and release
--- extents. The caller must justify this before relying on the guarantee.
-_trust_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> () {}
-
 -- Validate the complete typed reservation before calling the provider, including
 -- element bytes and companion metadata. Containers need only check their shape.
 allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (

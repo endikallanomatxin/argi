@@ -92,8 +92,8 @@ _select_storage := #(.t: Type) (
 _require_allocation_slot_range := (
     .allocation: &Allocation, .address: UIntNative, .size: UIntNative, .alignment: UIntNative
 ) -> () {
-    _require_byte_subrange(
-        .base = allocation&._storage.address, .extent = allocation&._storage_size,
+    _require_storage_range(
+        .storage = allocation&._storage, .extent = allocation&._storage_size,
         .address = address, .size = size
     )
     _require_byte_subrange(
