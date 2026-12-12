@@ -1953,9 +1953,9 @@ pub const EffectSummary = struct {
     }
 
     /// Resolve a singleton from the reaching observation, independently of
-    /// the expression that produced it. Conditional and opaque targets
-    /// require symbolic composition instead of a coordinate substitution.
-    pub fn selectedStorage(self: *const EffectSummary, origin: Property) !?u32 {
+    /// the expression that produced it. All leaves must name the same
+    /// region for substitution to preserve the effect's storage semantics.
+    pub fn selectedStorage(self: *const EffectSummary, allocator: std.mem.Allocator, origin: Property) !?u32 {
         if (origin.kind != .reference_origin) return error.InvalidProperty;
         if (!self.has_normal_exit) return null;
         const owner = self.interface_owner orelse return error.InvalidInterface;
@@ -1963,7 +1963,29 @@ pub const EffectSummary = struct {
             owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
         const coordinates = &owner.coordinates.?;
         const port = coordinates.get(origin) orelse return error.InvalidInterface;
-        return selectedStorageRegion(self.ports, coordinates, self.nodes.items[@intFromEnum(self.outputs.items[port])]);
+        const root = self.outputs.items[port];
+        const node = self.nodes.items[@intFromEnum(root)];
+        if (node != .select) return selectedStorageRegion(self.ports, coordinates, node);
+
+        var visited: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        defer visited.deinit(allocator);
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, root);
+        var region: ?u32 = null;
+        while (pending.pop()) |id| {
+            const entry = try visited.getOrPut(allocator, id);
+            if (entry.found_existing) continue;
+            const candidate = self.nodes.items[@intFromEnum(id)];
+            if (candidate == .select) {
+                try pending.appendSlice(allocator, &.{ candidate.select.value, candidate.select.fallback });
+            } else {
+                const leaf = selectedStorageRegion(self.ports, coordinates, candidate) orelse return null;
+                if (region != null and region.? != leaf) return null;
+                region = leaf;
+            }
+        }
+        return region;
     }
 
     const StorageSelection = struct {
@@ -2858,10 +2880,14 @@ pub const EffectSummary = struct {
                 return error.InvalidInterface;
             const mapping = try allocator.dupe(u32, call.coordinates);
             defer allocator.free(mapping);
+            var regions: std.AutoHashMapUnmanaged(Property, u32) = .empty;
+            defer regions.deinit(allocator);
             for (call.origins, mapping[0..call.input_count], callee.ports[0..call.input_count]) |source, *slot, formal| {
                 const origin = source orelse continue;
-                const region = (try prefix.selectedStorage(origin)) orelse return error.UnsupportedBody;
-                slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = region, .kind = formal.kind }) orelse return error.UnsupportedBody;
+                const region = try regions.getOrPut(allocator, origin);
+                if (!region.found_existing)
+                    region.value_ptr.* = (try prefix.selectedStorage(allocator, origin)) orelse return error.UnsupportedBody;
+                slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = region.value_ptr.*, .kind = formal.kind }) orelse return error.UnsupportedBody;
             }
             return callee.composeCall(allocator, prefix.ports, mapping, prefix, null, call.input_count, null);
         }
@@ -7675,6 +7701,30 @@ test "compositional receipt results require a vacant caller destination" {
     );
 }
 
+test "compositional storage selection keeps a shared destination across decisions" {
+    const allocator = std.testing.allocator;
+    const origin: Property = .{ .region = 0, .kind = .reference_origin };
+    const ports = [_]Property{ origin, .{ .region = 0, .kind = .generation }, .{ .region = 1, .kind = .control } };
+    var builder = try EffectSummary.Builder.init(allocator, &ports, null);
+    errdefer builder.effect.deinit(allocator);
+    defer builder.deinitScratch(allocator);
+    const incoming = try builder.intern(allocator, .{ .input = 0 });
+    const named = try builder.intern(allocator, .{ .storage_identity = 0 });
+    const chosen = try builder.intern(allocator, .{ .select = .{
+        .control = true,
+        .read = 2,
+        .write = 2,
+        .value = incoming,
+        .fallback = named,
+    } });
+    try builder.appendOutput(allocator, chosen);
+    try builder.appendOutput(allocator, try builder.intern(allocator, .{ .input = 1 }));
+    try builder.appendOutput(allocator, try builder.intern(allocator, .{ .input = 2 }));
+    var effect = try builder.seal(allocator);
+    defer effect.deinit(allocator);
+    try std.testing.expectEqual(@as(?u32, 0), try effect.selectedStorage(allocator, origin));
+}
+
 test "compositional storage publication rejects duplicate backing destinations" {
     const allocator = std.testing.allocator;
     const ports = [_]Property{
@@ -7829,7 +7879,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
 
     var caller = try projected.effects.items[0].composeCall(allocator, &caller_ports, &binding, null, null, 9, null);
     defer caller.deinit(allocator);
-    try std.testing.expectEqual(@as(?u32, 10), try caller.selectedStorage(caller_ports[binding[10]]));
+    try std.testing.expectEqual(@as(?u32, 10), try caller.selectedStorage(allocator, caller_ports[binding[10]]));
     var caller_access = access;
     caller_access.operation.access_observation.origin = caller_ports[binding[10]];
     caller_access.operation.access_observation.use.read.validation.generation = caller_ports[binding[11]];
