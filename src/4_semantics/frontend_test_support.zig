@@ -3462,6 +3462,48 @@ test "production compositional safety reads the selected storage of a returned o
     });
 }
 
+test "production compositional safety captures the backing of a projected read" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.number: Int32)
+        \\Handle := (.reference: &Cell)
+        \\select_handle := (.left: &Cell, .right: &Cell, .flag: Bool) -> (.result: Handle) {
+        \\    if flag { result = (.reference = left) } else { result = (.reference = right) }
+        \\}
+        \\read_field := (.cell: &Cell) -> (.result: Int32) {
+        \\    field := &cell&.number
+        \\    result = field&
+        \\}
+        \\probe := (.flag: Bool) -> (.result: Int32) {
+        \\    left: Cell = (.number = 42)
+        \\    right :: Cell = (.number = 7)
+        \\    selected :: Handle = select_handle(&left, &right, flag)
+        \\    field := &selected.reference&.number
+    ;
+    const entry = "\n}\nmain := () -> (.status_code: Int32) { status_code = probe(false) }\n";
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "read_projected_symbolic_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    result = field&" ++ entry }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "read_projected_storage_after_reference_retarget",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected.reference = &left\n    result = field&" ++ entry }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "read_projected_formal_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    result = read_field(&left)" ++ entry }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "read_projected_expired_storage",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++
+            "\n    selected.reference = &left\n    destination :: Cell\n    relocate(.source = $&right, .destination = $&destination)" ++
+            "\n    result = field&" ++ entry }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety composes a nested reference erasure" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

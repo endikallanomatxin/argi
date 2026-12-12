@@ -173,7 +173,7 @@ pub const Instruction = struct {
             read: struct {
                 validation: Validation,
                 authority: DiagnosticId,
-                occupancy: DiagnosticId,
+                occupancy: ?DiagnosticId,
             },
             write: struct {
                 validation: Validation,

@@ -209,13 +209,17 @@ pub const ReducedRelocations = struct {
             while (field_nodes.next()) |site| {
                 const node = graph.node(site.*);
                 if (node.content == .binding_declaration) {
-                    const ty = graph.binding(node.content.binding_declaration).ty;
+                    const declaration = graph.binding(node.content.binding_declaration);
+                    const ty = declaration.ty;
                     // Local aggregates use the same origin ports as returned
                     // values, even when the function itself returns a scalar.
                     const shape = value_shape.describe(graph, ty);
                     transports_reference = transports_reference or
                         (shape == .record and referenceResult(graph, ty)) or
                         (wholeOwnerResult(graph, ty) and value_shape.containsObservation(graph, ty));
+                    if (shape == .reference) if (declaration.initialization) |initializer| {
+                        transports_reference = transports_reference or (readBorrowBase(graph, initializer) catch initializer) != initializer;
+                    };
                 }
                 if (node.content == .virtualize) transports_reference = true;
                 if (node.content == .function_call) {
@@ -505,7 +509,13 @@ pub const ReducedRelocations = struct {
                     if (!snapshots.coordinates.contains(local)) {
                         const region = std.math.cast(u31, snapshot_base + @as(usize, @intFromEnum(local))) orelse return error.GraphTooLarge;
                         try snapshots.coordinates.put(allocator, local, region);
-                        try ports.append(allocator, snapshot(&snapshots, local, region));
+                        const value = binding.initialization.?;
+                        const borrow = readBorrowBase(graph, value) catch value;
+                        if (borrow != value) {
+                            try ports.appendSlice(allocator, &referencePorts(region));
+                        } else {
+                            try ports.append(allocator, snapshot(&snapshots, local, region));
+                        }
                     }
                 }
                 const kind = valueFact(graph, binding.ty) orelse continue;
@@ -1488,14 +1498,17 @@ pub const ReducedRelocations = struct {
                                     defer operations.deinit(allocator);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
                                     if (base != initializer) {
-                                        try requireLiveObservation(allocator, source, initializer, .read, &sites, &operations);
-                                        try appendAccessCheck(allocator, &sites, &operations, initializer, DiagnosticSite.read_authority_step, booleanCheck(source.region, .read_authority));
+                                        try requireReadableObservation(allocator, source, initializer, false, &sites, &operations);
+                                        try transportObservation(allocator, region, source, initializer, &sites, &operations);
+                                    } else {
+                                        try operations.append(allocator, .{ .operation = .{ .property = .{
+                                            .target = snapshot(&snapshots, local, region),
+                                            .source = source.observation,
+                                            .action = .copy,
+                                        } } });
                                     }
-                                    try operations.append(allocator, .{ .operation = .{ .property = .{
-                                        .target = snapshot(&snapshots, local, region),
-                                        .source = source.observation,
-                                        .action = .copy,
-                                    } } });
+                                    if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
+                                        continue;
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                     break :blk try identity.publishOnInterface(allocator, &instructions);
                                 }
@@ -2864,6 +2877,17 @@ pub const ReducedRelocations = struct {
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer);
+            try requireReadableObservation(allocator, reference, site, true, sites, operations);
+        }
+
+        fn requireReadableObservation(
+            allocator: std.mem.Allocator,
+            reference: ReferenceOperand,
+            site: Site,
+            requires_value: bool,
+            sites: *std.ArrayList(DiagnosticSite),
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
             if (reference.originProperty()) |origin| {
                 const validation = try observationValidation(allocator, reference, site, .read, sites);
                 try operations.append(allocator, .{ .operation = .{ .access_observation = .{
@@ -2871,7 +2895,7 @@ pub const ReducedRelocations = struct {
                     .use = .{ .read = .{
                         .validation = validation,
                         .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
-                        .occupancy = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step),
+                        .occupancy = if (requires_value) try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step) else null,
                     } },
                 } } });
                 return;
@@ -2879,7 +2903,8 @@ pub const ReducedRelocations = struct {
             try requireLiveObservation(allocator, reference, site, .read, sites, operations);
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+            if (requires_value)
+                try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
         }
 
         fn observationValidation(
@@ -2953,13 +2978,13 @@ pub const ReducedRelocations = struct {
             const base = try readBorrowBase(graph, pointer);
             if (graph.node(base).content == .binding_use) {
                 const binding = graph.node(base).content.binding_use;
-                if (snapshots.coordinates.contains(binding)) {
+                if (snapshots.coordinates.get(binding)) |region| {
                     const initializer = graph.binding(binding).initialization orelse return error.UnsupportedBody;
-                    const parent = try readBorrowBase(graph, initializer);
-                    if (parent != initializer) {
-                        const source = try resolveReference(graph, allocator, boundary, snapshots, parent, &.{});
-                        return .{ .region = source.region, .observation = snapshot(snapshots, binding, source.region) };
-                    }
+                    if (try readBorrowBase(graph, initializer) != initializer) return .{
+                        .region = region,
+                        .observation = snapshot(snapshots, binding, region),
+                        .bundle_region = region,
+                    };
                 }
             }
             return resolveReference(graph, allocator, boundary, snapshots, base, &.{});
