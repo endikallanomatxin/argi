@@ -2245,6 +2245,7 @@ pub const EffectSummary = struct {
         coordinates: *const Coordinates,
         missing: ?Id,
         require_storage: bool = false,
+        require_acquisition: bool = false,
 
         fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             const selection = self.selection;
@@ -2263,6 +2264,8 @@ pub const EffectSummary = struct {
                 if (self.require_storage) return error.UnsupportedBody;
                 return missing orelse error.UnsupportedBody;
             };
+            if (self.require_acquisition and !coordinates.contains(.{ .region = region, .kind = .acquisition_origin }))
+                return error.UnsupportedStorageEstablishment;
             const kind = switch (selection) {
                 .read => |property| property,
                 .identity, .lifetime => .generation,
@@ -2334,7 +2337,44 @@ pub const EffectSummary = struct {
         return resolved.get(root).?;
     }
 
-    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit }) !EffectSummary {
+    // A selection is a pair of existing DAG terms. Both are substituted
+    // under the same branch predicates, including when following a dependency.
+    const Observation = struct {
+        origin: Id,
+        snapshot: Id,
+
+        fn validate(self: Observation, builder: *Builder, allocator: std.mem.Allocator, versions: StorageVersions, coordinates: *const Coordinates, diagnostics: elementary.Instruction.ObservationAccess.Validation) !bool {
+            var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer resolved.deinit(allocator);
+            const absent = try builder.intern(allocator, .absent_observation);
+            for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ diagnostics.backing, diagnostics.temporal }) |kind, diagnostic| {
+                const temporal = kind == .generation;
+                const value = try mapDecisionLeaves(builder, allocator, self.origin, StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = if (temporal) absent else .no }, &resolved);
+                resolved.clearRetainingCapacity();
+                if (!try builder.recordCheck(allocator, .{
+                    .operand = value,
+                    .other = if (temporal) self.snapshot else null,
+                    .expected = true,
+                    .origin = diagnostic,
+                })) return false;
+            }
+            return true;
+        }
+
+        fn parent(self: Observation, builder: *Builder, allocator: std.mem.Allocator, versions: StorageVersions, coordinates: *const Coordinates) !Observation {
+            var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer resolved.deinit(allocator);
+            const absent = try builder.intern(allocator, .absent_observation);
+            var result: Observation = undefined;
+            for ([_]Property.Kind{ .reference_origin, .generation_snapshot }, [_]*Id{ &result.origin, &result.snapshot }) |kind, target| {
+                target.* = try mapDecisionLeaves(builder, allocator, self.origin, StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = absent, .require_acquisition = true }, &resolved);
+                resolved.clearRetainingCapacity();
+            }
+            return result;
+        }
+    };
+
+    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit, backing }) !EffectSummary {
         if (!self.has_normal_exit) return self.share();
 
         var builder = try Builder.init(allocator, self.ports, self);
@@ -2359,18 +2399,14 @@ pub const EffectSummary = struct {
             .write => |write| write.validation,
         };
         if (phase != .commit) {
-            const captured = coordinates.get(validation.generation) orelse return error.InvalidInterface;
-            const absent = try builder.intern(allocator, .absent_observation);
-            for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ validation.backing, validation.temporal }) |kind, diagnostic| {
-                const temporal = kind == .generation;
-                const value = try mapDecisionLeaves(&builder, allocator, versions.at(origin), StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = if (temporal) absent else .no }, &resolved);
-                resolved.clearRetainingCapacity();
-                if (!try builder.recordCheck(allocator, .{
-                    .operand = value,
-                    .other = if (temporal) versions.at(captured) else null,
-                    .expected = true,
-                    .origin = diagnostic,
-                })) return builder.sealTerminal(allocator);
+            const observation: Observation = .{
+                .origin = versions.at(origin),
+                .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
+            };
+            if (!try observation.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
+            if (phase == .backing) {
+                const parent = try observation.parent(&builder, allocator, versions, coordinates);
+                if (!try parent.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
             }
         }
 
@@ -2519,29 +2555,12 @@ pub const EffectSummary = struct {
             if (instruction.operation == .observe_storage) {
                 if (!current.has_normal_exit) continue;
                 const selected = instruction.operation.observe_storage;
-                // Validate the observation before asking for a unique backing.
-                // Absence is a safety violation even when no region can be named.
-                var observed = try current.thenObservationAccess(allocator, .{ .origin = selected.origin, .use = .{ .observe = selected.validation } }, .complete);
-                defer observed.deinit(allocator);
-                if (!observed.has_normal_exit) {
-                    current.deinit(allocator);
-                    current = observed.share();
-                    continue;
-                }
-                const region = try current.selectedStorage(allocator, selected.origin) orelse return error.UnsupportedStorageEstablishment;
-                const coordinates = &current.interface_owner.?.coordinates.?;
-                if (!coordinates.contains(.{ .region = region, .kind = .acquisition_origin }))
-                    return error.UnsupportedStorageEstablishment;
-                var parent = selected.validation;
-                parent.generation = .{ .region = region, .kind = .generation_snapshot };
-                // A raw address observes the region. The region in turn
-                // retains the observation of the domain that bounds it.
-                var validated = try observed.thenObservationAccess(allocator, .{
-                    .origin = .{ .region = region, .kind = .reference_origin },
-                    .use = .{ .observe = parent },
-                }, .complete);
+                var validated = try current.thenObservationAccess(allocator, .{ .origin = selected.origin, .use = .{ .observe = selected.validation } }, .backing);
                 defer validated.deinit(allocator);
-                if (selected.retire) try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
+                if (selected.retire and validated.has_normal_exit) {
+                    const region = try validated.selectedStorage(allocator, selected.origin) orelse return error.UnsupportedStorageEstablishment;
+                    try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
+                }
                 current.deinit(allocator);
                 current = validated.share();
                 continue;
@@ -9121,4 +9140,78 @@ test "compositional storage scope exit closes access before lexical reuse" {
     try std.testing.expectEqualDeep(output[1], output[7]);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = inactive }, try inactive_use.executeChecked(allocator, &mapping, &input, &output, 1));
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = expired }, try renewed_use.executeChecked(allocator, &mapping, &input, &output, 1));
+}
+
+test "compositional backing follows conditional parent snapshots without joining generations" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .control },
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 1, .kind = .generation_snapshot },
+        .{ .region = 2, .kind = .generation },
+        .{ .region = 2, .kind = .backing_valid },
+        .{ .region = 2, .kind = .acquisition_origin },
+        .{ .region = 2, .kind = .reference_origin },
+        .{ .region = 2, .kind = .generation_snapshot },
+        .{ .region = 3, .kind = .generation },
+        .{ .region = 3, .kind = .backing_valid },
+        .{ .region = 3, .kind = .acquisition_origin },
+        .{ .region = 3, .kind = .reference_origin },
+        .{ .region = 3, .kind = .generation_snapshot },
+        .{ .region = 4, .kind = .generation },
+        .{ .region = 4, .kind = .backing_valid },
+        .{ .region = 5, .kind = .generation },
+        .{ .region = 5, .kind = .backing_valid },
+    };
+    var builder = try EffectSummary.Builder.init(a, &ports, null);
+    defer builder.deinitScratch(a);
+    var prefix = build: {
+        errdefer builder.effect.deinit(a);
+        for (0..ports.len) |i| {
+            const node: EffectSummary.Node = switch (i) {
+                1, 2 => .{ .select = .{
+                    .control = true,
+                    .read = 0,
+                    .write = 0,
+                    .value = try builder.intern(a, if (i == 1) .{ .storage_identity = 3 } else .{ .input = 3 }),
+                    .fallback = try builder.intern(a, if (i == 1) .{ .storage_identity = 8 } else .{ .input = 8 }),
+                } },
+                6 => .{ .storage_identity = 13 },
+                11 => .{ .storage_identity = 15 },
+                else => .{ .input = @intCast(i) },
+            };
+            try builder.appendOutput(a, try builder.intern(a, node));
+        }
+        break :build try builder.seal(a);
+    };
+    defer prefix.deinit(a);
+    const stale: DiagnosticId = @enumFromInt(1);
+    const dead: DiagnosticId = @enumFromInt(2);
+    var effect = try prefix.thenAccessInstructions(a, &.{.{ .operation = .{ .observe_storage = .{
+        .retire = false,
+        .origin = ports[1],
+        .validation = .{ .generation = ports[2], .backing = dead, .temporal = stale },
+    } } }});
+    defer effect.deinit(a);
+    var mapping: [ports.len]u32 = undefined;
+    var input: [ports.len]EffectSummary.Value = undefined;
+    var output: [ports.len]EffectSummary.Value = undefined;
+    for (ports, 0..) |port, i| {
+        mapping[i] = port.region;
+        input[i] = switch (port.kind) {
+            .generation => .{ .generation = .{ .invocation = 0, .name = i } },
+            .generation_snapshot, .reference_origin => .absent_observation,
+            .acquisition_origin => .{ .acquisition_receipt = .{ .invocation = 0, .name = i } },
+            else => .{ .boolean = true },
+        };
+    }
+    for (0..8) |bits| {
+        const first = bits & 1 != 0;
+        input[0].boolean = first;
+        input[7] = if (bits & 2 == 0) input[13] else input[15];
+        input[12] = input[15];
+        input[16].boolean = bits & 4 == 0;
+        const expected: EffectSummary.Outcome = if (first and bits & 2 != 0) .{ .failure = stale } else if (!first and bits & 4 != 0) .{ .failure = dead } else .normal;
+        try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &mapping, &input, &output, 1));
+    }
 }
