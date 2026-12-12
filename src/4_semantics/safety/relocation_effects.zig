@@ -493,7 +493,7 @@ pub const ReducedRelocations = struct {
                     const call = graph.node(callProjection(graph, value).site).content;
                     break :tracked (owner and (expression == .move_value or expression == .choice_literal or
                         ownerRecordLiteral(graph, binding.ty, value))) or
-                        (borrowed_record and expression == .struct_value_literal) or
+                        (borrowed_record and (expression == .struct_value_literal or expression == .binding_use)) or
                         ((referenceResult(graph, binding.ty) or owner) and !captures_copy and
                             (call == .function_call or call == .virtual_call));
                 } else owner;
@@ -2458,7 +2458,10 @@ pub const ReducedRelocations = struct {
                     try path.appendSlice(allocator, leaf.projections);
                     break :projected path.items;
                 };
-                const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, operand, projections, owner_checked);
+                const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, operand, projections, owner_checked) orelse {
+                    try clearObservation(allocator, leaf.property.region, operations);
+                    continue;
+                };
                 try transportObservation(allocator, leaf.property.region, reference, operand, sites, operations);
             }
         }
@@ -2479,8 +2482,7 @@ pub const ReducedRelocations = struct {
                 if (leaf.binding != binding or leaf.property.kind != .reference_origin) continue;
                 if (leaf.projections.len == 0 or leaf.projections[0] != .variant) return error.InvalidInterface;
                 if (leaf.projections[0].variant != variant) {
-                    for (referencePorts(leaf.property.region)) |property|
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
+                    try clearObservation(allocator, leaf.property.region, operations);
                     continue;
                 }
                 const value = payload orelse return error.InvalidInterface;
@@ -2489,6 +2491,11 @@ pub const ReducedRelocations = struct {
                 const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) node.move_value else value, leaf.projections[1..], moved);
                 try transportObservation(allocator, leaf.property.region, reference, value, sites, operations);
             }
+        }
+
+        fn clearObservation(allocator: std.mem.Allocator, region: u32, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            for (referencePorts(region)) |property|
+                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
         }
 
         fn transportObservation(
@@ -2551,6 +2558,13 @@ pub const ReducedRelocations = struct {
         }
 
         fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_checked: bool) !ReferenceOperand {
+            return try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, fields, owner_checked) orelse error.UnsupportedStorageEstablishment;
+        }
+
+        // A physical address literal initializes bytes but carries no proof
+        // of a live region. Copies must preserve that absence and overwrite
+        // any old evidence. Only transport can accept an absent observation.
+        fn resolveStoredObservation(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_checked: bool) !?ReferenceOperand {
             var reverse: std.ArrayList(Projection) = .empty;
             defer reverse.deinit(allocator);
             var current = expression;
@@ -2584,7 +2598,11 @@ pub const ReducedRelocations = struct {
                     current = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
                 },
                 .struct_value_literal => {
-                    const projection = reverse.pop() orelse return error.UnsupportedBody;
+                    const projection = reverse.pop() orelse {
+                        const ty = graph.node(current).ty orelse return error.UnsupportedBody;
+                        if (value_shape.Value.fromType(graph, ty).carries_address) return null;
+                        return error.UnsupportedBody;
+                    };
                     current = try literalField(graph, current, projection);
                 },
                 .binding_use => |binding| {
@@ -2614,7 +2632,7 @@ pub const ReducedRelocations = struct {
                             if (declaration.initialization) |initializer| {
                                 const node = graph.node(initializer).content;
                                 if (node == .struct_field_access) {
-                                    const reference = try resolveReferenceValue(graph, allocator, boundary, snapshots, initializer, &.{}, false);
+                                    const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, initializer, &.{}, false) orelse return null;
                                     return .{
                                         .region = reference.region,
                                         .observation = snapshot(snapshots, binding, reference.region),

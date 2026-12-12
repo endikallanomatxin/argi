@@ -2484,6 +2484,15 @@ pub const EffectSummary = struct {
             if (instruction.operation == .observe_storage) {
                 if (!current.has_normal_exit) continue;
                 const selected = instruction.operation.observe_storage;
+                // Validate the observation before asking for a unique backing.
+                // Absence is a safety violation even when no region can be named.
+                var observed = try current.thenObservationAccess(allocator, .{ .origin = selected.origin, .use = .{ .observe = selected.validation } }, .complete);
+                defer observed.deinit(allocator);
+                if (!observed.has_normal_exit) {
+                    current.deinit(allocator);
+                    current = observed.share();
+                    continue;
+                }
                 const region = try current.selectedStorage(allocator, selected.origin) orelse return error.UnsupportedStorageEstablishment;
                 const coordinates = &current.interface_owner.?.coordinates.?;
                 if (!coordinates.contains(.{ .region = region, .kind = .acquisition_origin }))
@@ -2492,10 +2501,10 @@ pub const EffectSummary = struct {
                 parent.generation = .{ .region = region, .kind = .generation_snapshot };
                 // A raw address observes the region. The region in turn
                 // retains the observation of the domain that bounds it.
-                var validated = try current.thenAccessInstructions(allocator, &.{
-                    .{ .operation = .{ .access_observation = .{ .origin = selected.origin, .use = .{ .observe = selected.validation } } } },
-                    .{ .operation = .{ .access_observation = .{ .origin = .{ .region = region, .kind = .reference_origin }, .use = .{ .observe = parent } } } },
-                });
+                var validated = try observed.thenObservationAccess(allocator, .{
+                    .origin = .{ .region = region, .kind = .reference_origin },
+                    .use = .{ .observe = parent },
+                }, .complete);
                 defer validated.deinit(allocator);
                 if (selected.retire) try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
                 current.deinit(allocator);

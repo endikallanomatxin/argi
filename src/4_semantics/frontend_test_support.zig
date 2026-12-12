@@ -368,6 +368,15 @@ test "compositional safety checks deferred native acquisition outcomes" {
     const original = core_file.code;
     const extended = try std.mem.concat(allocator, u8, &.{
         original, "\n",
+        \\test_rebuilt_address := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    storage ::= _establish_storage(.address = address, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
+        \\    rebuilt ::= raw_pointer#(.t: UInt8)(.address = address).raw
+        \\    alias ::= rebuilt
+        \\    _retire_storage(.storage = alias)
+        \\    _retire_storage(.storage = storage)
+        \\}
         \\test_early_retirement := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    heap :: CAllocator = (.ffi = ffi)
         \\    attempt ::= Allocator#(CAllocator).allocate(.self = $&heap, .size = 32, .alignment = 8)
@@ -520,6 +529,26 @@ test "compositional safety checks deferred native acquisition outcomes" {
     core_file.code = extended;
     defer core_file.code = original;
 
+    _ = try environment.check(.{
+        .name = "physical_address_copy",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    raw ::= raw_pointer#(.t: UInt8)(.address = 42).raw
+        \\    copy ::= raw
+        \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "physical_address_without_backing",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    parent: UInt8 = 0
+        \\    test_rebuilt_address(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
+    });
     _ = try environment.check(.{
         .name = "heap_cleanup_loop",
         .files = &.{.{ .path = "main.rg", .code =
