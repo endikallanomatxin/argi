@@ -2894,6 +2894,24 @@ test "production compositional safety binds known Virtual receiver effects" {
             \\}
         }},
     });
+    inline for (.{ true, false }) |left| inline for (.{ true, false }) |write| {
+        _ = try environment.check(.{
+            .name = if (write) (if (left) "virtual_write_left" else "virtual_write_right") else if (left) "virtual_selected_live" else "virtual_selected_vacant",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+                \\choose := (.a: $&Cell, .b: $&Cell, .left: Bool) -> (.result: $&Cell) {
+                \\    if left { result = a } else { result = b }
+                \\}
+                \\main := () -> (.status_code: Int32) {
+                \\    a :: Cell = (.number = 0)
+                \\    b :: Cell
+                \\    selected ::= choose(.a = $&a, .b = $&b, .left =
+            ) ++ (if (left) "true" else "false") ++
+                \\    ).result
+                \\    editor := Virtual#(Editor)(selected)
+            ++ (if (write) "\n    write($&editor, 0)\n    status_code = 0\n}" else "\n    status_code = read(&editor)\n}") }},
+            .diagnostic = if (left) null else .{ .message = if (write) "cannot write a field or element of an uninitialized value" else "cannot read an uninitialized value" },
+        });
+    };
     _ = try environment.check(.{
         .name = "known_virtual_receiver_is_uninitialized",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++

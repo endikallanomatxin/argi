@@ -713,7 +713,7 @@ pub const ReducedRelocations = struct {
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
                             if (invocation.capture) |capture|
-                                try requireLiveObservation(allocator, capture.reference, call_site, .read, &sites, &reads);
+                                try requireLiveObservation(allocator, capture.reference, call_site, .observe, &sites, &reads);
                             for (arguments, 0..) |argument, argument_index| {
                                 if (invocation.capture) |capture| {
                                     if (argument_index == capture.position) continue;
@@ -752,7 +752,7 @@ pub const ReducedRelocations = struct {
                                     const field = graph.fields.items[graph.function(invocation.callee).input.start + capture.position];
                                     if (std.mem.eql(u8, graph.text(formal_name), graph.text(field.name))) {
                                         if (formal.projections.len != 0) return error.UnsupportedVirtual;
-                                        slot.* = try referenceCoordinate(ports.items, capture.reference, formal.property.kind);
+                                        slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, capture.reference, &selected_origins);
                                         continue;
                                     }
                                 }
@@ -3436,14 +3436,13 @@ pub const ReducedRelocations = struct {
             if (receiver != .pointer or captured != .pointer or
                 (receiver.pointer.mutability == .read_write and captured.pointer.mutability != .read_write))
                 return error.UnsupportedVirtual;
-            const reference = try resolveReference(graph, allocator, boundary, snapshots, descriptor.value, &.{});
+            // The descriptor selects code. Only the handle carries the receiver
+            // origin and generation captured when the value was constructed.
+            const reference = try resolveReference(graph, allocator, boundary, snapshots, address.address_of, &.{});
             return .{
                 .callee = callee,
                 .input = call.input,
-                .capture = .{ .position = call.self_input_index, .reference = .{
-                    .region = reference.region,
-                    .observation = snapshot(snapshots, binding, reference.region),
-                } },
+                .capture = .{ .position = call.self_input_index, .reference = reference },
             };
         }
 
