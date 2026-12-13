@@ -4614,6 +4614,45 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
     });
 }
 
+test "compositional array growth transfers backing through repeated calls and preserves all elements" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    allocator ::= Virtual#(Allocator)($&heap)
+        \\    attempt ::= DynamicArray#(UIntNative)(.allocator = allocator, .capacity = 1)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+        \\            i :: UIntNative = 0
+        \\            while i < 32 {
+        \\                match push($&owner, .value = i, .allocator = allocator) {
+        \\                    ..error _ { abort }
+        \\                    ..ok _ {}
+        \\                }
+        \\                i = i + 1
+        \\            }
+        \\            count ::= length(.self = &owner)
+        \\            if count != 32 { abort }
+        \\            while i > 0 {
+        \\                i = i - 1
+        \\                match pop(.self = $&owner) {
+        \\                    ..error _ { abort }
+        \\                    ..ok item { if item != i { abort } }
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "array_grow_and_pop",
+        .files = &.{.{ .path = "main.rg", .code = source }},
+    }, .{}));
+}
+
 test "compositional array acquisition and cleanup close over both allocation outcomes" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

@@ -501,9 +501,15 @@ pub const ReducedRelocations = struct {
                 const function_info = graph.function(target_fn);
                 if (function_info.safety_primitive != .establish_storage) {
                     if (function_info.safety_primitive != .none) continue;
-                    for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
-                        if (wholeOwnerResult(graph, graph.binding(result).ty)) break;
-                    } else continue;
+                    const returns_owner = for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
+                        if (wholeOwnerResult(graph, graph.binding(result).ty)) break true;
+                    } else false;
+                    if (!returns_owner) {
+                        for (graph.binding_refs.items[function_info.input_bindings.start..][0..function_info.input_bindings.len]) |parameter| {
+                            const shape = value_shape.describe(graph, graph.binding(parameter).ty);
+                            if (shape == .reference and shape.reference.mutability == .read_write and wholeOwnerResult(graph, shape.reference.child)) break;
+                        } else continue;
+                    }
                     const callee = try self.discoverFlow(target_fn) orelse continue;
                     for (callee.outputs) |output| {
                         if (output.property.kind == .acquisition_origin) break;
@@ -991,7 +997,7 @@ pub const ReducedRelocations = struct {
                                 }
                                 if (ownerBorrow(graph, &owner_slots, ports.items, argument.value)) |borrow| {
                                     const shape = value_shape.describe(graph, operand.ty orelse return error.UnsupportedBody);
-                                    if (shape != .reference or (shape.reference.mutability == .read_write and !try callee.preservesStorage(allocator))) return error.UnsupportedBody;
+                                    if (shape != .reference) return error.UnsupportedBody;
                                     const owner = ownerRegion(boundary.items, value_ports.items, borrow.binding) orelse return error.InvalidInterface;
                                     for (arguments) |other| {
                                         const actual = graph.node(other.value).content;
@@ -1000,7 +1006,7 @@ pub const ReducedRelocations = struct {
                                     try appendAccessCheck(allocator, &sites, &reads, argument.value, DiagnosticSite.read_occupancy_step, booleanCheck(owner, .value_occupied));
                                     // Materialize the whole slot for the duration of this call.
                                     // Stored references retain their own generations beyond it.
-                                    try reads.appendSlice(allocator, &openReceiver(borrow.region, false));
+                                    try reads.appendSlice(allocator, &openReceiver(borrow.region, shape.reference.mutability == .read_write));
                                     try reads.append(allocator, booleanWrite(.{ .region = borrow.region, .kind = .occupancy }, true));
                                     try close_borrows.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = borrow.region, .cause = .scope } } });
                                     continue;
@@ -1090,10 +1096,15 @@ pub const ReducedRelocations = struct {
                                 }
                                 if (formal.property.kind == .value_custody or formal.property.kind == .value_generation or formal.property.kind == .value_occupied) {
                                     const through = formal.projections.len != 0 and formal.projections[0] == .dereference;
-                                    const binding = if (through) try relocation.forwardedBinding(graph, argument) else try moveBinding(graph, argument);
-                                    const leaf = findValuePort(value_ports.items, binding, formal.projections, formal.property.kind) orelse
-                                        findValuePort(boundary.items, binding, formal.projections, formal.property.kind) orelse return error.UnsupportedBody;
-                                    slot.* = try propertyCoordinate(ports.items, leaf.property);
+                                    const local = if (through) ownerBorrow(graph, &owner_slots, ports.items, argument) else null;
+                                    const binding = if (local) |owner| owner.binding else if (through) try relocation.forwardedBinding(graph, argument) else try moveBinding(graph, argument);
+                                    const path = if (local != null) formal.projections[1..] else formal.projections;
+                                    // A lexical value's field version is private and
+                                    // shares the field's region with its custody port.
+                                    const key = if (local != null and formal.property.kind == .value_generation) .value_custody else formal.property.kind;
+                                    const leaf = findValuePort(value_ports.items, binding, path, key) orelse
+                                        findValuePort(boundary.items, binding, path, key) orelse return error.UnsupportedBody;
+                                    slot.* = try propertyCoordinate(ports.items, .{ .region = leaf.property.region, .kind = formal.property.kind });
                                     if (std.mem.indexOfScalar(u32, mapping[0..port_index], slot.*) != null)
                                         return error.UnsupportedBody;
                                     continue;
@@ -1129,6 +1140,17 @@ pub const ReducedRelocations = struct {
                                 } else return error.UnsupportedBody;
                             }
                             for (callee.outputs, mapping[formal_inputs.len..]) |formal, *slot| {
+                                // Backing is a call output even when its owner
+                                // travels through a modified argument.
+                                if (Property.isLexicalRegion(formal.property.region)) {
+                                    if (formal.binding != selected_result and std.mem.indexOfScalar(Graph.GlobalBindingId, callee.results, formal.binding) != null)
+                                        return error.UnsupportedBody;
+                                    const region = try privateBacking(graph, call_site);
+                                    slot.* = for (ports.items[value_end..backing_end], value_end..) |candidate, coordinate| {
+                                        if (candidate.region == region and candidate.kind == formal.property.kind) break @intCast(coordinate);
+                                    } else return error.InvalidInterface;
+                                    continue;
+                                }
                                 if (formal.binding != selected_result) {
                                     if (formal.property.kind.requiresDisposition()) return error.UnsupportedBody;
                                     slot.* = EffectSummary.discarded_result;
@@ -1143,13 +1165,6 @@ pub const ReducedRelocations = struct {
                                         const destination = update.binding orelse return error.UnsupportedBody;
                                         if (!@import("../global/types.zig").equal(graph, graph.binding(destination).ty, graph.binding(formal.binding).ty))
                                             return error.UnsupportedBody;
-                                        if (Property.isLexicalRegion(formal.property.region)) {
-                                            const region = try privateBacking(graph, call_site);
-                                            for (ports.items[value_end..backing_end], value_end..) |candidate, coordinate| {
-                                                if (candidate.region == region and candidate.kind == formal.property.kind) break :blk @intCast(coordinate);
-                                            }
-                                            return error.InvalidInterface;
-                                        }
                                         const property = for (value_ports.items) |actual| {
                                             if (actual.binding == destination and actual.property.kind == formal.property.kind and
                                                 FlowPublication.sameProjectionPath(actual.projections, formal.projections))
@@ -1214,29 +1229,9 @@ pub const ReducedRelocations = struct {
                                     if (alternative.has_normal_exit) {
                                         for (formal_inputs, 0..) |formal, port| {
                                             if (alternative.exitPreservesEntry(port)) continue;
-                                            if (selected_origins.items[port] != null and alternative.supportsSelectedInput(port)) {
-                                                if (formal.property.kind == .generation) {
-                                                    // Address-backed storage is validated above. Its
-                                                    // retirement closes access rather than writing a value.
-                                                    if (try projectsAddress(graph, formal)) {
-                                                        for (formal_inputs, 0..) |other, backing_port| {
-                                                            if (other.property.region == formal.property.region and other.property.kind == .backing_valid and
-                                                                alternative.exitIsBooleanConstant(backing_port, false)) break;
-                                                        } else return error.UnsupportedBody;
-                                                        continue;
-                                                    }
-                                                    var ty = graph.binding(formal.binding).ty;
-                                                    for (formal.projections) |step|
-                                                        ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
-                                                    const pointer = graph.semanticType(ty);
-                                                    if (pointer != .pointer or !value_shape.isPlainValue(graph, pointer.pointer.child))
-                                                        return error.UnsupportedBody;
-                                                }
-                                                continue;
-                                            }
-                                            // Only symbolic substitutions require the selected-write proof.
-                                            if (selected_origins.items[port] == null and (formal.stored_observation or formal.property.kind != .generation_snapshot)) continue;
-                                            if (formal.property.kind == .generation_snapshot) {
+                                            // The graph validates symbolic writes after binding.
+                                            // Only renewal requires additional type information.
+                                            if (formal.property.kind == .generation_snapshot and !formal.stored_observation) {
                                                 for (formal_inputs, 0..) |current, generation| {
                                                     if (selected_origins.items[generation] != null and
                                                         current.property.kind == .generation and current.property.region == formal.property.region and
@@ -1244,7 +1239,20 @@ pub const ReducedRelocations = struct {
                                                 } else return error.UnsupportedBody;
                                                 continue;
                                             }
-                                            return error.UnsupportedBody;
+                                            if (formal.property.kind != .generation or selected_origins.items[port] == null or alternative.reflectsWrites(port)) continue;
+                                            if (!alternative.supportsSelectedInput(port)) return error.UnsupportedBody;
+                                            if (try projectsAddress(graph, formal)) {
+                                                for (formal_inputs, 0..) |other, backing_port| {
+                                                    if (other.property.region == formal.property.region and other.property.kind == .backing_valid and
+                                                        alternative.exitIsBooleanConstant(backing_port, false)) break;
+                                                } else return error.UnsupportedBody;
+                                                continue;
+                                            }
+                                            var ty = graph.binding(formal.binding).ty;
+                                            for (formal.projections) |step|
+                                                ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
+                                            const pointer = graph.semanticType(ty);
+                                            if (pointer != .pointer or !value_shape.isPlainValue(graph, pointer.pointer.child)) return error.UnsupportedBody;
                                         }
                                     }
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -2215,12 +2223,25 @@ pub const ReducedRelocations = struct {
                     if (property.region != region) return error.InvalidInterface;
                     if (property.kind == .custody) break index;
                 } else return error.InvalidInterface;
-                const owner = for (value_ports.items[0 .. value_end - input_count], input_count..) |leaf, observation| {
-                    if (leaf.property.kind != .reference_origin or !wholeOwnerResult(graph, graph.binding(leaf.binding).ty)) continue;
+                const owner = for (0..value_end) |observation| {
+                    const leaf = if (observation < input_count) boundary.items[observation] else value_ports.items[observation - input_count];
+                    if (leaf.property.kind != .reference_origin) continue;
+                    // A borrowed slot can export fresh storage only as part of
+                    // a replacement. A copied address is not an owning result.
+                    const replacement = if (observation < input_count) field: {
+                        if (!leaf.stored_observation) continue;
+                        var depth = leaf.projections.len;
+                        while (depth > 0) : (depth -= 1) {
+                            if (findValuePort(boundary.items, leaf.binding, leaf.projections[0..depth], .value_custody)) |port|
+                                break :field try propertyCoordinate(ports.items, port.property);
+                        }
+                        continue;
+                    } else if (wholeOwnerResult(graph, graph.binding(leaf.binding).ty)) null else continue;
                     var reachable = false;
                     for (effects.effects.items) |*effect| {
                         const exposed = try effect.exitExposesBacking(allocator, custody, observation) orelse continue;
                         if (!exposed) break;
+                        if (replacement) |field| if (!try effect.exitProvesFreshCustody(allocator, field, custody)) break;
                         reachable = true;
                     } else if (reachable) break leaf.binding;
                 } else break;
@@ -4516,7 +4537,13 @@ pub const ReducedRelocations = struct {
                     else => continue,
                 }
                 const local: Graph.GlobalBindingId = @enumFromInt(Property.lexicalOrdinal(actual.region));
-                if (@intFromEnum(local) >= graph.bindings.items.len or !referenceResult(graph, graph.binding(local).ty)) continue;
+                if (@intFromEnum(local) >= graph.bindings.items.len) continue;
+                const ty = graph.binding(local).ty;
+                if (wholeOwnerResult(graph, ty)) {
+                    if (!effect.exitPreservesEntry(formal)) return error.UnsupportedBody;
+                    continue;
+                }
+                if (!referenceResult(graph, ty)) continue;
                 // The field ports have their own values. Until replacement
                 // transports all of them, a call must preserve whole storage.
                 if (effect.exitPreservesEntryIdentity(formal)) continue;

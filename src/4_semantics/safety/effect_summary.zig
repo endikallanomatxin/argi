@@ -3448,6 +3448,37 @@ pub const EffectSummary = struct {
                     }
                 }
             }
+            // The previous result may now be an input. Reuse a retired
+            // private position, never a live identity. Composition still
+            // proves vacancy and separation and creates fresh generations.
+            for (callee.ports[call.input_count..], mapping[call.input_count..]) |result, actual| {
+                if (result.kind != .acquisition_origin or actual >= prefix.ports.len) continue;
+                const preferred = prefix.ports[actual].region;
+                if (!Property.isLexicalRegion(preferred)) continue;
+                for (mapping[0..call.input_count]) |index| {
+                    if (index < prefix.ports.len and prefix.ports[index].region == preferred) break;
+                } else continue;
+                const owner = prefix.interface_owner orelse return error.InvalidInterface;
+                if (owner.coordinates == null) owner.coordinates = try indexPorts(owner.lifetime.allocator, prefix.ports);
+                const coordinates = &owner.coordinates.?;
+                candidates: for (prefix.ports) |candidate| {
+                    if (candidate.kind != .acquisition_origin or !Property.isLexicalRegion(candidate.region)) continue;
+                    for (mapping) |index| {
+                        if (index < prefix.ports.len and prefix.ports[index].region == candidate.region) continue :candidates;
+                    }
+                    const custody = coordinates.get(.{ .region = candidate.region, .kind = .custody }) orelse continue;
+                    if (!try prefix.exitProvesVacantCustody(allocator, custody, null)) continue;
+                    for ([_]Property.Kind{ .occupancy, .backing_valid }) |kind| {
+                        const port = coordinates.get(.{ .region = candidate.region, .kind = kind }) orelse continue :candidates;
+                        if (!prefix.exitIsBooleanConstant(port, false)) continue :candidates;
+                    }
+                    for (callee.ports[call.input_count..], mapping[call.input_count..]) |output, *slot| {
+                        if (output.region == result.region)
+                            slot.* = coordinates.get(.{ .region = candidate.region, .kind = output.kind }) orelse return error.InvalidInterface;
+                    }
+                    break;
+                } else return error.UnsupportedStorageEstablishment;
+            }
             var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy, if (has_symbolic) symbolic else &.{});
             defer bound.deinit(allocator);
             if (!bound.has_normal_exit or call.continuation.len == 0) return bound.share();
@@ -3984,6 +4015,7 @@ pub const EffectSummary = struct {
 
     fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, output_index: usize, predicate: ExitPredicate) !?bool {
         if (!self.has_normal_exit) return null;
+        const guarded_by_custody = if (active) |port| self.ports[port].kind.isCustody() else false;
         const condition: Id = if (active) |tag| self.outputs.items[tag] else .yes;
         const consequence = self.outputs.items[output_index];
         var reachable = false;
@@ -3999,7 +4031,7 @@ pub const EffectSummary = struct {
         while (pending.pop()) |pair| {
             const value = self.nodes.items[@intFromEnum(pair.value)];
             const guard = self.nodes.items[@intFromEnum(pair.guard)];
-            if (if (predicate != .backing) pair.guard == .no else guard == .vacant_custody) continue;
+            if (if (guarded_by_custody) guard == .vacant_custody else pair.guard == .no) continue;
             if (guard != .select) reachable = true;
             const proven = switch (predicate) {
                 .backing => |region| value == .storage_identity and self.ports[value.storage_identity].region == region,
@@ -4062,6 +4094,10 @@ pub const EffectSummary = struct {
         }
         if (node != .input or node.input != port) return null;
         return .{ .nodes = self.nodes.items, .current = root };
+    }
+
+    pub fn reflectsWrites(self: *const EffectSummary, port: usize) bool {
+        return self.reflections(port) != null;
     }
 
     fn framedBySelection(self: *const EffectSummary, port: usize, binding: []const u32) bool {
