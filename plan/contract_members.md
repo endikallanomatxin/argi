@@ -230,8 +230,7 @@ use their locating reads and handle observations when bounding Executor
 submission, and must independently close native result provenance. Delegation
 alone grants no synchronization or thread-transfer guarantee.
 
-Keep factories that may retarget aliased handles conservative until an ordered
-provenance representation justifies accepting them. Existing caller-side alias
-obligations suffice for independent destination updates; they are not a reason
-to introduce an ordered-effect graph now. Multiple-participant regions and
-relational guarantees on returned virtuals remain separate design work.
+For factories that may retarget aliased handles, use ordered capture
+and write effects in the [common graph](sparse_effect_graph.md).
+Check both aliases and independent destinations. Multiple-participant
+regions and relational guarantees on returned virtuals remain open.

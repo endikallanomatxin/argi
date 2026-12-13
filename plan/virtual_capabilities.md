@@ -63,11 +63,7 @@ path and a certified handoff in addition to transferability evidence.
 - Inspect generated code for descriptor size, absence of runtime evidence and
   unchanged specialization identity for callers that differ only in evidence.
 
-Start implementation at the shared interface preparation path. The current
-unary receiver model can coexist while the new interface and its calls are
-validated, then bundled contracts can migrate through the new path.
-
-## Joint dispatch implementation order
+## Joint dispatch dependencies
 
 1. Extend the virtual method metadata to describe a residual argument or a
    context field for every implementation input. Derive the mapping from

@@ -1,0 +1,35 @@
+# Safety integration programs
+
+Build each folder separately. **Compile only** until the case is known
+safe. Never run a negative even if it unexpectedly compiles. Keep objects
+outside the source tree. From the repository root after building Argi:
+
+```sh
+mkdir -p .zig-cache/plan-review
+for p in plan/safety_repros/*/main.rg; do
+    dir=$(dirname "$p")
+    name=$(basename "$dir")
+    zig-out/bin/argi build --frontend-jobs 1 --just-emit-obj ".zig-cache/plan-review/$name.o" "$dir"
+done
+```
+
+Record the first diagnostic for each folder. Check the actual operation
+before classifying a rejection. A missing language feature, unsupported
+cleanup, compiler error or timeout is a blocker. An old fixture may need
+a syntax update before the checker can see its original semantics.
+
+| Family | Positive controls | Required rejection |
+| --- | --- | --- |
+| Dynamic array | `dynamic_array_straight`, `dynamic_array_reserved`, `dynamic_array_growth` | `dynamic_array_stale` reads an element through an alias saved before reserve |
+| Owned elements | `array_owned_strings_straight`, `array_owned_strings`, `array_owned_strings_loop_refreshed` | `array_owned_strings_stale` and `array_owned_strings_loop_saved` retain old observations |
+| String | `string_straight`, `string_growth` | `string_stale` uses an expired borrow |
+| Allocation outcomes | `allocation_outcome_forwarding` preserves success and failure through wrappers | Add a negative for duplicated or forged authority when integrating |
+| Control and ownership | `decision_outcome`, `decision_custody` | `decision_custody_stale` consumes through an alias saved before replacement |
+
+The first four families enter through System. If they stop at the same
+dependency, isolate that dependency once. Keep the independent CAllocator
+control in [frontend tests](../../src/4_semantics/frontend_test_support.zig)
+using `-Dtest-filter='compositional array growth'`. Pair the ordinary
+[loop parameter](../../tests/feature_tests/collections/183_dynamic_array_push_through_loop_parameter/main.rg)
+with the [saved view](../../tests/feature_tests/collections/184X_loop_push_invalidates_array_view/main.rg).
+These controls distinguish compiler integration from the loop proof.

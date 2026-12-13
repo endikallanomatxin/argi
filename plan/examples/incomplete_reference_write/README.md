@@ -8,25 +8,13 @@ returned by `Source.get`. A weak update of `slot.reference` is necessary, but
 cannot describe the write to `other.reference`. Clearing `slot.reference`
 afterward must not discharge obligations for that uncovered destination.
 
-The current checker accepts this reduction, including with explicit incomplete
-target facts. It demonstrates a remaining gap, not supported safe behavior.
-See [reference target coverage](../../reference_target_coverage.md).
+These are negative controls for [write conservation](../../reference_target_coverage.md#write-conservation-gates).
+A failure in System or Virtual setup does not establish that the write was
+checked.
 
-## Additional reductions
-
-- `aliased_inputs/` has no `Virtual` or unknown-producing call. Both inputs name
-  one slot at the call site; the body reads its expired reference through the
-  second name before repairing through the first. This is now rejected and
-  retained as negative concurrency fixture 235X.
-- `repeated_observation/` calls the same virtual producer twice in a loop,
-  retaining a short-lived reference in the first returned cell and repairing only
-  the second. It currently compiles. Fixture 237 repairs each observed reference
-  before the next call and is a safe executable counterpart.
-- `caller_read/` omits the slot read from the helper. The read occurs in its
-  caller after the helper returns, so a body-only check cannot close the gap.
-
-These directories are compile-only reductions, never safe executable examples.
-The original, `caller_read/` and `repeated_observation/` remain accepted
-soundness counterexamples.
-The safe counterparts are concurrency fixtures 232, 233 and 234; see the
-[write-conservation gates](../../reference_target_coverage.md#write-conservation-gates).
+- `aliased_inputs/` reads the expired value through another name before
+  repairing it. Contrast independent slots and repair before read.
+- `repeated_observation/` repairs only the second selection. Compare
+  fixture 237, which repairs each observed reference before the next call.
+- `caller_read/` moves the read across the return boundary. The obligation
+  must survive publication.

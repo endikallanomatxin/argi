@@ -8,16 +8,11 @@ implementation gate live in [the resource authority core](resource_authority.md)
 Development order belongs in [the release plan](0.5.md); the broader mechanisms
 below are not simultaneous release requirements.
 
-The native Future and ThreadedExecutor support plain results and nonowning input
-records or arrays whose reference leaves point to plain data. Checked execution
-receipts preserve loans through ordinary calls, wrappers and executor erasure;
-completion restores matching authority. `is_plain_data` and `is_borrowable_data`
-are shape queries, not general transfer guarantees. Isolated callbacks also reject
-mutable globals through transitive access summaries. The precise implemented
-boundary is described in [the concurrency specification](../description/173_concurrency.md).
-
-Extend that boundary to owning resources, opaque obligation transport, virtual
-access effects, affinity and synchronization before claiming general race freedom.
+The [language specification](../description/173_concurrency.md) describes the
+target behavior. Earlier checker results are regression requirements during
+the migration. The compositional checker still rejects isolated execution
+boundaries. Verify ordinary loans and completion before extending admission
+to owners, opaque receipts, affinity or protected access.
 
 ## Principles to preserve
 
@@ -202,7 +197,7 @@ The conceptual operations needed are:
 | Synchronize completion | Prove execution has ended and its effects have been published |
 | Restore access | Return exactly the authority justified by completed obligations |
 
-The current checked `carries_execution` and `completes_execution` effects
+Require `carries_execution` and `completes_execution` effects to
 conserve task receipt obligations through virtual dispatch. Generalize obligation
 transport through opaque storage and owning resources without relying on lifetime
 dependencies alone.
@@ -226,7 +221,7 @@ path, not just a linear token disconnected from the resource it protects.
 
 ## Opaque evidence transport
 
-Opaque storage currently retains conservative lifetime dependencies for a whole
+Opaque storage must retain conservative lifetime dependencies for a whole
 domain. Those roots do not identify which value, slot or represented type will be
 extracted. They must not be reinterpreted as access-region identities or execution
 receipts. In particular, completing an arbitrary extracted value cannot discharge
@@ -238,18 +233,16 @@ evidence together with cleanup responsibility. Ambiguous contents may require a
 conservative set of alternatives; missing evidence cannot become an empty effect
 set. Domain emptiness alone does not certify execution completion.
 
-Pending receipts remain rejected both when dependency effects retain them and
+Reject pending receipts both when dependency effects retain them and
 when ownership post-states consume them, including moves through input references.
-Mutation through an opaque slot must enforce the same boundary. Completed receipts
-remain eligible for ordinary opaque storage. General access-region recovery and
-pending execution transport are still unimplemented.
+Mutation through an opaque slot must enforce the same boundary. Completed receipts should
+remain eligible for ordinary opaque storage. General access-region recovery
+and pending execution transport remain open.
 
-Completion summaries conservatively discard a completion proof when the same
-receipt may be returned or retained. Consequently, joining and then storing a
-future inside one helper can still be rejected even though joining in the caller
-before storage works. Distinguishing definite prior completion from possible
-cleanup requires ordered completion evidence; do not remove the retention filter
-without that proof.
+Compare completion followed by retention in one helper with the same
+operations split across calls. Require proof of the order before restoring
+authority. Possible cleanup or a returned receipt alone cannot establish
+that completion happened before retention.
 
 ## Task ownership and lifecycle
 
@@ -411,7 +404,7 @@ these outcomes follow from common rules rather than per-abstraction exceptions.
 
 ## Formal-model work before further runtime expansion
 
-Use [the Resource Machine proposal](resource_authority.md#resource-machine-candidate-operational-core)
+Use [the five invariants](resource_authority.md#five-invariants)
 as the common semantic reference. It is deliberately incomplete: permission
 restoration, overlapping regions, acquisition-scoped access and compositional
 resource transformers still need precise definitions and adversarial traces.

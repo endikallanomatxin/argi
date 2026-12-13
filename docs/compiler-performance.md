@@ -1658,3 +1658,27 @@ The complete ReleaseSafe suite passes 1,431 internal tests (one skipped),
 validation includes a complete 1,430-test internal run and 37 focused tests after
 the final acquired-storage adjustment. A 100-command prelude resource control
 also completes with persistent owners and checked exit cleanup.
+
+## Borrowed array growth
+
+The Debug frontend test in [frontend_test_support.zig](../src/4_semantics/frontend_test_support.zig)
+named `compositional array growth returns replacement backing through a borrowed owner`
+uses a small VM workload. For the native comparison extract its Argi source
+into a temporary module, change the count and length and reverse-pop checks
+from 32 to 1,000, and keep the initial capacity at one. Use the same module
+at both revisions. Build the compiler and its library bundle with `zig build -j1`.
+Time `zig-out/bin/argi build --frontend-jobs 1 <module>` with
+`/usr/bin/time -f '%es %M KB'`. Run the resulting executable separately.
+
+| Revision | Alternatives at append | Elapsed seconds | Peak RSS in KiB |
+| --- | ---: | ---: | ---: |
+| `d35da668c` | 489 | 11.62 | 1,457,448 |
+| `6e97b4394` | 21 | 1.27–1.29 | 186,300–187,664 |
+
+These local whole-build measurements used frontend caching, one baseline
+sample and three follow-up samples. Alternative counts came from separate
+diagnostic traces of the published closure. The same operation, call,
+obligation and deferred failure formerly received distinct IDs on different
+paths. Interning those sites before closure allowed equivalent effects to
+merge. This comparison covers a scalar array with CAllocator. It gives no
+general bound for owning payloads, different providers or recursion.

@@ -1,8 +1,7 @@
 # Compiler follow-ups
 
-REPL guarantees and acceptance evidence are recorded in
-[the acceptance notes](../docs/repl-acceptance.md). Prioritize demonstrated
-correctness or cost issues in the follow-ups below.
+Use [REPL acceptance notes](../docs/repl-acceptance.md) as regression
+targets. Persistent safety state needs revalidation during migration.
 
 ## Resolution
 
@@ -16,15 +15,10 @@ correctness or cost issues in the follow-ups below.
 
 ## Safety
 
-- Extend conditional storage effects through stored results, indirect outputs
-  and loops, preserving intervening writes and caller identities.
-- Extend hidden retention/replacement and grouped opaque mappings through output
-  fields when a consumer needs them.
-- Represent hidden storage and cleanup identities before virtualizing Resizable.
-- Extend post-call virtual capture proofs to conditional/loop initialization,
-  mutable receiver aliases, nested virtual receivers and active structural
-  fallback cleanup. Straight-line definite initialization uses explicit capture
-  phases and planned post-state identities; unproved ordering stays rejected.
+Use the [integration gates](safety_consolidation.md) and
+[Virtual authorization requirements](virtual_execution_safety.md).
+Before virtualizing Resizable, demonstrate preservation of hidden
+storage, retention and cleanup identities across calls.
 
 ## Performance validation
 
