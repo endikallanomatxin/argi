@@ -5164,3 +5164,35 @@ test "compositional copies retain the version observed by their immediate source
         });
     }
 }
+
+test "compositional restrictions retain both generations across forwarding calls" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    inline for (.{ "depend_on", "restrict_reference" }, .{ "value", "input" }, .{ "result", "reference" }) |primitive, argument, output| {
+        const prefix =
+            \\forward := (.input: &Int32) -> (.result: &Int32) { result = input }
+            \\read := (.input: &Int32) -> (.result: Int32) { result = input& }
+            \\attach := (.value: &Int32, .anchor: &Int32) -> (.result: &Int32) {
+        ++ "\n    result = " ++ primitive ++ "#(.t: &Int32)(." ++ argument ++ " = value, .on = erase_reference#(.t: Int32)(.base = anchor).reference)." ++ output ++ "\n" ++
+            \\}
+            \\main := () -> (.status_code: Int32) {
+            \\    source :: Int32 = 42
+            \\    anchor :: Int32 = 7
+            \\    attached ::= attach(&source, &anchor)
+            \\    borrowed ::= forward(attached)
+        ;
+        const read = "\n    status_code = read(borrowed)\n";
+        inline for (.{ "source", "anchor" }) |expired| {
+            const move = "\n    destination :: Int32\n    relocate($&" ++ expired ++ ", $&destination)\n";
+            try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+                .name = primitive ++ "_after_read_" ++ expired,
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ read ++ move ++ "}" }},
+            }, .{}));
+            _ = try environment.check(.{
+                .name = primitive ++ "_before_read_" ++ expired,
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ move ++ read ++ "}" }},
+                .diagnostic = .{ .message = "reference observes an expired storage generation" },
+            });
+        }
+    }
+}

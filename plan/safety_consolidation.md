@@ -36,11 +36,14 @@ owning case transfers cleanup obligations.
    Check the shape dependency even if the physical backing survives.
 
    Typed selection through a borrowed record now keeps the backing and
-   anchor separate from the address of the record field. The next blocker
-   in `dynamic_array_views.rg` is the stored result of `depend_on`. Preserve
-   the original observation and the extra lifetime through the helper
-   return and the optional view field. The anchor must not grant authority
-   or prove initialization of the selected element.
+   anchor separate from the address of the record field. Direct reference
+   results of `depend_on` and `restrict_reference` retain both snapshots
+   through forwarding calls. Only the original referent supplies access
+   permissions and occupancy. The next blocker in `dynamic_array_views.rg`
+   is applying that restriction to an opaque selection. Its lifetime roots
+   alone identify neither an initialized element nor its authority. Keep
+   the unsupported diagnostic until that evidence survives the view return
+   and the optional field.
 4. In parallel with these controls, isolate the aggregate write through
    a reference in `core/system/file_system/File.rg` that blocks System
    programs. Compare direct assignment, a borrowed destination and a

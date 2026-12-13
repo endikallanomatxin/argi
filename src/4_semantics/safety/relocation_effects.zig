@@ -1554,6 +1554,32 @@ pub const ReducedRelocations = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
+                                if (transfer.value == .depend_on or transfer.value == .restrict_reference) {
+                                    const update = write orelse return error.UnsupportedBody;
+                                    const target = ports.items[update.target];
+                                    if (target.kind != .reference_origin or update.field != null or
+                                        value_shape.describe(graph, graph.binding(update.binding orelse return error.UnsupportedBody).ty) != .reference)
+                                        return error.UnsupportedBody;
+                                    const arguments = try selectedCallArguments(graph, call.input, function_info.input);
+                                    if (arguments.len != 2) return error.InvalidInterface;
+                                    var ops: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer ops.deinit(allocator);
+                                    const source = try self.forwardedObservationOperand(arguments[0].value);
+                                    const anchor = try self.forwardedObservationOperand(arguments[1].value);
+                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, source, &sites, &ops);
+                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, anchor, &sites, &ops);
+                                    const original = try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, source, &.{}, false) orelse return error.UnsupportedProjection;
+                                    const bound = try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, anchor, &.{}, false) orelse return error.UnsupportedProjection;
+                                    if (bound.bundle_region == target.region) return error.UnsupportedBody;
+                                    try transportObservation(allocator, target.region, original, statement, &sites, &ops);
+                                    try ops.append(allocator, .{
+                                        .operation = .{ .observe = .{ .destination = target.region, .source = bound, .restrict = true } },
+                                        .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
+                                    });
+                                    if (try appendAccessTransitions(allocator, edge_arena.allocator(), ops.items, edge.destination, &row.transitions)) continue;
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = ops.items };
+                                    break :blk try identity.publishOnInterface(allocator, &stream);
+                                }
                                 const extract = transfer.value == .opaque_move_out;
                                 const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.guard;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
@@ -4803,7 +4829,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
-                .inherited_reference, .inherited_storage, .fresh_storage, .selected_storage, .opaque_move_out => {},
+                .depend_on, .restrict_reference, .inherited_reference, .inherited_storage, .fresh_storage, .selected_storage, .opaque_move_out => {},
                 else => return null,
             }
             return node.function_call;
