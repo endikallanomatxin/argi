@@ -1548,6 +1548,23 @@ pub const EffectSummary = struct {
         return coordinates;
     }
 
+    // Hold only the new DAG roots until all sibling projections have
+    // observed the old value. No extra interface coordinates survive.
+    const ParallelCopy = struct {
+        const Update = struct { port: u32, kind: Property.Kind, value: Id };
+        pending: std.ArrayList(Update) = .empty,
+
+        fn write(self: *@This(), allocator: std.mem.Allocator, builder: *Builder, parallel: bool, port: u32, kind: Property.Kind, value: Id) !void {
+            if (!parallel) return builder.write(allocator, port, kind, value);
+            try self.pending.append(allocator, .{ .port = port, .kind = kind, .value = value });
+        }
+
+        fn commit(self: *@This(), allocator: std.mem.Allocator, builder: *Builder) !void {
+            for (self.pending.items) |update| try builder.write(allocator, update.port, update.kind, update.value);
+            self.pending.clearRetainingCapacity();
+        }
+    };
+
     fn publishStream(allocator: std.mem.Allocator, ports: []const Property, interface: ?*const EffectSummary, instructions: anytype) !EffectSummary {
         var builder = try Builder.init(allocator, ports, interface);
         errdefer builder.effect.deinit(allocator);
@@ -1562,7 +1579,20 @@ pub const EffectSummary = struct {
             scratch = try indexPorts(allocator, ports);
             break :transient &scratch;
         };
+        var copies: ParallelCopy = .{};
+        defer copies.pending.deinit(allocator);
         while (try instructions.next(allocator)) |instruction| {
+            if (!instruction.parallel_copy) {
+                try copies.commit(allocator, &builder);
+            } else switch (instruction.operation) {
+                .observe => {},
+                .property => |op| switch (op.action) {
+                    .clear_observation => {},
+                    .copy, .set => if (op.target.kind != .variant_tag) return error.InvalidProperty,
+                    else => return error.InvalidProperty,
+                },
+                else => return error.InvalidProperty,
+            }
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
                 .open_lexical_storage => |storage| {
@@ -1637,7 +1667,8 @@ pub const EffectSummary = struct {
                     var saved: Observation = .{ .origin = origin, .snapshot = version };
                     if (field) |target| {
                         const cell = selected orelse return error.InvalidInterface;
-                        try builder.write(allocator, target, .value_generation, try builder.read(allocator, cell, ports));
+                        const value = try builder.read(allocator, cell, ports);
+                        try copies.write(allocator, &builder, instruction.parallel_copy, target, .value_generation, value);
                     } else if (selected) |cell| {
                         // A structural reference has no dedicated writer slot.
                         // Retain both observations in the value itself.
@@ -1653,7 +1684,7 @@ pub const EffectSummary = struct {
                         // Retargeting the observation never changes that storage.
                         if (kind == .backing_valid and coordinates.contains(.{ .region = destination, .kind = .generation })) continue;
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
-                        try builder.write(allocator, target, kind, value);
+                        try copies.write(allocator, &builder, instruction.parallel_copy, target, kind, value);
                     }
                     continue;
                 },
@@ -1777,7 +1808,7 @@ pub const EffectSummary = struct {
                         },
                         else => unreachable,
                     };
-                    try builder.write(allocator, port, property.kind, value);
+                    try copies.write(allocator, &builder, instruction.parallel_copy, port, property.kind, value);
                 },
                 .require => |expected| {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
@@ -1836,6 +1867,7 @@ pub const EffectSummary = struct {
                 },
             }
         }
+        try copies.commit(allocator, &builder);
         for (ports, 0..) |_, port|
             try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
         builder.effect.checks_only = builder.writes.count() == 0;

@@ -1705,12 +1705,28 @@ pub const ReducedRelocations = struct {
                                             const reference = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, descriptor.value, update.operand, .observe, &sites, &operations);
                                             const leaf = findValuePort(value_ports.items, binding, &.{}, .reference_origin) orelse return error.UnsupportedVirtual;
                                             try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
-                                        } else try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, update.operand, &.{}, &sites, &operations);
+                                        } else {
+                                            const first = operations.items.len;
+                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, update.operand, &.{}, &sites, &operations);
+                                            if (graph.node(statement).content == .assignment) {
+                                                for (operations.items[first..]) |*instruction| {
+                                                    if (instruction.operation == .property and instruction.operation.property.target.kind == .acquisition_receipt)
+                                                        return error.UnsupportedAcquisition;
+                                                    instruction.parallel_copy = true;
+                                                }
+                                            }
+                                        }
                                         if (lexicalBindingRegion(&snapshots, binding)) |region| {
-                                            const declaration = graph.binding(binding);
-                                            if (graph.node(statement).content != .binding_declaration) return error.UnsupportedBody;
-                                            try operations.appendSlice(allocator, &startLexicalStorage(region, declaration.mutability != .constant));
-                                            try operations.append(allocator, clearStorageCustody(region));
+                                            if (graph.node(statement).content == .binding_declaration) {
+                                                try operations.appendSlice(allocator, &startLexicalStorage(region, graph.binding(binding).mutability != .constant));
+                                                try operations.append(allocator, clearStorageCustody(region));
+                                            } else {
+                                                try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
+                                                try operations.append(allocator, .{ .operation = .{ .property = .{
+                                                    .target = .{ .region = region, .kind = .generation },
+                                                    .action = .fresh,
+                                                } } });
+                                            }
                                             try operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, true));
                                         }
                                     }

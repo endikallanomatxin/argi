@@ -2869,6 +2869,54 @@ test "production compositional safety transports nested optional references thro
     }
 }
 
+test "production compositional safety replaces a record from a snapshot of its fields" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Box := (.number: Int32, .other: ?&Int32, .item: ?&Int32)
+        \\read := (.box: &Box) -> (.result: ?&Int32) { result = box&.item }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    source :: Int32 = 42
+        \\    box :: Box = (.number = 1, .other = ..none, .item = ..some(.value = &source))
+    ;
+    const replace =
+        \\    next :: Int32 = 8
+        \\    box = (.number = 2, .other = ..none, .item = ..some(.value = &next))
+    ;
+    const select = "\n    selected ::= read(&box)\n";
+    const read =
+        \\    match selected { ..none { abort } ..some payload { status_code = payload.value& } }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "record_saved_payload",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ select ++ replace ++ "\n" ++ read }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 8), try environment.execute(.{
+        .name = "record_new_payload",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ replace ++ select ++ read }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "record_old_envelope",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    saved ::= &box\n" ++ replace ++ "\n    status_code = saved&.number\n}" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+
+    // A sequential swap would leave both fields pointing at next, hiding
+    // the expired source (or rejecting the valid read after next moves).
+    const swap = "\n    box = (.number = 3, .other = box.item, .item = box.other)\n";
+    const swapped = prefix ++ "\n    next :: Int32 = 8\n    box = (.number = 2, .other = ..some(.value = &source), .item = ..some(.value = &next))" ++ swap ++ select;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "record_swap",
+        .files = &.{.{ .path = "main.rg", .code = swapped ++ "    destination :: Int32\n    relocate($&next, $&destination)\n" ++ read }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "record_swap_expired",
+        .files = &.{.{ .path = "main.rg", .code = swapped ++ "    destination :: Int32\n    relocate($&source, $&destination)\n" ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety reads a copied choice field only while its owner and version survive" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

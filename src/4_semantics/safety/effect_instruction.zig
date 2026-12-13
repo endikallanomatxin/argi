@@ -270,5 +270,7 @@ pub const Instruction = struct {
             relation: @import("place.zig").StorageRelation,
         },
     },
+    /// Consecutive structural copies take their sources from one pre-state.
+    parallel_copy: bool = false,
     diagnostic: ?DiagnosticId = null,
 };
