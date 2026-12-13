@@ -3265,6 +3265,36 @@ pub const EffectSummary = struct {
             try pending.append(allocator, check.operand);
             if (check.other) |other| try pending.append(allocator, other);
         }
+        return self.walkDependencies(allocator, pending, visitor);
+    }
+
+    /// A widened coordinate may satisfy access obligations, but must not
+    /// escape in a result or decide whether a path (even a failure) runs.
+    pub fn exportsAnyInput(self: *const EffectSummary, allocator: std.mem.Allocator, inputs: *const std.DynamicBitSetUnmanaged) !bool {
+        const Probe = struct {
+            inputs: *const std.DynamicBitSetUnmanaged,
+            found: bool = false,
+
+            fn visit(probe: *@This(), port: u32, _: BoundaryDependency) !void {
+                if (port < probe.inputs.capacity() and probe.inputs.isSet(port)) probe.found = true;
+            }
+        };
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        for (self.checks.items) |check| {
+            if (check.origin != null) continue;
+            try pending.append(allocator, check.operand);
+            if (check.other) |other| try pending.append(allocator, other);
+        }
+        if (self.has_normal_exit) try pending.appendSlice(allocator, self.outputs.items[inputs.capacity()..]);
+        if (pending.items.len == 0) return false;
+        var probe = Probe{ .inputs = inputs };
+        var seen = try self.walkDependencies(allocator, &pending, &probe);
+        defer seen.deinit(allocator);
+        return probe.found;
+    }
+
+    fn walkDependencies(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), visitor: anytype) !std.DynamicBitSetUnmanaged {
         var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.nodes.items.len);
         errdefer seen.deinit(allocator);
         while (pending.pop()) |id| {
@@ -8321,6 +8351,12 @@ test "compositional terminal effects retain only guards that reach diagnostics" 
     defer guarded.deinit(allocator);
     var guarded_terminal = try guarded.then(allocator, &stop);
     defer guarded_terminal.deinit(allocator);
+    var widened = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
+    defer widened.deinit(allocator);
+    widened.set(0);
+    try std.testing.expect(!try guarded_terminal.exportsAnyInput(allocator, &widened));
+    widened.set(1);
+    try std.testing.expect(try guarded_terminal.exportsAnyInput(allocator, &widened));
     var output: [2]bool = undefined;
     try std.testing.expectEqual(.disabled, guarded_terminal.execute(&.{ 0, 1 }, &[_]bool{ false, false }, &output, 0));
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, guarded_terminal.execute(&.{ 0, 1 }, &[_]bool{ false, true }, &output, 0));
@@ -9577,6 +9613,13 @@ test "compositional subplace dependencies survive rebinding but prove no element
     } };
     var derived = try EffectSummary.publishInstructions(a, &ports, &stream);
     defer derived.deinit(a);
+    var widened = try std.DynamicBitSetUnmanaged.initEmpty(a, 2);
+    defer widened.deinit(a);
+    for (0..2) |index| {
+        widened.set(index);
+        try std.testing.expect(try derived.exportsAnyInput(a, &widened));
+        widened.unset(index);
+    }
     var rebound = try derived.rebind(a, &ports, &.{ 2, 3, 0, 1 });
     defer rebound.deinit(a);
     for (0..2) |i| {

@@ -996,7 +996,7 @@ pub const ReducedRelocations = struct {
                                     const pointer = value_shape.describe(graph, operand.ty orelse return error.UnsupportedBody);
                                     if (pointer != .reference) return error.UnsupportedBody;
                                     const base = try borrowFootprint(graph, argument.value, pointer.reference.mutability);
-                                    if (base == argument.value or !try callee.preservesStorage(allocator)) return error.UnsupportedBody;
+                                    if (base == argument.value or !try callee.permitsEnclosingFootprint(allocator, graph, argument.name)) return error.UnsupportedBody;
                                     try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, pointer.reference.mutability == .read_write, &sites, &reads);
                                     continue;
                                 }
@@ -5033,21 +5033,25 @@ pub const ReducedRelocations = struct {
         effects: EffectSummary.Closure,
         diagnostic_sites: []DiagnosticSite,
 
-        fn preservesStorage(self: *const FlowPublication, allocator: std.mem.Allocator) !bool {
+        fn permitsEnclosingFootprint(self: *const FlowPublication, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, name: Graph.StringRange) !bool {
             var writable = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.inputs.len);
             defer writable.deinit(allocator);
+            var widened = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.inputs.len);
+            defer widened.deinit(allocator);
             // These checks remain in the composed graph. Only the enclosing
             // footprint is substituted. Projected referents retain exact paths.
             for (self.inputs, 0..) |port, i| {
-                if (port.projections.len != 0) writable.set(i);
+                if (port.projections.len != 0) {
+                    writable.set(i);
+                } else if (std.mem.eql(u8, graph.text(graph.binding(port.binding).name), graph.text(name))) {
+                    widened.set(i);
+                }
             }
             for (self.effects.effects.items) |*effect| {
                 if (!effect.requiresOnlyAccess(&writable)) return false;
+                if (try effect.exportsAnyInput(allocator, &widened)) return false;
                 if (!effect.has_normal_exit) continue;
                 for (0..self.inputs.len) |index| if (!effect.exitPreservesEntry(index)) return false;
-                for (self.outputs, self.inputs.len..) |port, coordinate| {
-                    if (!try constructedPort(allocator, effect, port, coordinate)) return false;
-                }
             }
             return true;
         }

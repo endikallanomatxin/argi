@@ -4728,6 +4728,44 @@ test "production compositional safety evaluates completed record fields under le
     }, .{}));
 }
 
+test "compositional typed selection through a borrowed record retains the backing and anchor" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Box := (.storage: Allocation)
+        \\select := (.box: &Box) -> () {
+        \\    raw ::= raw_pointer#(.t: UIntNative)(.address = box&.storage.data.address).raw
+        \\    index: ?UIntNative = ..some(.value = 0)
+        \\    selected ::= trusted_establish_allocation_slot#(.t: UIntNative)(
+        \\        .allocation = &box&.storage, .slot = raw, .anchor = box&.storage.anchor, .index = index
+        \\    ).reference
+    ;
+    const suffix =
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    attempt ::= allocate#(.t: UIntNative)(.self = $&heap, .count = 4)
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner {
+        \\            box: Box = (.storage = ~owner)
+        \\            select(&box)
+        \\        }
+        \\    }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "nested_storage_selection",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    });
+    _ = try environment.check(.{
+        .name = "nested_storage_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= selected&\n" ++ suffix }},
+        .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+    });
+}
+
 test "compositional typed selection in a heap loop does not initialize its elements" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

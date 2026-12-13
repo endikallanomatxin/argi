@@ -34,6 +34,13 @@ owning case transfers cleanup obligations.
    capture a view, call a helper that pushes in a loop and compare reading
    the saved view with taking a fresh view. Include reserved capacity.
    Check the shape dependency even if the physical backing survives.
+
+   Typed selection through a borrowed record now keeps the backing and
+   anchor separate from the address of the record field. The next blocker
+   in `dynamic_array_views.rg` is the stored result of `depend_on`. Preserve
+   the original observation and the extra lifetime through the helper
+   return and the optional view field. The anchor must not grant authority
+   or prove initialization of the selected element.
 4. In parallel with these controls, isolate the aggregate write through
    a reference in `core/system/file_system/File.rg` that blocks System
    programs. Compare direct assignment, a borrowed destination and a
