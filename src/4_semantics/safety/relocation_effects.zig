@@ -1303,8 +1303,27 @@ pub const ReducedRelocations = struct {
                             defer activation_ops.deinit(allocator);
                             var path: std.ArrayList(Projection) = .empty;
                             const owner = if (through) null else ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup);
-                            if (block.cleanup == .field) {
-                                const field = graph.auto_deinit_fields.items[block.cleanup.field];
+                            if (block.cleanup == .field or block.cleanup == .variant) {
+                                const step = if (block.cleanup == .field) block.cleanup.field else block.cleanup.variant;
+                                var ancestor: ?u32 = step;
+                                while (ancestor) |position| {
+                                    const link = flow.cleanup_steps[position];
+                                    const member = graph.auto_deinit_fields.items[link.field];
+                                    try path.append(arena, if (member.is_variant) .{ .variant = member.field_index } else .{ .field = member.field_index });
+                                    ancestor = link.parent;
+                                }
+                                std.mem.reverse(Projection, path.items);
+                                if (block.cleanup == .variant) {
+                                    const tag = findValuePort(value_ports.items, binding, path.items, .variant_tag) orelse
+                                        findValuePort(boundary.items, binding, path.items, .variant_tag) orelse return error.UnsupportedCleanup;
+                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                    row.transitions.appendAssumeCapacity(.{
+                                        .effect = try publishGuard(allocator, &identity, tag.property, edge.outcome == .matched),
+                                        .target = edge.destination,
+                                    });
+                                    continue;
+                                }
+                                const field = graph.auto_deinit_fields.items[flow.cleanup_steps[step].field];
                                 cleanup.deinit_fn = field.deinit_fn;
                                 cleanup.input = field.input;
                                 cleanup.self_field_index = field.self_field_index;
@@ -1317,7 +1336,7 @@ pub const ReducedRelocations = struct {
                                 self.failure = .{ .function = function, .site = cleanup_site.operation };
                                 return cleanup_site.deferred.?;
                             }
-                            if (explicit or block.cleanup == .field and publication != null) {
+                            if (explicit) {
                                 const arguments = try selectedCallArguments(graph, cleanup.input.?, graph.function(cleanup.deinit_fn.?).input);
                                 const operand = arguments[0].value;
                                 const place = try StorageOperand.selected(graph, &snapshots, operand, .{ .allocator = arena, .reverse = &path });
@@ -1335,14 +1354,15 @@ pub const ReducedRelocations = struct {
                                 if (try relocation.forwardedBinding(graph, base) != binding) return error.UnsupportedCleanup;
                                 std.mem.reverse(Projection, path.items);
                                 if (through) try requireIntact(allocator, graph, boundary.items, snapshots.atOperand(graph, operand), binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
-                                if (explicit) if (self.annotations) |annotations| {
+                                if (self.annotations) |annotations| {
                                     try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = operand });
-                                };
+                                }
                             }
                             if (explicit and !through) try appendAccessCheck(allocator, &sites, &activation_ops, statement, DiagnosticSite.destroy_occupancy_step, booleanCheck(owner.?[1].region, .value_occupied));
-                            const custody = if (path.items.len == 0) owner.?[0] else blk: {
-                                const leaf = findValuePort(value_ports.items, binding, path.items, .value_custody) orelse
-                                    findValuePort(boundary.items, binding, path.items, .value_custody) orelse return error.UnsupportedCleanup;
+                            const owner_path = custodyPath(path.items);
+                            const custody = if (owner_path.len == 0) owner.?[0] else blk: {
+                                const leaf = findValuePort(value_ports.items, binding, owner_path, .value_custody) orelse
+                                    findValuePort(boundary.items, binding, owner_path, .value_custody) orelse return error.UnsupportedCleanup;
                                 break :blk leaf.property;
                             };
                             const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
@@ -2606,6 +2626,14 @@ pub const ReducedRelocations = struct {
             return .{ .region = region, .kind = .value_generation };
         }
 
+        // A payload shares custody with its choice. A field within that
+        // payload has its own obligation and keeps the variant in its path.
+        fn custodyPath(path: []const Projection) []const Projection {
+            var end = path.len;
+            while (end != 0 and path[end - 1] == .variant) end -= 1;
+            return path[0..end];
+        }
+
         fn ownerPorts(region: u32) [2]Property {
             return .{ .{ .region = region, .kind = .value_custody }, .{ .region = region, .kind = .value_occupied } };
         }
@@ -2764,10 +2792,6 @@ pub const ReducedRelocations = struct {
                             }
                         }
                     }
-                    if (shape == .choice and ((path.len == 0 and self.side != .through) or value_shape.containsObservation(self.graph, leaf_ty))) {
-                        try appendVariantPorts(self.allocator, self.binding, self.paths, try self.project(path), shape.choice.len, self.next_region, self.ports, self.boundary);
-                        return true;
-                    }
                     // The active payload uses the envelope's root. Independent
                     // owned fields retain their own identities at their paths.
                     if (self.whole_owner and path.len != 0 and
@@ -2790,10 +2814,11 @@ pub const ReducedRelocations = struct {
                             });
                         }
                     }
+                    if (shape == .choice and ((self.side != .through and (path.len == 0 or value_shape.containsCustody(self.graph, leaf_ty))) or value_shape.containsObservation(self.graph, leaf_ty))) {
+                        try appendVariantPorts(self.allocator, self.binding, self.paths, try self.project(path), shape.choice.len, self.next_region, self.ports, self.boundary);
+                        return true;
+                    }
                     if (shape == .record and !leaf.carries_address) return true;
-                    // A whole move forwards the potential observations for
-                    // each variant. These ports do not establish an active tag.
-                    if (shape == .choice and self.whole_owner) return true;
                     const plain = self.side == .result and !self.whole_owner and path.len != 0 and path[0] != .variant and valueFact(self.graph, leaf_ty) != null;
                     // A moved handle carries its captured receiver evidence.
                     // Dispatch still requires a resolved descriptor or contract.
@@ -3497,8 +3522,7 @@ pub const ReducedRelocations = struct {
             fn property(source: ValueSource, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, kind: Property.Kind) !Property {
                 var fields: std.ArrayList(Projection) = .empty;
                 defer fields.deinit(allocator);
-                // The choice slot carries the root of its active payload.
-                const path = if (kind == .value_custody and source.path.len == 1 and source.path[0] == .variant) &.{} else source.path;
+                const path = if (kind == .value_custody) custodyPath(source.path) else source.path;
                 const binding = try structuralPlace(graph, allocator, source.site, path, &fields) orelse return error.UnsupportedBody;
                 const port = findValuePort(values, binding, fields.items, kind) orelse findValuePort(boundary, binding, fields.items, kind) orelse return error.UnsupportedBody;
                 return port.property;

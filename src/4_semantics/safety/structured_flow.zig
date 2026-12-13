@@ -27,7 +27,7 @@ pub const Flow = struct {
             switch_case: struct { selection: graph.GlobalSwitchId, case: graph.GlobalSwitchCaseId },
         };
         action: Action,
-        cleanup: union(enum) { whole, field: u32, finish, captured: graph.GlobalNodeId } = .whole,
+        cleanup: union(enum) { whole, field: u32, variant: u32, finish, captured: graph.GlobalNodeId } = .whole,
         prepared_move: ?graph.GlobalNodeId = null,
         // Tests have matching and nonmatching destinations in that order.
         successors: [2]?usize,
@@ -42,7 +42,7 @@ pub const Flow = struct {
     /// an exhaustive switch's final test has no unmatched continuation.
     pub fn edges(self: Flow, index: usize, buffer: *[2]Edge) []const Edge {
         const block = self.blocks[index];
-        const conditional = switch (block.action) {
+        const conditional = block.cleanup == .variant or switch (block.action) {
             .condition, .switch_case, .propagate => true,
             else => false,
         };
@@ -58,6 +58,9 @@ pub const Flow = struct {
         return buffer[0..len];
     }
 
+    // A destructor and the guard around its payload share a path prefix.
+    pub const CleanupStep = struct { field: u32, parent: ?u32 };
+    cleanup_steps: []const CleanupStep = &.{},
     blocks: []const Block,
     entry: usize,
     normal_exit: usize = 0,
@@ -76,12 +79,15 @@ pub const Flow = struct {
     fn lowerBody(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, expand_sequences: bool) !Flow {
         var builder: Builder = .{ .allocator = allocator, .semantic = semantic, .expand_sequences = expand_sequences };
         defer builder.blocks.deinit(allocator);
+        defer builder.cleanup_steps.deinit(allocator);
         const terminal: Block = .{ .action = .none, .successors = .{ null, null } };
         const exit = try builder.append(terminal);
         const return_exit = try builder.append(terminal);
         builder.abort_exit = try builder.append(terminal);
         const entry = try builder.lowerBlock(body, exit, return_exit, null);
-        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit, .return_exit = return_exit };
+        const steps = try builder.cleanup_steps.toOwnedSlice(allocator);
+        errdefer allocator.free(steps);
+        return .{ .cleanup_steps = steps, .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit, .return_exit = return_exit };
     }
 
     /// Lower a consecutive statement interval without leaving the
@@ -152,6 +158,7 @@ pub const Flow = struct {
     }
 
     pub fn deinit(self: Flow, allocator: std.mem.Allocator) void {
+        allocator.free(self.cleanup_steps);
         allocator.free(self.blocks);
     }
 };
@@ -159,6 +166,7 @@ pub const Flow = struct {
 const Builder = struct {
     allocator: std.mem.Allocator,
     semantic: *const graph.GlobalSemanticGraph,
+    cleanup_steps: std.ArrayList(Flow.CleanupStep) = .empty,
     blocks: std.ArrayList(Flow.Block) = .empty,
     abort_exit: ?usize = null,
     expand_sequences: bool = false,
@@ -199,19 +207,23 @@ const Builder = struct {
     // Expand only complete, unconditionally selected records. A destructor
     // supersedes its partial-storage fallback. Branching and repeated plans
     // must keep their discriminant or element guards.
-    fn lowerFields(self: *Builder, id: graph.GlobalNodeId, fields: primitives.Range(graph.GlobalAutoDeinitFieldId), next: usize) anyerror!?usize {
+    fn lowerFields(self: *Builder, id: graph.GlobalNodeId, fields: primitives.Range(graph.GlobalAutoDeinitFieldId), next: usize, parent: ?u32) anyerror!?usize {
         var entry = next;
         var index = fields.start + fields.len;
         while (index > fields.start) {
             index -= 1;
             const field = self.semantic.auto_deinit_fields.items[index];
-            if (field.is_variant or field.repeat_count != null) return null;
+            if (field.repeat_count != null) return null;
+            const skip = entry;
+            const step = std.math.cast(u32, self.cleanup_steps.items.len) orelse return error.GraphTooLarge;
+            try self.cleanup_steps.append(self.allocator, .{ .field = index, .parent = parent });
             if (field.deinit_fn == null) {
                 if (field.fields.len == 0) return null;
-                entry = try self.lowerFields(id, field.fields, entry) orelse return null;
+                entry = try self.lowerFields(id, field.fields, entry, step) orelse return null;
             } else {
-                entry = try self.append(.{ .action = .{ .statement = id }, .cleanup = .{ .field = index }, .successors = .{ entry, null } });
+                entry = try self.append(.{ .action = .{ .statement = id }, .cleanup = .{ .field = step }, .successors = .{ entry, null } });
             }
+            if (field.is_variant) entry = try self.append(.{ .action = .{ .statement = id }, .cleanup = .{ .variant = step }, .successors = .{ entry, skip } });
         }
         return entry;
     }
@@ -234,7 +246,9 @@ const Builder = struct {
                 const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
                 const tail = try self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
                 if (!self.expand_sequences or cleanup.deinit_fn != null or cleanup.fields.len == 0) return tail;
-                const entry = try self.lowerFields(id, cleanup.fields, tail) orelse {
+                const start = self.cleanup_steps.items.len;
+                const entry = try self.lowerFields(id, cleanup.fields, tail, null) orelse {
+                    self.cleanup_steps.shrinkRetainingCapacity(start);
                     self.blocks.shrinkRetainingCapacity(tail + 1);
                     return tail;
                 };

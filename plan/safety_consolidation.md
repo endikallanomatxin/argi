@@ -14,11 +14,19 @@ owning case transfers cleanup obligations.
    construction, copying, return through two helpers and selection through
    a borrowed record. Check absent, present, retargeted and expired cases.
    Validate the selected payload only under its active guard.
+
+   The two-call and record replacement tests now cover by-value and borrowed
+   selection, inactive siblings, field swaps and stale observations. Keep
+   indirect replacement and forwarding a saved borrow of a replaced record
+   separate from those controls.
 2. Use the same paths for an optional nested owner. Exercise move, partial
    destruction, explicit cleanup followed by scope exit and implicit cleanup.
    An inactive payload must neither be read nor destroyed. Count actual
-   destructors in native and VM runs. Keep the existing failing test
-   `transfers and cleans up an optional nested owner` as a gate.
+   destructors in native and VM runs. Keep both `optional nested owner`
+   tests as gates. Implicit cleanup now follows the active variant through
+   forwarding and extraction. The counter must read one for a present owner
+   and zero for an absent one. Explicit destruction of a projected field
+   after extraction still needs a working control for partial cleanup.
 3. Apply the same rules to a collection view. Establish a nonempty array,
    capture a view, call a helper that pushes in a loop and compare reading
    the saved view with taking a fresh view. Include reserved capacity.

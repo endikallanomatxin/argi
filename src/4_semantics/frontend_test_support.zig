@@ -2036,6 +2036,47 @@ test "sparse compositional graph closes numeric loops using initialization only"
     });
 }
 
+test "production compositional safety guards the destructor of an optional nested owner" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.counter: $&Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
+        \\    self&.counter& = self&.counter& + 1
+        \\})
+        \\Child := (.item: Item)
+        \\Maybe: Type = (..empty, ..some(.value: Child))
+        \\forward := (.input: Maybe) -> (.result: Maybe) { result = ~input }
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    if true {
+    ;
+    const present = prefix ++ "\n" ++ (
+        \\        child: Child = (.item = (.counter = $&count))
+        \\        value: Maybe = ..some(.value = ~child)
+    );
+    const empty = prefix ++ "\n        value: Maybe = ..empty";
+    const move = "\n        returned ::= forward(~value)\n";
+    const finish = "    }\n    status_code = count\n}";
+    inline for (.{ present, empty }, .{ 1, 0 }, .{ "present", "empty" }) |source, expected, name| {
+        try std.testing.expectEqual(@as(i128, expected), try environment.execute(.{
+            .name = "optional_cleanup_" ++ name,
+            .files = &.{.{ .path = "main.rg", .code = source ++ move ++ finish }},
+        }, .{}));
+    }
+    const extract = "        match returned { ..empty { abort } ..some ~payload {} }\n";
+    try std.testing.expectEqual(@as(i128, 1), try environment.execute(.{
+        .name = "optional_cleanup_extracted",
+        .files = &.{.{ .path = "main.rg", .code = present ++ move ++ extract ++ finish }},
+    }, .{}));
+    const expire = "        other :: Int32\n        relocate($&count, $&other)\n    }\n    status_code = 0\n}";
+    _ = try environment.check(.{
+        .name = "optional_cleanup_expired",
+        .files = &.{.{ .path = "main.rg", .code = present ++ move ++ expire }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "sparse compositional graph transfers and cleans up an optional nested owner" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
