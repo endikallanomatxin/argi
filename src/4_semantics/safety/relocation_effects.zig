@@ -4321,17 +4321,42 @@ pub const ReducedRelocations = struct {
                 if (contract.bounded_access or contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
-                        !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies"))
+                        !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
+                        !std.mem.eql(u8, field.name, "relocations"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                     }
                 }
                 const signature = graph.function(implementation);
-                // Accepted contracts only describe outputs. Even a method
-                // returning nothing must preserve the caller's storage.
                 const publication = try self.inferFlow(implementation);
+                const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+                const allocator = self.lowering.allocator;
+                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                defer operations.deinit(allocator);
+                for (contract.relocations) |move| {
+                    var regions: [2]u32 = undefined;
+                    var observations: [2]Property = undefined;
+                    for ([_]u32{ move.source, move.destination }, &regions, &observations) |index, *region, *observation| {
+                        if (index >= inputs.len) return error.InvalidInterface;
+                        const port = findValuePort(publication.inputs, inputs[index], &.{}, .generation) orelse return error.UnsupportedVirtual;
+                        region.* = port.property.region;
+                        observation.* = .{ .region = region.*, .kind = .generation_snapshot };
+                    }
+                    const recipe = semantics.observedRelocation(regions, observations);
+                    try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
+                }
+                var expected: ?EffectSummary = null;
+                defer if (expected) |*summary| summary.deinit(allocator);
                 for (publication.effects.effects.items) |*effect| {
                     if (!effect.has_normal_exit) continue;
+                    if (operations.items.len != 0) {
+                        if (expected == null) {
+                            var cursor: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                            expected = try effect.publishOnInterface(allocator, &cursor);
+                        }
+                        if (!try effect.matchesContract(allocator, &expected.?)) return error.VirtualRelocationNotProven;
+                        continue;
+                    }
                     for (publication.inputs, 0..) |port, coordinate| {
                         const kind = port.property.kind;
                         if (kind.isControl() or effect.exitPreservesEntry(coordinate)) continue;
@@ -4357,7 +4382,6 @@ pub const ReducedRelocations = struct {
                     } else return error.UnsupportedVirtual;
                     try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
                 }
-                const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
                 try self.proveVirtualResults(publication, inputs, contract);
             }
         }

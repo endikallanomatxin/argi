@@ -5336,3 +5336,38 @@ test "compositional offsets preserve an expired observation without inheriting a
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
 }
+
+test "compositional Virtual relocation requires the declared transition" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Mover#(.Participant: Type): Contract = (
+        \\    .transfer: (.self: &Participant, .source: $&Resource, .destination: $&Resource) -> ()
+        \\    where relocates(destination, source)
+        \\)
+        \\Manager := (.unused: Int32)
+        \\Resource := (.value: Int32)
+        \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})
+        \\implement Mover#(Manager) (.transfer = run_transfer)
+        \\main := () -> () {
+        \\    manager ::= Manager(0)
+        \\    mover ::= Virtual#(Mover)(&manager)
+        \\}
+        \\run_transfer := (.self: &Manager, .source: $&Resource, .destination: $&Resource) -> () {
+    ;
+    _ = try environment.check(.{
+        .name = "virtual_transfer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ " relocate(source, destination) }" }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_missing_transfer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ " }" }},
+        .diagnostic = .{ .message = "Virtual implementation does not prove the declared relocation" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_reversed_transfer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ " relocate(destination, source) }" }},
+        .diagnostic = .{ .message = "Virtual implementation does not prove the declared relocation" },
+    });
+}

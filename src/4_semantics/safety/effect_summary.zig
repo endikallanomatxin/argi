@@ -3710,6 +3710,16 @@ pub const EffectSummary = struct {
     // Structural equivalence of the published roots proves equality of
     // transitions and first diagnostics for every admissible entry.
     fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
+        return self.compareEffect(allocator, other, true);
+    }
+
+    /// Contracts have no implementation source sites. Preserve the distinction
+    /// between path guards and safety obligations, including their order.
+    pub fn matchesContract(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
+        return self.compareEffect(allocator, other, false);
+    }
+
+    fn compareEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, diagnostics: bool) !bool {
         if (self.owner != null and self.owner == other.owner) return true;
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
@@ -3724,7 +3734,7 @@ pub const EffectSummary = struct {
         var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
         defer seen.deinit(allocator);
         for (self.checks.items, other.checks.items) |left, right| {
-            if (left.expected != right.expected or left.origin != right.origin or
+            if (left.expected != right.expected or (left.origin == null) != (right.origin == null) or (diagnostics and left.origin != right.origin) or
                 (left.other == null) != (right.other == null)) return false;
             if (left.other) |second_operand| try pending.append(allocator, .{ .left = second_operand, .right = right.other.? });
             try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
