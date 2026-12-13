@@ -1035,16 +1035,25 @@ pub const Resolver = struct {
                 },
                 .switch_statement => |switch_id| {
                     var sw = self.graph.switches.items[@intFromEnum(switch_id)];
-                    // Evaluate a call once before testing any arm. Its tag
-                    // and payload share the ordinary binding's lifetime.
-                    // Owning temporaries need their own cleanup scope.
+                    const cases = try self.allocator.dupe(global_sg.SwitchCase, self.graph.switch_cases.items[sw.cases.start..][0..sw.cases.len]);
+                    defer self.allocator.free(cases);
+                    // Evaluate calls once. For a by-value match also keep
+                    // projected observations and their tag in one snapshot.
+                    // Borrowing or moving a payload must retain its place.
                     const expression = self.graph.node(sw.expression);
-                    const producer = switch (expression.content) {
-                        .struct_field_access => |field| self.graph.node(field.value).content,
-                        else => expression.content,
-                    };
+                    const by_value = for (cases) |case| {
+                        if (case.payload_mode != .value) break false;
+                    } else true;
                     if (expression.ty) |ty| {
-                        if ((producer == .function_call or producer == .virtual_call) and self.triviallyCopyable(ty)) {
+                        const capture = switch (expression.content) {
+                            .function_call, .virtual_call => true,
+                            .struct_field_access => |field| switch (self.graph.node(field.value).content) {
+                                .function_call, .virtual_call => true,
+                                else => by_value and @import("../safety/value_shape.zig").containsObservation(self.graph, ty),
+                            },
+                            else => false,
+                        };
+                        if (capture and self.triviallyCopyable(ty)) {
                             const temporary: global_sg.GlobalBindingId = @enumFromInt(@as(u32, @intCast(self.graph.bindings.items.len)));
                             try self.graph.bindings.append(self.allocator, .{
                                 .name = try self.graph.addString(self.allocator, "#match"),
@@ -1062,8 +1071,6 @@ pub const Resolver = struct {
                             try rebuilt.append(self.allocator, node_id);
                         }
                     }
-                    const cases = try self.allocator.dupe(global_sg.SwitchCase, self.graph.switch_cases.items[sw.cases.start..][0..sw.cases.len]);
-                    defer self.allocator.free(cases);
                     for (cases) |case| {
                         const bindings: []const global_sg.GlobalBindingId = if (case.payload_mode == .move)
                             if (case.payload_binding) |*binding| binding[0..1] else &.{}

@@ -5213,6 +5213,7 @@ test "compositional array view transports an opaque element without reading it" 
         \\        ..ok ~owner {
         \\            push_assume_capacity($&owner, .value = 7)
         \\            borrowed ::= view(&owner)
+        \\            base ::= data(&borrowed).pointer
         \\        }
         \\    }
         \\}
@@ -5262,4 +5263,33 @@ test "compositional match evaluates a borrowed choice once and retains its snaps
             }
         }
     }
+}
+
+test "compositional by-value field match keeps the selected observation across return" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Box := (.item: ?&Int32)
+        \\select := (.box: &Box) -> (.result: &Int32) {
+        \\    match box&.item {
+        \\        ..none { abort }
+        \\        ..some item { result = item.value }
+        \\    }
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    source :: Int32 = 42
+        \\    box: Box = (.item = ..some(.value = &source))
+        \\    borrowed ::= select(&box)
+    ;
+    const read = "\n    status_code = borrowed&\n}";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "match_field_reference",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ read }},
+    }, .{}));
+    const retire = "\n    destination :: Int32\n    relocate($&source, $&destination)";
+    _ = try environment.check(.{
+        .name = "match_field_expired",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ retire ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
 }
