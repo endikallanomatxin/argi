@@ -226,15 +226,11 @@ _grow_dynamic_array := #(.t: Type) (
                 i = i + 1
             }
 
-            deinit(.self = $&array&._allocation)
-
+            backing ::= $&array&._allocation
+            deinit(.self = backing)
+            backing&= ~new_allocation
             _invalidate_dynamic_array_shape#(.t: t)(.array = array)
-            array&= (
-                ._allocation = ~new_allocation
-                ._length     = array&._length
-                ._capacity   = new_capacity
-                ._shape      = (.marker = 0)
-            )
+            array&._capacity = new_capacity
             result = ..ok Void()
         }
         ..error ~error {
