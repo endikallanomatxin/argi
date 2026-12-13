@@ -41,7 +41,6 @@ pub const specs = [_]Spec{
     .{ .primitive = .require_storage_capability, .path = "core/memory/heap_allocation/AcquiredStorage.rg", .name = "_require_storage_capability", .signatures = &.{"(.address: UIntNative) -> ()"} },
     .{ .primitive = .establish_inherited_storage, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_establish_inherited_storage", .signatures = &.{"(.address: UIntNative, .root: &Any) -> (.raw: RawPointer#(.t: UInt8))"} },
     .{ .primitive = .require_storage_range, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_require_storage_range", .signatures = &.{"(.storage: RawPointer#(.t: UInt8), .extent: UIntNative, .address: UIntNative, .size: UIntNative) -> ()"} },
-    .{ .primitive = .require_disjoint_byte_ranges, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "_require_disjoint_byte_ranges", .signatures = &.{"(.first: UIntNative, .first_size: UIntNative, .second: UIntNative, .second_size: UIntNative) -> ()"} },
     .{ .primitive = .reference_offset, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reference_offset", .signatures = &.{"#(.t: Type)(.base: &t, .elements: UIntNative) -> (.reference: &t)"} },
     .{ .primitive = .mutable_reference_offset, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_mutable_reference_offset", .signatures = &.{"#(.t: Type)(.base: $&t, .elements: UIntNative) -> (.reference: $&t)"} },
     .{ .primitive = .reinterpret_reference, .path = "core/memory/heap_allocation/RawPointer.rg", .name = "trusted_reinterpret_reference", .signatures = &.{"#(.from: Type, .to: Type)(.base: &from) -> (.reference: &to)"} },
@@ -216,8 +215,6 @@ pub const Transfer = struct {
     required_live_inputs: []const safety.InputPath = &.{},
     input: Input = .none,
     opaque_state: Opaque = .none,
-    /// Evaluates arguments and may abort without changing storage.
-    guard: bool = false,
 
     pub const Value = enum {
         empty,
@@ -273,7 +270,6 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 4 }} },
         .select_storage => .{ .value = .selected_storage, .observed_storage_input = .{ .input_index = 0, .projections = &.{.{ .field = 0 }} }, .required_live_inputs = &.{.{ .input_index = 2 }} },
         .require_storage_range => .{ .value = .empty, .observed_storage_input = .{ .input_index = 0 } },
-        .require_disjoint_byte_ranges => .{ .value = .empty, .guard = true },
         .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference => .{ .value = .reference_view },
         .read_reference => .{ .value = .reference_copy },
         .restrict_reference => .{ .value = .restrict_reference },
@@ -343,7 +339,6 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         .recover_task_output_evidence,
         .bind_task_output,
         .trusted_opaque_mark_empty,
-        .require_disjoint_byte_ranges,
         .require_storage_range,
         => &.{},
         // Both native page acquisition adapters select fresh OS storage.

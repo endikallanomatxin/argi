@@ -1581,7 +1581,6 @@ pub const ReducedRelocations = struct {
                                     break :blk try identity.publishOnInterface(allocator, &stream);
                                 }
                                 const extract = transfer.value == .opaque_move_out;
-                                const guard = transfer.value == .empty and function_info.output.len == 0 and transfer.guard;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const fresh = transfer.value == .fresh_storage;
                                 const derived = transfer.value == .selected_storage;
@@ -1595,7 +1594,7 @@ pub const ReducedRelocations = struct {
                                 const slot_transfer = extract or insert or transfer.opaque_state == .relocate_hidden;
                                 const empty_domain = transfer.opaque_state == .mark_empty and transfer.value == .opaque_mark_empty;
                                 if (slot_transfer or transfer.input == .none and (empty_domain or (transfer.opaque_state == .none and
-                                    (guard or receipt_check or attach or transfer.observed_storage_input != null))))
+                                    (receipt_check or attach or transfer.observed_storage_input != null))))
                                 {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try selectedCallArguments(graph, call.input, function_info.input);

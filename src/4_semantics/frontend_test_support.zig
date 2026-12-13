@@ -214,7 +214,7 @@ test "frontend diagnostic matching checks all candidate locations and source ori
     }));
 }
 
-test "safety preserves argument reads at registered range checks" {
+test "compositional safety preserves argument reads at ordinary range checks" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);
     defer environment.deinit();
@@ -234,8 +234,19 @@ test "safety preserves argument reads at registered range checks" {
     defer a.free(source);
     file.code = source;
     defer file.code = original;
+    // The guard remains executable Argi. Check both orders, touching
+    // endpoints and overlap independently of the inferred access summary.
+    inline for (.{ "1", "2", "3" }) |address| {
+        const result = environment.execute(.{
+            .name = "range_guard_" ++ address,
+            .files = &.{.{ .path = "main.rg", .code = "main := () -> (.status_code: Int32 = 0) {\n    address: UIntNative = " ++ address ++ "\n    effect_test_range_guard(&address)\n}" }},
+        }, .{});
+        if (comptime std.mem.eql(u8, address, "2")) {
+            try std.testing.expectError(error.ExecutionAborted, result);
+        } else try std.testing.expectEqual(@as(i128, 0), try result);
+    }
     _ = try environment.check(.{
-        .name = "registered_range_guard_effect",
+        .name = "ordinary_range_guard_effect",
         .files = &.{.{ .path = "main.rg", .code =
         \\main := () -> () {
         \\    address: UIntNative = 0
