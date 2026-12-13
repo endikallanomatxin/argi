@@ -4770,6 +4770,7 @@ test "compositional typed selection in a heap loop does not initialize its eleme
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
     const prefix =
+        \\forward := (.input: &UIntNative) -> (.result: &UIntNative) { result = input }
         \\main := () -> () {
         \\    ffi ::= ForeignFunctionInterface()
         \\    heap :: CAllocator = (.ffi = $&ffi)
@@ -4784,6 +4785,7 @@ test "compositional typed selection in a heap loop does not initialize its eleme
         \\                selected ::= trusted_establish_allocation_slot#(.t: UIntNative)(
         \\                    .allocation = &owner, .slot = raw, .anchor = owner.anchor, .index = index
         \\                ).reference
+        \\                forwarded ::= forward(selected)
     ;
     const suffix =
         \\            }
@@ -4798,7 +4800,7 @@ test "compositional typed selection in a heap loop does not initialize its eleme
     });
     _ = try environment.check(.{
         .name = "uninitialized_typed_heap_selection",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nread ::= selected&\n" ++ suffix }},
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nread ::= forwarded&\n" ++ suffix }},
         .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
     });
 }
@@ -5195,4 +5197,28 @@ test "compositional restrictions retain both generations across forwarding calls
             });
         }
     }
+}
+
+test "compositional array view transports an opaque element without reading it" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    allocator ::= Virtual#(Allocator)($&heap)
+        \\    attempt ::= DynamicArray#(UIntNative)(.allocator = allocator, .capacity = 1)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+        \\            push_assume_capacity($&owner, .value = 7)
+        \\            borrowed ::= view(&owner)
+        \\        }
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "array_view_transport",
+        .files = &.{.{ .path = "main.rg", .code = source }},
+    }, .{}));
 }

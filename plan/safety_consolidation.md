@@ -39,11 +39,14 @@ owning case transfers cleanup obligations.
    anchor separate from the address of the record field. Direct reference
    results of `depend_on` and `restrict_reference` retain both snapshots
    through forwarding calls. Only the original referent supplies access
-   permissions and occupancy. The next blocker in `dynamic_array_views.rg`
-   is applying that restriction to an opaque selection. Its lifetime roots
-   alone identify neither an initialized element nor its authority. Keep
-   the unsupported diagnostic until that evidence survives the view return
-   and the optional field.
+   permissions and occupancy. An opaque selection now
+   survives view construction. Unchanged selected exits do not demand a
+   read of the element. Forwarding still cannot initialize an empty slot.
+   The native and frontend construction controls stop before element use.
+   Direct matches on `get` with and without intervening pushes currently
+   both stop at the `get_reference` match in `ArrayView.rg`. Isolate that
+   result and its active reference payload before classifying a rejection
+   as stale. Check shape invalidation separately from backing validity.
 4. In parallel with these controls, isolate the aggregate write through
    a reference in `core/system/file_system/File.rg` that blocks System
    programs. Compare direct assignment, a borrowed destination and a

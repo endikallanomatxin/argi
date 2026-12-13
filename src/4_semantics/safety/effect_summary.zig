@@ -2087,8 +2087,20 @@ pub const EffectSummary = struct {
 
         var live: ?std.DynamicBitSetUnmanaged = null;
         defer if (live) |*roots| roots.deinit(allocator);
-        if (std.mem.indexOfScalar(u32, binding, discarded_result) != null or std.mem.indexOfScalar(u32, binding, absent_input) != null)
-            live = try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
+        // An unchanged selected exit is supplied by the caller's frame.
+        // Importing it as a read would demand a concrete referent even for
+        // pure forwarding. Checks and changed exits still root their inputs.
+        const partial = std.mem.indexOfScalar(u32, binding, discarded_result) != null or std.mem.indexOfScalar(u32, binding, absent_input) != null;
+        if (origins.len != 0 or partial) {
+            const framed = try allocator.alloc(bool, origins.len);
+            defer allocator.free(framed);
+            for (origins, framed, 0..) |origin, *frame, port|
+                frame.* = origin != null and self.exitPreservesEntry(port);
+            // A complete binding supplies entry storage even for result
+            // slots (e.g. acquisition vacancy checks). Preserve the stricter
+            // local projection check when discarding coordinates.
+            live = try self.checkLocalProjection(allocator, self.ports.len, if (partial) input_count else self.ports.len, framed, binding);
+        }
 
         // A terminal prefix or an identity suffix leaves the prefix intact.
         // Validate the substitution above before reusing its publication.
@@ -2411,19 +2423,21 @@ pub const EffectSummary = struct {
             const versions = self.versions;
             const coordinates = self.coordinates;
             const missing = self.missing;
-            // A dependency product gives neither slot occupancy nor authority.
-            if (node == .dependent) return error.UnsupportedInheritedAccess;
-            if (node == .restricted) {
+            if (node == .dependent or node == .restricted) {
                 if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
                 if (selection == .identity) return builder.intern(allocator, node);
                 if (selection != .read) return error.UnsupportedInheritedAccess;
+                // Both kinds constrain backing validity. Only a restriction
+                // has a target whose storage properties can be read directly.
+                const pair = if (node == .dependent) node.dependent else node.restricted;
                 switch (selection.read) {
-                    .generation, .backing_valid, .occupancy, .read_authority, .authority, .custody => {},
+                    .backing_valid => {},
+                    .generation, .occupancy, .read_authority, .authority, .custody => if (node == .dependent) return error.UnsupportedInheritedAccess,
                     else => return error.UnsupportedInheritedAccess,
                 }
-                const target = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(node.restricted[0])]);
+                const target = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(pair[0])]);
                 if (selection.read != .generation and selection.read != .backing_valid) return target;
-                const anchor = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(node.restricted[1])]);
+                const anchor = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(pair[1])]);
                 return builder.intern(allocator, .{ .restricted = .{ target, anchor } });
             }
             if (node == .projected) {
