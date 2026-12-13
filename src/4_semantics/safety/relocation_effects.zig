@@ -1506,10 +1506,10 @@ pub const ReducedRelocations = struct {
                                 // Plain payloads have no hidden dependencies or custody.
                                 // The trusted transfer supplies only slot occupancy.
                                 const insert = transfer.opaque_state == .store_hidden;
-                                const slot_transfer = extract or insert;
+                                const slot_transfer = extract or insert or transfer.opaque_state == .relocate_hidden;
                                 const empty_domain = transfer.opaque_state == .mark_empty and transfer.value == .opaque_mark_empty;
-                                if (insert or transfer.input == .none and (empty_domain or (transfer.opaque_state == .none and
-                                    (extract or guard or receipt_check or attach or transfer.observed_storage_input != null))))
+                                if (slot_transfer or transfer.input == .none and (empty_domain or (transfer.opaque_state == .none and
+                                    (guard or receipt_check or attach or transfer.observed_storage_input != null))))
                                 {
                                     const accesses = registry.memoryAccesses(primitive) orelse return error.UnsupportedBody;
                                     const arguments = try selectedCallArguments(graph, call.input, function_info.input);
@@ -1550,6 +1550,10 @@ pub const ReducedRelocations = struct {
                                         if (access.mode == .read) {
                                             try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, false, &sites, &reads);
                                         } else if (slot_transfer and access.mode == .write) {
+                                            // The trusted slot contract covers occupancy and separation.
+                                            // Both endpoints still require live backing and write access.
+                                            const pointer = value_shape.describe(graph, graph.node(argument).ty orelse return error.UnsupportedBody);
+                                            if (pointer != .reference or !value_shape.isPlainValue(graph, pointer.reference.child)) return error.UnsupportedBody;
                                             const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
                                             const origin = reference.originProperty() orelse return error.UnsupportedInheritedAccess;
                                             try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = checked_inputs.items }, &sites, &reads);

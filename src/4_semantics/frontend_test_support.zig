@@ -4511,7 +4511,7 @@ test "compositional typed selection in a heap loop does not initialize its eleme
 test "compositional opaque transfer checks both lifetimes and consumes its selected handle" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
-    const transfer =
+    const setup =
         \\take := (.owner: $&Allocation) -> (.value: UIntNative) {
         \\    raw ::= raw_pointer#(.t: UIntNative)(.address = owner&.data.address).raw
         \\    index: ?UIntNative = ..some(.value = 0)
@@ -4522,6 +4522,8 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
         \\    selected ::= trusted_establish_allocation_slot#(.t: UIntNative)(
         \\        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index
         \\    ).reference
+    ;
+    const transfer = setup ++ "\n" ++
         \\    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = selected).result
     ;
     const caller =
@@ -4547,6 +4549,31 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
         .name = "typed_heap_round_trip",
         .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n" ++ caller }},
     });
+    const relocate = setup ++ "\n" ++
+        \\    second ::= raw_pointer#(.t: UIntNative)(.address = owner&.data.address + size_of(.type = UIntNative)).raw
+        \\    one: ?UIntNative = ..some(.value = 1)
+        \\    target ::= trusted_establish_allocation_slot#(.t: UIntNative)(
+        \\        .allocation = owner, .slot = second, .anchor = owner&.anchor, .index = one
+        \\    ).reference
+        \\    trusted_opaque_relocate#(.t: UIntNative)(.source = selected, .destination = target)
+    ;
+    const extract =
+        \\    moved ::= trusted_establish_allocation_slot#(.t: UIntNative)(
+        \\        .allocation = owner, .slot = second, .anchor = owner&.anchor, .index = one
+        \\    ).reference
+        \\    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = moved).result
+    ;
+    _ = try environment.check(.{
+        .name = "typed_heap_relocate",
+        .files = &.{.{ .path = "main.rg", .code = relocate ++ "\n" ++ extract ++ "\n" ++ caller }},
+    });
+    inline for (.{ "selected", "target" }) |slot| {
+        _ = try environment.check(.{
+            .name = "typed_heap_reuse_" ++ slot,
+            .files = &.{.{ .path = "main.rg", .code = relocate ++ "\n    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = " ++ slot ++ ").result\n" ++ caller }},
+            .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+        });
+    }
     const repeat =
         \\    again ::= trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = selected).result
     ;
