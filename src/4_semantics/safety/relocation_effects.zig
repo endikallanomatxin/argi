@@ -1573,7 +1573,7 @@ pub const ReducedRelocations = struct {
                                     if (bound.bundle_region == target.region) return error.UnsupportedBody;
                                     try transportObservation(allocator, target.region, original, statement, &sites, &ops);
                                     try ops.append(allocator, .{
-                                        .operation = .{ .observe = .{ .destination = target.region, .source = bound, .restrict = true } },
+                                        .operation = .{ .observe = .{ .destination = target.region, .source = bound, .mode = .restrict } },
                                         .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                     });
                                     if (try appendAccessTransitions(allocator, edge_arena.allocator(), ops.items, edge.destination, &row.transitions)) continue;
@@ -1585,7 +1585,8 @@ pub const ReducedRelocations = struct {
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const fresh = transfer.value == .fresh_storage;
                                 const derived = transfer.value == .selected_storage;
-                                const attach = (fresh or derived or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
+                                const view = transfer.value == .reference_view and !registry.preservesReferenceStorage(graph, function_info);
+                                const attach = (fresh or derived or view or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
                                 // Plain payloads have no hidden dependencies or custody.
@@ -1608,7 +1609,10 @@ pub const ReducedRelocations = struct {
                                         const operand = if (ordinal == 0) anchor orelse argument.value else argument.value;
                                         try self.lowerArgument(allocator, graph, operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     }
-                                    var dependency: ?ReferenceOperand = null;
+                                    var dependency: ?ReferenceOperand = if (view)
+                                        try resolveReference(graph, allocator, boundary.items, &snapshots, try self.forwardedObservationOperand(try primitiveArgument(graph, formals, arguments, 0)), &.{})
+                                    else
+                                        null;
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
                                         const argument = anchor orelse try primitiveArgument(graph, formals, arguments, path.input_index);
@@ -1711,7 +1715,7 @@ pub const ReducedRelocations = struct {
                                         const target = ports.items[update.target];
                                         if (target.kind != .reference_origin or update.field != null) return error.UnsupportedStorageEstablishment;
                                         const result = value_shape.Value.fromType(graph, graph.binding(update.binding orelse return error.UnsupportedBody).ty);
-                                        if (if (derived or transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
+                                        if (if (derived or view or transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
                                             return error.UnsupportedStorageEstablishment;
                                         const source = dependency orelse return error.InvalidInterface;
                                         if (fresh or derived) {
@@ -1721,12 +1725,9 @@ pub const ReducedRelocations = struct {
                                                 .backing = backing orelse return error.UnsupportedStorageEstablishment,
                                             } } });
                                         } else {
-                                            if (source.bundle_region != null) return error.UnsupportedStorageEstablishment;
-                                            const destination = referencePorts(target.region);
-                                            try reads.appendSlice(allocator, &.{
-                                                .{ .operation = .{ .property = .{ .target = destination[0], .source = .{ .region = source.region, .kind = .generation }, .action = .name_lifetime } } },
-                                                .{ .operation = .{ .property = .{ .target = destination[1], .source = source.observation, .action = .copy } } },
-                                                booleanWrite(destination[2], true),
+                                            try reads.append(allocator, .{
+                                                .operation = .{ .observe = .{ .source = source, .destination = target.region, .mode = .lifetime } },
+                                                .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                             });
                                         }
                                     };
@@ -4829,6 +4830,7 @@ pub const ReducedRelocations = struct {
             const registry = @import("../primitives/registry.zig");
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
+                .reference_view => if (registry.preservesReferenceStorage(graph, callee)) return null,
                 .depend_on, .restrict_reference, .inherited_reference, .inherited_storage, .fresh_storage, .selected_storage, .opaque_move_out => {},
                 else => return null,
             }

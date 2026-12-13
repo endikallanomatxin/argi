@@ -51,10 +51,18 @@ owning case transfers cleanup obligations.
    the same lexical snapshot. The counter and expired-payload controls
    cover both forms. Fresh and saved array reads now both stop at the
    offset reference returned inside the success variant of `get_reference`
-   in `ArrayView.rg`. The same failure occurs with a saved base and
-   direct offset assignment, even without a variant. Preserve the base
-   dependencies without treating an offset as an identity copy. Check shape invalidation separately from
-   backing validity.
+   in `ArrayView.rg`. Direct offset assignment from a saved base now
+   preserves a symbolic lifetime dependency. Repeated derivation folds
+   to one root. It does not identify an element or authorize a read.
+   Keep the nested result and the missing access proof separate.
+
+   Before adding inference for collection arithmetic, audit the opaque
+   operations. For each, list the local representation invariant relied
+   on, all code that can break it, the checks retained at the operation
+   and the ordinary effects exported on each exit. Compare a checked
+   range with a trusted initialized selection on the same live backing.
+   Neither should refresh an expired observation, replace a shape
+   dependency, grant authority or erase outstanding custody.
 4. In parallel with these controls, isolate the aggregate write through
    a reference in `core/system/file_system/File.rg` that blocks System
    programs. Compare direct assignment, a borrowed destination and a

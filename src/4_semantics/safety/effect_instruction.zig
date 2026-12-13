@@ -134,7 +134,6 @@ pub const Action = union(enum) {
     acquire_custody,
     clear_observation,
     name_lexical_storage,
-    name_lifetime,
     clear_receipt,
     require_available: bool,
     consume_receipt,
@@ -182,7 +181,6 @@ pub const Instruction = struct {
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
                 .name_lexical_storage => if (source != target or target != .reference_origin or !Property.isLexicalRegion(self.target.region)) return error.InvalidProperty,
-                .name_lifetime => if (target != .reference_origin or source != .generation) return error.InvalidProperty,
                 .issue_receipt_if => if (target != .acquisition_receipt or source != .control) return error.InvalidProperty,
                 .move_receipt => if (target != .acquisition_receipt or source != target) return error.InvalidProperty,
                 .clear_receipt => if (source != target or (target != .acquisition_receipt and target != .acquisition_origin)) return error.InvalidProperty,
@@ -243,7 +241,7 @@ pub const Instruction = struct {
             vacant: DiagnosticId,
         },
         /// Transfer all observation components without moving custody.
-        observe: struct { source: ObservationSource, destination: u32, restrict: bool = false },
+        observe: struct { source: ObservationSource, destination: u32, mode: enum { copy, restrict, lifetime } = .copy },
         /// Constrain a derived observation by a second, independent lifetime.
         /// Both operands are snapshots, never permissions to access a parent.
         derive_storage: struct { target: u32, backing: u32 },

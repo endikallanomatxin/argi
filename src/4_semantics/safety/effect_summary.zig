@@ -17,7 +17,7 @@ pub const EffectSummary = struct {
         storage_identity: u32,
         /// The observed generation bounds a different place. It cannot
         /// identify a write target or supply the root's custody or authority.
-        lifetime_root: u32,
+        lifetime_root: Id,
         /// Product of dependencies for an unresolved subplace. Neither
         /// coordinate can be used as the storage identity of the subplace.
         dependent: [2]Id,
@@ -39,6 +39,7 @@ pub const EffectSummary = struct {
 
         fn operands(node: Node) [2]?Id {
             return switch (node) {
+                .lifetime_root => |base| .{ base, null },
                 .dependent, .restricted, .projected => |pair| .{ pair[0], pair[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
@@ -47,6 +48,7 @@ pub const EffectSummary = struct {
 
         fn operandPtr(node: *Node, operand: u1) *Id {
             return switch (node.*) {
+                .lifetime_root => |*base| base,
                 .dependent, .restricted, .projected => |*pair| &pair[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
@@ -614,6 +616,8 @@ pub const EffectSummary = struct {
         }
 
         fn intern(self: *Builder, allocator: std.mem.Allocator, original: Node) !Id {
+            if (original == .lifetime_root and self.effect.nodes.items[@intFromEnum(original.lifetime_root)] == .lifetime_root)
+                return original.lifetime_root;
             if (original == .constant) return if (original.constant) .yes else .no;
             var node = original;
             if (node == .select) {
@@ -664,7 +668,7 @@ pub const EffectSummary = struct {
             @memset(self.uses.items[previous_len..], .{});
             const id: Id = @enumFromInt(index);
             self.enqueueUnreferenced(id);
-            self.uses.items[index].unresolved = node == .dependent or node == .restricted or node == .projected;
+            self.uses.items[index].unresolved = node == .lifetime_root or node == .dependent or node == .restricted or node == .projected;
             for (node.operands(), 0..) |maybe_producer, slot| {
                 if (maybe_producer) |producer| self.connect(producer, Edge.of(id, @intCast(slot)));
             }
@@ -763,6 +767,8 @@ pub const EffectSummary = struct {
 
             fn indexTerm(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, id: Id, normalize: bool) !void {
                 var node = builder.effect.nodes.items[@intFromEnum(id)];
+                if (node == .lifetime_root and builder.effect.nodes.items[@intFromEnum(node.lifetime_root)] == .lifetime_root)
+                    return self.redirect(builder, allocator, id, node.lifetime_root);
                 if (node == .select) {
                     const key = predicateKey(builder.effect.ports, node.select);
                     if (normalize) {
@@ -996,7 +1002,7 @@ pub const EffectSummary = struct {
                 // empty observations as a local choice write. An alias
                 // predicate still requiring a target cannot be instantiated.
                 if (binding) |coordinates| switch (node) {
-                    .input, .storage_identity, .lifetime_root => |port| if (coordinates[port] == absent_input) {
+                    .input, .storage_identity => |port| if (coordinates[port] == absent_input) {
                         const value = if (node != .input) Node.absent_observation else switch (source.ports[port].kind) {
                             .generation, .generation_snapshot, .reference_origin => Node.absent_observation,
                             .backing_valid, .authority, .read_authority, .occupancy => Node{ .constant = false },
@@ -1010,14 +1016,13 @@ pub const EffectSummary = struct {
                 };
                 if (call) |options| {
                     const port: ?u32 = switch (node) {
-                        .input, .lifetime_root, .storage_identity => |port| port,
+                        .input, .storage_identity => |port| port,
                         .aged_history => |age| age.port,
                         else => null,
                     };
                     if (port) |formal| if (options.origin(formal)) |origin| {
                         const value = switch (node) {
                             .input => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .{ .read = source.ports[formal].kind }),
-                            .lifetime_root => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .lifetime),
                             .storage_identity => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .identity),
                             else => return error.UnsupportedBody,
                         };
@@ -1047,7 +1052,7 @@ pub const EffectSummary = struct {
                             continue;
                         }
                     },
-                    .storage_identity, .lifetime_root => |*port| if (binding) |coordinates| {
+                    .storage_identity => |*port| if (binding) |coordinates| {
                         port.* = coordinates[port.*];
                     },
                     .input => |port| {
@@ -1655,8 +1660,8 @@ pub const EffectSummary = struct {
                     } else if (source.observation.kind != .generation_snapshot) return error.InvalidProperty;
                     const backing = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
                     const live = try builder.read(allocator, backing, ports);
-                    if (transfer.restrict and instruction.parallel_copy) return error.InvalidProperty;
-                    if ((capture or transfer.restrict) and !try builder.recordCheck(allocator, .{
+                    if (transfer.mode == .restrict and instruction.parallel_copy) return error.InvalidProperty;
+                    if ((capture or transfer.mode == .restrict) and !try builder.recordCheck(allocator, .{
                         .operand = live,
                         .expected = true,
                         .origin = instruction.diagnostic,
@@ -1665,7 +1670,7 @@ pub const EffectSummary = struct {
                     // Read the complete source before replacing any destination
                     // component. Even self-assignment preserves an old version.
                     const field = coordinates.get(.{ .region = destination, .kind = .value_generation });
-                    if (transfer.restrict and field != null) return error.UnsupportedProjection;
+                    if (transfer.mode != .copy and field != null) return error.UnsupportedProjection;
                     const version = try builder.read(allocator, coordinates.get(source.observation) orelse return error.InvalidInterface, ports);
                     var selected: ?u32 = null;
                     const origin = if (source.originProperty()) |property| copy: {
@@ -1701,10 +1706,16 @@ pub const EffectSummary = struct {
                         // Retargeting the observation never changes that storage.
                         if (kind == .backing_valid and coordinates.contains(.{ .region = destination, .kind = .generation })) continue;
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
-                        if (transfer.restrict and kind == .backing_valid) continue;
-                        const result = if (transfer.restrict) try builder.intern(allocator, .{ .restricted = .{
-                            try builder.read(allocator, target, ports), value,
-                        } }) else value;
+                        const result = switch (transfer.mode) {
+                            .copy => value,
+                            .lifetime => if (kind == .reference_origin)
+                                try builder.intern(allocator, .{ .lifetime_root = value })
+                            else
+                                value,
+                            .restrict => if (kind == .backing_valid) continue else try builder.intern(allocator, .{ .restricted = .{
+                                try builder.read(allocator, target, ports), value,
+                            } }),
+                        };
                         try copies.write(allocator, &builder, instruction.parallel_copy, target, kind, result);
                     }
                     continue;
@@ -1795,7 +1806,7 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             try operation.validate();
             switch (operation.action) {
-                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .name_lifetime, .set_historical_custody => {
+                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .set_historical_custody => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => fresh: {
@@ -1808,9 +1819,6 @@ pub const EffectSummary = struct {
                         .set_historical_custody => |count| try builder.intern(allocator, .{ .historical_custody = count }),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .name_lexical_storage => try builder.intern(allocator, .{ .storage_identity = port }),
-                        .name_lifetime => try builder.intern(allocator, .{
-                            .lifetime_root = coordinates.get(operation.operand()) orelse return error.InvalidInterface,
-                        }),
                         .clear_receipt => try builder.intern(allocator, .absent_receipt),
                         .clear_observation => switch (property.kind) {
                             .reference_origin, .generation_snapshot => try builder.intern(allocator, .absent_observation),
@@ -2409,7 +2417,7 @@ pub const EffectSummary = struct {
     }
 
     const StorageSelection = struct {
-        const Operation = union(enum) { read: Property.Kind, identity, containing_storage, lifetime, write: struct { destination: u32, value: Id } };
+        const Operation = union(enum) { read: Property.Kind, identity, containing_storage, write: struct { destination: u32, value: Id } };
 
         selection: Operation,
         versions: StorageVersions,
@@ -2418,7 +2426,7 @@ pub const EffectSummary = struct {
         require_storage: bool = false,
         checked_inputs: ?[]const u32 = null,
 
-        fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+        fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) anyerror!Id {
             const selection = self.selection;
             const versions = self.versions;
             const coordinates = self.coordinates;
@@ -2463,17 +2471,19 @@ pub const EffectSummary = struct {
                     try self.map(builder, allocator, parent),
                 } });
             }
-            const location: Node = if (node == .lifetime_root) switch (selection) {
-                .lifetime => return builder.intern(allocator, node),
-                .read => |kind| switch (kind) {
-                    .generation, .backing_valid => .{ .storage_identity = node.lifetime_root },
-                    else => return error.UnsupportedInheritedAccess,
-                },
-                else => return error.UnsupportedInheritedAccess,
-            } else node;
+            if (node == .lifetime_root) {
+                if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
+                if (selection == .identity) return builder.intern(allocator, node);
+                if (selection != .read or (selection.read != .generation and selection.read != .backing_valid))
+                    return error.UnsupportedInheritedAccess;
+                var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+                defer resolved.deinit(allocator);
+                return mapDecisionLeaves(builder, allocator, node.lifetime_root, self, &resolved);
+            }
+            const location = node;
             const kind = switch (selection) {
                 .read => |property| property,
-                .identity, .containing_storage, .lifetime => .generation,
+                .identity, .containing_storage => .generation,
                 .write => |write| builder.effect.ports[write.destination].kind,
             };
             const region = if (kind == .value_generation or kind == .value_custody) projected: {
@@ -2495,7 +2505,6 @@ pub const EffectSummary = struct {
             const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
             switch (selection) {
                 .read => return versions.at(cell),
-                .lifetime => return builder.intern(allocator, .{ .lifetime_root = cell }),
                 .identity, .containing_storage => return builder.intern(allocator, .{ .storage_identity = cell }),
                 .write => |write| {
                     const destination = write.destination;
@@ -3064,8 +3073,8 @@ pub const EffectSummary = struct {
         fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
-                .input, .lifetime_root, .storage_identity, .aged_history, .constant, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .dependent, .restricted, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
+                .input, .storage_identity, .aged_history, .constant, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .lifetime_root, .dependent, .restricted, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -3355,14 +3364,14 @@ pub const EffectSummary = struct {
             }
             switch (node) {
                 .input => |port| try visitor.visit(port, .entry_value),
-                .storage_identity, .lifetime_root => |port| try visitor.visit(port, .storage_identity),
+                .storage_identity => |port| try visitor.visit(port, .storage_identity),
                 .aged_history => |age| try visitor.visit(age.port, .entry_value),
                 .select => |select| {
                     const dependency: BoundaryDependency = if (select.control) .entry_value else .storage_identity;
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
                 },
-                .dependent, .restricted, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => {},
+                .lifetime_root, .dependent, .restricted, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -3374,7 +3383,8 @@ pub const EffectSummary = struct {
         std.hash.autoHash(&hash, tag);
         switch (node) {
             .constant => |value| std.hash.autoHash(&hash, value),
-            .input, .lifetime_root, .storage_identity => |port| std.hash.autoHash(&hash, port),
+            .lifetime_root => |base| std.hash.autoHash(&hash, hashes[@intFromEnum(base)]),
+            .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
             .aged_history => |age| std.hash.autoHash(&hash, age),
             // The exact comparison checks the identity relation.
             // Candidate counts share a bucket so inclusion can find them.
@@ -3868,7 +3878,7 @@ pub const EffectSummary = struct {
                     if (mode == .equality and !right.historical_custody.covers(count)) return false;
                 },
                 .input => |port| if (port != right.input) return false,
-                .lifetime_root => |port| if (port != right.lifetime_root) return false,
+                .lifetime_root => |base| try pending.append(allocator, .{ .left = base, .right = right.lifetime_root }),
                 .storage_identity => |port| if (port != right.storage_identity) return false,
                 .aged_history => |age| if (!std.meta.eql(age, right.aged_history)) return false,
                 .fresh, .fresh_receipt, .fresh_custody => |name| {
@@ -3967,7 +3977,10 @@ pub const EffectSummary = struct {
             .absent_receipt => .absent_receipt,
             .dependent, .restricted, .projected => .unresolved_position,
             .input => |port| readEntry(input, port, self.ports[port]),
-            .lifetime_root => |port| .{ .lifetime_root = mapping[port] },
+            .lifetime_root => |base| switch (self.resolveLeafWithInput(base, mapping, overlap, input).?) {
+                .storage_identity => |port| .{ .lifetime_root = mapping[port] },
+                else => .unresolved_position,
+            },
             .storage_identity => |port| .{ .reference_origin = mapping[port] },
             .aged_history => |age| .{ .historical_custody = ageCount(readEntry(input, age.port, self.ports[age.port]).historical_custody, age.steps) },
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
@@ -4179,7 +4192,11 @@ pub const EffectSummary = struct {
                 .fresh_custody => value == .fresh_custody,
                 .vacant_custody => value == .vacant_custody,
                 .permitted_sources => |allowed| switch (value) {
-                    .input, .lifetime_root, .storage_identity => |port| allowed[port],
+                    .input, .storage_identity => |port| allowed[port],
+                    .lifetime_root => |base| switch (self.nodes.items[@intFromEnum(base)]) {
+                        .storage_identity => |port| allowed[port],
+                        else => false,
+                    },
                     .absent_observation, .fresh => true,
                     else => false,
                 },
@@ -4370,7 +4387,10 @@ pub const EffectSummary = struct {
         if (!self.has_normal_exit) return null;
         return switch (self.resolveLeafWithInput(self.outputs.items[port], mapping, overlap, null) orelse return null) {
             .input => |index| .{ .entry = self.ports[index] },
-            .lifetime_root => |index| .{ .lifetime_root = self.ports[index] },
+            .lifetime_root => |base| switch (self.resolveLeafWithInput(base, mapping, overlap, null) orelse return null) {
+                .storage_identity => |index| .{ .lifetime_root = self.ports[index] },
+                else => null,
+            },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
             .dependent, .restricted, .projected, .aged_history => null,
             .constant => |value| .{ .boolean = value },
@@ -10010,4 +10030,33 @@ test "compositional absent storage drops dead alias reflections but retains acce
             try std.testing.expect(result.nodes.items[@intFromEnum(result.outputs.items[0])] == .fresh);
         }
     }
+}
+
+test "compositional lifetime projection is idempotent and preserves the entry snapshot" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 1, .kind = .generation_snapshot },
+        .{ .region = 1, .kind = .backing_valid },
+        .{ .region = 2, .kind = .reference_origin },
+    };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .observe = .{ .destination = 1, .source = .stored(1), .mode = .lifetime } } },
+    } };
+    var project = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer project.deinit(a);
+    var twice = try project.then(a, &project);
+    defer twice.deinit(a);
+    try std.testing.expectEqual(project.nodes.items.len, twice.nodes.items.len);
+    try std.testing.expect(twice.exitForwardsEntry(1));
+    try std.testing.expect(twice.exitForwardsEntry(2));
+    const origin = twice.nodes.items[@intFromEnum(twice.outputs.items[0])];
+    try std.testing.expectEqual(@as(u32, 0), twice.nodes.items[@intFromEnum(origin.lifetime_root)].input);
+    try std.testing.expectEqual(@as(?u32, null), try twice.selectedStorage(a, ports[0]));
+    var compare: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .other = ports[3], .action = .{ .require_identity = true } } }, .diagnostic = @enumFromInt(0) },
+    } };
+    var check = try EffectSummary.publishInstructions(a, &ports, &compare);
+    defer check.deinit(a);
+    try std.testing.expectError(error.UnsupportedInheritedAccess, twice.then(a, &check));
 }

@@ -5214,6 +5214,7 @@ test "compositional array view transports an opaque element without reading it" 
         \\            push_assume_capacity($&owner, .value = 7)
         \\            borrowed ::= view(&owner)
         \\            base ::= data(&borrowed).pointer
+        \\            next ::= trusted_reference_offset#(.t: UIntNative)(.base = base, .elements = 0).reference
         \\        }
         \\    }
         \\}
@@ -5290,6 +5291,35 @@ test "compositional by-value field match keeps the selected observation across r
     _ = try environment.check(.{
         .name = "match_field_expired",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ retire ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
+test "compositional offsets preserve an expired observation without inheriting access" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\offset := (.base: &Int32) -> (.pointer: &Int32) {
+        \\    pointer = trusted_reference_offset#(.t: Int32)(.base = base, .elements = 0).reference
+        \\}
+        \\main := () -> () {
+        \\    source :: Int32 = 42
+        \\    first ::= offset(&source)
+        \\    second ::= offset(first)
+    ;
+    _ = try environment.check(.{
+        .name = "offset_chain",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n}" }},
+    });
+    const read = "\n    read ::= second&\n}";
+    _ = try environment.check(.{
+        .name = "offset_access",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ read }},
+        .diagnostic = .{ .message = "without a distinct storage target" },
+    });
+    _ = try environment.check(.{
+        .name = "offset_expired",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    destination :: Int32\n    relocate($&source, $&destination)" ++ read }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
 }
