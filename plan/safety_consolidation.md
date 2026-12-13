@@ -103,9 +103,11 @@ are review targets. Verify each against the active checker and both backends.
   The retired experimental history counter had no production producer.
   Representing multiple surviving owners in an opaque domain remains open.
 
-An ordinary wrapper taking a raw pointer by value around both liveness
-and containment currently rejects the typed heap cleanup loop. Revisit
-observation transport through that call before claiming wrapper equivalence.
+The ordinary `_require_storage_range` wrapper consumes a raw address by
+value. Its input can retain both the origin for forwarding and the
+referent for access. Publish only dependencies used by the effect.
+The deferred acquisition tests exercise a live input in a loop, a retired
+window through this wrapper and an escaping forwarded address.
 
 For each premise, record the exact operands and scope, every writer that
 can break it, where it is checked or promised, and the effects on success,

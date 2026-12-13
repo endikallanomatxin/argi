@@ -701,6 +701,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\test_original := (.range: &TestRange) -> (.pointer: RawPointer#(UInt8)) {
         \\    pointer = range&.original
         \\}
+        \\test_live := (.storage: RawPointer#(UInt8)) -> () { _require_live_storage(.storage = storage) }
         \\test_region := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
@@ -727,7 +728,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\        if address == 0 { return }
         \\        raw ::= _establish_storage(.address = address, .extent = 8, .size = 8, .alignment = 8, .root = root).raw
-        \\        _require_live_storage(.storage = raw)
+        \\        test_live(.storage = raw)
         \\        _require_byte_subrange(.base = address, .extent = 8, .address = address + 2, .size = 4)
         \\        _retire_storage(.storage = raw)
         \\        release._deallocate(.data = raw, .size = 8, .alignment = 8)

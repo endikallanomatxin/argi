@@ -93,9 +93,8 @@ _select_storage := #(.t: Type) (
 _require_window_range := (
     .window: &_StorageWindow, .address: UIntNative, .size: UIntNative, .alignment: UIntNative
 ) -> () {
-    _require_live_storage(.storage = window&.base)
-    _require_byte_subrange(
-        .base = window&.base.address, .extent = window&.extent,
+    _require_storage_range(
+        .storage = window&.base, .extent = window&.extent,
         .address = address, .size = size
     )
     _require_byte_subrange(

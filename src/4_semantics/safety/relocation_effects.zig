@@ -766,11 +766,11 @@ pub const ReducedRelocations = struct {
             var edge_arena = std.heap.ArenaAllocator.init(allocator);
             defer edge_arena.deinit();
             // The caller validates the acquisition and its parent at every
-            // projected raw input. Copies retain that input's storage identity.
+            // observed raw input. Copies retain that input's storage identity.
             var checked_inputs: std.ArrayList(u32) = .empty;
             defer checked_inputs.deinit(allocator);
             for (boundary.items) |port| {
-                if (port.property.kind == .generation and try projectsAddress(graph, port))
+                if (port.property.kind == .generation and try isAddressPort(graph, port))
                     try checked_inputs.append(allocator, port.property.region);
             }
             const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1);
@@ -1116,7 +1116,7 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, selection, ownerBorrow(graph, &owner_slots, ports.items, argument));
-                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
+                                    if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, reference, &selected_origins);
                                     continue;
@@ -1239,7 +1239,7 @@ pub const ReducedRelocations = struct {
                                             }
                                             if (formal.property.kind != .generation or selected_origins.items[port] == null or alternative.reflectsWrites(port)) continue;
                                             if (!alternative.supportsSelectedInput(port)) return error.UnsupportedBody;
-                                            if (try projectsAddress(graph, formal)) {
+                                            if (try isAddressPort(graph, formal)) {
                                                 for (formal_inputs, 0..) |other, backing_port| {
                                                     if (other.property.region == formal.property.region and other.property.kind == .backing_valid and
                                                         alternative.exitIsBooleanConstant(backing_port, false)) break;
@@ -1443,7 +1443,7 @@ pub const ReducedRelocations = struct {
                                         continue;
                                     }
                                     const reference = storedReference(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
-                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
+                                    if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
                                         try validateBacking(checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
@@ -1686,7 +1686,7 @@ pub const ReducedRelocations = struct {
                                             try requireLiveObservation(allocator, address, statement, .observe, &sites, &reads);
                                             // Retirement must leave independent borrowed capabilities intact.
                                             if (retire) for (boundary.items) |other| {
-                                                if (other.property.kind != .generation or other.property.region == address.region or try projectsAddress(graph, other)) continue;
+                                                if (other.property.kind != .generation or other.property.region == address.region or try isAddressPort(graph, other)) continue;
                                                 try reads.append(allocator, .{
                                                     .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{
                                                         .{ .region = address.region, .kind = .generation }, other.property,
@@ -2355,8 +2355,8 @@ pub const ReducedRelocations = struct {
                 effects = projected;
             }
             // Reduce the published boundary once, before any caller binds
-            // it. Structural projections are candidates; direct parameters
-            // and explicit results retain their interface coordinates.
+            // it. Projected fields and observation bundles retain only
+            // what the effect uses. Explicit results keep their coordinates.
             if (effects.effects.items.len != 0) reduce: {
                 for (boundary.items) |port| {
                     if (port.projections.len != 0 or port.property.kind == .reference_origin) break;
@@ -2381,8 +2381,7 @@ pub const ReducedRelocations = struct {
                     // Storage-relative requirements need a substitution key even
                     // when the generation value reduced out of all predicates.
                     if (port.property.kind == .generation and addressed_regions.contains(port.property.region)) observed.set(coordinate);
-                    const transport_only = observation_regions.contains(port.property.region) and !addressed_regions.contains(port.property.region);
-                    if ((port.projections.len != 0 or transport_only) and !observed.isSet(coordinate)) continue;
+                    if ((port.projections.len != 0 or observation_regions.contains(port.property.region)) and !observed.isSet(coordinate)) continue;
                     try retained.append(allocator, port.property);
                     boundary.items[kept] = port;
                     kept += 1;
@@ -2545,7 +2544,7 @@ pub const ReducedRelocations = struct {
                 // Consumption of the receiver grants no right to consume
                 // or replace the referents of its fields.
                 if (port.projections[0] != .dereference) return null;
-                if (port.property.kind == .value_custody or port.property.kind == .value_generation or try projectsAddress(graph, port)) continue;
+                if (port.property.kind == .value_custody or port.property.kind == .value_generation or try isAddressPort(graph, port)) continue;
                 if (port.stored_observation) continue;
                 for (effects) |*effect| {
                     if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
@@ -2896,7 +2895,15 @@ pub const ReducedRelocations = struct {
                     // A replaceable field stores the observation itself. The
                     // referent of its entry value need not survive a write.
                     const stored = referent ++ [1]Property{observation[0]};
-                    const properties: []const Property = if (self.replaceable) &stored else if (self.side == .result or (shape != .reference and !(self.side == .through and leaf.observesStorage()))) &observation else &referent;
+                    // A by-value address can be forwarded without access, or
+                    // used to select storage. Keep its origin and the possible
+                    // referent together until publication removes unused ports.
+                    const properties: []const Property = if (self.replaceable or (leaf.carries_address and self.side == .input))
+                        &stored
+                    else if (self.side == .result or (shape != .reference and self.side != .through))
+                        &observation
+                    else
+                        &referent;
                     for (properties) |property| {
                         try self.ports.append(self.allocator, property);
                         try self.boundary.append(self.allocator, .{
@@ -4730,8 +4737,7 @@ pub const ReducedRelocations = struct {
             return false;
         }
 
-        fn projectsAddress(graph: *const Graph.GlobalSemanticGraph, port: FlowPublication.Port) !bool {
-            if (port.projections.len == 0 or port.projections[0] != .dereference) return false;
+        fn isAddressPort(graph: *const Graph.GlobalSemanticGraph, port: FlowPublication.Port) !bool {
             var ty = graph.binding(port.binding).ty;
             for (port.projections) |step| {
                 if (step == .dereference and value_shape.describe(graph, ty) == .virtual) {
