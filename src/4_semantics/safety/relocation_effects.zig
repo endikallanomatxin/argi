@@ -266,9 +266,6 @@ pub const ReducedRelocations = struct {
             for (input) |binding| {
                 const ty = graph.binding(binding).ty;
                 const owner = wholeOwnerResult(graph, ty);
-                if (owner) {
-                    try appendOwnerPorts(allocator, binding, paths.allocator(), variantCount(graph, ty), &next_region, &ports, &boundary);
-                }
                 const shape = value_shape.describe(graph, ty);
                 if (traversed.contains(binding) and (shape == .reference or shape == .virtual)) {
                     const target = if (shape == .reference) shape.reference.child else ty;
@@ -289,7 +286,6 @@ pub const ReducedRelocations = struct {
                 }
                 if (!owner and shape == .choice and value_shape.containsObservation(graph, ty)) {
                     if (value_shape.containsCustody(graph, ty)) return error.UnsupportedBody;
-                    try appendVariantPorts(allocator, binding, paths.allocator(), shape.choice.len, &next_region, &ports, &boundary);
                 } else if (!owner and shape != .record and shape != .virtual) continue;
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
             }
@@ -343,10 +339,7 @@ pub const ReducedRelocations = struct {
                 const start = ports.items.len;
                 try locals.put(allocator, result, @intCast(start));
                 const ty = graph.binding(result).ty;
-                if (referenceResult(graph, ty)) {
-                    try appendValuePorts(graph, allocator, paths.allocator(), result, ty, &next_region, &ports, &value_ports, .result);
-                } else if (wholeOwnerResult(graph, ty)) {
-                    try appendOwnerPorts(allocator, result, paths.allocator(), variantCount(graph, ty), &next_region, &ports, &value_ports);
+                if (referenceResult(graph, ty) or wholeOwnerResult(graph, ty)) {
                     try appendValuePorts(graph, allocator, paths.allocator(), result, ty, &next_region, &ports, &value_ports, .result);
                 } else {
                     const property: Property = .{ .region = @intFromEnum(result), .kind = .local_control };
@@ -548,12 +541,8 @@ pub const ReducedRelocations = struct {
                     const arm = graph.switch_cases.items[@intFromEnum(block.action.switch_case.case)];
                     if (arm.payload_binding) |binding| {
                         const ty = graph.binding(binding).ty;
-                        if (arm.payload_mode == .move and wholeOwnerResult(graph, ty) and !locals.contains(binding)) {
-                            try locals.put(allocator, binding, @intCast(ports.items.len));
-                            try appendOwnerPorts(allocator, binding, paths.allocator(), variantCount(graph, ty), &next_region, &ports, &value_ports);
-                            try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &value_ports, .result);
-                        } else if ((arm.payload_mode == .value or arm.payload_mode == .move) and !locals.contains(binding)) {
-                            if (referenceResult(graph, ty)) {
+                        if ((arm.payload_mode == .value or arm.payload_mode == .move) and !locals.contains(binding)) {
+                            if (referenceResult(graph, ty) or (arm.payload_mode == .move and wholeOwnerResult(graph, ty))) {
                                 try locals.put(allocator, binding, @intCast(ports.items.len));
                                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &value_ports, .result);
                             } else if (valueFact(graph, ty) == .initialization) {
@@ -625,7 +614,7 @@ pub const ReducedRelocations = struct {
                 // Structural ports describe the stored value regardless of
                 // which expression produces it. Stable reference aliases use
                 // the snapshot path below unless the call returns a new origin.
-                const tracks_initializer = owner or borrowed_record or if (initializer) |value| tracked: {
+                const tracks_initializer = owner or borrowed_record or (shape == .choice and referenceResult(graph, binding.ty)) or if (initializer) |value| tracked: {
                     if (captures_copy or !referenceResult(graph, binding.ty)) break :tracked false;
                     const call = graph.node(callProjection(graph, value).site).content;
                     break :tracked call == .function_call or call == .virtual_call;
@@ -633,8 +622,6 @@ pub const ReducedRelocations = struct {
                 if (!binding.deferred_initialization and tracks_initializer) {
                     if (!locals.contains(node.binding_declaration)) {
                         try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
-                        if (owner)
-                            try appendOwnerPorts(allocator, node.binding_declaration, paths.allocator(), variantCount(graph, binding.ty), &next_region, &ports, &value_ports);
                         try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .result);
                     }
                     continue;
@@ -1663,7 +1650,8 @@ pub const ReducedRelocations = struct {
                                         try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                     } else {
                                         const ty = graph.binding(binding).ty;
-                                        if (value_shape.describe(graph, ty) == .record) {
+                                        const shape = value_shape.describe(graph, ty);
+                                        if (shape == .record or shape == .choice) {
                                             try self.lowerArgument(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                             for (value_ports.items) |leaf| {
                                                 if (leaf.binding != binding or leaf.property.kind != .local_control or leaf.projections.len == 0) continue;
@@ -2568,24 +2556,6 @@ pub const ReducedRelocations = struct {
             return .{ .region = ownerRegion(inputs, values, binding) orelse return null, .binding = binding };
         }
 
-        fn appendOwnerPorts(
-            allocator: std.mem.Allocator,
-            binding: Graph.GlobalBindingId,
-            paths: std.mem.Allocator,
-            variant_count: u32,
-            next_region: *usize,
-            ports: *std.ArrayList(Property),
-            values: *std.ArrayList(FlowPublication.Port),
-        ) !void {
-            const region = std.math.cast(u32, next_region.*) orelse return error.GraphTooLarge;
-            next_region.* += 1;
-            for (ownerPorts(region)) |property| {
-                try ports.append(allocator, property);
-                try values.append(allocator, .{ .binding = binding, .property = property });
-            }
-            try appendVariantPorts(allocator, binding, paths, variant_count, next_region, ports, values);
-        }
-
         fn appendVariantPorts(
             allocator: std.mem.Allocator,
             binding: Graph.GlobalBindingId,
@@ -2623,7 +2593,14 @@ pub const ReducedRelocations = struct {
         }
 
         fn referenceResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
-            return value_shape.containsObservation(graph, ty) and transportableResult(graph, ty);
+            if (!value_shape.containsObservation(graph, ty)) return false;
+            const shape = value_shape.describe(graph, ty);
+            if (shape != .choice) return transportableResult(graph, ty);
+            if (value_shape.containsCustody(graph, ty)) return false;
+            for (graph.variants.items[shape.choice.start..][0..shape.choice.len]) |variant| {
+                if (variant.payload_type) |payload| if (!transportableResult(graph, payload)) return false;
+            }
+            return true;
         }
 
         fn transportableResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
@@ -2683,6 +2660,22 @@ pub const ReducedRelocations = struct {
 
                 pub fn visit(self: @This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     const leaf = value_shape.Value.fromType(self.graph, leaf_ty);
+                    // The envelope can carry custody, a discriminant, both
+                    // or neither. Each payload contributes its own leaves.
+                    if (path.len == 0 and self.side != .through) {
+                        if (self.whole_owner) {
+                            const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
+                            self.next_region.* += 1;
+                            for (ownerPorts(region)) |property| {
+                                try self.ports.append(self.allocator, property);
+                                try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = property });
+                            }
+                        }
+                        if (shape == .choice) {
+                            try appendVariantPorts(self.allocator, self.binding, self.paths, shape.choice.len, self.next_region, self.ports, self.boundary);
+                            return true;
+                        }
+                    }
                     // The active payload uses the envelope's root. Independent
                     // owned fields retain their own identities at their paths.
                     if (self.whole_owner and path.len != 0 and
@@ -2707,8 +2700,8 @@ pub const ReducedRelocations = struct {
                     if (shape == .record and !leaf.carries_address) return true;
                     // A whole move forwards the potential observations for
                     // each variant. These ports do not establish an active tag.
-                    if (shape == .choice and (self.whole_owner or (self.side == .input and path.len == 0))) return true;
-                    const plain = self.side == .result and !self.whole_owner and path.len != 0 and valueFact(self.graph, leaf_ty) != null;
+                    if (shape == .choice and self.whole_owner) return true;
+                    const plain = self.side == .result and !self.whole_owner and path.len != 0 and path[0] != .variant and valueFact(self.graph, leaf_ty) != null;
                     // A moved handle carries its captured receiver evidence.
                     // Dispatch still requires a resolved descriptor or contract.
                     if (!leaf.observesStorage() and !plain) return false;

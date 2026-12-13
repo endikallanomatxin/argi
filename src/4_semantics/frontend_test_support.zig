@@ -401,6 +401,43 @@ test "production compositional safety transports nonowning choice payloads throu
     });
 }
 
+test "production compositional safety preserves observation snapshots and absence in copied choice results" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\wrap := (.input: ?&Int32) -> (.result: ?&Int32) { result = input }
+        \\read := (.input: ?&Int32) -> (.result: Int32) {
+        \\    match input { ..some item { result = item.value& } ..none { result = 0 } }
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    number :: Int32 = 42
+        \\    saved: ?&Int32 =
+    ;
+    const some = prefix ++ " ..some(.value = &number)\n    copied ::= saved\n";
+    const none = prefix ++ " ..none\n    copied ::= saved\n";
+    const suffix =
+        \\    returned ::= wrap(.input = copied)
+        \\    status_code = read(.input = returned)
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "stored_some",
+        .files = &.{.{ .path = "main.rg", .code = some ++ suffix }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "stored_none",
+        .files = &.{.{ .path = "main.rg", .code = none ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "stored_stale",
+        .files = &.{.{ .path = "main.rg", .code = some ++ (
+            \\    other :: Int32
+            \\    relocate(.source = $&number, .destination = $&other)
+        ) ++ "\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety binds the captured receiver through an addressed Virtual parameter" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

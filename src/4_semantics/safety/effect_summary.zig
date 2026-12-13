@@ -3004,7 +3004,9 @@ pub const EffectSummary = struct {
                 }
             }
             for (yes_effect.outputs.items, no_effect.outputs.items, first.ports, 0..) |on_true, on_false, property, ordinal| {
-                const value = if (property.kind == .control)
+                // Guarded checks can reduce an unchanged input to a different
+                // representative on each arm. Keep its entry identity across the join.
+                const value = if (property.kind == .control or (yes_effect.exitPreservesEntry(ordinal) and no_effect.exitPreservesEntry(ordinal)))
                     try builder.intern(allocator, .{ .input = @intCast(ordinal) })
                 else output: {
                     const selected = yes.root(on_true);
@@ -3369,8 +3371,16 @@ pub const EffectSummary = struct {
                     slot.* = prefix.interface_owner.?.coordinates.?.get(.{ .region = concrete, .kind = formal.kind }) orelse return error.UnsupportedBody;
                     source.* = null;
                 } else {
-                    slot.* = symbolic_storage;
-                    has_symbolic = true;
+                    // Stored inactive payloads bind exactly as literal ones.
+                    // An unresolved or conditional origin is not absence.
+                    const coordinate = prefix.interface_owner.?.coordinates.?.get(origin) orelse return error.InvalidInterface;
+                    if (prefix.nodes.items[@intFromEnum(prefix.outputs.items[coordinate])] == .absent_observation) {
+                        slot.* = absent_input;
+                        source.* = null;
+                    } else {
+                        slot.* = symbolic_storage;
+                        has_symbolic = true;
+                    }
                 }
             }
             var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy, if (has_symbolic) symbolic else &.{});
