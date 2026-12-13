@@ -2036,6 +2036,52 @@ test "sparse compositional graph closes numeric loops using initialization only"
     });
 }
 
+test "sparse compositional graph transfers and cleans up an optional nested owner" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "optional_nested_owner",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Borrow := (.reference: &Int32)
+        \\Owned := (.value: Int32, .borrow: Borrow)
+        \\implement Deinit#(Owned) (
+        \\    .deinit = (.self: $&Owned) -> () {}
+        \\)
+        \\NestedOwner := (.inner: Owned)
+        \\return_nested_owner := (.source: NestedOwner) -> (.result: NestedOwner) {
+        \\    result = ~source
+        \\}
+        \\MaybeNestedOwner: Type = (..empty, ..some(.value: NestedOwner))
+        \\return_maybe_owner := (.source: MaybeNestedOwner) -> (.result: MaybeNestedOwner) {
+        \\    result = ~source
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    source :: Int32 = 42
+        \\    inner: Owned = (.value = 8, .borrow = (.reference = &source))
+        \\    nested: NestedOwner = (.inner = ~inner)
+        \\    nested_result := return_nested_owner(~nested)
+        \\    status_code = nested_result.inner.borrow.reference&
+        \\    optional_owner: MaybeNestedOwner = ..some(.value = ~nested_result)
+        \\    forwarded_owner := return_maybe_owner(~optional_owner)
+        \\}
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                const function = for (graph.functions.items, 0..) |item, index| {
+                    if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "return_maybe_owner"))
+                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
+                } else return error.MissingEffectFunction;
+                const publication = try publisher.inferFlow(function);
+                try std.testing.expect(publication.provesExactMovedInput(publication.inputs[0].binding));
+            }
+        }.check,
+    });
+}
+
 test "sparse compositional graph preserves reference read obligations across calls" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
@@ -2148,10 +2194,6 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\return_nested_owner := (.source: NestedOwner) -> (.result: NestedOwner) {
         \\    result = ~source
         \\}
-        \\MaybeNestedOwner: Type = (..empty, ..some(.value: NestedOwner))
-        \\return_maybe_owner := (.source: MaybeNestedOwner) -> (.result: MaybeNestedOwner) {
-        \\    result = ~source
-        \\}
         \\OwningChoice: Type = (..left(.reference: &Int32), ..right(.reference: &Int32), ..third(.reference: &Int32))
         \\implement Deinit#(OwningChoice) (
         \\    .deinit = (.self: $&OwningChoice) -> () {}
@@ -2234,8 +2276,6 @@ test "sparse compositional graph preserves reference read obligations across cal
         \\    nested: NestedOwner = (.inner = ~inner)
         \\    nested_result := return_nested_owner(~nested)
         \\    status_code = nested_result.inner.borrow.reference&
-        \\    optional_owner: MaybeNestedOwner = ..some(.value = ~nested_result)
-        \\    forwarded_owner := return_maybe_owner(~optional_owner)
         \\    choice: OwningChoice = ..left(.reference = &source)
         \\    choice_result := relay_owning_choice(~choice)
         \\    match choice_result {
@@ -2268,29 +2308,38 @@ test "sparse compositional graph preserves reference read obligations across cal
                             break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                     } else return error.MissingEffectFunction;
                     const publication = try publisher.inferFlow(function);
-                    try std.testing.expectEqual(@as(usize, 7), publication.inputs.len);
-                    for ([_]?usize{ null, 4, 5, 0, 6 }, [_]?u32{
+                    // A projected read need not expose write authority or custody.
+                    // Perturb the actual property, independent of its port index.
+                    const ports = publication.effects.effects.items[0].ports;
+                    try std.testing.expect(ports.len <= valid.len);
+                    try std.testing.expectEqual(publication.inputs.len + 1, ports.len);
+                    try std.testing.expect(ports[ports.len - 1].kind == .local_control);
+                    const Kind = @TypeOf(ports[0].kind);
+                    for ([_]?Kind{ null, .generation_snapshot, .read_authority, .occupancy, .backing_valid }, [_]?u32{
                         null,
                         Reduced.DiagnosticSite.read_generation_step,
                         Reduced.DiagnosticSite.read_authority_step,
                         Reduced.DiagnosticSite.read_occupancy_step,
                         Reduced.DiagnosticSite.read_backing_step,
-                    }) |input_index, expected_failure| {
-                        var entry = valid;
-                        if (input_index) |index| {
-                            entry[index] = if (index == 4)
-                                .{ .generation = .{ .invocation = 0, .name = 1 } }
-                            else
-                                .{ .boolean = false };
-                        }
+                    }) |fault, expected_failure| {
+                        const entry = try allocator.alloc(Effect.Value, ports.len);
+                        defer allocator.free(entry);
+                        for (ports, entry) |port, *value| value.* = switch (port.kind) {
+                            .generation => generation,
+                            .generation_snapshot => if (fault == port.kind) .{ .generation = .{ .invocation = 0, .name = 1 } } else generation,
+                            .authority, .local_control => .{ .boolean = false },
+                            .custody => .{ .custody = null },
+                            .read_authority, .occupancy, .backing_valid => .{ .boolean = fault != port.kind },
+                            else => return error.UnexpectedReadProperty,
+                        };
                         var reached: usize = 0;
                         for (publication.effects.effects.items) |*effect| {
                             var output: [valid.len]Effect.Value = undefined;
-                            switch (try effect.executeChecked(allocator, &mapping, &entry, &output, 1)) {
+                            switch (try effect.executeChecked(allocator, mapping[0..ports.len], entry, output[0..ports.len], 1)) {
                                 .disabled => continue,
                                 .normal => {
                                     try std.testing.expect(expected_failure == null);
-                                    try std.testing.expect(output[7].boolean);
+                                    try std.testing.expect(output[ports.len - 1].boolean);
                                 },
                                 .failure => |id| {
                                     const diagnostic = publication.diagnostic_sites[@intFromEnum(id)];
@@ -2340,13 +2389,12 @@ test "sparse compositional graph preserves reference read obligations across cal
                 } else return error.MissingEffectFunction;
                 const discard_effect = try publisher.inferFlow(discard_reference);
                 try std.testing.expectEqual(@as(usize, 0), discard_effect.outputs.len);
-                var discard_entry = valid;
-                discard_entry[7] = .{ .reference_origin = 0 };
+                var discard_entry = valid[0..7].*;
                 // The input remains observed even when its returned copy is discarded.
                 discard_entry[6] = .{ .boolean = false };
                 var rejected_discard = false;
                 for (discard_effect.effects.effects.items) |*effect| {
-                    var output: [8]Effect.Value = undefined;
+                    var output: [discard_entry.len]Effect.Value = undefined;
                     switch (try effect.executeChecked(allocator, &([_]u32{0} ** output.len), &discard_entry, &output, 1)) {
                         .disabled => {},
                         .normal => return error.ExpectedReadFailure,
@@ -2404,12 +2452,15 @@ test "sparse compositional graph preserves reference read obligations across cal
                     for (returned.outputs) |port| try std.testing.expectEqualDeep(projections, port.projections);
                     const reference_effect = &returned.effects.effects.items[0];
                     const input_count = returned.inputs.len;
-                    try std.testing.expectEqual(@as(usize, 20), reference_effect.ports.len);
-                    var reference_mapping: [20]u32 = undefined;
-                    var reference_entry: [20]Effect.Value = undefined;
-                    var result: [20]Effect.Value = undefined;
+                    try std.testing.expectEqual(input_count + returned.outputs.len, reference_effect.ports.len);
+                    const reference_mapping = try allocator.alloc(u32, reference_effect.ports.len);
+                    defer allocator.free(reference_mapping);
+                    const reference_entry = try allocator.alloc(Effect.Value, reference_effect.ports.len);
+                    defer allocator.free(reference_entry);
+                    const result = try allocator.alloc(Effect.Value, reference_effect.ports.len);
+                    defer allocator.free(result);
                     for ([_]bool{ true, false }) |flag| {
-                        for (reference_effect.ports, &reference_mapping, &reference_entry) |port, *mapped, *slot| {
+                        for (reference_effect.ports, reference_mapping, reference_entry) |port, *mapped, *slot| {
                             mapped.* = port.region;
                             slot.* = switch (port.kind) {
                                 .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = port.region } },
@@ -2422,7 +2473,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                         var reached = false;
                         for (returned.effects.effects.items) |*effect| {
-                            switch (try effect.executeChecked(allocator, &reference_mapping, &reference_entry, &result, 1)) {
+                            switch (try effect.executeChecked(allocator, reference_mapping, reference_entry, result, 1)) {
                                 .disabled => {},
                                 .failure => return error.UnexpectedDiagnostic,
                                 .normal => {
@@ -2447,7 +2498,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                     const owner_binding = owner_effect.inputs[0].binding;
                     try std.testing.expect(owner_effect.provesExactMovedInput(owner_binding));
                     try std.testing.expect(!owner_effect.provesExactMovedInput(owner_effect.results[0]));
-                    try std.testing.expectEqual(@as(usize, 10), owner_effect.inputs.len);
+                    try std.testing.expectEqual(@as(usize, 5), owner_effect.inputs.len);
                     try std.testing.expectEqual(@as(usize, 5), owner_effect.outputs.len);
                     const custody: Effect.Value = .{ .custody = 42 };
                     const vacant: Effect.Value = .{ .custody = null };
@@ -2458,12 +2509,12 @@ test "sparse compositional graph preserves reference read obligations across cal
                     const provenance: Effect.Value = .{ .reference_origin = 13 };
                     var normal_owner_exit = false;
                     for (owner_effect.effects.effects.items) |*effect| {
-                        var output: [15]Effect.Value = undefined;
-                        var regions: [15]u32 = undefined;
-                        var owner_entry: [15]Effect.Value = undefined;
+                        var output: [10]Effect.Value = undefined;
+                        var regions: [10]u32 = undefined;
+                        var owner_entry: [10]Effect.Value = undefined;
                         for (effect.ports, &regions, &owner_entry, 0..) |port, *mapped, *slot, coordinate| {
                             const is_input = coordinate < owner_effect.inputs.len;
-                            mapped.* = port.region;
+                            mapped.* = if (port.region == owner_effect.inputs[2].property.region) provenance.reference_origin else port.region;
                             slot.* = switch (port.kind) {
                                 .value_custody => if (is_input) custody else vacant,
                                 .custody => vacant,
@@ -2481,7 +2532,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                             .normal => normal_owner_exit = true,
                         }
                         try std.testing.expectEqualDeep([_]Effect.Value{ vacant, empty }, output[0..2].*);
-                        try std.testing.expectEqualDeep([_]Effect.Value{ custody, occupied, provenance, observed, empty }, output[10..15].*);
+                        try std.testing.expectEqualDeep([_]Effect.Value{ custody, occupied, provenance, observed, empty }, output[5..10].*);
                         owner_entry[0] = vacant;
                         owner_entry[1] = empty;
                         switch (try effect.executeChecked(allocator, &regions, &owner_entry, &output, 1)) {
@@ -2490,7 +2541,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         }
                     }
                     try std.testing.expect(normal_owner_exit);
-                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice", "return_maybe_owner" }) |name| {
+                    for ([_][]const u8{ "return_nested_owner", "relay_owning_choice" }) |name| {
                         const function = for (graph.functions.items, 0..) |item, index| {
                             if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), name))
                                 break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
@@ -2522,7 +2573,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                             const output = output_storage[0..effect.ports.len];
                             const regions = region_storage[0..effect.ports.len];
                             for (effect.ports, entry, regions, 0..) |port, *slot, *region, coordinate| {
-                                region.* = port.region;
+                                region.* = port.region + 100;
                                 slot.* = switch (port.kind) {
                                     .variant_tag => .{ .boolean = selection.inputs[coordinate].projections[0].variant == variant },
                                     .reference_origin => .{ .reference_origin = port.region + 100 },
@@ -2537,7 +2588,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                                 .normal => normal += 1,
                             }
                             const origin = for (selection.inputs) |port| {
-                                if (port.property.kind == .reference_origin and port.projections[0].variant == variant)
+                                if (port.property.kind == .generation and port.projections[0].variant == variant)
                                     break port.property.region + 100;
                             } else return error.MissingVariantOrigin;
                             try std.testing.expectEqual(origin, output[selection.inputs.len].reference_origin);
@@ -2551,10 +2602,13 @@ test "sparse compositional graph preserves reference read obligations across cal
                     const dropped = try publisher.inferFlow(drop_held);
                     var saw_drop = false;
                     for (dropped.effects.effects.items) |*effect| {
-                        var output: [10]Effect.Value = undefined;
-                        var regions: [10]u32 = undefined;
-                        var drop_entry: [10]Effect.Value = undefined;
-                        for (effect.ports, &regions, &drop_entry) |port, *mapped, *slot| {
+                        const output = try allocator.alloc(Effect.Value, effect.ports.len);
+                        defer allocator.free(output);
+                        const regions = try allocator.alloc(u32, effect.ports.len);
+                        defer allocator.free(regions);
+                        const drop_entry = try allocator.alloc(Effect.Value, effect.ports.len);
+                        defer allocator.free(drop_entry);
+                        for (effect.ports, regions, drop_entry) |port, *mapped, *slot| {
                             mapped.* = port.region;
                             slot.* = switch (port.kind) {
                                 .value_custody => custody,
@@ -2564,7 +2618,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                                 else => occupied,
                             };
                         }
-                        switch (try effect.executeChecked(allocator, &regions, &drop_entry, &output, 1)) {
+                        switch (try effect.executeChecked(allocator, regions, drop_entry, output, 1)) {
                             .disabled => {},
                             .failure => return error.UnexpectedDiagnostic,
                             .normal => {

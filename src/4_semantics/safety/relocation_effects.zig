@@ -4960,11 +4960,7 @@ pub const ReducedRelocations = struct {
                 if (!effect.has_normal_exit) continue;
                 // The three reference properties occupy consecutive ports.
                 for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, start..) |kind, coordinate| {
-                    const named = if (kind == .reference_origin) effect.exitStorageCoordinate(coordinate) else null;
-                    const entry = named orelse effect.exitEntryCoordinate(coordinate) orelse return null;
-                    if (entry >= self.inputs.len) return null;
-                    const incoming = self.inputs[entry];
-                    if (incoming.property.kind != if (named != null) Property.Kind.generation else kind) return null;
+                    const incoming = self.forwardedPort(effect, coordinate, kind) orelse return null;
                     if (source) |first| {
                         if (incoming.binding != first.binding or incoming.property.region != first.property.region or
                             !sameProjectionPath(incoming.projections, first.projections)) return null;
@@ -4972,6 +4968,15 @@ pub const ReducedRelocations = struct {
                 }
             }
             return source;
+        }
+
+        fn forwardedPort(self: *const FlowPublication, effect: *const EffectSummary, coordinate: usize, kind: Property.Kind) ?Port {
+            const named = if (kind == .reference_origin) effect.exitStorageCoordinate(coordinate) else null;
+            const entry = named orelse effect.exitEntryCoordinate(coordinate) orelse return null;
+            if (entry >= self.inputs.len) return null;
+            const incoming = self.inputs[entry];
+            if (incoming.property.kind != if (named != null) Property.Kind.generation else kind) return null;
+            return incoming;
         }
 
         fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId, prefix: []const Projection) bool {
@@ -4993,10 +4998,8 @@ pub const ReducedRelocations = struct {
                         if (!effect.exitPreservesEntryControl(coordinate, entry)) return false;
                         continue;
                     }
-                    const entry = effect.exitEntryCoordinate(coordinate) orelse return false;
-                    if (entry >= self.inputs.len) return false;
-                    const incoming = self.inputs[entry];
-                    if (incoming.binding != source or incoming.property.kind != port.property.kind or
+                    const incoming = self.forwardedPort(effect, coordinate, port.property.kind) orelse return false;
+                    if (incoming.binding != source or
                         incoming.projections.len != prefix.len + port.projections.len) return false;
                     for (incoming.projections[0..prefix.len], prefix) |left, right|
                         if (!left.eql(right)) return false;
