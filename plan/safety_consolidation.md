@@ -84,6 +84,29 @@ are review targets. Verify each against the active checker and both backends.
 | Insert, extract or relocate | Justify vacancy, occupied source, separation and coverage of the opaque traversal as applicable | Enforce known moves, transfer custody once and invalidate affected observations. Preserve outstanding owners on failure |
 | Mark empty and retire | Account for every hidden element, including partial cleanup | Reject contradictory known custody. Keep domain emptiness, temporal retirement and physical release distinct |
 
+### Decisions from the first audit
+
+* Keep byte containment and disjointness in ordinary Argi. The checks
+  abort on failure and export no proof about future accesses.
+  `_require_live_storage` checks only the temporal observation of its
+  operand. The window supplies the physical base and extent separately.
+  Passing a range check cannot revive retired storage.
+* Keep the acquisition success test tied to the native provider's failure
+  sentinel. The receipt belongs to that acquisition. An integer comparison
+  on an unrelated address cannot authorize establishment.
+* Trust opaque traversal locally for the selected slot's occupancy and
+  separation. The active transfer path covers plain payloads. Extending it
+  to owners requires preserving their obligations across partial transfers
+  and errors. A claim of emptiness must never discharge known custody.
+  Audit every length mutation and early exit before relying on that claim.
+* Keep repeated establishment and release in the ordinary cycle analysis.
+  The retired experimental history counter had no production producer.
+  Representing multiple surviving owners in an opaque domain remains open.
+
+An ordinary wrapper taking a raw pointer by value around both liveness
+and containment currently rejects the typed heap cleanup loop. Revisit
+observation transport through that call before claiming wrapper equivalence.
+
 For each premise, record the exact operands and scope, every writer that
 can break it, where it is checked or promised, and the effects on success,
 failure and divergence. Reuse an existing operation where possible.
