@@ -10,6 +10,7 @@ workloads. Only version plans schedule work. Language rules live in
 | Question | Working document |
 | --- | --- |
 | What should the next change prove? | [Integration and acceptance](safety_consolidation.md) |
+| What should the checker infer, verify or trust? | [Inference boundary](sparse_effect_graph.md#inference-boundary), [opaque storage audit](safety_consolidation.md#opaque-storage-audit) |
 | What does a graph mean and when may it shrink? | [Compositional effects](sparse_effect_graph.md) |
 | What if a reference can select different cells? | [Target coverage](reference_target_coverage.md) |
 | What must survive abstraction and erasure? | [Resource authority](resource_authority.md) |

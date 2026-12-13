@@ -119,6 +119,52 @@ Track independent branches, repeated interacting updates and overwritten
 dependencies. Demand a finite support and a termination argument before
 accepting a new cycle abstraction. Never use an iteration cutoff as proof.
 
+## Inference boundary
+
+Design decision for 0.5. Limit automatic inference to facts the checker
+can express and maintain across composition, mutation and cycles. A new
+library representation should rarely require a new abstract domain.
+
+| Responsibility | How evidence enters the graph | Examples |
+| --- | --- | --- |
+| Infer ordinary effects | Lower operations once and compose their summaries | Storage identity, observations, generations, possible aliasing, access authority, moves, custody, destruction and dependencies |
+| Verify declared contracts | Check every implementation against the declared bound. Callers compose that bound | Virtual receiver access, captured lifetimes, handoff and completion obligations |
+| Trust a specific premise | The implementer explicitly justifies a fact outside the inference domain at the operation that needs it | Physical validity of an external allocation, initialized slots in an opaque range, separation of calculated subranges, guarantees of an external synchronization primitive |
+
+Keep arithmetic proofs, container representation invariants and arbitrary
+protocol proofs outside ordinary inference. Retain symbolic selections,
+control guards and possible overlap wherever an effect depends on them.
+Known contradictions still fail. Missing evidence never creates an
+assumption, an automatic runtime check or a fallback to another checker.
+
+**Trust is local.** A library can explicitly check a condition and abort
+or return an error before using a trusted operation. It can also justify
+the same premise from a private invariant. Use the same effect on success.
+Preserve the checks, failures and cleanup of the other paths. No separate
+`require` primitive or general export of assumptions is planned.
+
+Bind a premise to the evaluated operands, range and generation at that
+point. It cannot justify an earlier use. Publish the resulting ordinary
+observations, dependencies, custody transitions, invalidations and remaining
+obligations. A caller may use a returned observation while its dependencies
+hold. It cannot reuse the implementer's private proof for an unrelated
+selection. A promise of initialization cannot revive a region, authorize
+access, duplicate a receipt or cancel known destruction obligations.
+
+**Audit the invariant's writers.** A method that changes a private length
+or capacity can invalidate a trusted read elsewhere. Include every writer,
+including helpers in other bundled core modules with private access. The
+[language boundary](../description/34_safety_model.md#trusted-boundary)
+distinguishes compiler recognition of a primitive from permission to call
+it. A false promise can compromise memory safety.
+
+The design draws on [RustBelt](https://people.mpi-sws.org/~dreyer/papers/rustbelt/paper.pdf)
+for library proof obligations, [Vec::set_len](https://doc.rust-lang.org/std/vec/struct.Vec.html#method.set_len)
+for explicit initialization premises and the [Rustonomicon](https://doc.rust-lang.org/nomicon/working-with-unsafe.html)
+for the scope of an audit. [Verus permissions](https://verus-lang.github.io/verus/verusdoc/vstd/simple_pptr/struct.PPtr.html)
+illustrate keeping proof evidence out of runtime storage. Argi retains
+separate access, lifetime and custody properties.
+
 ## Storage boundary and execution metadata
 
 Keep acquisition, establishment, subregion selection, dependency attachment,

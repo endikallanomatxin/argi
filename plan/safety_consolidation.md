@@ -56,13 +56,8 @@ owning case transfers cleanup obligations.
    to one root. It does not identify an element or authorize a read.
    Keep the nested result and the missing access proof separate.
 
-   Before adding inference for collection arithmetic, audit the opaque
-   operations. For each, list the local representation invariant relied
-   on, all code that can break it, the checks retained at the operation
-   and the ordinary effects exported on each exit. Compare a checked
-   range with a trusted initialized selection on the same live backing.
-   Neither should refresh an expired observation, replace a shape
-   dependency, grant authority or erase outstanding custody.
+   Apply the [opaque storage audit](#opaque-storage-audit) before extending
+   the checker to infer collection arithmetic.
 4. In parallel with these controls, isolate the aggregate write through
    a reference in `core/system/file_system/File.rg` that blocks System
    programs. Compare direct assignment, a borrowed destination and a
@@ -73,6 +68,39 @@ Keep the focused CAllocator tests independent of System. A positive control
 must reach its result. A negative must fail for the intended obligation at
 the relevant operation. Unsupported lowering, a crash or a timeout leaves
 the property untested.
+
+## Opaque storage audit
+
+Apply the [inference boundary](sparse_effect_graph.md#inference-boundary)
+to the existing [opaque operations](../core/memory/opaque_ownership.rg),
+[slot selection](../core/memory/heap_allocation/allocation_slots.rg) and
+[offsets](../core/memory/heap_allocation/RawPointer.rg). The following
+are review targets. Verify each against the active checker and both backends.
+
+| Operation | Library obligation | Checker obligation |
+| --- | --- | --- |
+| Acquire and establish | Justify physical provenance, extent and alignment at the acquisition boundary | Consume a valid receipt once. Failure produces no usable region |
+| Select and read | Justify membership and initialization of the selected element separately | Retain backing and shape generations, check authority and preserve payload dependencies. A bound alone grants no read |
+| Insert, extract or relocate | Justify vacancy, occupied source, separation and coverage of the opaque traversal as applicable | Enforce known moves, transfer custody once and invalidate affected observations. Preserve outstanding owners on failure |
+| Mark empty and retire | Account for every hidden element, including partial cleanup | Reject contradictory known custody. Keep domain emptiness, temporal retirement and physical release distinct |
+
+For each premise, record the exact operands and scope, every writer that
+can break it, where it is checked or promised, and the effects on success,
+failure and divergence. Reuse an existing operation where possible.
+Introduce a new trusted premise only after identifying the missing fact,
+the code it would eliminate and a negative control for every guarantee
+that remains statically enforced.
+
+Use [DynamicArray](../core/lists/DynamicArray.rg) as a control. A length
+check establishes a logical bound. The implementation must separately
+maintain that every element below the length is initialized. Exercise
+growth, reserved capacity, failed allocation and destruction of owning
+elements. Compare inline and wrapped operations. Repeat with a reused
+slot outside the collection. Require stale observations, missing authority
+and duplicate consumption to fail even when the local premise holds.
+Compare checker complexity, summary size and runtime metadata before
+adopting a new primitive. List any algorithmic mistakes that now require
+manual review, including skipped or repeated opaque indices.
 
 ## Owners and cycles
 
