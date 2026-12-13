@@ -1076,23 +1076,19 @@ pub const ReducedRelocations = struct {
                                     };
                                     continue;
                                 }
-                                const argument_node = graph.node(argument).content;
-                                if (formal.projections.len != 0 and formal.projections[0] == .variant and argument_node == .choice_literal) {
-                                    const active = try literalVariant(graph, argument);
-                                    const matches = formal.projections[0].variant == active;
-                                    if (formal.property.kind == .variant_tag) {
-                                        slot.* = EffectSummary.literalControlBinding(matches);
-                                        continue;
-                                    }
-                                    if (!matches) {
-                                        slot.* = EffectSummary.absent_input;
-                                        continue;
-                                    }
-                                }
                                 if (formal.property.kind == .variant_tag) {
-                                    const binding = if (argument_node == .binding_use) argument_node.binding_use else try moveBinding(graph, argument);
-                                    const property = variantTag(boundary.items, value_ports.items, binding, formal.projections[0].variant) orelse return error.UnsupportedBody;
-                                    slot.* = try propertyCoordinate(ports.items, property);
+                                    const tag = try ValueSource.tag(graph, allocator, boundary.items, value_ports.items, argument, formal.projections);
+                                    slot.* = switch (tag) {
+                                        .literal => |active| EffectSummary.literalControlBinding(active),
+                                        .port => |property| try propertyCoordinate(ports.items, property),
+                                    };
+                                    continue;
+                                }
+                                const argument_node = graph.node(argument).content;
+                                if (formal.projections.len != 0 and formal.projections[0] == .variant and argument_node == .choice_literal and
+                                    formal.projections[0].variant != try literalVariant(graph, argument))
+                                {
+                                    slot.* = EffectSummary.absent_input;
                                     continue;
                                 }
                                 if (formal.property.kind == .value_custody or formal.property.kind == .value_generation or formal.property.kind == .value_occupied) {
@@ -2611,7 +2607,7 @@ pub const ReducedRelocations = struct {
         fn variantTag(inputs: []const FlowPublication.Port, values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, variant: u32) ?Property {
             for ([_][]const FlowPublication.Port{ inputs, values }) |layout| {
                 for (layout) |port| {
-                    if (port.binding == binding and port.property.kind == .variant_tag and port.projections[0].variant == variant)
+                    if (port.binding == binding and port.property.kind == .variant_tag and port.projections.len == 1 and port.projections[0].variant == variant)
                         return port.property;
                 }
             }
@@ -2634,6 +2630,7 @@ pub const ReducedRelocations = struct {
             allocator: std.mem.Allocator,
             binding: Graph.GlobalBindingId,
             paths: std.mem.Allocator,
+            prefix: []const Projection,
             variant_count: u32,
             next_region: *usize,
             ports: *std.ArrayList(Property),
@@ -2645,7 +2642,9 @@ pub const ReducedRelocations = struct {
                 const tag_region = std.math.cast(u32, next_region.*) orelse return error.GraphTooLarge;
                 next_region.* += 1;
                 const property: Property = .{ .region = tag_region, .kind = .variant_tag };
-                const path = try paths.dupe(Projection, &.{.{ .variant = @intCast(variant) }});
+                const path = try paths.alloc(Projection, prefix.len + 1);
+                @memcpy(path[0..prefix.len], prefix);
+                path[prefix.len] = .{ .variant = @intCast(variant) };
                 try ports.append(allocator, property);
                 try values.append(allocator, .{ .binding = binding, .property = property, .projections = path });
             }
@@ -2667,14 +2666,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn referenceResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
-            if (!value_shape.containsObservation(graph, ty)) return false;
-            const shape = value_shape.describe(graph, ty);
-            if (shape != .choice) return transportableResult(graph, ty);
-            if (value_shape.containsCustody(graph, ty)) return false;
-            for (graph.variants.items[shape.choice.start..][0..shape.choice.len]) |variant| {
-                if (variant.payload_type) |payload| if (!transportableResult(graph, payload)) return false;
-            }
-            return true;
+            return value_shape.containsObservation(graph, ty) and transportableResult(graph, ty);
         }
 
         fn transportableResult(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
@@ -2682,6 +2674,11 @@ pub const ReducedRelocations = struct {
             if (value.requires_custody) return false;
             return switch (value.shape) {
                 .reference, .virtual => true,
+                .choice => |variants| blk: {
+                    for (graph.variants.items[variants.start..][0..variants.len]) |variant|
+                        if (variant.payload_type) |payload| if (!transportableResult(graph, payload)) return false;
+                    break :blk true;
+                },
                 .record => |fields| recordMembersTransportable(graph, ty, fields),
                 else => value_shape.isPlainValue(graph, ty),
             };
@@ -2746,10 +2743,10 @@ pub const ReducedRelocations = struct {
                                 try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = property });
                             }
                         }
-                        if (shape == .choice) {
-                            try appendVariantPorts(self.allocator, self.binding, self.paths, shape.choice.len, self.next_region, self.ports, self.boundary);
-                            return true;
-                        }
+                    }
+                    if (self.side != .through and shape == .choice and (path.len == 0 or value_shape.containsObservation(self.graph, leaf_ty))) {
+                        try appendVariantPorts(self.allocator, self.binding, self.paths, path, shape.choice.len, self.next_region, self.ports, self.boundary);
+                        return true;
                     }
                     // The active payload uses the envelope's root. Independent
                     // owned fields retain their own identities at their paths.
@@ -2960,7 +2957,11 @@ pub const ReducedRelocations = struct {
                     }
                 },
                 .struct_field_access => {
-                    if (!value_shape.Value.fromType(graph, ty).observesStorage()) return error.UnsupportedBody;
+                    if (!value_shape.Value.fromType(graph, ty).observesStorage()) {
+                        const base = graph.node(try peelFields(graph, expression, null)).content;
+                        if (base == .binding_use and referenceResult(graph, graph.binding(base.binding_use).ty) and referenceResult(graph, ty)) return;
+                        return error.UnsupportedBody;
+                    }
                     _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads, null);
                     try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                 },
@@ -3457,12 +3458,29 @@ pub const ReducedRelocations = struct {
                 return .{ .site = current, .path = &.{} };
             }
 
-            fn property(source: ValueSource, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, kind: Property.Kind) !Property {
-                const node = graph.node(source.site).content;
-                const binding = if (node == .binding_use) node.binding_use else try moveBinding(graph, source.site);
+            const Tag = union(enum) { literal: bool, port: Property };
+
+            // A tag belongs to the enclosing choice, even for an empty variant.
+            fn tag(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, root: Site, path: []const Projection) !Tag {
+                const last = path.len - 1;
+                const envelope = try project(graph, root, path[0..last]) orelse return .{ .literal = false };
+                if (graph.node(envelope.site).content == .choice_literal)
+                    return .{ .literal = path[last].variant == try literalVariant(graph, envelope.site) };
+                const source = ValueSource{ .site = envelope.site, .path = path[last - envelope.path.len ..] };
+                return .{ .port = try source.property(allocator, graph, boundary, values, .variant_tag) };
+            }
+
+            fn property(source: ValueSource, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, kind: Property.Kind) !Property {
+                var fields: std.ArrayList(Projection) = .empty;
+                defer fields.deinit(allocator);
+                const base = try peelFields(graph, source.site, .{ .allocator = allocator, .reverse = &fields });
+                const node = graph.node(base).content;
+                const binding = if (node == .binding_use) node.binding_use else try moveBinding(graph, base);
+                std.mem.reverse(Projection, fields.items);
                 // The choice slot carries the root of its active payload.
                 const path = if (kind == .value_custody and source.path.len == 1 and source.path[0] == .variant) &.{} else source.path;
-                const port = findValuePort(values, binding, path, kind) orelse findValuePort(boundary, binding, path, kind) orelse return error.UnsupportedBody;
+                try fields.appendSlice(allocator, path);
+                const port = findValuePort(values, binding, fields.items, kind) orelse findValuePort(boundary, binding, fields.items, kind) orelse return error.UnsupportedBody;
                 return port.property;
             }
         };
@@ -3493,8 +3511,12 @@ pub const ReducedRelocations = struct {
                 }
                 path.shrinkRetainingCapacity(prefix.len);
                 try path.appendSlice(allocator, leaf.projections);
-                if (target.kind == .variant_tag and graph.node(root).content == .choice_literal) {
-                    try operations.append(allocator, booleanWrite(target, leaf.projections[0].variant == try literalVariant(graph, root)));
+                if (target.kind == .variant_tag) {
+                    const tag = try ValueSource.tag(graph, allocator, boundary, values, root, path.items);
+                    try operations.append(allocator, switch (tag) {
+                        .literal => |active| booleanWrite(target, active),
+                        .port => |property| .{ .operation = .{ .property = .{ .target = target, .source = property, .action = .copy } } },
+                    });
                     continue;
                 }
                 var source = try ValueSource.project(graph, root, path.items);
@@ -3519,14 +3541,9 @@ pub const ReducedRelocations = struct {
                         } else null;
                         if (reference) |ref| try transportObservation(allocator, target.region, ref, root, sites, operations) else try clearObservation(allocator, target.region, operations);
                     },
-                    .variant_tag => try operations.append(allocator, .{ .operation = .{ .property = .{
-                        .target = target,
-                        .source = try source.?.property(graph, boundary, values, target.kind),
-                        .action = .copy,
-                    } } }),
                     .value_custody => {
                         if (node != null and (node.? == .move_value or node.? == .binding_use)) {
-                            const origin = try source.?.property(graph, boundary, values, target.kind);
+                            const origin = try source.?.property(allocator, graph, boundary, values, target.kind);
                             try operations.appendSlice(allocator, &moveCustody(origin, target));
                         } else try operations.append(allocator, .{ .operation = .{ .property = .{
                             .target = target,
@@ -3544,7 +3561,7 @@ pub const ReducedRelocations = struct {
                                     break :receipt acquisition.receipt;
                                 }
                             }
-                            break :receipt try src.property(graph, boundary, values, target.kind);
+                            break :receipt try src.property(allocator, graph, boundary, values, target.kind);
                         } else null;
                         try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_vacancy_step, .{
                             .target = target,
@@ -4238,7 +4255,7 @@ pub const ReducedRelocations = struct {
                     var active: ?usize = null;
                     for (publication.outputs, publication.inputs.len..) |port, coordinate| {
                         if (port.binding != result) continue;
-                        if (port.property.kind == .variant_tag and port.projections[0].variant == variant) active = coordinate;
+                        if (port.property.kind == .variant_tag and port.projections.len == 1 and port.projections[0].variant == variant) active = coordinate;
                         // A fresh returned region has its own identity. Its
                         // parent observation is checked below like any leaf.
                         if (port.property.kind == .generation and Property.isLexicalRegion(port.property.region))

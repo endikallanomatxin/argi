@@ -2824,6 +2824,42 @@ test "production compositional safety requires a live opaque anchor without reti
     });
 }
 
+test "production compositional safety transports nested optional references through two calls" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Box := (.other: ?&Int32, .item: ?&Int32)
+        \\forward := (.box: Box) -> (.result: Box) { result = box }
+        \\relay := (.box: Box) -> (.result: Box) { result = forward(box) }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    source :: Int32 = 42
+    ;
+    const present = prefix ++ "\n    box: Box = (.other = ..none, .item = ..some(.value = &source))\n";
+    const absent = prefix ++ "\n    box: Box = (.other = ..some(.value = &source), .item = ..none)\n";
+    const copy =
+        \\    returned ::= relay(box)
+        \\    selected ::= returned.item
+    ;
+    const read =
+        \\    match selected { ..none { status_code = 7 } ..some payload { status_code = payload.value& } }
+        \\}
+    ;
+    const retire = "\n    destination :: Int32\n    relocate($&source, $&destination)\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "nested_present",
+        .files = &.{.{ .path = "main.rg", .code = present ++ copy ++ "\n" ++ read }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "nested_absent",
+        .files = &.{.{ .path = "main.rg", .code = absent ++ copy ++ retire ++ read }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "nested_expired",
+        .files = &.{.{ .path = "main.rg", .code = present ++ copy ++ retire ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety reads a copied choice field only while its owner and version survive" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
