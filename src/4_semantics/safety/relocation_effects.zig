@@ -102,7 +102,7 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedInheritedAccess, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -115,6 +115,7 @@ pub const ReducedRelocations = struct {
             error.UnsupportedAcquisition => error.UnsupportedAcquisition,
             error.UnsupportedStorageEstablishment => error.UnsupportedStorageEstablishment,
             error.UnsupportedInheritedAccess => error.UnsupportedInheritedAccess,
+            error.UnsupportedProjection => error.UnsupportedProjection,
             error.UnsupportedResultType => error.UnsupportedResultType,
             error.RecursiveEffect => error.RecursiveEffect,
             else => null,
@@ -3080,6 +3081,14 @@ pub const ReducedRelocations = struct {
                         // A containing field is a lifetime bound, not the identity
                         // of an arbitrary subobject beneath it.
                         if (field.depth != reverse.items.len) return error.UnsupportedBody;
+                        // This pair captures one independently versioned field.
+                        // A nested owner also needs every overlapping custody path.
+                        std.mem.reverse(Projection, reverse.items);
+                        const ty = value_shape.projectedType(graph, graph.binding(operand.binding_use).ty, .dereference) orelse return error.UnsupportedProjection;
+                        for (boundary) |other| {
+                            if (other.binding != operand.binding_use or other.property.kind != .value_generation or other.property.region == field.region) continue;
+                            if (try pathsMayOverlap(graph, ty, reverse.items, other.projections[1..])) return error.UnsupportedProjection;
+                        }
                         root.projection = fieldVersion(field.region);
                         return root;
                     }

@@ -109,6 +109,7 @@ pub const Checker = struct {
                     error.UnsupportedForeign => "this foreign signature or access contract",
                     error.UnsupportedAcquisition => "transport of native storage acquisition receipts",
                     error.UnsupportedStorageEstablishment => "establishing storage through this primitive",
+                    error.UnsupportedProjection => "this projected storage access",
                     error.UnsupportedInheritedAccess => "access through a lifetime dependency without a distinct storage target",
                     error.UnsupportedResultType => "this function's result type",
                     error.RecursiveEffect => "recursive function effects",

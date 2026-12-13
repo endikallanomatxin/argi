@@ -21,6 +21,9 @@ pub const EffectSummary = struct {
         /// Product of dependencies for an unresolved subplace. Neither
         /// coordinate can be used as the storage identity of the subplace.
         dependent: [2]Id,
+        /// A known field and its containing place, in that order. Unlike
+        /// opaque dependencies, the field has its own version and custody.
+        projected: [2]Id,
         aged_history: struct { port: u32, steps: u2 },
         fresh: u32,
         fresh_receipt: u32,
@@ -33,7 +36,7 @@ pub const EffectSummary = struct {
 
         fn operands(node: Node) [2]?Id {
             return switch (node) {
-                .dependent => |pair| .{ pair[0], pair[1] },
+                .dependent, .projected => |pair| .{ pair[0], pair[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
             };
@@ -41,7 +44,7 @@ pub const EffectSummary = struct {
 
         fn operandPtr(node: *Node, operand: u1) *Id {
             return switch (node.*) {
-                .dependent => |*pair| &pair[operand],
+                .dependent, .projected => |*pair| &pair[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
             };
@@ -481,8 +484,31 @@ pub const EffectSummary = struct {
 
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
+            const operand = self.followKnownDecision(original.operand);
+            if (!self.unresolved(operand)) return self.recordAtomicCheck(allocator, original);
+            const left = self.effect.nodes.items[@intFromEnum(operand)];
+            if (left != .projected) return error.UnsupportedInheritedAccess;
+            // Expand positive requirements at the original control point.
+            // Negating a product would require a disjunction.
+            if (!original.expected) return error.UnsupportedProjection;
+            if (original.other) |rhs| {
+                const right = self.effect.nodes.items[@intFromEnum(self.followKnownDecision(rhs))];
+                if (right != .projected) return error.UnsupportedProjection;
+                for (left.projected, right.projected) |a, b| {
+                    if (!try self.recordAtomicCheck(allocator, .{ .operand = a, .other = b, .expected = true, .origin = original.origin })) return false;
+                }
+                return true;
+            }
+            // An occupied container alone does not prove that the selected
+            // field survived partial destruction.
+            if (!try self.recordAtomicCheck(allocator, .{ .operand = left.projected[1], .expected = true, .origin = original.origin })) return false;
+            return self.recordAtomicCheck(allocator, .{ .operand = left.projected[0], .other = try self.intern(allocator, .vacant_custody), .expected = false, .origin = original.origin });
+        }
+
+        fn recordAtomicCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             var check = original;
             check.operand = self.followKnownDecision(check.operand);
+            if (self.unresolved(check.operand)) return error.UnsupportedInheritedAccess;
             if (check.other) |raw_other| {
                 const other = self.followKnownDecision(raw_other);
                 if (try self.reduceIdentityCheck(allocator, check.operand, other)) |condition| {
@@ -622,7 +648,7 @@ pub const EffectSummary = struct {
             @memset(self.uses.items[previous_len..], .{});
             const id: Id = @enumFromInt(index);
             self.enqueueUnreferenced(id);
-            self.uses.items[index].unresolved = node == .dependent;
+            self.uses.items[index].unresolved = node == .dependent or node == .projected;
             for (node.operands(), 0..) |maybe_producer, slot| {
                 if (maybe_producer) |producer| self.connect(producer, Edge.of(id, @intCast(slot)));
             }
@@ -818,7 +844,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .dependent, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .dependent, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -896,7 +922,7 @@ pub const EffectSummary = struct {
             for (origins) |maybe_origin| {
                 const origin = maybe_origin orelse continue;
                 if ((try visited.getOrPut(allocator, origin)).found_existing) continue;
-                const selected = try self.readSelectedEntry(allocator, caller, prior, origin, .identity);
+                const selected = try self.readSelectedEntry(allocator, caller, prior, origin, .containing_storage);
                 const collision = try self.graftStoragePredicate(allocator, copy, selected, backing, .{
                     .read = destination,
                     .write = destination,
@@ -1038,7 +1064,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .dependent, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .dependent, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1617,8 +1643,8 @@ pub const EffectSummary = struct {
                         if (source.projection == null) return error.UnsupportedProjection;
                         const parent = coordinates.get(.{ .region = source.region, .kind = .generation }) orelse return error.InvalidInterface;
                         saved = .{
-                            .origin = try builder.intern(allocator, .{ .dependent = .{ origin, try builder.intern(allocator, .{ .storage_identity = parent }) } }),
-                            .snapshot = try builder.intern(allocator, .{ .dependent = .{ try builder.read(allocator, cell, ports), version } }),
+                            .origin = try builder.intern(allocator, .{ .projected = .{ origin, try builder.intern(allocator, .{ .storage_identity = parent }) } }),
+                            .snapshot = try builder.intern(allocator, .{ .projected = .{ try builder.read(allocator, cell, ports), version } }),
                         };
                     }
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ saved.origin, saved.snapshot, if (capture) .yes else live }) |kind, value| {
@@ -2235,7 +2261,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .dependent, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => false,
+            .dependent, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -2317,7 +2343,7 @@ pub const EffectSummary = struct {
     }
 
     const StorageSelection = struct {
-        const Operation = union(enum) { read: Property.Kind, identity, lifetime, write: struct { destination: u32, value: Id } };
+        const Operation = union(enum) { read: Property.Kind, identity, containing_storage, lifetime, write: struct { destination: u32, value: Id } };
 
         selection: Operation,
         versions: StorageVersions,
@@ -2333,6 +2359,29 @@ pub const EffectSummary = struct {
             const missing = self.missing;
             // A dependency product gives neither slot occupancy nor authority.
             if (node == .dependent) return error.UnsupportedInheritedAccess;
+            if (node == .projected) {
+                if ((selection != .read and selection != .containing_storage) or self.checked_inputs != null) return error.UnsupportedProjection;
+                const field = builder.effect.nodes.items[@intFromEnum(node.projected[0])];
+                const parent = builder.effect.nodes.items[@intFromEnum(node.projected[1])];
+                if (field != .storage_identity or parent != .storage_identity or
+                    builder.effect.ports[field.storage_identity].kind != .value_generation or
+                    builder.effect.ports[parent.storage_identity].kind != .generation) return error.UnsupportedProjection;
+                // Separation from the whole container also covers the field.
+                // Its identity is not a substitute for the field on writes.
+                if (selection == .containing_storage) return self.map(builder, allocator, parent);
+                const child_kind: Property.Kind = switch (selection.read) {
+                    .read_authority, .backing_valid => return self.map(builder, allocator, parent),
+                    .generation => .value_generation,
+                    .occupancy => .value_custody,
+                    else => return error.UnsupportedProjection,
+                };
+                var child = self;
+                child.selection = .{ .read = child_kind };
+                return builder.intern(allocator, .{ .projected = .{
+                    try child.map(builder, allocator, field),
+                    try self.map(builder, allocator, parent),
+                } });
+            }
             const location: Node = if (node == .lifetime_root) switch (selection) {
                 .lifetime => return builder.intern(allocator, node),
                 .read => |kind| switch (kind) {
@@ -2343,7 +2392,7 @@ pub const EffectSummary = struct {
             } else node;
             const kind = switch (selection) {
                 .read => |property| property,
-                .identity, .lifetime => .generation,
+                .identity, .containing_storage, .lifetime => .generation,
                 .write => |write| builder.effect.ports[write.destination].kind,
             };
             const region = if (kind == .value_generation or kind == .value_custody) projected: {
@@ -2366,7 +2415,7 @@ pub const EffectSummary = struct {
             switch (selection) {
                 .read => return versions.at(cell),
                 .lifetime => return builder.intern(allocator, .{ .lifetime_root = cell }),
-                .identity => return builder.intern(allocator, .{ .storage_identity = cell }),
+                .identity, .containing_storage => return builder.intern(allocator, .{ .storage_identity = cell }),
                 .write => |write| {
                     const destination = write.destination;
                     if (cell == destination) return write.value;
@@ -2544,19 +2593,7 @@ pub const EffectSummary = struct {
                 .origin = versions.at(origin),
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
-            if (access.use == .observe and phase == .complete and builder.effect.nodes.items[@intFromEnum(location)] == .dependent) {
-                const parts = try observation.dependencies(&builder);
-                // Only a field version can discharge the selected part. Opaque
-                // dependencies cannot supply a field or parent access proof.
-                const field = builder.effect.nodes.items[@intFromEnum(parts[0].origin)];
-                if (field != .storage_identity or self.ports[field.storage_identity].kind != .value_generation) return error.UnsupportedInheritedAccess;
-                if (!try parts[0].validate(&builder, allocator, versions, coordinates, .{
-                    .generation = self.ports[field.storage_identity],
-                    .backing = null,
-                    .temporal = validation.temporal,
-                })) return builder.sealTerminal(allocator);
-                observation = parts[1];
-            } else if (opaque_inputs != null) {
+            if (opaque_inputs != null) {
                 const parts = try observation.dependencies(&builder);
                 if (!try parts[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
                 observation = parts[0];
@@ -2947,7 +2984,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .input, .lifetime_root, .storage_identity, .aged_history, .constant, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .dependent, .select, .fresh, .fresh_receipt, .fresh_custody => false,
+                .dependent, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -3214,7 +3251,7 @@ pub const EffectSummary = struct {
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
                 },
-                .dependent, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => {},
+                .dependent, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -3232,7 +3269,7 @@ pub const EffectSummary = struct {
             // Candidate counts share a bucket so inclusion can find them.
             .historical_custody => {},
             .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
-            .dependent => |pair| for (pair) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term)]),
+            .dependent, .projected => |pair| for (pair) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -3676,7 +3713,7 @@ pub const EffectSummary = struct {
                         binding.value_ptr.* = right_name;
                     }
                 },
-                .dependent => |terms| for (terms, right.dependent) |a, b|
+                .dependent, .projected => |terms| for (terms, if (right == .dependent) right.dependent else right.projected) |a, b|
                     try pending.append(allocator, .{ .left = a, .right = b }),
                 .select => |select| {
                     const rhs = right.select;
@@ -3703,7 +3740,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .dependent, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .dependent, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -3756,7 +3793,7 @@ pub const EffectSummary = struct {
             .historical_custody => |count| .{ .historical_custody = count },
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
-            .dependent => .unresolved_position,
+            .dependent, .projected => .unresolved_position,
             .input => |port| readEntry(input, port, self.ports[port]),
             .lifetime_root => |port| .{ .lifetime_root = mapping[port] },
             .storage_identity => |port| .{ .reference_origin = mapping[port] },
@@ -4158,7 +4195,7 @@ pub const EffectSummary = struct {
             .input => |index| .{ .entry = self.ports[index] },
             .lifetime_root => |index| .{ .lifetime_root = self.ports[index] },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
-            .dependent, .aged_history => null,
+            .dependent, .projected, .aged_history => null,
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },

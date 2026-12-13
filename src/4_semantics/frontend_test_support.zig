@@ -2770,27 +2770,57 @@ test "production compositional safety requires a live opaque anchor without reti
     });
 }
 
-test "production compositional safety stores a borrowed owner field in a copied choice" {
+test "production compositional safety reads a copied choice field only while its owner and version survive" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
-    const source =
+    const prefix =
         \\Item := (.digit: Int32)
         \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
         \\Pair := (.left: Item, .right: Item)
-        \\save := (.p: $&Pair) -> () {
-        \\    saved: ?&Item = ..some(.value = &p&.left)
-        \\    copied ::= saved
+        \\read := (.input: ?&Item) -> (.result: Int32) {
+        \\    match input { ..some item { result = item.value&.digit } ..none { result = 0 } }
         \\}
-        \\main := () -> (.status_code: Int32) {
-        \\    pair :: Pair = (.left = (.digit = 4), .right = (.digit = 2))
-        \\    save(.p = $&pair)
-        \\    status_code = 0
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    saved: ?&Item = ..some(.value = &self&.left)
+        \\    copied ::= saved
+    ;
+    const suffix =
+        \\    answer ::= read(.input = copied)
+        \\    if answer != 42 { abort }
+        \\    deinit(.self = $&self&.left)
+        \\})
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    pair: Pair = (.left = (.digit = 42), .right = (.digit = 2))
         \\}
     ;
+    const live = prefix ++ "\n    deinit(.self = $&self&.right)\n";
     try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
         .name = "stored_field",
-        .files = &.{.{ .path = "main.rg", .code = source }},
+        .files = &.{.{ .path = "main.rg", .code = live ++ suffix }},
     }, .{}));
+    _ = try environment.check(.{
+        .name = "stored_field_destroyed",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ (
+            \\    deinit(.self = $&self&.left)
+            \\    answer ::= read(.input = copied)
+            \\    if answer != 42 { abort }
+            \\    deinit(.self = $&self&.right)
+            \\})
+            \\main := () -> (.status_code: Int32 = 0) {
+            \\    pair: Pair = (.left = (.digit = 42), .right = (.digit = 2))
+            \\}
+        ) }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "stored_field_reinitialized",
+        .files = &.{.{ .path = "main.rg", .code = live ++ (
+            \\    current ::= $&self&.left
+            \\    deinit(.self = current)
+            \\    current&= (.digit = 42)
+        ) ++ "\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
 }
 
 test "production compositional safety consumes only the projected owner" {
