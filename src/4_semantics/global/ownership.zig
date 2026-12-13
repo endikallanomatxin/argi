@@ -1034,7 +1034,34 @@ pub const Resolver = struct {
                     }
                 },
                 .switch_statement => |switch_id| {
-                    const sw = self.graph.switches.items[@intFromEnum(switch_id)];
+                    var sw = self.graph.switches.items[@intFromEnum(switch_id)];
+                    // Evaluate a call once before testing any arm. Its tag
+                    // and payload share the ordinary binding's lifetime.
+                    // Owning temporaries need their own cleanup scope.
+                    const expression = self.graph.node(sw.expression);
+                    const producer = switch (expression.content) {
+                        .struct_field_access => |field| self.graph.node(field.value).content,
+                        else => expression.content,
+                    };
+                    if (expression.ty) |ty| {
+                        if ((producer == .function_call or producer == .virtual_call) and self.triviallyCopyable(ty)) {
+                            const temporary: global_sg.GlobalBindingId = @enumFromInt(@as(u32, @intCast(self.graph.bindings.items.len)));
+                            try self.graph.bindings.append(self.allocator, .{
+                                .name = try self.graph.addString(self.allocator, "#match"),
+                                .source = expression.source,
+                                .ty = ty,
+                                .initialization = sw.expression,
+                                .mutability = .constant,
+                            });
+                            const declaration = try self.appendNode(expression.source, null, .{ .binding_declaration = temporary });
+                            sw.expression = try self.appendNode(expression.source, ty, .{ .binding_use = temporary });
+                            const captured: global_sg.GlobalSwitchId = @enumFromInt(@as(u32, @intCast(self.graph.switches.items.len)));
+                            try self.graph.switches.append(self.allocator, sw);
+                            try self.graph.setNodeContent(self.allocator, node_id, .{ .switch_statement = captured });
+                            rebuilt.items[rebuilt.items.len - 1] = declaration;
+                            try rebuilt.append(self.allocator, node_id);
+                        }
+                    }
                     const cases = try self.allocator.dupe(global_sg.SwitchCase, self.graph.switch_cases.items[sw.cases.start..][0..sw.cases.len]);
                     defer self.allocator.free(cases);
                     for (cases) |case| {

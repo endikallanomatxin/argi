@@ -43,10 +43,13 @@ owning case transfers cleanup obligations.
    survives view construction. Unchanged selected exits do not demand a
    read of the element. Forwarding still cannot initialize an empty slot.
    The native and frontend construction controls stop before element use.
-   Direct matches on `get` with and without intervening pushes currently
-   both stop at the `get_reference` match in `ArrayView.rg`. Isolate that
-   result and its active reference payload before classifying a rejection
-   as stale. Check shape invalidation separately from backing validity.
+   Direct and saved matches on trivially copyable call results now use
+   the same lexical snapshot. The counter and expired-payload controls
+   cover both forms. Fresh and saved array reads now both stop at the
+   offset reference returned inside the success variant of `get_reference`
+   in `ArrayView.rg`. Preserve the base dependencies without treating an
+   offset as an identity copy. Check shape invalidation separately from
+   backing validity.
 4. In parallel with these controls, isolate the aggregate write through
    a reference in `core/system/file_system/File.rg` that blocks System
    programs. Compare direct assignment, a borrowed destination and a

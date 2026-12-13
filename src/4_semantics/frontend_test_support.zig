@@ -5222,3 +5222,44 @@ test "compositional array view transports an opaque element without reading it" 
         .files = &.{.{ .path = "main.rg", .code = source }},
     }, .{}));
 }
+
+test "compositional match evaluates a borrowed choice once and retains its snapshot" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\select := (.source: &Int32, .present: Bool, .count: $&Int32) -> (.result: ?&Int32) {
+        \\    count&= count& + 1
+        \\    if present { result = ..some(.value = source) } else { result = ..none }
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    source :: Int32 = 42
+        \\    count :: Int32 = 0
+    ;
+    const arms =
+        \\        ..none { status_code = count }
+        \\        ..some item {
+    ;
+    const suffix =
+        \\            status_code = item.value& + count
+        \\        }
+        \\    }
+        \\}
+    ;
+    inline for (.{ "true", "false" }, .{ 43, 1 }) |present, expected| {
+        const expression = "select(&source, " ++ present ++ ", $&count)";
+        inline for (.{ "\n    match " ++ expression, "\n    saved ::= " ++ expression ++ "\n    match saved" }, .{ "direct", "saved" }) |capture, mode| {
+            const start = prefix ++ capture ++ " {\n" ++ arms ++ "\n";
+            try std.testing.expectEqual(@as(i128, expected), try environment.execute(.{
+                .name = "match_" ++ mode ++ present,
+                .files = &.{.{ .path = "main.rg", .code = start ++ suffix }},
+            }, .{}));
+            if (expected == 43) {
+                _ = try environment.check(.{
+                    .name = "match_expired_" ++ mode,
+                    .files = &.{.{ .path = "main.rg", .code = start ++ "destination :: Int32\nrelocate($&source, $&destination)\n" ++ suffix }},
+                    .diagnostic = .{ .message = "reference observes an expired storage generation" },
+                });
+            }
+        }
+    }
+}
