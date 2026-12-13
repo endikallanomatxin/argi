@@ -27,12 +27,10 @@ pub const EffectSummary = struct {
         /// A known field and its containing place, in that order. Unlike
         /// opaque dependencies, the field has its own version and custody.
         projected: [2]Id,
-        aged_history: struct { port: u32, steps: u2 },
         fresh: u32,
         fresh_receipt: u32,
         fresh_custody: u32,
         vacant_custody,
-        historical_custody: elementary.HistoricalCustody,
         absent_observation,
         absent_receipt,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
@@ -866,7 +864,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .dependent, .restricted, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1017,7 +1015,6 @@ pub const EffectSummary = struct {
                 if (call) |options| {
                     const port: ?u32 = switch (node) {
                         .input, .storage_identity => |port| port,
-                        .aged_history => |age| age.port,
                         else => null,
                     };
                     if (port) |formal| if (options.origin(formal)) |origin| {
@@ -1041,17 +1038,6 @@ pub const EffectSummary = struct {
                 }
                 var changed = false;
                 switch (node) {
-                    .aged_history => |*age| {
-                        if (binding) |coordinates| age.port = coordinates[age.port];
-                        if (prefix) |caller| {
-                            const entry = prior.?.root(caller.outputs.items[age.port]);
-                            var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
-                            defer resolved.deinit(allocator);
-                            const value = try mapDecisionLeaves(self, allocator, entry, AgeHistory{ .steps = age.steps }, &resolved);
-                            copy.translation.appendAssumeCapacity(value);
-                            continue;
-                        }
-                    },
                     .storage_identity => |*port| if (binding) |coordinates| {
                         port.* = coordinates[port.*];
                     },
@@ -1085,7 +1071,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .dependent, .restricted, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1771,7 +1757,7 @@ pub const EffectSummary = struct {
                     }
                     continue;
                 },
-                .access_observation, .observe_storage, .age_custody => return error.UnsupportedBody,
+                .access_observation, .observe_storage => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -1806,7 +1792,7 @@ pub const EffectSummary = struct {
             const port = coordinates.get(property) orelse return error.InvalidInterface;
             try operation.validate();
             switch (operation.action) {
-                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage, .set_historical_custody => {
+                .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .clear_receipt, .name_lexical_storage => {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => fresh: {
@@ -1816,7 +1802,6 @@ pub const EffectSummary = struct {
                             break :fresh try builder.freshIdentity(allocator, .fresh_receipt);
                         },
                         .acquire_custody => try builder.freshIdentity(allocator, .fresh_custody),
-                        .set_historical_custody => |count| try builder.intern(allocator, .{ .historical_custody = count }),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .name_lexical_storage => try builder.intern(allocator, .{ .storage_identity = port }),
                         .clear_receipt => try builder.intern(allocator, .absent_receipt),
@@ -2058,7 +2043,7 @@ pub const EffectSummary = struct {
             // two reads is safe, but taking the last output of a changed
             // pair would lose a renewal or consume one owner twice.
             switch (formal.kind) {
-                .acquisition_receipt, .historical_custody, .value_custody, .value_generation => {
+                .acquisition_receipt, .value_custody, .value_generation => {
                     // Return destinations are written after argument consumption.
                     // A moved input can be its own result destination.
                     const result = ordinal >= input_count and (formal.kind == .value_custody or formal.kind == .value_generation);
@@ -2067,7 +2052,6 @@ pub const EffectSummary = struct {
                     const changed = self.exitEntryCoordinate(ordinal) != @as(u32, @intCast(ordinal));
                     if (slot.found_existing) switch (formal.kind) {
                         .acquisition_receipt => return error.ConflictingReceiptBindings,
-                        .historical_custody => return error.ConflictingHistoricalCustodyBindings,
                         else => if (changed or slot.value_ptr.*) return error.UnsupportedProjection,
                     };
                     slot.value_ptr.* = changed;
@@ -2335,7 +2319,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .dependent, .restricted, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => false,
+            .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -2742,116 +2726,17 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
-    fn ageCustody(self: *EffectSummary, allocator: std.mem.Allocator, recent: Property, history: Property) !void {
-        if (!self.has_normal_exit) return;
-        if (!recent.kind.isCustody() or history.kind != .historical_custody)
-            return error.InvalidProperty;
-        const owner = self.interface_owner orelse return error.InvalidInterface;
-        if (owner.coordinates == null)
-            owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
-        const coordinates = &owner.coordinates.?;
-        const recent_port = coordinates.get(recent) orelse return error.InvalidInterface;
-        const history_port = coordinates.get(history) orelse return error.InvalidInterface;
-        var builder = try Builder.init(allocator, self.ports, self);
-        errdefer builder.effect.deinit(allocator);
-        defer builder.deinitScratch(allocator);
-        var imported = try builder.importPrefix(allocator, self);
-        const copied = &imported.terms;
-        defer copied.deinit(allocator);
-        if (!imported.passes) {
-            const terminal = try builder.sealTerminal(allocator);
-            self.deinit(allocator);
-            self.* = terminal;
-            return;
-        }
-
-        const history_term = copied.root(self.outputs.items[history_port]);
-        var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
-        defer resolved.deinit(allocator);
-        const aged = try mapDecisionLeaves(&builder, allocator, history_term, AgeHistory{}, &resolved);
-        resolved.clearRetainingCapacity();
-        const recent_term = copied.root(self.outputs.items[recent_port]);
-        const updated_history = try mapDecisionLeaves(&builder, allocator, recent_term, AgeRecent{
-            .unchanged = history_term,
-            .aged = aged,
-        }, &resolved);
-        const vacant = try builder.intern(allocator, .vacant_custody);
-        for (self.outputs.items, self.ports, 0..) |output, property, port| {
-            const previous = copied.root(output);
-            const value = if (port == history_port)
-                updated_history
-            else if (port == recent_port)
-                vacant
-            else if (property.kind == recent.kind and recent.kind.followsStorageAlias()) value: {
-                if (builder.known_alias.get(property.region, recent.region)) |same|
-                    break :value if (same) vacant else previous;
-                break :value try builder.intern(allocator, .{ .select = .{
-                    .read = @intCast(port),
-                    .write = recent_port,
-                    .value = vacant,
-                    .fallback = previous,
-                } });
-            } else previous;
-            try builder.appendOutput(allocator, value);
-        }
-        const updated = try builder.seal(allocator);
-        self.deinit(allocator);
-        self.* = updated;
-    }
-
-    fn ageCount(input: elementary.HistoricalCustody, steps: u2) elementary.HistoricalCustody {
-        const aged = input.ageOwner();
-        return if (steps == 1) aged else aged.ageOwner();
-    }
-
-    const AgeHistory = struct {
-        steps: u2 = 1,
-
-        fn map(self: AgeHistory, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
-            return switch (node) {
-                .historical_custody => |count| builder.intern(allocator, .{ .historical_custody = ageCount(count, self.steps) }),
-                .input => |port| if (builder.effect.ports[port].kind == .historical_custody)
-                    builder.intern(allocator, .{ .aged_history = .{ .port = port, .steps = self.steps } })
-                else
-                    error.InvalidProperty,
-                .aged_history => |age| builder.intern(allocator, .{ .aged_history = .{
-                    .port = age.port,
-                    .steps = @min(2, age.steps +| self.steps),
-                } }),
-                else => error.UnsupportedProjection,
-            };
-        }
-    };
-
-    const AgeRecent = struct {
-        unchanged: Id,
-        aged: Id,
-
-        fn map(self: AgeRecent, _: *Builder, _: std.mem.Allocator, node: Node) !Id {
-            return switch (node) {
-                .vacant_custody => self.unchanged,
-                .fresh_custody => self.aged,
-                else => error.UnsupportedProjection,
-            };
-        }
-    };
-
     pub fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
         var current = self.share();
         defer current.deinit(allocator);
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
             switch (instruction.operation) {
-                .access_observation, .observe_storage, .age_custody => {},
+                .access_observation, .observe_storage => {},
                 else => continue,
             }
             try current.applyInstructionSegment(allocator, operations[start..position]);
             start = position + 1;
-            if (instruction.operation == .age_custody) {
-                const age = instruction.operation.age_custody;
-                try current.ageCustody(allocator, age.recent, age.history);
-                continue;
-            }
             if (instruction.operation == .observe_storage) {
                 if (!current.has_normal_exit) continue;
                 const selected = instruction.operation.observe_storage;
@@ -3073,7 +2958,7 @@ pub const EffectSummary = struct {
         fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
-                .input, .storage_identity, .aged_history, .constant, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
                 .lifetime_root, .dependent, .restricted, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
@@ -3238,7 +3123,7 @@ pub const EffectSummary = struct {
             if (effect.alwaysDisabled()) return null;
             var key: EffectKey = .{ .hash = try effect.rootHash() };
             while (index.get(key)) |candidate| : (key.collision += 1) {
-                if (try self.effects.items[candidate].compareEffect(allocator, effect, .inclusion)) return null;
+                if (try self.effects.items[candidate].sameEffect(allocator, effect)) return null;
             }
             // A trailing silent guard can only remove normal transitions.
             // Compare all surviving roots together so the proof also preserves
@@ -3250,7 +3135,7 @@ pub const EffectSummary = struct {
                     prefix.checks.items.len -= 1;
                     var covering: EffectKey = .{ .hash = try prefix.hashRoots(allocator) };
                     while (index.get(covering)) |candidate| : (covering.collision += 1) {
-                        if (try self.effects.items[candidate].compareEffect(allocator, &prefix, .inclusion)) return null;
+                        if (try self.effects.items[candidate].sameEffect(allocator, &prefix)) return null;
                     }
                 }
             }
@@ -3365,13 +3250,12 @@ pub const EffectSummary = struct {
             switch (node) {
                 .input => |port| try visitor.visit(port, .entry_value),
                 .storage_identity => |port| try visitor.visit(port, .storage_identity),
-                .aged_history => |age| try visitor.visit(age.port, .entry_value),
                 .select => |select| {
                     const dependency: BoundaryDependency = if (select.control) .entry_value else .storage_identity;
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
                 },
-                .lifetime_root, .dependent, .restricted, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => {},
+                .lifetime_root, .dependent, .restricted, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -3385,10 +3269,7 @@ pub const EffectSummary = struct {
             .constant => |value| std.hash.autoHash(&hash, value),
             .lifetime_root => |base| std.hash.autoHash(&hash, hashes[@intFromEnum(base)]),
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
-            .aged_history => |age| std.hash.autoHash(&hash, age),
             // The exact comparison checks the identity relation.
-            // Candidate counts share a bucket so inclusion can find them.
-            .historical_custody => {},
             .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             .dependent, .restricted, .projected => |pair| for (pair) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term)]),
             .select => |select| {
@@ -3622,7 +3503,6 @@ pub const EffectSummary = struct {
                     for (bound.nodes.items) |node| {
                         const port = switch (node) {
                             .input => |port| port,
-                            .aged_history => |age| age.port,
                             else => continue,
                         };
                         if (permutation[port] != port) return error.UnsupportedStorageEstablishment;
@@ -3830,10 +3710,6 @@ pub const EffectSummary = struct {
     // Structural equivalence of the published roots proves equality of
     // transitions and first diagnostics for every admissible entry.
     fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
-        return self.compareEffect(allocator, other, .equality);
-    }
-
-    fn compareEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, mode: enum { equality, inclusion }) !bool {
         if (self.owner != null and self.owner == other.owner) return true;
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
@@ -3873,14 +3749,9 @@ pub const EffectSummary = struct {
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
                 .vacant_custody, .absent_observation, .absent_receipt => {},
-                .historical_custody => |count| {
-                    if (!count.covers(right.historical_custody)) return false;
-                    if (mode == .equality and !right.historical_custody.covers(count)) return false;
-                },
                 .input => |port| if (port != right.input) return false,
                 .lifetime_root => |base| try pending.append(allocator, .{ .left = base, .right = right.lifetime_root }),
                 .storage_identity => |port| if (port != right.storage_identity) return false,
-                .aged_history => |age| if (!std.meta.eql(age, right.aged_history)) return false,
                 .fresh, .fresh_receipt, .fresh_custody => |name| {
                     const right_name = switch (right) {
                         .fresh, .fresh_receipt, .fresh_custody => |value| value,
@@ -3922,7 +3793,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .dependent, .restricted, .projected, .aged_history, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .historical_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -3957,7 +3828,6 @@ pub const EffectSummary = struct {
         absent_observation,
         absent_receipt,
         generation: struct { invocation: u64, name: u64 },
-        historical_custody: elementary.HistoricalCustody,
         acquisition_receipt: Receipt,
 
         const Receipt = struct { invocation: u64, name: u64 };
@@ -3972,7 +3842,6 @@ pub const EffectSummary = struct {
         return switch (self.resolveLeafWithInput(id, mapping, overlap, input).?) {
             .constant => |value| .{ .boolean = value },
             .vacant_custody => .{ .custody = null },
-            .historical_custody => |count| .{ .historical_custody = count },
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
             .dependent, .restricted, .projected => .unresolved_position,
@@ -3982,7 +3851,6 @@ pub const EffectSummary = struct {
                 else => .unresolved_position,
             },
             .storage_identity => |port| .{ .reference_origin = mapping[port] },
-            .aged_history => |age| .{ .historical_custody = ageCount(readEntry(input, age.port, self.ports[age.port]).historical_custody, age.steps) },
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_receipt => |name| .{ .acquisition_receipt = .{ .invocation = invocation, .name = name } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
@@ -4069,7 +3937,6 @@ pub const EffectSummary = struct {
         for (self.ports, mapping, input) |formal, actual, value| {
             switch (value) {
                 .boolean => if (!formal.kind.isBoolean()) return error.InvalidInterface,
-                .historical_custody => if (formal.kind != .historical_custody) return error.InvalidInterface,
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .unresolved_position => return error.InvalidInterface,
                 .reference_origin, .lifetime_root => if (formal.kind != .reference_origin) return error.InvalidInterface,
@@ -4335,7 +4202,6 @@ pub const EffectSummary = struct {
 
     fn outstandingDisposition(self: *const EffectSummary, port: usize) ?error{
         OutstandingCustody,
-        OutstandingHistoricalCustody,
         OutstandingAcquisitionReceipt,
     } {
         return switch (self.ports[port].kind) {
@@ -4343,15 +4209,9 @@ pub const EffectSummary = struct {
                 null
             else
                 error.OutstandingCustody,
-            .historical_custody => if (self.exitHasNoHistoricalCustody(port)) null else error.OutstandingHistoricalCustody,
             .acquisition_receipt => if (self.exitHasNoReceipt(port)) null else error.OutstandingAcquisitionReceipt,
             else => null,
         };
-    }
-
-    fn exitHasNoHistoricalCustody(self: *const EffectSummary, port: usize) bool {
-        const value = self.nodes.items[@intFromEnum(self.outputs.items[port])];
-        return value == .historical_custody and elementary.HistoricalCustody.empty.covers(value.historical_custody);
     }
 
     fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
@@ -4376,7 +4236,6 @@ pub const EffectSummary = struct {
         fresh_receipt: u32,
         fresh_custody: u32,
         vacant_custody,
-        historical_custody: elementary.HistoricalCustody,
         absent_observation,
         absent_receipt,
     };
@@ -4392,13 +4251,12 @@ pub const EffectSummary = struct {
                 else => null,
             },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
-            .dependent, .restricted, .projected, .aged_history => null,
+            .dependent, .restricted, .projected => null,
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },
             .fresh_custody => |name| .{ .fresh_custody = name },
             .vacant_custody => .vacant_custody,
-            .historical_custody => |count| .{ .historical_custody = count },
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
             .select => unreachable,
@@ -9118,70 +8976,20 @@ test "compositional check indexing preserves distinct producers" {
     try std.testing.expectEqual(@as(?bool, false), try builder.previousIdentityCheck(allocator, second));
 }
 
-test {
-    _ = @import("cyclic_custody.zig");
-}
-
-test "compositional historical custody survives graph publication" {
-    const allocator = std.testing.allocator;
-    const history: Property = .{ .region = 1, .kind = .historical_custody };
-    const ports = [_]Property{history};
-    const count: elementary.HistoricalCustody = .{ .one = true, .multiple = true };
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, history, .{ .set_historical_custody = count });
-    var effect = try EffectSummary.publish(allocator, &block, &ports);
-    defer effect.deinit(allocator);
-    var outputs: [1]EffectSummary.Value = undefined;
-    const inputs = [_]EffectSummary.Value{.{ .historical_custody = .empty }};
-    try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{0}, &inputs, &outputs, 1));
-    try std.testing.expectEqualDeep(count, outputs[0].historical_custody);
-    try std.testing.expectError(error.OutstandingHistoricalCustody, effect.checkLocalProjection(allocator, 0, 0, &.{}, null));
-}
-
-test "compositional historical custody inclusion preserves other effects" {
-    const allocator = std.testing.allocator;
-    const history: Property = .{ .region = 1, .kind = .historical_custody };
-    const flag: Property = .{ .region = 2, .kind = .occupancy };
-    const ports = [_]Property{ history, flag };
-    var closure: EffectSummary.Closure = .{};
-    defer closure.deinit(allocator);
-    var index: EffectSummary.EffectIndex = .empty;
-    defer index.deinit(allocator);
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, history, .{ .set_historical_custody = .{ .one = true, .multiple = true } });
-    try closure.appendDistinct(allocator, &index, try EffectSummary.publish(allocator, &block, &ports));
-
-    block.operations.clearRetainingCapacity();
-    try block.emit(allocator, history, .{ .set_historical_custody = .{ .one = true } });
-    var narrow = try EffectSummary.publish(allocator, &block, &ports);
-    defer narrow.deinit(allocator);
-    try std.testing.expect(!try closure.effects.items[0].sameEffect(allocator, &narrow));
-    try std.testing.expectEqual(null, try closure.uncoveredKey(allocator, &index, &narrow));
-
-    try block.emit(allocator, flag, .{ .require = true });
-    var checked = try EffectSummary.publish(allocator, &block, &ports);
-    defer checked.deinit(allocator);
-    try std.testing.expect((try closure.uncoveredKey(allocator, &index, &checked)) != null);
-}
-
-test "compositional storage acquisition closes over historical custody" {
+test "compositional repeated acquisition requires disposal even after ending validity" {
     const allocator = std.testing.allocator;
     const receipt: Property = .{ .region = 1, .kind = .acquisition_receipt };
     const outcome: Property = .{ .region = 1, .kind = .local_control };
     const recent: Property = .{ .region = 0, .kind = .custody };
-    const history: Property = .{ .region = 0, .kind = .historical_custody };
     const backing: Property = .{ .region = 0, .kind = .backing_valid };
     const occupancy: Property = .{ .region = 0, .kind = .occupancy };
     const ports = [_]Property{
-        receipt,                               outcome,                              recent,                                    history,                                       backing, occupancy,
+        receipt,                               outcome,                              recent,                                    backing,                                       occupancy,
         .{ .region = 0, .kind = .generation }, .{ .region = 0, .kind = .authority }, .{ .region = 0, .kind = .read_authority }, .{ .region = 0, .kind = .acquisition_origin },
     };
     var initial_stream: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .property = .{ .target = receipt, .action = .clear_receipt } } },
         .{ .operation = .{ .property = .{ .target = recent, .action = .clear_custody } } },
-        .{ .operation = .{ .property = .{ .target = history, .action = .{ .set_historical_custody = .empty } } } },
         .{ .operation = .{ .property = .{ .target = backing, .action = .{ .set = false } } } },
         .{ .operation = .{ .property = .{ .target = occupancy, .action = .{ .set = false } } } },
     } };
@@ -9199,10 +9007,18 @@ test "compositional storage acquisition closes over historical custody" {
     defer established.deinit(allocator);
     var success = try acquisitions[1].then(allocator, &established);
     defer success.deinit(allocator);
-    const age = [_]elementary.Instruction{
-        .{ .operation = .{ .age_custody = .{ .recent = recent, .history = history } } },
+    var outstanding = try initial.then(allocator, &success);
+    defer outstanding.deinit(allocator);
+    try std.testing.expectError(error.OutstandingCustody, outstanding.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
+    var reuse = try outstanding.then(allocator, &success);
+    defer reuse.deinit(allocator);
+    try std.testing.expect(!reuse.has_normal_exit);
+    try std.testing.expectEqual(diagnostic, reuse.checks.items[reuse.checks.items.len - 1].origin.?);
+
+    const dispose = [_]elementary.Instruction{
+        .{ .operation = .{ .retire_storage = 0 }, .diagnostic = diagnostic },
     };
-    const transfer = [_]EffectSummary.FlowEdge{.{ .target = 1, .accesses = &age }};
+    const transfer = [_]EffectSummary.FlowEdge{.{ .target = 1, .accesses = &dispose }};
     const entry = [_]EffectSummary.FlowEdge{.{ .target = 1, .effect = &initial }};
     const loop = [_]EffectSummary.FlowEdge{
         .{ .target = 2, .effect = &success },
@@ -9210,177 +9026,13 @@ test "compositional storage acquisition closes over historical custody" {
     };
     var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &entry, &loop, &transfer, &.{} }, 0, 3);
     defer closed.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 3), closed.effects.items.len);
-    const mapping = [_]u32{ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
-    const counts = [_]elementary.HistoricalCustody{ .empty, .{ .one = true }, .{ .multiple = true } };
-    for (closed.effects.items, counts) |*effect, expected| {
+    try std.testing.expect(closed.effects.items.len > 0);
+    for (closed.effects.items) |*effect| {
+        try std.testing.expect(effect.has_normal_exit);
         try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
-        try std.testing.expectEqualDeep(expected, effect.exitLeaf(3, &mapping, null).?.historical_custody);
-        try std.testing.expectEqual(.vacant_custody, std.meta.activeTag(effect.exitLeaf(2, &mapping, null).?));
+        var live = try effect.checkLocalProjection(allocator, 0, ports.len, &.{}, null);
+        live.deinit(allocator);
     }
-}
-
-test "compositional historical custody reaches closure under aging" {
-    const allocator = std.testing.allocator;
-    const history: Property = .{ .region = Property.lexicalRegion(1), .kind = .historical_custody };
-    const recent: Property = .{ .region = Property.lexicalRegion(1), .kind = .custody };
-    const ports = [_]Property{ history, recent };
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, history, .{ .set_historical_custody = .empty });
-    try block.emit(allocator, recent, .clear_custody);
-    var initial = try EffectSummary.publish(allocator, &block, &ports);
-    defer initial.deinit(allocator);
-    var identity = try EffectSummary.publishIdentity(allocator, &ports);
-    defer identity.deinit(allocator);
-    const iteration = [_]elementary.Instruction{
-        .{ .operation = .{ .property = .{ .target = recent, .action = .acquire_custody } } },
-        .{ .operation = .{ .age_custody = .{ .recent = recent, .history = history } } },
-    };
-    const enter = [_]EffectSummary.FlowEdge{.{ .effect = &initial, .target = 1 }};
-    const loop = [_]EffectSummary.FlowEdge{
-        .{ .target = 1, .accesses = &iteration },
-        .{ .target = 2, .effect = &identity },
-    };
-    var closed = try EffectSummary.closeFlow(allocator, &ports, &.{ &enter, &loop, &.{} }, 0, 2);
-    defer closed.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 3), closed.effects.items.len);
-    try std.testing.expectError(error.OutstandingHistoricalCustody, closed.projectBoundary(allocator, &.{}, 0, &.{}));
-    var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ports.len);
-    defer observed.deinit(allocator);
-    try closed.includeObservedPorts(allocator, &observed);
-    try std.testing.expect(observed.isSet(0));
-    const counts = [_]elementary.HistoricalCustody{ .empty, .{ .one = true }, .{ .multiple = true } };
-    for (closed.effects.items, counts) |*effect, expected| {
-        try std.testing.expectEqualDeep(expected, effect.exitLeaf(0, &.{ 0, 0 }, null).?.historical_custody);
-        try std.testing.expectEqual(.vacant_custody, std.meta.activeTag(effect.exitLeaf(1, &.{ 0, 0 }, null).?));
-    }
-}
-
-test "compositional storage aging clears custody through aliases only" {
-    const allocator = std.testing.allocator;
-    const history: Property = .{ .region = 1, .kind = .historical_custody };
-    const recent: Property = .{ .region = 1, .kind = .custody };
-    const sibling: Property = .{ .region = 2, .kind = .custody };
-    const ports = [_]Property{ history, recent, sibling };
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, history, .{ .set_historical_custody = .empty });
-    try block.emit(allocator, recent, .acquire_custody);
-    var effect = try EffectSummary.publish(allocator, &block, &ports);
-    defer effect.deinit(allocator);
-    try effect.ageCustody(allocator, recent, history);
-    for ([_]u32{ 1, 2 }) |actual| {
-        const input = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .custody = 42 }, .{ .custody = 42 } };
-        var output: [ports.len]EffectSummary.Value = undefined;
-        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 1, 1, actual }, &input, &output, 1));
-        try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .one = true }, output[0].historical_custody);
-        try std.testing.expectEqual(@as(?u128, null), output[1].custody);
-        try std.testing.expectEqual(@as(?u128, if (actual == 1) null else 42), output[2].custody);
-    }
-}
-
-test "compositional historical custody ages under the original decision" {
-    const allocator = std.testing.allocator;
-    const history: Property = .{ .region = 1, .kind = .historical_custody };
-    const recent: Property = .{ .region = 1, .kind = .value_custody };
-    const flag: Property = .{ .region = 2, .kind = .control };
-    const ports = [_]Property{ history, recent, flag };
-    var branches: [2]EffectSummary = undefined;
-    var ready: usize = 0;
-    defer for (branches[0..ready]) |*effect| effect.deinit(allocator);
-    for ([_]bool{ false, true }, &branches) |populated, *effect| {
-        var block: InstructionList = .{};
-        defer block.deinit(allocator);
-        try block.emit(allocator, flag, .{ .require = populated });
-        try block.emit(allocator, history, .{ .set_historical_custody = if (populated) .{ .one = true } else .empty });
-        try block.emit(allocator, recent, if (populated) .acquire_custody else .clear_custody);
-        effect.* = try EffectSummary.publishBlock(allocator, &block, &ports, 0);
-        ready += 1;
-    }
-    const edges = [_]EffectSummary.FlowEdge{
-        .{ .effect = &branches[0], .target = 1 },
-        .{ .effect = &branches[1], .target = 1 },
-    };
-    var joined = try EffectSummary.closeFlow(allocator, &ports, &.{ &edges, &.{} }, 0, 1);
-    defer joined.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), joined.effects.items.len);
-    const effect = &joined.effects.items[0];
-    try effect.ageCustody(allocator, recent, history);
-    for ([_]bool{ false, true }) |populated| {
-        const input = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .custody = null }, .{ .boolean = populated } };
-        var output: [ports.len]EffectSummary.Value = undefined;
-        try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 0, 1 }, &input, &output, 1));
-        try std.testing.expectEqualDeep(elementary.HistoricalCustody{ .zero = !populated, .multiple = populated }, output[0].historical_custody);
-        try std.testing.expectEqual(@as(?u128, null), output[1].custody);
-    }
-}
-
-test "compositional historical custody aging remains parametric across calls" {
-    const allocator = std.testing.allocator;
-    const history: Property = .{ .region = 1, .kind = .historical_custody };
-    const recent: Property = .{ .region = 1, .kind = .value_custody };
-    const ports = [_]Property{ history, recent };
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    try block.emit(allocator, recent, .acquire_custody);
-    var body = try EffectSummary.publish(allocator, &block, &ports);
-    defer body.deinit(allocator);
-    try body.ageCustody(allocator, recent, history);
-    var twice = try body.then(allocator, &body);
-    defer twice.deinit(allocator);
-    var thrice = try twice.then(allocator, &body);
-    defer thrice.deinit(allocator);
-    try std.testing.expect(try twice.sameEffect(allocator, &thrice));
-    var closure = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
-    defer closure.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 3), closure.effects.items.len);
-    try std.testing.expect(try EffectSummary.coversIterations(allocator, &.{&body}, &.{
-        &closure.effects.items[0], &closure.effects.items[1], &closure.effects.items[2],
-    }));
-    const caller_ports = [_]Property{
-        .{ .region = 4, .kind = .value_custody },
-        .{ .region = 4, .kind = .historical_custody },
-    };
-    var caller = try body.rebind(allocator, &caller_ports, &.{ 1, 0 });
-    defer caller.deinit(allocator);
-    var rebound = try body.composeCall(allocator, &caller_ports, &.{ 1, 0 }, &caller, null, ports.len, null);
-    defer rebound.deinit(allocator);
-    var duplicate = try EffectSummary.publishIdentity(allocator, &.{
-        history, .{ .region = 2, .kind = .historical_custody },
-    });
-    defer duplicate.deinit(allocator);
-    try std.testing.expectError(error.ConflictingHistoricalCustodyBindings, duplicate.rebind(allocator, &.{history}, &.{ 0, 0 }));
-    for (0..8) |bits| {
-        const count: elementary.HistoricalCustody = @bitCast(@as(u3, @intCast(bits)));
-        const input = [_]EffectSummary.Value{ .{ .historical_custody = count }, .{ .custody = null } };
-        var output: [ports.len]EffectSummary.Value = undefined;
-        try std.testing.expectEqual(.normal, try twice.executeChecked(allocator, &.{ 0, 0 }, &input, &output, 1));
-        try std.testing.expectEqualDeep(count.ageOwner().ageOwner(), output[0].historical_custody);
-        const caller_input = [_]EffectSummary.Value{ input[1], input[0] };
-        try std.testing.expectEqual(.normal, try rebound.executeChecked(allocator, &.{ 0, 0 }, &caller_input, &output, 1));
-        try std.testing.expectEqualDeep(count.ageOwner().ageOwner(), output[1].historical_custody);
-    }
-}
-
-test "compositional historical custody updates only its partition" {
-    const allocator = std.testing.allocator;
-    const left: Property = .{ .region = 1, .kind = .historical_custody };
-    const right: Property = .{ .region = 2, .kind = .historical_custody };
-    var block: InstructionList = .{};
-    defer block.deinit(allocator);
-    const one: elementary.HistoricalCustody = .{ .one = true };
-    const multiple: elementary.HistoricalCustody = .{ .multiple = true };
-    try block.emit(allocator, left, .{ .set_historical_custody = one });
-    var callee = try EffectSummary.publish(allocator, &block, &.{left});
-    defer callee.deinit(allocator);
-    var rebound = try callee.rebind(allocator, &.{ left, right }, &.{0});
-    defer rebound.deinit(allocator);
-    const inputs = [_]EffectSummary.Value{ .{ .historical_custody = .empty }, .{ .historical_custody = multiple } };
-    var outputs: [inputs.len]EffectSummary.Value = undefined;
-    try std.testing.expectEqual(.normal, try rebound.executeChecked(allocator, &.{ 0, 0 }, &inputs, &outputs, 1));
-    try std.testing.expectEqualDeep(one, outputs[0].historical_custody);
-    try std.testing.expectEqualDeep(multiple, outputs[1].historical_custody);
 }
 
 test "compositional storage binds alias predicates across correlated selections" {

@@ -73,9 +73,11 @@ distinct from validity. Do not equate silent guards with safety checks.
 
 The worklist stores alternatives and uses equivalent roots plus limited
 inclusion. Complementary guards can sometimes be factored. Neither DAG
-reduction nor fresh-name renaming bounds all reachable terms. The current
-historical custody instructions have graph tests but no general production
-lowering. Pending recursive inference is rejected.
+reduction nor fresh-name renaming bounds all reachable terms. The production
+lowering uses ordinary custody and receipt checks. The experimental
+zero/one/many counter was removed because it had no language producer
+and could neither identify a selected element nor prove a traversal.
+Pending recursive inference is rejected.
 
 For a reusable loop summary require **Id ⊔ (I ; B) ⊑ I** at the header
 for every admissible entry and backedge B. Keep exit effects separate.
@@ -92,10 +94,13 @@ remain distinguishable even when they share an allocation origin.
 - Partition named identities by equality. Use strong updates only for a
   singleton storage selection. An access through a summary region needs
   a weak update covering all consistent targets.
-- Represent unbounded retained storage by allocation origin and enclosing
-  ownership domain. Preserve whether outstanding custody is absent,
-  singleton, or summarized. Widening away a name must preserve the
-  obligation to destroy its resource.
+- For opaque collections, first try one aggregate obligation under the
+  enclosing owner. The implementer accounts for traversal of hidden
+  elements. Retain external dependencies, known outstanding children and
+  observable transfers. A promise about a traversal cannot discharge a
+  separate named owner. Keep unsupported transfers explicit until the
+  graph can represent these effects. Independent escaping allocations
+  still need a bounded abstraction preserving each disposal obligation.
 - An observation of a summarized region requires independent evidence for
   access. A checked operation can establish that evidence by selecting
   an initialized element under the live container's custody. A historical
