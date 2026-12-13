@@ -272,7 +272,7 @@ pub const ReducedRelocations = struct {
                 }
                 if (node.content != .struct_field_access) continue;
                 const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
-                if (!leaf.observesStorage() and !value_shape.containsCustody(graph, node.ty.?)) continue;
+                if (!leaf.observesStorage() and !value_shape.containsObservation(graph, node.ty.?) and !value_shape.containsCustody(graph, node.ty.?)) continue;
                 const receiver = graph.node(try peelFields(graph, site.*, null)).content;
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;
@@ -322,10 +322,14 @@ pub const ReducedRelocations = struct {
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 var publication: ?*const FlowPublication = null;
-                for (arguments, 0..) |argument, index| {
+                arguments_loop: for (arguments, 0..) |argument, index| {
                     if (demand != null and demand.? != index) continue;
                     path.clearRetainingCapacity();
-                    const binding = (try capabilityPlace(graph, allocator, argument.value, &path)) orelse continue;
+                    const binding = (try structuralPlace(graph, allocator, argument.value, &.{}, &path)) orelse continue;
+                    // A borrowed projection does not transfer a linear receipt.
+                    for (path.items) |step| {
+                        if (step == .dereference) continue :arguments_loop;
+                    }
                     if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) == null) continue;
                     if (demand != null) {
                         try appendReceiptPort(allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
@@ -2744,8 +2748,8 @@ pub const ReducedRelocations = struct {
                             }
                         }
                     }
-                    if (self.side != .through and shape == .choice and (path.len == 0 or value_shape.containsObservation(self.graph, leaf_ty))) {
-                        try appendVariantPorts(self.allocator, self.binding, self.paths, path, shape.choice.len, self.next_region, self.ports, self.boundary);
+                    if (shape == .choice and ((path.len == 0 and self.side != .through) or value_shape.containsObservation(self.graph, leaf_ty))) {
+                        try appendVariantPorts(self.allocator, self.binding, self.paths, try self.project(path), shape.choice.len, self.next_region, self.ports, self.boundary);
                         return true;
                     }
                     // The active payload uses the envelope's root. Independent
@@ -2958,9 +2962,13 @@ pub const ReducedRelocations = struct {
                 },
                 .struct_field_access => {
                     if (!value_shape.Value.fromType(graph, ty).observesStorage()) {
-                        const base = graph.node(try peelFields(graph, expression, null)).content;
-                        if (base == .binding_use and referenceResult(graph, graph.binding(base.binding_use).ty) and referenceResult(graph, ty)) return;
-                        return error.UnsupportedBody;
+                        const base = graph.node(try peelFields(graph, expression, null));
+                        if ((base.content != .binding_use and base.content != .dereference) or
+                            !referenceResult(graph, base.ty orelse return error.UnsupportedBody) or !referenceResult(graph, ty))
+                            return error.UnsupportedBody;
+                        // Loading the envelope checks its place. Only selecting
+                        // an active payload can demand the stored observation.
+                        return requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                     }
                     _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads, null);
                     try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
@@ -3473,13 +3481,9 @@ pub const ReducedRelocations = struct {
             fn property(source: ValueSource, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, kind: Property.Kind) !Property {
                 var fields: std.ArrayList(Projection) = .empty;
                 defer fields.deinit(allocator);
-                const base = try peelFields(graph, source.site, .{ .allocator = allocator, .reverse = &fields });
-                const node = graph.node(base).content;
-                const binding = if (node == .binding_use) node.binding_use else try moveBinding(graph, base);
-                std.mem.reverse(Projection, fields.items);
                 // The choice slot carries the root of its active payload.
                 const path = if (kind == .value_custody and source.path.len == 1 and source.path[0] == .variant) &.{} else source.path;
-                try fields.appendSlice(allocator, path);
+                const binding = try structuralPlace(graph, allocator, source.site, path, &fields) orelse return error.UnsupportedBody;
                 const port = findValuePort(values, binding, fields.items, kind) orelse findValuePort(boundary, binding, fields.items, kind) orelse return error.UnsupportedBody;
                 return port.property;
             }
@@ -4372,13 +4376,30 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn capabilityPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
-            if (graph.node(operand).content == .move_value) return moveBinding(graph, operand) catch return null;
-            const base = try peelFields(graph, operand, .{ .allocator = allocator, .reverse = path });
-            const root = graph.node(base).content;
-            if (root != .binding_use) return null;
+        // Compose a caller selection with a formal path. An explicit address
+        // cancels exactly one dereference. Remaining traversals stay visible
+        // on the boundary and still require separate access checks.
+        fn structuralPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, operand: Site, suffix: []const Projection, path: *std.ArrayList(Projection)) !?Graph.GlobalBindingId {
+            try path.appendSlice(allocator, suffix);
             std.mem.reverse(Projection, path.items);
-            return root.binding_use;
+            var current = operand;
+            while (true) switch (graph.node(current).content) {
+                .struct_field_access => current = try peelFields(graph, current, .{ .allocator = allocator, .reverse = path }),
+                .dereference => |load| {
+                    try path.append(allocator, .dereference);
+                    current = load.pointer;
+                },
+                .address_of => |target| {
+                    if ((path.pop() orelse return null) != .dereference) return null;
+                    current = target;
+                },
+                .binding_use, .move_value => {
+                    std.mem.reverse(Projection, path.items);
+                    const node = graph.node(current).content;
+                    return if (node == .binding_use) node.binding_use else moveBinding(graph, current) catch return null;
+                },
+                else => return null,
+            };
         }
 
         fn resolveCapability(
@@ -4392,8 +4413,7 @@ pub const ReducedRelocations = struct {
         ) !Property {
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
-            const binding = (try capabilityPlace(graph, allocator, operand, &path)) orelse return error.UnsupportedAcquisition;
-            try path.appendSlice(allocator, suffix);
+            const binding = (try structuralPlace(graph, allocator, operand, suffix, &path)) orelse return error.UnsupportedAcquisition;
             if (path.items.len == 0) {
                 if (acquisitions.get(binding)) |acquisition| return acquisition.receipt;
             }
