@@ -1597,7 +1597,7 @@ test "sparse compositional graph publishes divergence after a real relocation ca
         \\}
         \\main := () -> () {
         \\    source :: Int32 = 1
-        \\    destination : Int32
+        \\    destination :: Int32
         \\    transfer_then_stop($&source, $&destination)
         \\}
         }},
@@ -1684,13 +1684,13 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         \\}
         \\main := () -> () {
         \\    source :: Int32 = 1
-        \\    destination : Int32
+        \\    destination :: Int32
         \\    fixed($&source, $&destination)
         \\    other :: Int32 = 2
-        \\    vacant : Int32
+        \\    vacant :: Int32
         \\    transfer_copy($&other, $&vacant)
         \\    projected_source :: Int32 = 3
-        \\    projected_vacant : Int32
+        \\    projected_vacant :: Int32
         \\    forward_projected($&projected_source, $&projected_vacant)
         \\}
         }},
