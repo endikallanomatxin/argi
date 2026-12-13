@@ -771,7 +771,7 @@ pub const ReducedRelocations = struct {
             }
             const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1);
             defer allocator.free(edges);
-            var sites: std.ArrayList(DiagnosticSite) = .empty;
+            var sites: Sites = .empty;
             defer sites.deinit(allocator);
             var identity = try EffectSummary.publishIdentity(allocator, ports.items);
             defer identity.deinit(allocator);
@@ -1184,7 +1184,7 @@ pub const ReducedRelocations = struct {
                                     break :blk update.target;
                                 };
                             }
-                            var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
+                            var context: DiagnosticProjection = .{ .sites = &sites, .source_sites = callee.diagnostic_sites, .call = call_site };
                             var storage_start: [startLexicalStorage(0, false).len + 2]effect_instruction.Instruction = undefined;
                             var continuation: []const effect_instruction.Instruction = &.{};
                             if (write) |update| if (statement_site) |statement| {
@@ -1259,7 +1259,7 @@ pub const ReducedRelocations = struct {
                                     }
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                                     row.transitions.appendAssumeCapacity(.{
-                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = CallDiagnostics.resolve }),
+                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
                                         .selected_call = selected_call,
                                         .target = edge.destination,
                                     });
@@ -1276,7 +1276,7 @@ pub const ReducedRelocations = struct {
                                 try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
                                 var bound = try alternative.composeCall(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
-                                    .resolve = CallDiagnostics.resolve,
+                                    .resolve = DiagnosticProjection.resolve,
                                 }, formal_inputs.len, receipt_vacancy);
                                 if (continuation.len != 0) {
                                     defer bound.deinit(allocator);
@@ -1425,10 +1425,10 @@ pub const ReducedRelocations = struct {
                                     .continuation = retirement.items,
                                 };
                                 try row.transitions.ensureUnusedCapacity(allocator, effects.len + 1);
-                                var context: CallDiagnostics = .{ .sites = &sites, .callee_sites = callee.diagnostic_sites, .call = statement };
+                                var context: DiagnosticProjection = .{ .sites = &sites, .source_sites = callee.diagnostic_sites, .call = statement };
                                 for (effects) |*alternative| {
                                     row.transitions.appendAssumeCapacity(.{
-                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = CallDiagnostics.resolve }),
+                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
                                         .selected_call = call,
                                         .target = edge.destination,
                                     });
@@ -1443,8 +1443,7 @@ pub const ReducedRelocations = struct {
                                     null;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                const diagnostic: DiagnosticId = @enumFromInt(std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge);
-                                try sites.append(allocator, cleanup_site);
+                                const diagnostic = try internSite(allocator, &sites, cleanup_site);
                                 if (variants) |range| {
                                     var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner.?[1], false)} };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -2194,7 +2193,7 @@ pub const ReducedRelocations = struct {
                 // proved the slot vacant at every reachable activation.
                 for (effect.checks.items) |check| {
                     if (check.origin) |origin| {
-                        const diagnostic = sites.items[@intFromEnum(origin)];
+                        const diagnostic = sites.keys()[@intFromEnum(origin)];
                         if (diagnostic.deferred) |reason| {
                             self.failure = .{ .function = function, .site = diagnostic.operation };
                             return reason;
@@ -2310,7 +2309,7 @@ pub const ReducedRelocations = struct {
             errdefer allocator.free(published);
             return .{
                 .effects = effects,
-                .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.items),
+                .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.keys()),
                 .inputs = inputs,
                 .paths = paths,
                 .results = results,
@@ -2343,7 +2342,7 @@ pub const ReducedRelocations = struct {
             const outputs = try allocator.alloc(FlowPublication.Port, results.len);
             errdefer allocator.free(outputs);
 
-            var sites: std.ArrayList(DiagnosticSite) = .empty;
+            var sites: Sites = .empty;
             defer sites.deinit(allocator);
             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer operations.deinit(allocator);
@@ -2363,7 +2362,7 @@ pub const ReducedRelocations = struct {
             var effects: EffectSummary.Closure = .{};
             try effects.effects.ensureUnusedCapacity(allocator, 1);
             errdefer effects.effects.deinit(allocator);
-            const diagnostic_sites = try sites.toOwnedSlice(allocator);
+            const diagnostic_sites = try allocator.dupe(DiagnosticSite, sites.keys());
             effects.effects.appendAssumeCapacity(effect);
             return .{
                 .effects = effects,
@@ -2569,7 +2568,7 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn checkSelection(allocator: std.mem.Allocator, slot: Snapshots.Slot, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn checkSelection(allocator: std.mem.Allocator, slot: Snapshots.Slot, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const field = slot.selection.?.owner orelse return;
             // The structural custody path still needs its position proof.
             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
@@ -2871,7 +2870,7 @@ pub const ReducedRelocations = struct {
             acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             // Evaluate in source order. Consume occupancy immediately so a
@@ -2938,7 +2937,7 @@ pub const ReducedRelocations = struct {
             snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             reads: *std.ArrayList(effect_instruction.Instruction),
         ) anyerror!void {
             const expression = try self.forwardedObservationOperand(root);
@@ -2991,7 +2990,7 @@ pub const ReducedRelocations = struct {
             region: u32,
             reference: ReferenceOperand,
             site: Site,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             try operations.append(allocator, .{
@@ -3478,7 +3477,7 @@ pub const ReducedRelocations = struct {
             binding: Graph.GlobalBindingId,
             root: Site,
             prefix: []const Projection,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const values = snapshots.aggregate_ports;
@@ -3579,7 +3578,7 @@ pub const ReducedRelocations = struct {
             snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             var current = root;
@@ -3637,7 +3636,7 @@ pub const ReducedRelocations = struct {
             snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const projection = callProjection(graph, expression);
@@ -3660,7 +3659,7 @@ pub const ReducedRelocations = struct {
             snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             var pending: std.ArrayList(Site) = .empty;
@@ -3817,7 +3816,7 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+        fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
             const storage = try StorageOperand.resolvePlace(graph, expression, null);
             if (storage == .indirect)
                 try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, expression, false, sites, operations);
@@ -3838,7 +3837,7 @@ pub const ReducedRelocations = struct {
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
             operand: Site,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) anyerror!void {
             const projection = callProjection(graph, operand);
@@ -3855,7 +3854,7 @@ pub const ReducedRelocations = struct {
             _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, operand, operand, .observe, sites, operations);
         }
 
-        fn requireCustody(allocator: std.mem.Allocator, selected: ?Snapshots.Slot, property: Property, expected: bool, site: Site, step: u32, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn requireCustody(allocator: std.mem.Allocator, selected: ?Snapshots.Slot, property: Property, expected: bool, site: Site, step: u32, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             // Only the observed owner follows the selection. Intersecting
             // ancestors and descendants retain their own obligations.
             if (selected) |slot| if (slot.selection) |selection| if (selection.owner) |owner| {
@@ -3878,7 +3877,7 @@ pub const ReducedRelocations = struct {
 
         // A whole-slot occupancy proof does not cover a subobject consumed
         // through its owner. Only intersecting custody paths constrain a use.
-        fn requireIntact(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, selected: ?Snapshots.Slot, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn requireIntact(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, selected: ?Snapshots.Slot, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             for (boundary) |leaf| {
                 if (leaf.binding != binding or leaf.property.kind != .value_custody or leaf.projections.len < 2 or leaf.projections[0] != .dereference) continue;
                 const child = value_shape.projectedType(graph, graph.binding(binding).ty, .dereference) orelse return error.UnsupportedBody;
@@ -3895,7 +3894,7 @@ pub const ReducedRelocations = struct {
             pointer: Site,
             site: Site,
             writable: bool,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
@@ -3918,7 +3917,7 @@ pub const ReducedRelocations = struct {
             reference: ReferenceOperand,
             site: Site,
             demand: union(enum) { address, value: bool, opaque_slot: []const u32 },
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const writable = switch (demand) {
@@ -3955,7 +3954,7 @@ pub const ReducedRelocations = struct {
             reference: ReferenceOperand,
             site: Site,
             mode: StorageAccess,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
         ) !effect_instruction.Instruction.ObservationAccess.Validation {
             return .{
                 .generation = reference.observation,
@@ -3999,7 +3998,7 @@ pub const ReducedRelocations = struct {
             pointer: Site,
             site: Site,
             mode: StorageAccess,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) anyerror!ReferenceOperand {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
@@ -4017,7 +4016,7 @@ pub const ReducedRelocations = struct {
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
             pointer: Site,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
             capture: ?ProjectionBuffer,
         ) !ReferenceOperand {
@@ -4071,7 +4070,7 @@ pub const ReducedRelocations = struct {
             reference: ReferenceOperand,
             site: ?Site,
             mode: StorageAccess,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             if (reference.originProperty()) |origin| {
@@ -4567,7 +4566,7 @@ pub const ReducedRelocations = struct {
             if (std.mem.indexOfScalar(u32, inputs, address.region) == null) return error.UnsupportedStorageEstablishment;
         }
 
-        fn validateBacking(inputs: []const u32, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *std.ArrayList(DiagnosticSite), operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn validateBacking(inputs: []const u32, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const origin = reference.originProperty() orelse return requireFormalBacking(inputs, reference);
             try operations.append(arena, .{ .operation = .{ .observe_storage = .{
                 .origin = origin,
@@ -4665,7 +4664,7 @@ pub const ReducedRelocations = struct {
 
         fn appendAccessCheck(
             allocator: std.mem.Allocator,
-            sites: *std.ArrayList(DiagnosticSite),
+            sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
             site: ?Site,
             step: u32,
@@ -5037,39 +5036,33 @@ pub const ReducedRelocations = struct {
         }
     };
 
+    // Diagnostic identities participate in effect inclusion. Assign the
+    // same identity across alternatives before entering the flow worklist.
+    const Sites = std.AutoArrayHashMapUnmanaged(DiagnosticSite, void);
+
+    fn internSite(allocator: std.mem.Allocator, sites: *Sites, site: DiagnosticSite) !DiagnosticId {
+        const entry = try sites.getOrPut(allocator, site);
+        return @enumFromInt(std.math.cast(u32, entry.index) orelse return error.GraphTooLarge);
+    }
+
     fn compactDiagnostics(allocator: std.mem.Allocator, effects: []EffectSummary, sites: []const DiagnosticSite) ![]DiagnosticSite {
         if (sites.len == 0) return &.{};
-        const Remap = struct {
-            source: []const DiagnosticSite,
-            live: std.ArrayList(DiagnosticSite) = .empty,
-            index: std.AutoHashMapUnmanaged(DiagnosticSite, DiagnosticId) = .empty,
-
-            fn resolve(raw: *anyopaque, gpa: std.mem.Allocator, origin: DiagnosticId) !DiagnosticId {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                const site = self.source[@intFromEnum(origin)];
-                if (self.index.get(site)) |id| return id;
-                const id: DiagnosticId = @enumFromInt(std.math.cast(u32, self.live.items.len) orelse return error.GraphTooLarge);
-                try self.live.append(gpa, site);
-                try self.index.put(gpa, site, id);
-                return id;
-            }
-        };
-        var remap: Remap = .{ .source = sites };
-        defer remap.live.deinit(allocator);
-        defer remap.index.deinit(allocator);
+        var live: Sites = .empty;
+        defer live.deinit(allocator);
+        var remap: DiagnosticProjection = .{ .sites = &live, .source_sites = sites, .call = null };
         for (effects) |*effect| {
             if (effect.hasExclusiveRoots()) {
                 for (effect.checks.items, 0..) |check, index| {
                     const origin = check.origin orelse continue;
-                    effect.setDiagnosticOrigin(index, try Remap.resolve(&remap, allocator, origin));
+                    effect.setDiagnosticOrigin(index, try DiagnosticProjection.resolve(&remap, allocator, origin));
                 }
                 continue;
             }
-            const rebound = try effect.bindDiagnostics(allocator, .{ .context = &remap, .resolve = Remap.resolve });
+            const rebound = try effect.bindDiagnostics(allocator, .{ .context = &remap, .resolve = DiagnosticProjection.resolve });
             effect.deinit(allocator);
             effect.* = rebound;
         }
-        return remap.live.toOwnedSlice(allocator);
+        return allocator.dupe(DiagnosticSite, live.keys());
     }
 
     effect: EffectSummary,
@@ -5083,7 +5076,7 @@ pub const ReducedRelocations = struct {
 
     const InstructionStream = struct {
         operations: []const relocation.RelocationSummary.Operation,
-        sites: *std.ArrayList(DiagnosticSite),
+        sites: *Sites,
         index: usize,
         operation_site: ?Site = null,
         instructions: ?semantics.Instructions = null,
@@ -5125,34 +5118,30 @@ pub const ReducedRelocations = struct {
         }
     };
 
-    fn recordDiagnostic(allocator: std.mem.Allocator, sites: *std.ArrayList(DiagnosticSite), site: ?Site, step: u32) !DiagnosticId {
-        const origin = std.math.cast(u32, sites.items.len) orelse return error.GraphTooLarge;
-        try sites.append(allocator, .{ .operation = site, .call = null, .step = step });
-        return @enumFromInt(origin);
+    fn recordDiagnostic(allocator: std.mem.Allocator, sites: *Sites, site: ?Site, step: u32) !DiagnosticId {
+        return internSite(allocator, sites, .{ .operation = site, .call = null, .step = step });
     }
 
-    const CallDiagnostics = struct {
-        sites: *std.ArrayList(DiagnosticSite),
-        callee_sites: []const DiagnosticSite,
+    const DiagnosticProjection = struct {
+        sites: *Sites,
+        source_sites: []const DiagnosticSite,
         call: ?Site,
 
         fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, origin: DiagnosticId) anyerror!DiagnosticId {
-            const self: *CallDiagnostics = @ptrCast(@alignCast(raw));
-            var site = self.callee_sites[@intFromEnum(origin)];
+            const self: *DiagnosticProjection = @ptrCast(@alignCast(raw));
+            var site = self.source_sites[@intFromEnum(origin)];
             if (site.call == null) site.call = self.call;
-            const bound = std.math.cast(u32, self.sites.items.len) orelse return error.GraphTooLarge;
-            try self.sites.append(allocator, site);
-            return @enumFromInt(bound);
+            return internSite(allocator, self.sites, site);
         }
     };
 
-    fn bindCall(allocator: std.mem.Allocator, callee: *const ReducedRelocations, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *std.ArrayList(DiagnosticSite)) !EffectSummary {
+    fn bindCall(allocator: std.mem.Allocator, callee: *const ReducedRelocations, prefix: ?*const EffectSummary, mapping: []const relocation.Region, ports: []const Property, call_site: ?Site, sites: *Sites) !EffectSummary {
         const width = try std.math.mul(usize, mapping.len, region_width);
-        var context: CallDiagnostics = .{ .sites = sites, .callee_sites = callee.diagnostic_sites, .call = call_site };
+        var context: DiagnosticProjection = .{ .sites = sites, .source_sites = callee.diagnostic_sites, .call = call_site };
         const diagnostics: ?EffectSummary.DiagnosticBinding = if (callee.diagnostic_sites.len == 0)
             null
         else
-            .{ .context = &context, .resolve = CallDiagnostics.resolve };
+            .{ .context = &context, .resolve = DiagnosticProjection.resolve };
 
         var inline_binding: [24]u32 = undefined;
         const binding = if (width <= inline_binding.len) inline_binding[0..width] else try allocator.alloc(u32, width);
@@ -5188,7 +5177,7 @@ pub const ReducedRelocations = struct {
     }
 
     fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!ReducedRelocations {
-        var sites: std.ArrayList(DiagnosticSite) = .empty;
+        var sites: Sites = .empty;
         defer sites.deinit(allocator);
         const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, region_width));
         defer allocator.free(ports);
@@ -5208,11 +5197,11 @@ pub const ReducedRelocations = struct {
             break :loop try prefix.then(allocator, &closed);
         } else try compileSequence(allocator, operations, ports, null, null, &sites, cache, lowering);
         errdefer result.deinit(allocator);
-        const live_sites = try compactDiagnostics(allocator, (&result)[0..1], sites.items);
+        const live_sites = try compactDiagnostics(allocator, (&result)[0..1], sites.keys());
         return .{ .effect = result, .diagnostic_sites = live_sites };
     }
 
-    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, interface: ?*const EffectSummary, snapshots: ?*const Snapshots, sites: *std.ArrayList(DiagnosticSite), cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
+    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, interface: ?*const EffectSummary, snapshots: ?*const Snapshots, sites: *Sites, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         var index: usize = 0;
@@ -5403,4 +5392,27 @@ test "sparse compositional graph retains failures after the first backedge" {
     try std.testing.expectEqual(semantics.source_occupancy_step, loop.diagnostic_sites[violation].step);
     try std.testing.expectEqual([2]bool{ true, false }, occupancy);
     try std.testing.expectEqual([2]bool{ true, true }, observations);
+}
+
+test "compositional alternatives share one diagnostic identity without conflating call sites or obligations" {
+    const R = ReducedRelocations;
+    const allocator = std.testing.allocator;
+    var sites: R.Sites = .empty;
+    defer sites.deinit(allocator);
+    const origin: DiagnosticId = @enumFromInt(0);
+    var projection: R.DiagnosticProjection = .{
+        .sites = &sites,
+        .source_sites = &.{
+            .{ .operation = @enumFromInt(3), .call = null, .step = R.DiagnosticSite.read_backing_step },
+            .{ .operation = @enumFromInt(3), .call = null, .step = R.DiagnosticSite.read_generation_step },
+        },
+        .call = @enumFromInt(7),
+    };
+    const first = try R.DiagnosticProjection.resolve(&projection, allocator, origin);
+    const other_step = try R.DiagnosticProjection.resolve(&projection, allocator, @enumFromInt(1));
+    try std.testing.expect(first != other_step);
+    try std.testing.expectEqual(first, try R.DiagnosticProjection.resolve(&projection, allocator, origin));
+    projection.call = @enumFromInt(8);
+    try std.testing.expect(first != try R.DiagnosticProjection.resolve(&projection, allocator, origin));
+    try std.testing.expectEqual(@as(usize, 3), sites.count());
 }

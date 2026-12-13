@@ -2553,3 +2553,23 @@ development showed 489 alternatives at the append boundary. Bounded
 storage names alone do not control the number of paths. Investigate which
 alias and control predicates survive projection before extending this
 representation to more storage operations.
+
+### Diagnostic identity at joins
+
+Diagnostic provenance is part of the observable effect. Previously, binding
+the same check from two alternatives of a single call allocated two IDs.
+The solver correctly distinguished those IDs, but the difference came from
+traversal order. Compacting the diagnostics after closure was too late.
+
+Intern the full site (operation, call, step and deferred failure) in the
+function while lowering. Use the same projection for calls and publication.
+Predicate terms, guard order and effects still participate in inclusion.
+Sharing a diagnostic ID alone never implies equivalent checks.
+
+The append trace above dropped from 489 to 21 alternatives. Three Debug
+builds without tracing, using the same CLI and one frontend worker, took
+1.27, 1.28 and 1.29 seconds with 186,300 to 187,664 KiB peak RSS. The
+two-call case took 1.36 seconds and 200,468 KiB. Both executables passed
+the element and length checks. These are local whole-build measurements
+with frontend caching enabled. They do not establish a bound on the number
+of semantically distinct alternatives.
