@@ -1607,10 +1607,21 @@ pub const EffectSummary = struct {
                         if (source.projection != null) selected = cell;
                         break :name try builder.intern(allocator, .{ .storage_identity = cell });
                     };
-                    if ((field != null) != (selected != null)) return error.InvalidInterface;
-                    if (field) |target|
-                        try builder.write(allocator, target, .value_generation, try builder.read(allocator, selected.?, ports));
-                    for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ origin, version, if (capture) .yes else live }) |kind, value| {
+                    var saved: Observation = .{ .origin = origin, .snapshot = version };
+                    if (field) |target| {
+                        const cell = selected orelse return error.InvalidInterface;
+                        try builder.write(allocator, target, .value_generation, try builder.read(allocator, cell, ports));
+                    } else if (selected) |cell| {
+                        // A structural reference has no dedicated writer slot.
+                        // Retain both observations in the value itself.
+                        if (source.projection == null) return error.UnsupportedProjection;
+                        const parent = coordinates.get(.{ .region = source.region, .kind = .generation }) orelse return error.InvalidInterface;
+                        saved = .{
+                            .origin = try builder.intern(allocator, .{ .dependent = .{ origin, try builder.intern(allocator, .{ .storage_identity = parent }) } }),
+                            .snapshot = try builder.intern(allocator, .{ .dependent = .{ try builder.read(allocator, cell, ports), version } }),
+                        };
+                    }
+                    for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ saved.origin, saved.snapshot, if (capture) .yes else live }) |kind, value| {
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
                         try builder.write(allocator, target, kind, value);
                     }
@@ -2528,7 +2539,19 @@ pub const EffectSummary = struct {
                 .origin = versions.at(origin),
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
-            if (opaque_inputs != null) {
+            if (access.use == .observe and phase == .complete and builder.effect.nodes.items[@intFromEnum(location)] == .dependent) {
+                const parts = try observation.dependencies(&builder);
+                // Only a field version can discharge the selected part. Opaque
+                // dependencies cannot supply a field or parent access proof.
+                const field = builder.effect.nodes.items[@intFromEnum(parts[0].origin)];
+                if (field != .storage_identity or self.ports[field.storage_identity].kind != .value_generation) return error.UnsupportedInheritedAccess;
+                if (!try parts[0].validate(&builder, allocator, versions, coordinates, .{
+                    .generation = self.ports[field.storage_identity],
+                    .backing = null,
+                    .temporal = validation.temporal,
+                })) return builder.sealTerminal(allocator);
+                observation = parts[1];
+            } else if (opaque_inputs != null) {
                 const parts = try observation.dependencies(&builder);
                 if (!try parts[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
                 observation = parts[0];
@@ -9674,4 +9697,35 @@ test "compositional version and custody checks follow only the selected field af
         try std.testing.expectEqualDeep(input[2 + selected], output[15]);
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = stale }, try old.executeChecked(a, &mapping, &input, &output, 1));
     };
+}
+
+test "compositional structural copies retain the field and parent observations independently" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },          .{ .region = 0, .kind = .generation_snapshot }, .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 1, .kind = .value_generation },    .{ .region = 2, .kind = .value_generation },    .{ .region = 3, .kind = .reference_origin },
+        .{ .region = 3, .kind = .generation_snapshot }, .{ .region = 3, .kind = .backing_valid },       .{ .region = 4, .kind = .reference_origin },
+        .{ .region = 4, .kind = .generation_snapshot }, .{ .region = 4, .kind = .backing_valid },
+    };
+    const stale: DiagnosticId = @enumFromInt(0);
+    const dead: DiagnosticId = @enumFromInt(1);
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[1], .projection = ports[3] }, .destination = 3 } } },
+    } };
+    var captured = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer captured.deinit(a);
+    const token: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const live: EffectSummary.Value = .{ .boolean = true };
+    const input = [_]EffectSummary.Value{ token, token, live, token, token, .absent_observation, token, live, .absent_observation, token, live };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    for ([_]usize{ 0, 3, 4, 2 }) |changed| {
+        var checked = try captured.thenAccessInstructions(a, &.{
+            .{ .operation = .{ .property = .{ .target = ports[changed], .action = if (changed == 2) .{ .set = false } else .fresh } } },
+            .{ .operation = .{ .observe = .{ .source = .stored(3), .destination = 4 } } },
+            .{ .operation = .{ .access_observation = .{ .origin = ports[8], .use = .{ .observe = .{ .generation = ports[9], .backing = dead, .temporal = stale } } } } },
+        });
+        defer checked.deinit(a);
+        const expected: EffectSummary.Outcome = if (changed == 4) .normal else .{ .failure = if (changed == 2) dead else stale };
+        try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &.{ 0, 0, 0, 1, 2, 3, 3, 3, 4, 4, 4 }, &input, &output, 1));
+    }
 }

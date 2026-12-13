@@ -52,6 +52,24 @@ pub const ReducedRelocations = struct {
             reverse: []const Projection,
             source: ?ReferenceOperand,
             owner: ?struct { region: u32, depth: usize } = null,
+
+            fn resolveOwner(selection: *Selection, boundary: []const FlowPublication.Port) void {
+                const root = selection.source orelse return;
+                const binding = for (boundary) |port| {
+                    if (port.property.region == root.region and port.property.kind == .generation and port.projections.len == 0) break port.binding;
+                } else return;
+                for (boundary) |*port| {
+                    if (port.binding != binding or port.property.kind != .value_generation) continue;
+                    const path = port.projections[1..];
+                    if (path.len > selection.reverse.len) continue;
+                    for (path, 0..) |step, n| {
+                        if (!step.eql(selection.reverse[selection.reverse.len - n - 1])) break;
+                    } else {
+                        if (selection.owner == null or selection.owner.?.depth < path.len)
+                            selection.owner = .{ .region = port.property.region, .depth = path.len };
+                    }
+                }
+            }
         };
 
         const Slot = struct {
@@ -675,21 +693,7 @@ pub const ReducedRelocations = struct {
                         else => return err,
                     },
                 };
-                const root = selection.source orelse continue;
-                const binding = for (boundary.items) |port| {
-                    if (port.property.region == root.region and port.property.kind == .generation and port.projections.len == 0) break port.binding;
-                } else continue;
-                for (boundary.items) |*port| {
-                    if (port.binding != binding or port.property.kind != .value_generation) continue;
-                    const path = port.projections[1..];
-                    if (path.len > selection.reverse.len) continue;
-                    for (path, 0..) |step, n| {
-                        if (!step.eql(selection.reverse[selection.reverse.len - n - 1])) break;
-                    } else {
-                        if (selection.owner == null or selection.owner.?.depth < path.len)
-                            selection.owner = .{ .region = port.property.region, .depth = path.len };
-                    }
-                }
+                selection.resolveOwner(boundary.items);
             }
             slots = snapshots.coordinates.iterator();
             while (slots.next()) |entry| {
@@ -2872,9 +2876,12 @@ pub const ReducedRelocations = struct {
             switch (operand.content) {
                 .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
                 .address_of => {
-                    const reference = try resolveReference(graph, allocator, boundary, snapshots, expression, &.{});
-                    if (reference.observation.kind != .generation) return error.UnsupportedBody;
-                    try transportObservation(allocator, reference.region, reference, expression, sites, reads);
+                    const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, &.{}, false) orelse return error.UnsupportedStorageEstablishment;
+                    if (reference.observation.kind == .generation) {
+                        try transportObservation(allocator, reference.region, reference, expression, sites, reads);
+                    } else {
+                        try requireObservationAccess(allocator, reference, expression, .address, sites, reads);
+                    }
                 },
                 .struct_field_access => {
                     if (!value_shape.Value.fromType(graph, ty).observesStorage()) return error.UnsupportedBody;
@@ -2972,7 +2979,10 @@ pub const ReducedRelocations = struct {
         }
 
         fn resolveReferenceValue(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection, owner_checked: bool) !ReferenceOperand {
-            return try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, fields, owner_checked) orelse error.UnsupportedStorageEstablishment;
+            const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, fields, owner_checked) orelse return error.UnsupportedStorageEstablishment;
+            // Whole-place operations cannot substitute the containing region.
+            if (reference.projection != null) return error.UnsupportedBody;
+            return reference;
         }
 
         fn storedReference(boundary: []const FlowPublication.Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId, path: []const Projection) ?ReferenceOperand {
@@ -3006,6 +3016,27 @@ pub const ReducedRelocations = struct {
                         if (step != .dereference) return error.UnsupportedBody;
                         current = target;
                         continue;
+                    }
+                    const base = try borrowRoot(graph, current, null, .{ .allocator = allocator, .reverse = &reverse });
+                    if (base != current) {
+                        const operand = graph.node(base).content;
+                        if (operand != .binding_use) return error.UnsupportedBody;
+                        // A projection must be rooted at an actual storage port.
+                        // A snapshot alone cannot identify its container.
+                        const parent = findValuePort(boundary, operand.binding_use, &.{}, .generation) orelse return error.UnsupportedBody;
+                        var root: ReferenceOperand = .{
+                            .region = parent.property.region,
+                            .observation = snapshot(snapshots, operand.binding_use, parent.property.region),
+                        };
+                        if (reverse.items.len == 0) return root;
+                        var selection: Snapshots.Selection = .{ .base = base, .reverse = reverse.items, .source = root };
+                        selection.resolveOwner(boundary);
+                        const field = selection.owner orelse return error.UnsupportedBody;
+                        // A containing field is a lifetime bound, not the identity
+                        // of an arbitrary subobject beneath it.
+                        if (field.depth != reverse.items.len) return error.UnsupportedBody;
+                        root.projection = fieldVersion(field.region);
+                        return root;
                     }
                     const place = graph.node(target).content;
                     if (place != .binding_use) return error.UnsupportedBody;

@@ -2770,6 +2770,29 @@ test "production compositional safety requires a live opaque anchor without reti
     });
 }
 
+test "production compositional safety stores a borrowed owner field in a copied choice" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\Item := (.digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Pair := (.left: Item, .right: Item)
+        \\save := (.p: $&Pair) -> () {
+        \\    saved: ?&Item = ..some(.value = &p&.left)
+        \\    copied ::= saved
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    pair :: Pair = (.left = (.digit = 4), .right = (.digit = 2))
+        \\    save(.p = $&pair)
+        \\    status_code = 0
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "stored_field",
+        .files = &.{.{ .path = "main.rg", .code = source }},
+    }, .{}));
+}
+
 test "production compositional safety consumes only the projected owner" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
