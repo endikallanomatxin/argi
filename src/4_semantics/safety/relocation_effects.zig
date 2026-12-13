@@ -495,6 +495,7 @@ pub const ReducedRelocations = struct {
             // One private backing coordinate per establishment site, distinct
             // from the slot containing the copyable address. A repeat must
             // prove vacancy before it can renew this coordinate.
+            var staging: ?u32 = null;
             var storage_sites = body_nodes.keyIterator();
             while (storage_sites.next()) |site| {
                 const target_fn = try self.discoverTarget(&snapshots, site.*) orelse continue;
@@ -512,16 +513,16 @@ pub const ReducedRelocations = struct {
                     }
                     const callee = try self.discoverFlow(target_fn) orelse continue;
                     for (callee.outputs) |output| {
-                        if (output.property.kind == .acquisition_origin) break;
+                        if (output.property.kind != .acquisition_origin) continue;
+                        if (std.mem.indexOfScalar(Graph.GlobalBindingId, callee.results, output.binding) == null)
+                            staging = Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + graph.nodes.items.len) orelse return error.GraphTooLarge);
+                        break;
                     } else continue;
                 }
                 const region = try privateBacking(graph, site.*);
-                try appendStoragePorts(allocator, &ports, region);
-                try ports.appendSlice(allocator, &.{
-                    .{ .region = region, .kind = .acquisition_origin },
-                    .{ .region = region, .kind = .reference_origin },
-                });
+                try appendBacking(allocator, &ports, region);
             }
+            if (staging) |region| try appendBacking(allocator, &ports, region);
 
             const backing_end = ports.items.len - local_receipts;
             if (local_receipts != 0) std.mem.rotate(Property, ports.items[value_end..], local_receipts);
@@ -1119,7 +1120,7 @@ pub const ReducedRelocations = struct {
                                 if (formal.property.kind != .control) {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, selection, ownerBorrow(graph, &owner_slots, ports.items, argument));
-                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal))
+                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, reference, &selected_origins);
                                     continue;
@@ -1217,6 +1218,7 @@ pub const ReducedRelocations = struct {
                             if (selected_origins.items.len != 0) {
                                 const arena = edge_arena.allocator();
                                 const selected_call: EffectSummary.SelectedCall = .{
+                                    .staging = staging,
                                     .coordinates = try arena.dupe(u32, mapping),
                                     .origins = try arena.dupe(?Property, selected_origins.items),
                                     .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
@@ -1395,7 +1397,7 @@ pub const ReducedRelocations = struct {
                                         continue;
                                     }
                                     const reference = storedReference(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
-                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal))
+                                    if (formal.property.kind == .generation and try projectsAddress(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
                                         try validateBacking(checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
@@ -2464,6 +2466,14 @@ pub const ReducedRelocations = struct {
 
         fn privateBacking(graph: *const Graph.GlobalSemanticGraph, site: Site) !u32 {
             return Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + @as(usize, @intFromEnum(site))) orelse return error.GraphTooLarge);
+        }
+
+        fn appendBacking(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32) !void {
+            try appendStoragePorts(allocator, ports, region);
+            try ports.appendSlice(allocator, &.{
+                .{ .region = region, .kind = .acquisition_origin },
+                .{ .region = region, .kind = .reference_origin },
+            });
         }
 
         fn appendStoragePorts(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32) !void {
@@ -4565,6 +4575,14 @@ pub const ReducedRelocations = struct {
                 .validation = try observationValidation(allocator, reference, site, .observe, sites),
                 .retire = false,
             } } });
+        }
+
+        // A generation can survive solely to reflect aliasing writes. A real
+        // observation also requires backing_valid, retained by its check.
+        // Transporting a raw address alone cannot establish that guarantee.
+        fn hasBackingPort(inputs: []const FlowPublication.Port, region: u32) bool {
+            for (inputs) |input| if (input.property.region == region and input.property.kind == .backing_valid) return true;
+            return false;
         }
 
         fn projectsAddress(graph: *const Graph.GlobalSemanticGraph, port: FlowPublication.Port) !bool {

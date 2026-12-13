@@ -2519,3 +2519,37 @@ The joined-field test varies both destinations and all eight combinations
 of source and destination custody. It checks the original graph and a call
 with swapped field coordinates. The frontend still needs a stable path to
 establish the parent, check overlap and select old-value cleanup.
+
+### Replacing backing at a repeated call site
+
+A caller can pass the previous result of a site back into that site. The
+callee may read it before establishing its successor. Searching the caller
+for a spare retired region made this depend on unrelated allocation sites.
+
+For replacement through a borrowed owner, reserve one private scratch
+region in the function interface. Bind a colliding result there and apply
+the ordinary call, including vacancy and separation checks. On normal
+return the scratch region can remain vacant (including a failed acquisition).
+Otherwise the previous region must have no live backing, occupancy or
+custody. Exchange both private names throughout the graph, including
+observations and checks. This is a permutation of local names only.
+It cannot rename entry values or turn an old snapshot into a new one.
+Reject unresolved coexistence. This bounds the temporary identities for
+one replacement at a time. It does not summarize collections of live owners.
+
+Retaining a generation as a key for reflecting writes does not itself
+require a valid raw address. A backing access retains a backing check.
+When a binding has no storage identity, omit its output from the live
+roots but keep all checks and all dependencies of the remaining outputs.
+A surviving alias predicate with no target still fails composition.
+
+A Debug CLI run with one frontend worker and CAllocator grew a borrowed
+array from capacity one, checked its length and popped 1,000 values in
+reverse order. Compilation took 11.62 s and 1,457,448 KiB peak RSS.
+The inline control took 1.55 s and 232,444 KiB. A second call at another
+site raised the total to 12.97 s and 1,636,936 KiB. These are individual
+runs, including the frontend and backend. A diagnostic trace during
+development showed 489 alternatives at the append boundary. Bounded
+storage names alone do not control the number of paths. Investigate which
+alias and control predicates survive projection before extending this
+representation to more storage operations.

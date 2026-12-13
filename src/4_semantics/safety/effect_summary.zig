@@ -599,6 +599,7 @@ pub const EffectSummary = struct {
         }
 
         fn intern(self: *Builder, allocator: std.mem.Allocator, original: Node) !Id {
+            if (original == .constant) return if (original.constant) .yes else .no;
             var node = original;
             if (node == .select) {
                 const key = predicateKey(self.effect.ports, node.select);
@@ -2033,7 +2034,7 @@ pub const EffectSummary = struct {
 
         var live: ?std.DynamicBitSetUnmanaged = null;
         defer if (live) |*roots| roots.deinit(allocator);
-        if (std.mem.indexOfScalar(u32, binding, discarded_result) != null)
+        if (std.mem.indexOfScalar(u32, binding, discarded_result) != null or std.mem.indexOfScalar(u32, binding, absent_input) != null)
             live = try self.checkLocalProjection(allocator, self.ports.len, input_count, &.{}, binding);
 
         // A terminal prefix or an identity suffix leaves the prefix intact.
@@ -3186,7 +3187,7 @@ pub const EffectSummary = struct {
         if (!self.has_normal_exit) return;
         for (self.outputs.items[0..count], 0..) |output, index| {
             if (index < framed.len and framed[index]) continue;
-            if (selection) |binding| if (binding[index] == discarded_result) continue;
+            if (selection) |binding| if (binding[index] == discarded_result or binding[index] == absent_input) continue;
             try pending.append(allocator, output);
         }
     }
@@ -3406,12 +3407,22 @@ pub const EffectSummary = struct {
     }
 
     pub const SelectedCall = struct {
+        staging: ?u32 = null,
         coordinates: []const u32,
         origins: []const ?Property,
         input_count: usize,
         arguments: []const elementary.Instruction = &.{},
         continuation: []const elementary.Instruction = &.{},
         receipt_vacancy: ?DiagnosticId = null,
+
+        fn retired(allocator: std.mem.Allocator, effect: *const EffectSummary, coordinates: *const Coordinates, region: u32) !bool {
+            for ([_]Property.Kind{ .occupancy, .backing_valid, .custody }) |kind| {
+                const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
+                if (kind == .custody) return effect.exitProvesVacantCustody(allocator, port, null);
+                if (!effect.exitIsBooleanConstant(port, false)) return false;
+            }
+            unreachable;
+        }
 
         fn apply(call: SelectedCall, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
             if (call.input_count > callee.ports.len or call.origins.len != call.input_count or call.coordinates.len != callee.ports.len)
@@ -3448,9 +3459,9 @@ pub const EffectSummary = struct {
                     }
                 }
             }
-            // The previous result may now be an input. Reuse a retired
-            // private position, never a live identity. Composition still
-            // proves vacancy and separation and creates fresh generations.
+            // A replacement may still read the previous result at this site.
+            // Keep both identities distinct until the call retires one.
+            var displaced: ?u32 = null;
             for (callee.ports[call.input_count..], mapping[call.input_count..]) |result, actual| {
                 if (result.kind != .acquisition_origin or actual >= prefix.ports.len) continue;
                 const preferred = prefix.ports[actual].region;
@@ -3461,26 +3472,46 @@ pub const EffectSummary = struct {
                 const owner = prefix.interface_owner orelse return error.InvalidInterface;
                 if (owner.coordinates == null) owner.coordinates = try indexPorts(owner.lifetime.allocator, prefix.ports);
                 const coordinates = &owner.coordinates.?;
-                candidates: for (prefix.ports) |candidate| {
-                    if (candidate.kind != .acquisition_origin or !Property.isLexicalRegion(candidate.region)) continue;
-                    for (mapping) |index| {
-                        if (index < prefix.ports.len and prefix.ports[index].region == candidate.region) continue :candidates;
-                    }
-                    const custody = coordinates.get(.{ .region = candidate.region, .kind = .custody }) orelse continue;
-                    if (!try prefix.exitProvesVacantCustody(allocator, custody, null)) continue;
-                    for ([_]Property.Kind{ .occupancy, .backing_valid }) |kind| {
-                        const port = coordinates.get(.{ .region = candidate.region, .kind = kind }) orelse continue :candidates;
-                        if (!prefix.exitIsBooleanConstant(port, false)) continue :candidates;
-                    }
-                    for (callee.ports[call.input_count..], mapping[call.input_count..]) |output, *slot| {
-                        if (output.region == result.region)
-                            slot.* = coordinates.get(.{ .region = candidate.region, .kind = output.kind }) orelse return error.InvalidInterface;
-                    }
-                    break;
-                } else return error.UnsupportedStorageEstablishment;
+                const temporary = call.staging orelse return error.UnsupportedStorageEstablishment;
+                if (displaced != null) return error.UnsupportedStorageEstablishment;
+                for (mapping) |index| {
+                    if (index < prefix.ports.len and prefix.ports[index].region == temporary) return error.UnsupportedStorageEstablishment;
+                }
+                displaced = preferred;
+                for (callee.ports[call.input_count..], mapping[call.input_count..]) |output, *slot| {
+                    if (output.region == result.region)
+                        slot.* = coordinates.get(.{ .region = temporary, .kind = output.kind }) orelse return error.InvalidInterface;
+                }
             }
             var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy, if (has_symbolic) symbolic else &.{});
             defer bound.deinit(allocator);
+            if (bound.has_normal_exit) if (displaced) |previous| {
+                const temporary = call.staging.?;
+                const coordinates = &prefix.interface_owner.?.coordinates.?;
+                if (!try retired(allocator, &bound, coordinates, temporary)) {
+                    if (!try retired(allocator, &bound, coordinates, previous)) return error.UnsupportedStorageEstablishment;
+                    const permutation = try allocator.alloc(u32, bound.ports.len);
+                    defer allocator.free(permutation);
+                    for (bound.ports, permutation, 0..) |property, *slot, index| {
+                        const other = if (property.region == previous) temporary else if (property.region == temporary) previous else {
+                            slot.* = @intCast(index);
+                            continue;
+                        };
+                        slot.* = coordinates.get(.{ .region = other, .kind = property.kind }) orelse return error.InvalidInterface;
+                    }
+                    for (bound.nodes.items) |node| {
+                        const port = switch (node) {
+                            .input => |port| port,
+                            .aged_history => |age| age.port,
+                            else => continue,
+                        };
+                        if (permutation[port] != port) return error.UnsupportedStorageEstablishment;
+                    }
+                    const renamed = try bound.composeTerms(allocator, bound.ports, permutation, null, null, &.{}, null, null);
+                    bound.deinit(allocator);
+                    bound = renamed;
+                }
+            };
             if (!bound.has_normal_exit or call.continuation.len == 0) return bound.share();
             return bound.thenAccessInstructions(allocator, call.continuation);
         }
@@ -9827,4 +9858,33 @@ test "compositional origin updates survive a forwarded alias and reject competin
     var competing = try EffectSummary.publish(a, &instructions, &ports);
     defer competing.deinit(a);
     try std.testing.expectError(error.ConflictingObservationUpdates, competing.rebind(a, ports[0..2], &.{ 0, 1, 1 }));
+}
+
+test "compositional absent storage drops dead alias reflections but retains access failures" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 1, .kind = .generation },
+        .{ .region = 0, .kind = .backing_valid },
+    };
+    const renew: elementary.Instruction = .{ .operation = .{ .property = .{ .target = ports[1], .action = .fresh } } };
+    const read: elementary.Instruction = .{
+        .operation = .{ .property = .{ .target = ports[2], .action = .{ .require = true } } },
+        .diagnostic = @enumFromInt(17),
+    };
+    const binding = [_]u32{ EffectSummary.absent_input, 0, EffectSummary.absent_input };
+    for ([_]bool{ false, true }) |checked| {
+        var cursor: elementary.Instruction.Cursor = .{ .remaining = if (checked) &.{ read, renew } else &.{renew} };
+        var body = try EffectSummary.publishInstructions(allocator, &ports, &cursor);
+        defer body.deinit(allocator);
+        try std.testing.expect(body.reflectsWrites(0));
+        var result = try body.composeCall(allocator, ports[1..2], &binding, null, null, ports.len, null);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(!checked, result.has_normal_exit);
+        if (checked) {
+            try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), result.checks.items[0].origin);
+        } else {
+            try std.testing.expect(result.nodes.items[@intFromEnum(result.outputs.items[0])] == .fresh);
+        }
+    }
 }

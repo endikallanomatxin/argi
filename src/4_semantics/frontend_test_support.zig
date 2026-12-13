@@ -4668,6 +4668,55 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
     });
 }
 
+test "compositional array growth returns replacement backing through a borrowed owner" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\append := (
+        \\    .destination: $&DynamicArray#(UIntNative),
+        \\    .count: UIntNative,
+        \\    .allocator: Virtual#(Allocator)
+        \\) -> (.result: Errable#(Void, (..out_of_memory))) {
+        \\    index :: UIntNative = 0
+        \\    while index < count {
+        \\        push(destination, .value = index, .allocator = allocator)!
+        \\        index = index + 1
+        \\    }
+        \\    result = ..ok Void()
+        \\}
+        \\
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    allocator ::= Virtual#(Allocator)($&heap)
+        \\    attempt ::= DynamicArray#(UIntNative)(.allocator = allocator, .capacity = 1)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+        \\            match append(.destination = $&owner, .count = 32, .allocator = allocator) {
+        \\                ..error _ { abort }
+        \\                ..ok _ {}
+        \\            }
+        \\            i :: UIntNative = 32
+        \\            count ::= length(.self = &owner)
+        \\            if count != 32 { abort }
+        \\            while i > 0 {
+        \\                i = i - 1
+        \\                match pop(.self = $&owner) {
+        \\                    ..error _ { abort }
+        \\                    ..ok item { if item != i { abort } }
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "array_grow_through_parameter",
+        .files = &.{.{ .path = "main.rg", .code = source }},
+    }, .{}));
+}
+
 test "compositional array growth transfers backing through repeated calls and preserves all elements" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
