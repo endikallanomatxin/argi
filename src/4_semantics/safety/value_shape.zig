@@ -144,12 +144,15 @@ pub fn walk(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, 
 
 fn walkAt(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, allocator: std.mem.Allocator, path: *std.ArrayList(Projection), visitor: anytype) anyerror!void {
     const shape = describe(semantic, ty);
-    if (!try visitor.visit(ty, shape, path.items)) return;
+    // Value visitors carry branch-local context to descendants. Siblings
+    // inherit the same parent context. Pointer visitors share their state.
+    var branch = visitor;
+    if (!try branch.visit(ty, shape, path.items)) return;
     var children: Children = .{ .shape = shape };
     while (children.next(semantic)) |child| {
         try path.append(allocator, child.projection);
         defer _ = path.pop();
-        try walkAt(semantic, child.ty, allocator, path, visitor);
+        try walkAt(semantic, child.ty, allocator, path, branch);
     }
 }
 

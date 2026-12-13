@@ -1622,6 +1622,9 @@ pub const EffectSummary = struct {
                         };
                     }
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ saved.origin, saved.snapshot, if (capture) .yes else live }) |kind, value| {
+                        // A storage boundary owns its own backing validity.
+                        // Retargeting the observation never changes that storage.
+                        if (kind == .backing_valid and coordinates.contains(.{ .region = destination, .kind = .generation })) continue;
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
                         try builder.write(allocator, target, kind, value);
                     }
@@ -1994,7 +1997,9 @@ pub const EffectSummary = struct {
                     if (backing_result and slot.found_existing) return error.ConflictingBackingBindings;
                 }
             }
-            if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .acquisition_receipt) continue;
+            // An observation slot binds independently of the storage its
+            // entry value selects. Its origin and snapshot are value outputs.
+            if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .reference_origin or formal.kind == .acquisition_receipt) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -2116,7 +2121,7 @@ pub const EffectSummary = struct {
         for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
-            if (ports[port].kind == .generation_snapshot) {
+            if (ports[port].kind == .generation_snapshot or ports[port].kind == .reference_origin) {
                 // Two formal observations can be copied from the same
                 // argument. Forwarding an entry observation cannot erase
                 // an update made through another formal.
@@ -9728,4 +9733,25 @@ test "compositional structural copies retain the field and parent observations i
         const expected: EffectSummary.Outcome = if (changed == 4) .normal else .{ .failure = if (changed == 2) dead else stale };
         try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &.{ 0, 0, 0, 1, 2, 3, 3, 3, 4, 4, 4 }, &input, &output, 1));
     }
+}
+
+test "compositional origin updates survive a forwarded alias and reject competing exports" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 2, .kind = .reference_origin },
+    };
+    var instructions: InstructionList = .{};
+    defer instructions.deinit(a);
+    try instructions.emitFrom(a, ports[1], ports[0], .copy);
+    var transfer = try EffectSummary.publish(a, &instructions, &ports);
+    defer transfer.deinit(a);
+    var result = try transfer.rebind(a, ports[0..2], &.{ 0, 1, 1 });
+    defer result.deinit(a);
+    try std.testing.expectEqual(@as(?u32, 0), result.exitEntryCoordinate(1));
+    try instructions.emit(a, ports[2], .clear_observation);
+    var competing = try EffectSummary.publish(a, &instructions, &ports);
+    defer competing.deinit(a);
+    try std.testing.expectError(error.ConflictingObservationUpdates, competing.rebind(a, ports[0..2], &.{ 0, 1, 1 }));
 }

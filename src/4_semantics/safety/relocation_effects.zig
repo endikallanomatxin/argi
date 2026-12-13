@@ -836,11 +836,9 @@ pub const ReducedRelocations = struct {
                         if (block.prepared_move) |prepared| {
                             const binding = try moveBinding(graph, prepared);
                             const source = ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedReplacement);
-                            for (value_ports.items) |leaf| {
-                                if (leaf.binding == binding and leaf.property.kind != .value_occupied and leaf.property.kind != .value_custody)
-                                    return error.UnsupportedReplacement;
-                                if (leaf.binding == binding and leaf.projections.len != 0) return error.UnsupportedReplacement;
-                            }
+                            const destination = for (boundary.items) |port| {
+                                if (port.property.kind == .value_generation and port.property.region == field) break port;
+                            } else return error.UnsupportedReplacement;
                             try appendAccessCheck(allocator, &sites, &operations, prepared, DiagnosticSite.move_occupancy_step, booleanCheck(source[1].region, .value_occupied));
                             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                                 .origin = .{ .region = slot.region, .kind = .reference_origin },
@@ -850,6 +848,21 @@ pub const ReducedRelocations = struct {
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 } },
                             } } });
+                            // checkSelection proved the exact destination. Install
+                            // the prepared value's dependencies, never its referents.
+                            for (value_ports.items) |leaf| {
+                                if (leaf.binding != binding) continue;
+                                switch (leaf.property.kind) {
+                                    .value_occupied, .value_custody => if (leaf.projections.len != 0) return error.UnsupportedReplacement,
+                                    .generation_snapshot, .backing_valid => continue,
+                                    .reference_origin => {
+                                        const path = try std.mem.concat(edge_arena.allocator(), Projection, &.{ destination.projections, leaf.projections });
+                                        const target = findValuePort(boundary.items, destination.binding, path, .reference_origin) orelse return error.UnsupportedReplacement;
+                                        try transportObservation(allocator, target.property.region, .stored(leaf.property.region), prepared, &sites, &operations);
+                                    },
+                                    else => return error.UnsupportedReplacement,
+                                }
+                            }
                             try operations.append(allocator, booleanWrite(source[1], false));
                             if (self.annotations) |annotations| try annotations.recordInitialization(allocator, write_site, true);
                         }
@@ -1196,11 +1209,21 @@ pub const ReducedRelocations = struct {
                                     .input_count = formal_inputs.len,
                                 };
                                 for (alternatives) |*alternative| {
+                                    try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
                                     if (alternative.has_normal_exit) {
                                         for (formal_inputs, 0..) |formal, port| {
                                             if (alternative.exitPreservesEntry(port)) continue;
                                             if (selected_origins.items[port] != null and alternative.supportsSelectedInput(port)) {
                                                 if (formal.property.kind == .generation) {
+                                                    // Address-backed storage is validated above. Its
+                                                    // retirement closes access rather than writing a value.
+                                                    if (try projectsAddress(graph, formal)) {
+                                                        for (formal_inputs, 0..) |other, backing_port| {
+                                                            if (other.property.region == formal.property.region and other.property.kind == .backing_valid and
+                                                                alternative.exitIsBooleanConstant(backing_port, false)) break;
+                                                        } else return error.UnsupportedBody;
+                                                        continue;
+                                                    }
                                                     var ty = graph.binding(formal.binding).ty;
                                                     for (formal.projections) |step|
                                                         ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
@@ -1210,6 +1233,8 @@ pub const ReducedRelocations = struct {
                                                 }
                                                 continue;
                                             }
+                                            // Only symbolic substitutions require the selected-write proof.
+                                            if (selected_origins.items[port] == null and (formal.stored_observation or formal.property.kind != .generation_snapshot)) continue;
                                             if (formal.property.kind == .generation_snapshot) {
                                                 for (formal_inputs, 0..) |current, generation| {
                                                     if (selected_origins.items[generation] != null and
@@ -1217,12 +1242,6 @@ pub const ReducedRelocations = struct {
                                                         alternative.exitRenewsObservation(generation, port)) break;
                                                 } else return error.UnsupportedBody;
                                                 continue;
-                                            }
-                                            // The owner slot moves independently of the
-                                            // referents of its contained observations.
-                                            switch (formal.property.kind) {
-                                                .value_custody, .value_occupied, .variant_tag => continue,
-                                                else => {},
                                             }
                                             return error.UnsupportedBody;
                                         }
@@ -1321,6 +1340,7 @@ pub const ReducedRelocations = struct {
                                 defer operations.deinit(allocator);
                                 try operations.appendSlice(allocator, activation_ops.items);
                                 if (through) {
+                                    try forgetObservations(allocator, boundary.items, binding, path.items, &operations);
                                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = custody, .action = .clear_custody } } });
                                 } else if (block.cleanup != .field) {
                                     try operations.appendSlice(allocator, &clearOwner(owner.?, false));
@@ -1377,6 +1397,7 @@ pub const ReducedRelocations = struct {
                                 // Resolve stored observations only after the occupancy
                                 // guard. A moved receiver has no destructor call.
                                 var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                if (through) try forgetObservations(arena, boundary.items, binding, path.items, &retirement);
                                 if (!through and block.cleanup != .field) {
                                     try retirement.append(arena, booleanWrite(owner.?[1], false));
                                     try dischargeFields(arena, boundary.items, value_ports.items, binding, &retirement);
@@ -2204,7 +2225,9 @@ pub const ReducedRelocations = struct {
             const framed = try allocator.alloc(bool, boundary.items.len);
             defer allocator.free(framed);
             for (boundary.items, framed) |port, *slot|
-                slot.* = port.projections.len != 0 and port.property.kind == .generation_snapshot;
+                // Only a referent's temporary access snapshot is private.
+                // Replacing a stored reference publishes its snapshot with its origin.
+                slot.* = port.projections.len != 0 and port.property.kind == .generation_snapshot and !port.stored_observation;
             if (input_count != ports.items.len or std.mem.indexOfScalar(bool, framed, true) != null) {
                 const projected = effects.projectBoundary(allocator, ports.items[0..public_count], input_count, framed) catch |err| switch (err) {
                     error.OutstandingAcquisitionReceipt => return error.UnsupportedAcquisition,
@@ -2405,6 +2428,7 @@ pub const ReducedRelocations = struct {
                 // or replace the referents of its fields.
                 if (port.projections[0] != .dereference) return null;
                 if (port.property.kind == .value_custody or port.property.kind == .value_generation or try projectsAddress(graph, port)) continue;
+                if (port.stored_observation) continue;
                 for (effects) |*effect| {
                     if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
                 }
@@ -2486,6 +2510,17 @@ pub const ReducedRelocations = struct {
                     return true;
                 },
                 else => return !value_shape.containsObservation(graph, ty),
+            }
+        }
+
+        // Destruction ends the value, not its referents. Drop the
+        // observations in exactly this subtree after the destructor returns.
+        fn forgetObservations(allocator: std.mem.Allocator, layout: []const FlowPublication.Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            for (layout) |port| {
+                if (port.binding != binding or port.property.kind != .reference_origin or port.projections.len < prefix.len) continue;
+                if (FlowPublication.sameProjectionPath(prefix, port.projections[0..prefix.len]))
+                    for (referencePorts(port.property.region)[0..2]) |property|
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
             }
         }
 
@@ -2650,6 +2685,7 @@ pub const ReducedRelocations = struct {
                 boundary: *std.ArrayList(FlowPublication.Port),
                 whole_owner: bool,
                 side: ReferenceBoundary,
+                replaceable: bool = false,
 
                 fn project(self: @This(), path: []const Projection) ![]const Projection {
                     const depth: usize = switch (self.side) {
@@ -2662,7 +2698,7 @@ pub const ReducedRelocations = struct {
                     return projections;
                 }
 
-                pub fn visit(self: @This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
+                pub fn visit(self: *@This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     const leaf = value_shape.Value.fromType(self.graph, leaf_ty);
                     // The envelope can carry custody, a discriminant, both
                     // or neither. Each payload contributes its own leaves.
@@ -2685,6 +2721,7 @@ pub const ReducedRelocations = struct {
                     if (self.whole_owner and path.len != 0 and
                         path[path.len - 1] == .field and value_shape.containsCustody(self.graph, leaf_ty))
                     {
+                        self.replaceable = self.side == .through;
                         const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                         self.next_region.* += 1;
                         const projections = try self.project(path);
@@ -2724,12 +2761,16 @@ pub const ReducedRelocations = struct {
                         .{ .region = region, .kind = .read_authority },
                         .{ .region = region, .kind = .backing_valid },
                     };
-                    const properties: []const Property = if (self.side == .result or (shape != .reference and !(self.side == .through and leaf.observesStorage()))) &observation else &referent;
+                    // A replaceable field stores the observation itself. The
+                    // referent of its entry value need not survive a write.
+                    const stored = referent ++ [1]Property{observation[0]};
+                    const properties: []const Property = if (self.replaceable) &stored else if (self.side == .result or (shape != .reference and !(self.side == .through and leaf.observesStorage()))) &observation else &referent;
                     for (properties) |property| {
                         try self.ports.append(self.allocator, property);
                         try self.boundary.append(self.allocator, .{
                             .binding = self.binding,
                             .property = property,
+                            .stored_observation = self.replaceable and (property.kind == .reference_origin or property.kind == .generation_snapshot),
                             .projections = projections,
                         });
                     }
@@ -2986,8 +3027,8 @@ pub const ReducedRelocations = struct {
         }
 
         fn storedReference(boundary: []const FlowPublication.Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId, path: []const Projection) ?ReferenceOperand {
-            const port = findValuePort(boundary, binding, path, .generation) orelse
-                findValuePort(boundary, binding, path, .reference_origin) orelse
+            const port = findValuePort(boundary, binding, path, .reference_origin) orelse
+                findValuePort(boundary, binding, path, .generation) orelse
                 findValuePort(snapshots.aggregate_ports, binding, path, .reference_origin) orelse return null;
             const region = port.property.region;
             return .{
@@ -4504,7 +4545,7 @@ pub const ReducedRelocations = struct {
             // Bind the snapshot directly. Resolve the referent against the
             // reaching storage versions only if the callee needs them.
             if (reference.originProperty()) |origin| {
-                if (formal.kind != .generation_snapshot) for (inputs) |other| {
+                if (formal.kind != .generation_snapshot and !inputs[ordinal].stored_observation) for (inputs) |other| {
                     if (other.property.region != formal.region or other.property.kind != .generation) continue;
                     if (origins.items.len == 0) {
                         try origins.resize(allocator, inputs.len);
@@ -4806,6 +4847,7 @@ pub const ReducedRelocations = struct {
             binding: @import("../global/graph.zig").GlobalBindingId,
             property: Property,
             projections: []const Projection = &.{},
+            stored_observation: bool = false,
         };
 
         // Indexed in the same order as every alternative's interface.

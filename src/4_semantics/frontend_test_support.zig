@@ -4632,6 +4632,48 @@ test "compositional result projections evaluate selected arguments under lexical
     });
 }
 
+test "compositional replacement transports the new field observation inline and across a call" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.ptr: &Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Pair := (.left: Item, .right: Item)
+        \\renew := (.self: $&Pair, .fresh: &Int32) -> () {
+        \\    current ::= $&self&.left
+        \\    deinit(.self = current)
+        \\    current&= (.ptr = fresh)
+        \\}
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    next :: Int32 = 42
+    ;
+    const suffix =
+        \\    if self&.left.ptr& != 42 { abort }
+        \\    deinit(.self = $&self&.left)
+        \\    deinit(.self = $&self&.right)
+        \\})
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    old :: Int32 = 1
+        \\    pair: Pair = (.left = (.ptr = &old), .right = (.ptr = &old))
+        \\}
+    ;
+    inline for (.{
+        .{ "direct", "    current ::= $&self&.left\n    deinit(.self = current)\n    current&= (.ptr = &next)" },
+        .{ "call", "    renew(.self = self, .fresh = &next)" },
+    }) |case| {
+        const code = prefix ++ "\n" ++ case[1] ++ "\n";
+        try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+            .name = "retarget_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = code ++ suffix }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = "retarget_stale_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = code ++ "    other :: Int32\n    relocate(.source = $&next, .destination = $&other)\n" ++ suffix }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+}
+
 test "compositional replacement renews only the selected field observation" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
