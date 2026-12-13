@@ -25,8 +25,11 @@ owning case transfers cleanup obligations.
    destructors in native and VM runs. Keep both `optional nested owner`
    tests as gates. Implicit cleanup now follows the active variant through
    forwarding and extraction. The counter must read one for a present owner
-   and zero for an absent one. Explicit destruction of a projected field
-   after extraction still needs a working control for partial cleanup.
+   and zero for an absent one. Explicit field destruction after extraction
+   also runs once. The lexical field destruction test checks sibling cleanup
+   order and rejects repeated destruction, reading, writing and moving an
+   incomplete owner. A parent with its own destructor still needs a checked
+   partial-storage fallback before allowing explicit field destruction.
 3. Apply the same rules to a collection view. Establish a nonempty array,
    capture a view, call a helper that pushes in a loop and compare reading
    the saved view with taking a fresh view. Include reserved capacity.

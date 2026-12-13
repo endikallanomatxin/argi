@@ -2069,6 +2069,11 @@ test "production compositional safety guards the destructor of an optional neste
         .name = "optional_cleanup_extracted",
         .files = &.{.{ .path = "main.rg", .code = present ++ move ++ extract ++ finish }},
     }, .{}));
+    const destroy = "        match returned { ..empty { abort } ..some ~payload { deinit(.self = $&payload.value.item) } }\n";
+    try std.testing.expectEqual(@as(i128, 1), try environment.execute(.{
+        .name = "optional_cleanup_explicit",
+        .files = &.{.{ .path = "main.rg", .code = present ++ move ++ destroy ++ finish }},
+    }, .{}));
     const expire = "        other :: Int32\n        relocate($&count, $&other)\n    }\n    status_code = 0\n}";
     _ = try environment.check(.{
         .name = "optional_cleanup_expired",
@@ -3009,6 +3014,40 @@ test "production compositional safety reads a copied choice field only while its
         ) ++ "\n" ++ suffix }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
+}
+
+test "production compositional safety preserves live siblings after lexical field destruction" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.counter: $&Int32, .digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
+        \\    self&.counter& = self&.counter& * 10 + self&.digit
+        \\})
+        \\Pair := (.left: Item, .right: Item)
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    if true {
+        \\        pair :: Pair = (.left = (.counter = $&count, .digit = 4), .right = (.counter = $&count, .digit = 2))
+        \\        deinit(.self = $&pair.right)
+    ;
+    const finish = "\n    }\n    status_code = count\n}";
+    try std.testing.expectEqual(@as(i128, 24), try environment.execute(.{
+        .name = "partial_cleanup_order",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        if pair.left.digit != 4 { abort }" ++ finish }},
+    }, .{}));
+    inline for (.{
+        .{ "again", "deinit(.self = $&pair.right)", "cannot destroy a value in an empty slot" },
+        .{ "read", "digit ::= pair.right.digit", "cannot read an uninitialized value" },
+        .{ "write", "pair.right.digit = 3", "cannot write a field or element of an uninitialized value" },
+        .{ "move", "moved ::= ~pair", "cannot move a value from an empty slot" },
+    }) |case| {
+        _ = try environment.check(.{
+            .name = "partial_cleanup_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        " ++ case[1] ++ finish }},
+            .diagnostic = .{ .message = case[2] },
+        });
+    }
 }
 
 test "production compositional safety consumes only the projected owner" {
