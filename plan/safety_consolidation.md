@@ -76,12 +76,16 @@ vacancy while preserving the backing. Fixtures 174X and 181X must reach
 contract comparison at erasure. Destroying a source or transferring it
 on just one path cannot implement an unconditional relocation.
 
-Next, account for destruction as a terminal use of the consumed token at
-the caller. The current borrowed-place proof accepts retention and transfer
-only. A vacant exit alone cannot establish destruction. Follow the consumed
-token through moves, including a move into a temporary that is subsequently
-destroyed. Check that the same token cannot also reach a second receiver.
-Also address divergent entry requirements. Stored observations
+A normal destructor return consumes the current custody token. Its
+availability check also roots this terminal use in the graph. Substitution
+can resolve it to an entry token from a different position. Retention,
+transfer and destruction compete for the same token under the same guards.
+A fresh local token discharges the use during reduction. Clearing a slot
+alone cannot certify consumption. A slot used as a temporary may enter
+and exit vacant even though its generation changes. The caller must
+establish vacancy whenever no entry token from that slot is accounted for.
+
+Next, address divergent entry requirements. Stored observations
 in relocated values and borrowed layouts with indexed or conditional
 child custody still need explicit transport before they can be accepted.
 An unsupported diagnostic is not evidence that the intended check ran.

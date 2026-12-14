@@ -1466,7 +1466,6 @@ pub const ReducedRelocations = struct {
                                 break :blk leaf.property;
                             };
                             const projected = owner == null or partial;
-                            const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
                             // Every destruction has the same postcondition. A
                             // destructor call delays it until normal return.
                             var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -1486,7 +1485,13 @@ pub const ReducedRelocations = struct {
                                     .action = .copy,
                                 } } });
                             }
-                            if (block.cleanup == .finish or trivial) {
+                            if (whole and custody.kind == .custody and block.cleanup != .finish) {
+                                try retirement.append(arena, .{
+                                    .operation = .{ .property = .{ .target = custody, .action = .destroy_custody } },
+                                    .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                });
+                            }
+                            if (block.cleanup == .finish) {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try operations.appendSlice(allocator, activation_ops.items);
@@ -1562,15 +1567,7 @@ pub const ReducedRelocations = struct {
                                     try origins.resize(arena, callee.inputs.len);
                                     @memset(origins.items, null);
                                 }
-                                if (direct) {
-                                    // Destruction consumes the value, not its backing.
-                                    // The receiver must still own the resource on return.
-                                    try retirement.append(arena, .{
-                                        .operation = .{ .property = .{ .target = custody, .action = .{ .require_available = true } } },
-                                        .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
-                                    });
-                                    try retirement.append(arena, clearStorageCustody(receiver));
-                                } else try retirement.appendSlice(arena, &.{
+                                if (!direct) try retirement.appendSlice(arena, &.{
                                     booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
                                     .{ .operation = .{ .retire_storage = receiver }, .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step) },
                                 });
@@ -3808,7 +3805,9 @@ pub const ReducedRelocations = struct {
                 }
                 var source = try ValueSource.project(graph, root, path.items);
                 if (target.kind.isCustody() and path.items.len == 0 and graph.node(root).content == .choice_literal) {
-                    source = null;
+                    // A choice with its own destructor owns the envelope
+                    // even when the selected payload carries no custody.
+                    if (!@import("../global/types.zig").hasDestructor(graph, graph.binding(binding).ty)) source = null;
                     if (graph.node(root).content.choice_literal.payload) |payload| {
                         if (value_shape.containsCustody(graph, graph.node(payload).ty orelse return error.UnsupportedBody))
                             source = .{ .site = payload, .path = &.{} };
@@ -4918,7 +4917,6 @@ pub const ReducedRelocations = struct {
                 uses: ?*const Use = null,
                 outgoing: bool = false,
                 changed: bool = false,
-                emptied: bool = false,
                 renewed: bool = true,
             } = .{},
             const Use = struct {
@@ -4971,6 +4969,21 @@ pub const ReducedRelocations = struct {
                 defer {
                     for (borrowed.values()) |*place| place.flow = .{};
                 }
+                // Normal destruction is a terminal destination. Resolve
+                // the consumed token, which may have moved before the call.
+                for (effect.checks.items, 0..) |check, index| {
+                    if (!check.consumes) continue;
+                    while (true) {
+                        if (try view.consumedEntry(allocator, index)) |token| {
+                            if (token.kind != .custody) return error.UnsupportedProjection;
+                            if (borrowed.getPtr(token.region)) |source| {
+                                source.flow.outgoing = true;
+                                try source.claim(paths.allocator(), &decisions);
+                            }
+                        }
+                        if (!decisions.advance()) break;
+                    }
+                }
                 // Project each destination independently. Retaining a token
                 // and forwarding it are competing uses of that same token.
                 for (borrowed.keys(), borrowed.values()) |region, *place| {
@@ -5000,7 +5013,7 @@ pub const ReducedRelocations = struct {
                         }
                         switch (change) {
                             .preserved => try place.claim(paths.allocator(), &decisions),
-                            .vacant => place.flow.emptied = true,
+                            .vacant => {},
                             .received => |receipt| if (!receipt.renewed) {
                                 place.flow.renewed = false;
                             },
@@ -5013,7 +5026,7 @@ pub const ReducedRelocations = struct {
                     const flow = place.flow;
                     if (flow.outgoing) {
                         if (!flow.renewed or !try place.covered(allocator, &bits)) return error.UnsupportedBody;
-                    } else if (flow.emptied) return error.UnsupportedBody;
+                    }
                     if (!flow.changed) continue;
                     if (place.occupied) |required| if (required != flow.outgoing) return error.UnsupportedBody;
                     place.occupied = flow.outgoing;

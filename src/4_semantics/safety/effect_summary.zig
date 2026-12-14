@@ -151,7 +151,7 @@ pub const EffectSummary = struct {
         resolve: *const fn (*anyopaque, std.mem.Allocator, DiagnosticId) anyerror!DiagnosticId,
     };
 
-    const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null };
+    const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null, consumes: bool = false };
     const Write = struct { value: Id, previous: ?u32, next: ?u32 = null };
     const WriteOrder = struct { first: ?u32 = null, last: ?u32 = null };
     const Builder = struct {
@@ -526,6 +526,18 @@ pub const EffectSummary = struct {
             if (self.unresolved(check.operand)) return error.UnsupportedInheritedAccess;
             if (check.other) |raw_other| {
                 const other = self.followKnownDecision(raw_other);
+                // A destructor consumes the token at this point, even when
+                // an earlier check already proved availability. Keep that
+                // use rooted until substitution resolves its provenance.
+                if (check.consumes) {
+                    const token = self.effect.nodes.items[@intFromEnum(check.operand)];
+                    if (token == .fresh_custody) return true;
+                    if (token != .vacant_custody) {
+                        try self.appendCheck(allocator, check);
+                        return true;
+                    }
+                    check.consumes = false;
+                }
                 if (try self.reduceIdentityCheck(allocator, check.operand, other)) |condition| {
                     check.operand = condition;
                     check.other = null;
@@ -1889,6 +1901,17 @@ pub const EffectSummary = struct {
                     try builder.write(allocator, source, property.kind, absent);
                     try builder.write(allocator, port, property.kind, value);
                 },
+                .destroy_custody => {
+                    const vacant = try builder.intern(allocator, .vacant_custody);
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = false,
+                        .other = vacant,
+                        .origin = instruction.diagnostic,
+                        .consumes = true,
+                    })) return builder.sealTerminal(allocator);
+                    try builder.write(allocator, port, property.kind, vacant);
+                },
                 .require_available, .consume_receipt => {
                     const available = switch (operation.action) {
                         .require_available => |expected| expected,
@@ -2973,7 +2996,7 @@ pub const EffectSummary = struct {
         fn commonEntryChecks(first: *const EffectSummary, second: *const EffectSummary) usize {
             const count = @min(first.checks.items.len, second.checks.items.len);
             for (first.checks.items[0..count], second.checks.items[0..count], 0..) |left, right, index| {
-                if (left.origin != right.origin or left.expected != right.expected) return index;
+                if (left.consumes != right.consumes or left.origin != right.origin or left.expected != right.expected) return index;
                 if (!sameEntryTerm(first, left.operand, second, right.operand)) return index;
                 if (left.other) |other| {
                     if (!sameEntryTerm(first, other, second, right.other orelse return index)) return index;
@@ -3315,6 +3338,7 @@ pub const EffectSummary = struct {
     }
 
     fn hashCheck(hash: *std.hash.Wyhash, check: Check, hashes: []const u64) void {
+        std.hash.autoHash(hash, check.consumes);
         std.hash.autoHash(hash, check.expected);
         std.hash.autoHash(hash, check.origin);
         std.hash.autoHash(hash, hashes[@intFromEnum(check.operand)]);
@@ -3761,7 +3785,7 @@ pub const EffectSummary = struct {
         var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
         defer seen.deinit(allocator);
         for (self.checks.items, other.checks.items) |left, right| {
-            if (left.expected != right.expected or (left.origin == null) != (right.origin == null) or (diagnostics and left.origin != right.origin) or
+            if (left.consumes != right.consumes or left.expected != right.expected or (left.origin == null) != (right.origin == null) or (diagnostics and left.origin != right.origin) or
                 (left.other == null) != (right.other == null)) return false;
             if (left.other) |second_operand| try pending.append(allocator, .{ .left = second_operand, .right = right.other.? });
             try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
@@ -4405,6 +4429,25 @@ pub const EffectSummary = struct {
             return true;
         }
 
+        pub fn consumedEntry(self: BoundView, allocator: std.mem.Allocator, index: usize) !?Property {
+            const check = self.effect.checks.items[index];
+            std.debug.assert(check.consumes);
+            return switch (try self.leaf(check.operand, allocator) orelse return error.UnsupportedProjection) {
+                .input => |formal| self.actual(formal) orelse return error.UnsupportedProjection,
+                .fresh_custody => null,
+                else => error.UnsupportedProjection,
+            };
+        }
+
+        fn required(self: BoundView, property: Property, expected: bool) bool {
+            for (self.binding, 0..) |_, formal| {
+                const actual_property = self.actual(formal) orelse continue;
+                if (std.meta.eql(actual_property, property) and self.effect.ports[formal].kind == property.kind and
+                    self.effect.entryRequires(formal, expected)) return true;
+            }
+            return false;
+        }
+
         /// Query the post-value of a caller position. An untouched input
         /// keeps its own value. Multiple writers must agree after binding.
         pub fn post(self: BoundView, allocator: std.mem.Allocator, property: Property) !?ExitLeaf {
@@ -4449,8 +4492,14 @@ pub const EffectSummary = struct {
             if (!renewed and (version != .entry or version.entry.region != region or version.entry.kind != .generation)) return error.UnsupportedBody;
             if (state == .entry and state.entry.region == region and state.entry.kind == .occupancy and
                 token == .entry and token.entry.region == region and token.entry.kind == .custody and !renewed) return .preserved;
-            if (state != .boolean) return error.UnsupportedBody;
-            const occupied = state.boolean;
+            // A temporary can be vacant on both sides of the call and
+            // still have a renewed generation. Framing folded the known
+            // occupancy back to its input, so recover its checked value.
+            const occupied = switch (state) {
+                .boolean => |value| value,
+                .entry => |input| if (view.required(input, false)) false else if (view.required(input, true)) true else return error.UnsupportedBody,
+                else => return error.UnsupportedBody,
+            };
             if (occupied == false and token == .vacant_custody and renewed) return .vacant;
             if (occupied == true and token == .entry and token.entry.kind == .custody)
                 return .{ .received = .{ .source = token.entry.region, .renewed = renewed } };
@@ -4573,7 +4622,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_identity, .require_available, .consume_receipt, .move_receipt => @enumFromInt(self.operations.items.len),
+                .require, .require_identity, .require_available, .consume_receipt, .destroy_custody, .move_receipt => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -10058,4 +10107,41 @@ test "compositional memory frontier only commutes independent writes" {
         defer right.deinit(allocator);
         try std.testing.expectEqual(independent, try left.matchesContract(allocator, &right));
     }
+}
+
+test "compositional discharge is observable until its entry token becomes local" {
+    const allocator = std.testing.allocator;
+    const token: Property = .{ .kind = .custody, .region = 0 };
+    const ports = [_]Property{token};
+    var destroy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = token, .action = .destroy_custody } },
+        .diagnostic = @enumFromInt(0),
+    }} };
+    var sink = try EffectSummary.publishInstructions(allocator, &ports, &destroy);
+    defer sink.deinit(allocator);
+    var move: InstructionList = .{};
+    defer move.deinit(allocator);
+    try move.emit(allocator, token, .{ .require_available = true });
+    try move.emit(allocator, token, .clear_custody);
+    var empty = try EffectSummary.publish(allocator, &move, &ports);
+    defer empty.deinit(allocator);
+    try std.testing.expect(!try sink.matchesContract(allocator, &empty));
+    try std.testing.expect(sink.checks.items[0].consumes);
+
+    var repeat = try sink.then(allocator, &sink);
+    defer repeat.deinit(allocator);
+    try std.testing.expect(!repeat.has_normal_exit);
+    const live = [_]EffectSummary.Value{.{ .custody = 7 }};
+    var output: [1]EffectSummary.Value = undefined;
+    try std.testing.expect(try repeat.executeChecked(allocator, &.{0}, &live, &output, 1) == .failure);
+
+    var create: InstructionList = .{};
+    defer create.deinit(allocator);
+    try create.emit(allocator, token, .acquire_custody);
+    var local = try EffectSummary.publish(allocator, &create, &ports);
+    defer local.deinit(allocator);
+    var closed = try local.then(allocator, &sink);
+    defer closed.deinit(allocator);
+    for (closed.checks.items) |check| try std.testing.expect(!check.consumes);
+    try std.testing.expect(try closed.exitProvesVacantCustody(allocator, 0, null));
 }

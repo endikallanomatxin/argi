@@ -5745,14 +5745,13 @@ test "compositional destruction through a formal vacates the referent and preser
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     _ = try environment.check(.{
-        // Specialize both helpers for summary inspection without executing a caller.
         .name = "borrowed_destruction",
         .files = &.{.{ .path = "main.rg", .code =
         \\Resource := (.value: Int32)
         \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})
         \\retire_resource := (.resource: $&Resource) -> () { deinit(resource) }
         \\relay_resource := (.resource: $&Resource) -> () { retire_resource(resource) }
-        \\main := () -> () { if false { x ::= Resource(1) relay_resource($&x) } }
+        \\main := () -> () { x ::= Resource(1) relay_resource($&x) }
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
@@ -5789,4 +5788,65 @@ test "compositional destruction through a formal vacates the referent and preser
             }
         }.check,
     });
+}
+
+test "compositional destruction consumes the token moved into a reusable slot" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Resource := (.value: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () { drops = drops * 10 + self&.value })
+        \\destroy := (.resource: $&Resource) -> () { deinit(resource) }
+        \\relay := (.resource: $&Resource) -> () { destroy(resource) }
+        \\finish := (.source: $&Resource, .slot: $&Resource) -> () {
+        \\    relocate(source, slot)
+        \\    relay(slot)
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    {
+        \\        x ::= Resource(1)
+        \\        y ::= Resource(2)
+        \\        z ::= Resource(3)
+        \\        deinit($&y)
+        \\        finish($&x, $&y)
+    ;
+    const suffix =
+        \\    }
+        \\    if drops != 213 { status_code = 1 }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "destroy_moved",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        relocate($&z, $&y)\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "destroyed_slot_read",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        if y.value != 1 { abort }\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "value != 1" },
+    });
+}
+
+test "compositional choice retains its destructor when the payload only borrows" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "choice_envelope_cleanup",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\drops :: Int32 = 0
+        \\Handle: Type = (..left(.reference: &Int32), ..right(.reference: &Int32))
+        \\implement Deinit#(Handle) (.deinit = (.self: $&Handle) -> () { drops = drops + 1 })
+        \\forward := (.input: Handle) -> (.result: Handle) { result = ~input }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    {
+        \\        source: Int32 = 42
+        \\        handle: Handle = ..left(.reference = &source)
+        \\        moved := forward(~handle)
+        \\    }
+        \\    if drops != 1 { status_code = 1 }
+        \\}
+        }},
+    }, .{}));
 }
