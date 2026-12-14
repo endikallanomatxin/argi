@@ -1028,7 +1028,37 @@ pub const ReducedRelocations = struct {
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
                             } else null;
-                            const alternatives = callee.effects.effects.items;
+                            var alternatives = callee.effects.effects.items;
+                            var contracted: std.ArrayList(EffectSummary) = .empty;
+                            defer {
+                                for (contracted.items) |*effect| effect.deinit(allocator);
+                                contracted.deinit(allocator);
+                            }
+                            if (call_node == .virtual_call) {
+                                const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
+                                const method = graph.virtual_registries.items[@intFromEnum(dispatch.safety_methods)];
+                                const contract = method.safety_contract orelse return error.UnsupportedVirtual;
+                                const bindings = graph.function(invocation.callee).input_bindings;
+                                var updates: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer updates.deinit(allocator);
+                                // Validate every argument at entry, before an alias can
+                                // expire it. Publish the contract on normal exits only.
+                                for (contract.invalidates) |ordinal| {
+                                    if (ordinal >= bindings.len or ordinal >= arguments.len or ordinal == dispatch.self_input_index) return error.UnsupportedVirtual;
+                                    const binding = graph.binding_refs.items[bindings.start + ordinal];
+                                    const pointer = value_shape.describe(graph, graph.binding(binding).ty);
+                                    if (pointer != .reference or !value_shape.isPlainValue(graph, pointer.reference.child)) return error.UnsupportedVirtual;
+                                    const port = findValuePort(callee.inputs, binding, &.{}, .generation) orelse return error.UnsupportedVirtual;
+                                    const reference = try resolveReadReference(graph, allocator, boundary.items, &snapshots, arguments[ordinal].value, &sites, &reads, null);
+                                    try requireObservationAccess(allocator, reference, call_site, .{ .value = true }, &sites, &reads);
+                                    try updates.append(allocator, semantics.retireObservation(port.property.region));
+                                }
+                                if (updates.items.len != 0) {
+                                    try contracted.ensureTotalCapacity(allocator, alternatives.len);
+                                    for (alternatives) |*effect| contracted.appendAssumeCapacity(try effect.thenAccessInstructions(allocator, updates.items));
+                                    alternatives = contracted.items;
+                                }
+                            }
                             const formal_inputs = callee.inputs;
                             const mapping = try allocator.alloc(u32, formal_inputs.len + callee.outputs.len);
                             defer allocator.free(mapping);
@@ -4244,6 +4274,7 @@ pub const ReducedRelocations = struct {
             if (call.self_permission == .concurrent or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
+                contract.invalidates.len != 0 or contract.relocations.len != 0 or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
             if (outputs.len != 0) for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
@@ -4322,7 +4353,7 @@ pub const ReducedRelocations = struct {
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
                         !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
-                        !std.mem.eql(u8, field.name, "relocations"))
+                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                     }
@@ -4360,7 +4391,16 @@ pub const ReducedRelocations = struct {
                     for (publication.inputs, 0..) |port, coordinate| {
                         const kind = port.property.kind;
                         if (kind.isControl() or effect.exitPreservesEntry(coordinate)) continue;
-                        if (kind == .occupancy and effect.exitIsBooleanConstant(coordinate, true)) continue;
+                        // An alias reflection grants no permission of its own.
+                        // Every actual writer must pass this same loop.
+                        if (kind == .occupancy and effect.reflectsWrites(coordinate)) continue;
+                        if (kind == .occupancy and port.projections.len == 0 and effect.exitIsBooleanConstant(coordinate, true)) {
+                            for (contract.invalidates) |ordinal| {
+                                if (ordinal >= inputs.len) return error.InvalidInterface;
+                                if (inputs[ordinal] == port.binding) break;
+                            } else return error.VirtualInputNotPreserved;
+                            continue;
+                        }
                         return error.VirtualInputNotPreserved;
                     }
                 }
@@ -4724,6 +4764,7 @@ pub const ReducedRelocations = struct {
                 }
                 const local: Graph.GlobalBindingId = @enumFromInt(Property.lexicalOrdinal(actual.region));
                 if (@intFromEnum(local) >= graph.bindings.items.len) continue;
+                if (effect.framedByDistinctBindings(formal, binding)) continue;
                 const ty = graph.binding(local).ty;
                 if (wholeOwnerResult(graph, ty)) {
                     if (!effect.exitPreservesEntry(formal)) return error.UnsupportedBody;

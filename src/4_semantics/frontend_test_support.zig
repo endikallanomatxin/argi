@@ -5371,3 +5371,33 @@ test "compositional Virtual relocation requires the declared transition" {
         .diagnostic = .{ .message = "Virtual implementation does not prove the declared relocation" },
     });
 }
+
+test "compositional Virtual invalidation survives an empty implementation" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Editor#(.Participant: Type): Contract = (
+        \\    .edit: (.self: &Participant, .target: $&Int32) -> () where invalidates(target)
+        \\)
+        \\Cell := (.unused: Int32)
+        \\implement Editor#(Cell) (.edit = edit_cell)
+        \\edit_cell := (.self: &Cell, .target: $&Int32) -> () {}
+        \\main := () -> () {
+        \\    cell ::= Cell(0)
+        \\    editor ::= Virtual#(Editor)(&cell)
+        \\    target :: Int32 = 41
+        \\    previous ::= &target
+        \\    edit(&editor, $&target)
+        \\
+    ;
+    _ = try environment.check(.{
+        .name = "virtual_fresh_after_edit",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "    if target != 41 { abort }\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_stale_after_edit",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "    if previous&!= 41 { abort }\n}" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}

@@ -151,9 +151,13 @@ A successful local test cannot establish equivalence through aliases or erasure.
   operation. Identify the code it makes redundant in the same change.
   Keep independent concrete oracles. Migrate tests that still depend on
   legacy inference before deleting their last useful assertions.
-- Separate frontend acceptance from graph inspection. In particular,
-  the two Virtual failures can hide later assertions in older relocation
-  tests. Check the underlying operations without erasure as well.
+- Separate frontend acceptance from graph inspection. The Virtual
+  relocation fixture still stops at cleanup before its graph assertions.
+  Keep the independent descriptor checks for missing and reversed moves.
+  Direct invalidation of plain inputs now checks all arguments before
+  retiring generations on normal return, including for an empty method.
+  Field dispatch through access-only contracts, receiver domains and
+  conditional outcomes still need a general contract application path.
 - Keep cleanup activation, call argument snapshots, replacement plans,
   proof invalidation and codegen annotations consistent with the new
   checker. Recheck persistent sessions after failed submissions and edits.

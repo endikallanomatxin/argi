@@ -4124,7 +4124,20 @@ pub const EffectSummary = struct {
         while (node == .select) {
             const edge = node.select;
             if (edge.control or edge.relation != .identity or edge.read != port or edge.write == port or
-                self.ports[edge.write].kind != self.ports[port].kind or self.outputs.items[edge.write] != edge.value) return null;
+                self.ports[edge.write].kind != self.ports[port].kind) return null;
+            // Reaching this hit rules out all earlier identity tests. The
+            // producer aliases the reader here, so those misses also hold
+            // for its final value, even after subsequent conditional writes.
+            var value = self.outputs.items[edge.write];
+            var prior = root;
+            while (value != edge.value) {
+                const previous = self.nodes.items[@intFromEnum(prior)];
+                if (previous != .select or previous.select.write == edge.write) return null;
+                prior = previous.select.fallback;
+                const current = self.nodes.items[@intFromEnum(value)];
+                if (current != .select or current.select.control or current.select.relation != .identity or current.select.read != edge.write) return null;
+                if (current.select.write == previous.select.write) value = current.select.fallback;
+            }
             node = self.nodes.items[@intFromEnum(edge.fallback)];
         }
         if (node != .input or node.input != port) return null;
@@ -4133,6 +4146,24 @@ pub const EffectSummary = struct {
 
     pub fn reflectsWrites(self: *const EffectSummary, port: usize) bool {
         return self.reflections(port) != null;
+    }
+
+    /// A caller-local slot cannot alias another bound coordinate. An
+    /// unresolved producer still needs the ordinary selection check.
+    pub fn framedByDistinctBindings(self: *const EffectSummary, port: usize, binding: []const u32) bool {
+        var writes = self.reflections(port) orelse return false;
+        while (writes.next()) |producer| {
+            if (producer >= binding.len) return false;
+            if (binding[producer] == discarded_result) {
+                var nested = self.reflections(producer) orelse return false;
+                while (nested.next()) |writer| {
+                    if (writer >= binding.len or binding[writer] == discarded_result or binding[writer] == binding[port]) return false;
+                }
+                continue;
+            }
+            if (binding[producer] == binding[port]) return false;
+        }
+        return true;
     }
 
     fn framedBySelection(self: *const EffectSummary, port: usize, binding: []const u32) bool {
@@ -9721,4 +9752,38 @@ test "compositional lifetime projection is idempotent and preserves the entry sn
     var check = try EffectSummary.publishInstructions(a, &ports, &compare);
     defer check.deinit(a);
     try std.testing.expectError(error.UnsupportedInheritedAccess, twice.then(a, &check));
+}
+
+test "compositional reflection preserves last writer across late aliasing" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+        .{ .region = 2, .kind = .occupancy },
+    };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .set = true } } } },
+    } };
+    var effect = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer effect.deinit(a);
+    try std.testing.expect(effect.reflectsWrites(2));
+    try std.testing.expect(!effect.reflectsWrites(0));
+    try std.testing.expect(!effect.framedByDistinctBindings(2, &.{ 0, 1, 0 }));
+    try std.testing.expect(!effect.framedByDistinctBindings(2, &.{ 0, EffectSummary.discarded_result, 2 }));
+    const closure: EffectSummary.Closure = .{ .effects = .fromOwnedSlice((&effect)[0..1]) };
+    var projected = try closure.projectUnusedInputs(a, ports[0..2]);
+    defer projected.deinit(a);
+    var restored = try projected.effects.items[0].rebind(a, &ports, &.{ 0, 1 });
+    defer restored.deinit(a);
+    for ([_][3]u32{ .{ 0, 1, 2 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 0, 0 }, .{ 0, 0, 2 } }) |regions| {
+        for ([_]bool{ false, true }) |initial| {
+            var result: [3]bool = undefined;
+            try std.testing.expectEqual(null, restored.apply(&regions, &@as([3]bool, @splat(initial)), &result));
+            for (regions, result) |region, actual| {
+                const expected = if (region == regions[1]) true else if (region == regions[0]) false else initial;
+                try std.testing.expectEqual(expected, actual);
+            }
+        }
+    }
 }
