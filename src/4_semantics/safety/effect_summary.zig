@@ -4323,7 +4323,12 @@ pub const EffectSummary = struct {
                 const node = self.effect.nodes.items[@intFromEnum(id)];
                 if (node != .select) return node;
                 const edge = node.select;
-                if (edge.control) return null;
+                if (edge.control) {
+                    if (edge.read >= self.binding.len) return null;
+                    const choice = boundControl(self.binding[edge.read]) orelse return null;
+                    id = if (choice == .yes) edge.value else edge.fallback;
+                    continue;
+                }
                 const a = self.actual(edge.read) orelse return null;
                 const b = self.actual(edge.write) orelse return null;
                 if (a.region != b.region and !(Property.isLexicalRegion(a.region) and Property.isLexicalRegion(b.region))) return null;

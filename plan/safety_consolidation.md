@@ -45,6 +45,14 @@ Elementary writes and composed post-values use the same memory frontier.
 A proven separation permits adjacent definitions to commute. An unknown
 alias preserves their order. Earlier checks retain their captured terms.
 
+Each reachable normal exit must conserve custody independently. Two
+permutations can use the same cleanup annotation when every place agrees
+on its transition. The summary retains the actual source on each path.
+The VM checks a literal control and a runtime branch with two possible
+permutations. A path that returns before transferring requires conditional
+cleanup and is rejected explicitly. Unresolved control terms inside a
+single factored ownership output still need a symbolic projection.
+
 Next, handle different cleanup across normal exits. Stored observations
 in relocated values and borrowed layouts with indexed or conditional
 child custody still need explicit transport before they can be accepted.

@@ -5604,3 +5604,62 @@ test "compositional place transfer preserves child custody through helper calls"
         });
     }
 }
+
+test "compositional cleanup projects custody after checking each normal exit" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Resource := (.value: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Resource) (
+        \\    .deinit = (.self: $&Resource) -> () {
+        \\        drops = drops * 10 + self&.value
+        \\    }
+        \\)
+        \\route := (.swap: Bool, .a: $&Resource, .b: $&Resource, .c: $&Resource, .d: $&Resource) -> () {
+    ;
+    const swapped =
+        \\        relocate(a, d)
+        \\        relocate(b, c)
+    ;
+    const rest =
+        \\    } else {
+        \\        relocate(a, c)
+        \\        relocate(b, d)
+        \\    }
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    {
+        \\        a ::= Resource(1)
+        \\        b ::= Resource(2)
+        \\        c ::= Resource(3)
+        \\        d ::= Resource(4)
+        \\        deinit($&c)
+        \\        deinit($&d)
+        \\        route(true, $&a, $&b, $&c, $&d)
+        \\        if c.value != 2 { status_code = 1 }
+        \\        if d.value != 1 { status_code = 2 }
+        \\    }
+        \\    if drops != 3412 { status_code = 3 }
+        \\}
+    ;
+    const transfers = swapped ++ "\n" ++ rest;
+    const code = prefix ++ "\n    if swap {\n" ++ transfers;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_route",
+        .files = &.{.{ .path = "main.rg", .code = code }},
+    }, .{}));
+    // The branch depends on runtime data. Its two custody permutations
+    // have identical cleanup flags even before the condition is known.
+    const dynamic = prefix ++ "\n    if a&.value == 1 {\n";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_dynamic_route",
+        .files = &.{.{ .path = "main.rg", .code = dynamic ++ transfers }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "owner_incompatible_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = dynamic ++ "        return\n" ++ rest }},
+        .diagnostic = .{ .message = "compositional safety does not yet support calls that require different cleanup flags on different return paths", .marker = "route(true" },
+    });
+}
