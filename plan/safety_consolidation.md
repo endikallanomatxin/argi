@@ -21,9 +21,16 @@ and derives cleanup from the net change. The VM also checks a helper which
 refills its first source through a different argument. A failed separation
 obligation rules out normal cleanup while remaining in the composed graph.
 
-Next, bind saved observations to the same places without recreating current
-state or renewing old aliases. Verify 178 and 182X together. Payload leaves
-and differing cleanup across normal exits still require separate evidence.
+[178](../tests/feature_tests/polymorphism/178_virtual_relocates_aliases/main.rg)
+uses saved aliases in both backends. [182X](../tests/feature_tests/polymorphism/182X_virtual_relocates_old_reference/main.rg)
+reaches the stale field read. Addressable owner positions come from the
+value layout. Direct borrows and saved aliases select that same position
+with distinct observation inputs. Local and by-value moves expire prior
+field observations, including copies.
+
+Next, account for independently owned children and different cleanup
+across normal exits. Check that the selected field expires while a sibling
+remains usable. A whole-envelope transfer alone cannot certify either.
 An unsupported diagnostic is not evidence that the intended check ran.
 
 ### Acceptance sequence

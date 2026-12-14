@@ -5477,3 +5477,48 @@ test "compositional cleanup follows custody when a helper refills its first sour
         }},
     }, .{}));
 }
+
+test "compositional saved borrows retain their own generations across an owner transfer" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    var status: i128 = undefined;
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/178_virtual_relocates_aliases", null, .{ .limits = .{}, .result = &status }, null);
+    try std.testing.expectEqual(@as(i128, 0), status);
+    _ = try environment.checkModule(allocator, "tests/feature_tests/polymorphism/182X_virtual_relocates_old_reference", .{
+        .message = "reference observes an expired storage generation",
+        .marker = "previous&",
+    });
+}
+
+test "compositional field snapshots expire on both local and by-value moves" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (
+        \\    .deinit = (.self: $&Owner) -> () {}
+        \\)
+        \\forward := (.value: Owner) -> (.result: Owner) {
+        \\    result = ~value
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    source ::= Owner(42)
+        \\    view := &source.number
+        \\    saved := view
+    ;
+    inline for (.{ "~source", "forward(~source)" }, 0..) |rhs, index| {
+        const move = "\n    target ::= " ++ rhs;
+        const read = "\n    status_code = saved&";
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = std.fmt.comptimePrint("read_before_move_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ read ++ move ++ "\n}" }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("read_after_move_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ move ++ read ++ "\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "saved&" },
+        });
+    }
+}
