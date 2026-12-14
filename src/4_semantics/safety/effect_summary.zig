@@ -4151,19 +4151,27 @@ pub const EffectSummary = struct {
     /// A caller-local slot cannot alias another bound coordinate. An
     /// unresolved producer still needs the ordinary selection check.
     pub fn framedByDistinctBindings(self: *const EffectSummary, port: usize, binding: []const u32) bool {
-        var writes = self.reflections(port) orelse return false;
-        while (writes.next()) |producer| {
-            if (producer >= binding.len) return false;
-            if (binding[producer] == discarded_result) {
-                var nested = self.reflections(producer) orelse return false;
+        if (!self.has_normal_exit or !self.ports[port].kind.followsStorageAlias()) return false;
+        var node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
+        if (node != .select) return false;
+        while (node == .select) {
+            const edge = node.select;
+            if (edge.control or edge.relation != .identity or edge.read != port or edge.write >= binding.len or
+                self.ports[edge.write].kind != self.ports[port].kind) return false;
+            if (binding[edge.write] == discarded_result) {
+                if (self.outputs.items[edge.write] != edge.value) return false;
+                var nested = self.reflections(edge.write) orelse return false;
                 while (nested.next()) |writer| {
                     if (writer >= binding.len or binding[writer] == discarded_result or binding[writer] == binding[port]) return false;
                 }
-                continue;
-            }
-            if (binding[producer] == binding[port]) return false;
+            } else if (binding[edge.write] == binding[port]) return false;
+            node = self.nodes.items[@intFromEnum(edge.fallback)];
         }
-        return true;
+        return switch (node) {
+            .input => |entry| entry == port,
+            .constant => |value| self.entryRequires(port, value),
+            else => false,
+        };
     }
 
     fn framedBySelection(self: *const EffectSummary, port: usize, binding: []const u32) bool {
@@ -4198,9 +4206,13 @@ pub const EffectSummary = struct {
         if (!self.has_normal_exit or !self.ports[port].kind.isBoolean()) return false;
         const output = self.outputs.items[port];
         if (output != .yes and output != .no) return false;
+        return self.entryRequires(port, output == .yes);
+    }
+
+    fn entryRequires(self: *const EffectSummary, port: usize, value: bool) bool {
         for (self.checks.items) |check| {
             const operand = self.nodes.items[@intFromEnum(check.operand)];
-            if (check.other == null and check.expected == (output == .yes) and operand == .input and operand.input == port)
+            if (check.other == null and check.expected == value and operand == .input and operand.input == port)
                 return true;
         }
         return false;
@@ -9785,5 +9797,37 @@ test "compositional reflection preserves last writer across late aliasing" {
                 try std.testing.expectEqual(expected, actual);
             }
         }
+    }
+}
+
+test "compositional lexical frame requires evidence for a constant alias miss" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+    };
+    for ([_]bool{ false, true }) |checked| {
+        var effect = build: {
+            var builder = try EffectSummary.Builder.init(a, &ports, null);
+            errdefer builder.effect.deinit(a);
+            defer builder.deinitScratch(a);
+            if (checked) {
+                const entry = try builder.intern(a, .{ .input = 0 });
+                try std.testing.expect(try builder.recordCheck(a, .{ .operand = entry, .expected = true, .origin = @enumFromInt(0) }));
+            }
+            const output = try builder.intern(a, .{ .select = .{
+                .read = 0,
+                .write = 1,
+                .value = .no,
+                .fallback = .yes,
+            } });
+            try builder.appendOutput(a, output);
+            try builder.appendOutput(a, .no);
+            break :build try builder.seal(a);
+        };
+        defer effect.deinit(a);
+        try std.testing.expectEqual(checked, effect.framedByDistinctBindings(0, &.{ 0, 1 }));
+        try std.testing.expect(!effect.framedByDistinctBindings(0, &.{ 0, 0 }));
+        try std.testing.expect(!effect.framedByDistinctBindings(0, &.{ 0, EffectSummary.discarded_result }));
     }
 }
