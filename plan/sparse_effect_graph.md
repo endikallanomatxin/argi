@@ -77,6 +77,14 @@ expose the reaching state, including vacancy. Ending a borrow ends the
 grant. It cannot reset the contents or manufacture a new generation of
 the referent. End storage when its actual lifetime ends.
 
+Field observations depend on both the enclosing generation and the
+selected owner's version. Destroying a field ends the value in that
+position and advances its version. The operand used to destroy it may
+still select the vacant position for initialization. Reading it requires
+live contents. Older copies retain their previous version, and unrelated
+siblings retain their own custody and version. Destruction of the parent
+ends all such observations, even if a field version still compares equal.
+
 A callee publishes changes to its symbolic inputs. Connect evaluated
 arguments before deciding which caller slots change. For two moves,
 the second destination may alias the first source. The first source's

@@ -53,14 +53,11 @@ pub const ReducedRelocations = struct {
             source: ?ReferenceOperand,
             owner: ?struct { region: u32, depth: usize } = null,
 
-            fn resolveOwner(selection: *Selection, boundary: []const FlowPublication.Port) void {
+            fn resolveOwner(selection: *Selection, layout: []const FlowPublication.Port) void {
                 const root = selection.source orelse return;
-                const binding = for (boundary) |port| {
-                    if (port.property.region == root.region and port.property.kind == .generation and port.projections.len == 0) break port.binding;
-                } else return;
-                for (boundary) |*port| {
-                    if (port.binding != binding or port.property.kind != .value_generation) continue;
-                    const path = port.projections[1..];
+                const parent = FlowPublication.Port.placeRoot(layout, root.region) orelse return;
+                for (layout) |port| {
+                    const path = port.ownedPath(parent.binding, parent.property.kind == .generation) orelse continue;
                     if (path.len > selection.reverse.len) continue;
                     for (path, 0..) |step, n| {
                         if (!step.eql(selection.reverse[selection.reverse.len - n - 1])) break;
@@ -702,11 +699,6 @@ pub const ReducedRelocations = struct {
                     if (place != .binding_use) continue;
                     const region = ownerRegion(&.{}, value_ports.items, place.binding_use) orelse continue;
                     if (!Property.isLexicalRegion(region)) continue;
-                    // Independent child owners require their own version.
-                    for (value_ports.items) |leaf| {
-                        if (leaf.binding == place.binding_use and leaf.property.kind == .value_custody)
-                            return error.UnsupportedProjection;
-                    }
                     break :blk ReferenceOperand{ .region = region, .observation = .{ .region = region, .kind = .generation } };
                 } else null;
                 const selection = try paths.allocator().create(Snapshots.Selection);
@@ -719,7 +711,7 @@ pub const ReducedRelocations = struct {
                         else => return err,
                     },
                 };
-                selection.resolveOwner(boundary.items);
+                selection.resolveOwner(if (lexical != null) value_ports.items else boundary.items);
             }
             slots = snapshots.coordinates.iterator();
             while (slots.next()) |entry| {
@@ -1403,6 +1395,7 @@ pub const ReducedRelocations = struct {
                                 self.failure = .{ .function = function, .site = cleanup_site.operation };
                                 return cleanup_site.deferred.?;
                             }
+                            var retiring_slot: ?Snapshots.Slot = null;
                             if (explicit) {
                                 const arguments = try selectedCallArguments(graph, cleanup.input.?, graph.function(cleanup.deinit_fn.?).input);
                                 const operand = arguments[0].value;
@@ -1412,6 +1405,7 @@ pub const ReducedRelocations = struct {
                                     try path.append(arena, .dereference);
                                     const parent = if (snapshots.atOperand(graph, operand)) |slot| observed: {
                                         try checkSelection(allocator, slot, statement, &sites, &activation_ops);
+                                        retiring_slot = slot;
                                         break :observed try slot.observed();
                                     } else try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
                                     if (parent.originProperty() != null) return error.UnsupportedCleanup;
@@ -1445,18 +1439,31 @@ pub const ReducedRelocations = struct {
                             };
                             const projected = through or partial;
                             const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
+                            // Every destruction has the same postcondition. A
+                            // destructor call delays it until normal return.
+                            var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            const whole = !projected and block.cleanup != .field;
+                            if (whole or owner_path.len != 0)
+                                try retireSubtree(arena, boundary.items, value_ports.items, binding, owner_path, &retirement);
+                            if (whole) try vacate(arena, &retirement, owner.?[1]);
+                            // The selecting operand now names the vacant position.
+                            // Reads still require custody. Earlier copies keep their
+                            // old version, including copies made by the destructor.
+                            if (retiring_slot) |writer| {
+                                const field = writer.selection.?.owner orelse return error.UnsupportedProjection;
+                                if (field.region != custody.region) return error.UnsupportedProjection;
+                                try retirement.append(arena, .{ .operation = .{ .property = .{
+                                    .target = fieldVersion(writer.region),
+                                    .source = fieldVersion(field.region),
+                                    .action = .copy,
+                                } } });
+                            }
                             if (block.cleanup == .finish or trivial) {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
                                 try operations.appendSlice(allocator, activation_ops.items);
-                                if (projected) {
-                                    try forgetObservations(allocator, boundary.items, binding, path.items, &operations);
-                                    try forgetObservations(allocator, value_ports.items, binding, path.items, &operations);
-                                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = custody, .action = .clear_custody } } });
-                                } else if (block.cleanup != .field) {
-                                    try clearOwner(allocator, &operations, owner.?);
-                                    try dischargeFields(allocator, boundary.items, value_ports.items, binding, &operations);
-                                }
+                                try operations.appendSlice(allocator, retirement.items);
+                                if (whole) try operations.append(allocator, .{ .operation = .{ .property = .{ .target = custody, .action = .clear_custody } } });
                                 if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -1524,17 +1531,6 @@ pub const ReducedRelocations = struct {
                                 if (origins.items.len == 0) {
                                     try origins.resize(arena, callee.inputs.len);
                                     @memset(origins.items, null);
-                                }
-                                // Resolve stored observations only after the occupancy
-                                // guard. A moved receiver has no destructor call.
-                                var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                if (projected) {
-                                    try forgetObservations(arena, boundary.items, binding, path.items, &retirement);
-                                    try forgetObservations(arena, value_ports.items, binding, path.items, &retirement);
-                                }
-                                if (!projected and block.cleanup != .field) {
-                                    try vacate(arena, &retirement, owner.?[1]);
-                                    try dischargeFields(arena, boundary.items, value_ports.items, binding, &retirement);
                                 }
                                 if (direct) {
                                     // Destruction consumes the value, not its backing.
@@ -2752,22 +2748,23 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        // Destruction ends the value, not its referents. Drop the
-        // observations in exactly this subtree after the destructor returns.
-        fn forgetObservations(allocator: std.mem.Allocator, layout: []const FlowPublication.Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            for (layout) |port| {
-                if (port.binding != binding or port.property.kind != .reference_origin or port.projections.len < prefix.len) continue;
-                if (FlowPublication.sameProjectionPath(prefix, port.projections[0..prefix.len]))
-                    for (referencePorts(port.property.region)[0..2]) |property|
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
-            }
-        }
-
-        fn dischargeFields(allocator: std.mem.Allocator, inputs: []const FlowPublication.Port, values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        // A subtree loses its contents and field versions together.
+        // References stored inside it do not own their referents.
+        fn retireSubtree(allocator: std.mem.Allocator, inputs: []const FlowPublication.Port, values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             for ([_][]const FlowPublication.Port{ inputs, values }) |layout| {
                 for (layout) |port| {
-                    if (port.binding != binding or port.property.kind != .value_custody or port.projections.len == 0) continue;
-                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_custody } } });
+                    if (port.binding != binding or port.projections.len == 0 or port.projections.len < prefix.len or
+                        !FlowPublication.sameProjectionPath(prefix, port.projections[0..prefix.len])) continue;
+                    switch (port.property.kind) {
+                        .reference_origin => for (referencePorts(port.property.region)[0..2]) |property| {
+                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
+                        },
+                        .value_custody => {
+                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_custody } } });
+                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = fieldVersion(port.property.region), .action = .fresh } } });
+                        },
+                        else => {},
+                    }
                 }
             }
         }
@@ -4138,9 +4135,7 @@ pub const ReducedRelocations = struct {
             const indirect = value_shape.describe(graph, ty) == .reference;
             const child = if (indirect) value_shape.projectedType(graph, ty, .dereference) orelse return error.UnsupportedBody else ty;
             fields: for (boundary) |leaf| {
-                if (leaf.binding != binding or leaf.property.kind != .value_custody or leaf.projections.len == 0) continue;
-                if (indirect and (leaf.projections.len < 2 or leaf.projections[0] != .dereference)) continue;
-                const member = leaf.projections[@intFromBool(indirect)..];
+                const member = leaf.ownedPath(binding, indirect) orelse continue;
                 // An unselected variant carries no positive custody obligation.
                 // Its fields are checked on the extracted owner instead.
                 if (!indirect) for (member) |projection| {
@@ -4175,12 +4170,11 @@ pub const ReducedRelocations = struct {
             _ = try StorageOperand.resolvePlace(graph, site, capture);
             const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations, capture);
             try requireObservationAccess(allocator, reference, site, .{ .value = writable }, sites, operations);
-            for (boundary) |root| {
-                if (root.property.region != reference.region or root.property.kind != .generation or root.projections.len != 0) continue;
-                std.mem.reverse(Projection, path.items);
-                try requireIntact(allocator, graph, boundary, snapshots.atOperand(graph, pointer), root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
-                break;
-            }
+            const lexical = Property.isLexicalRegion(reference.region);
+            const layout = if (lexical) snapshots.aggregate_ports else boundary;
+            const root = FlowPublication.Port.placeRoot(layout, reference.region) orelse return;
+            std.mem.reverse(Projection, path.items);
+            try requireIntact(allocator, graph, layout, snapshots.atOperand(graph, pointer), root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
         }
 
         fn requireObservationAccess(
@@ -5305,6 +5299,23 @@ pub const ReducedRelocations = struct {
             property: Property,
             projections: []const Projection = &.{},
             stored_observation: bool = false,
+
+            fn placeRoot(layout: []const Port, region: u32) ?Port {
+                const kind: Property.Kind = if (Property.isLexicalRegion(region)) .occupancy else .generation;
+                for (layout) |port| {
+                    if (port.property.region == region and port.property.kind == kind and port.projections.len == 0) return port;
+                }
+                return null;
+            }
+
+            // Express a field relative to the selected place, skipping
+            // the pointer slot when a parameter denotes its referent.
+            fn ownedPath(self: Port, binding: Graph.GlobalBindingId, indirect: bool) ?[]const Projection {
+                if (self.binding != binding or self.property.kind != .value_custody) return null;
+                if (indirect and (self.projections.len < 2 or self.projections[0] != .dereference)) return null;
+                if (self.projections.len == 0) return null;
+                return self.projections[@intFromBool(indirect)..];
+            }
         };
 
         // Indexed in the same order as every alternative's interface.

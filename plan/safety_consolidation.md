@@ -28,9 +28,12 @@ value layout. Direct borrows and saved aliases select that same position
 with distinct observation inputs. Local and by-value moves expire prior
 field observations, including copies.
 
-Next, account for independently owned children and different cleanup
-across normal exits. Check that the selected field expires while a sibling
-remains usable. A whole-envelope transfer alone cannot certify either.
+Local and borrowed fields use the same custody paths. Destruction retires
+the selected subtree on normal return. Keep both controls for a saved
+sibling and a stale child, plus the failed write through an older copy
+after destruction. Next, bind transfers involving independently owned
+children and different cleanup across normal exits. A whole-envelope
+transfer alone cannot certify either.
 An unsupported diagnostic is not evidence that the intended check ran.
 
 ### Acceptance sequence
@@ -55,10 +58,10 @@ An unsupported diagnostic is not evidence that the intended check ran.
    in a separate control. Run the
    neighboring negative fixtures 174X–177X, 181X and 182X. A rejection
    must reach the intended obligation.
-4. **Remove duplication.** Replace the occupied temporary in `ownerBorrow`
-   and the preservation-only restriction in `verifyBorrowedRecordEffects`
-   as the graph assumes their responsibilities. Review `owner_slots`,
-   `openReceiver` and the separate cleanup path. Retain checks for
+4. **Remove duplication.** Use the same place binding for addressed
+   by-value parameters. Keep the private parameter slot distinct from
+   caller storage. Derive conditional cleanup from bound effects alongside
+   unconditional transfers. Retain checks for
    incomplete aggregates, inactive payloads and borrowed children.
    Reject a design that needs a second interpreter of owner transitions
    to emit cleanup flags.

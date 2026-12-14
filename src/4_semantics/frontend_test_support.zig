@@ -3018,7 +3018,7 @@ test "production compositional safety reads a copied choice field only while its
             \\    pair: Pair = (.left = (.digit = 42), .right = (.digit = 2))
             \\}
         ) }},
-        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
     _ = try environment.check(.{
         .name = "stored_field_reinitialized",
@@ -3044,14 +3044,17 @@ test "production compositional safety preserves live siblings after lexical fiel
         \\    count :: Int32 = 0
         \\    if true {
         \\        pair :: Pair = (.left = (.counter = $&count, .digit = 4), .right = (.counter = $&count, .digit = 2))
+        \\        left_view := &pair.left.digit
+        \\        right_view := &pair.right.digit
         \\        deinit(.self = $&pair.right)
     ;
     const finish = "\n    }\n    status_code = count\n}";
     try std.testing.expectEqual(@as(i128, 24), try environment.execute(.{
         .name = "partial_cleanup_order",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        if pair.left.digit != 4 { abort }" ++ finish }},
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        if pair.left.digit != 4 { abort }\n        if left_view&!= 4 { abort }" ++ finish }},
     }, .{}));
     inline for (.{
+        .{ "stale", "digit ::= right_view&", "reference observes an expired storage generation" },
         .{ "again", "deinit(.self = $&pair.right)", "cannot destroy a value in an empty slot" },
         .{ "read", "digit ::= pair.right.digit", "cannot read an uninitialized value" },
         .{ "write", "pair.right.digit = 3", "cannot write a field or element of an uninitialized value" },
@@ -3109,7 +3112,7 @@ test "production compositional safety consumes only the projected owner" {
     _ = try environment.check(.{
         .name = "destroy_again_through_original_borrow",
         .files = &.{.{ .path = "main.rg", .code = destroy_copy ++ "    deinit(.self = alias)\n" ++ suffix }},
-        .diagnostic = .{ .message = "cannot destroy a value in an empty slot" },
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
     inline for (.{
         .{ "again", "deinit(.self = $&self&.left)", "cannot destroy a value in an empty slot" },
@@ -3130,7 +3133,7 @@ test "production compositional safety consumes only the projected owner" {
         _ = try environment.check(.{
             .name = "field_cleanup_borrowed_" ++ borrow[0],
             .files = &.{.{ .path = "main.rg", .code = declaration ++ "\n    alias ::= " ++ borrow[1] ++ "self&.left" ++ use_projection }},
-            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
         });
     }
     inline for (.{
@@ -5150,7 +5153,7 @@ test "compositional replacement renews only the selected field observation" {
 test "compositional copies retain the version observed by their immediate source" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
-    const prefix =
+    const vacant =
         \\Item := (.digit: Int32)
         \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
         \\Pair := (.left: Item, .right: Item)
@@ -5159,8 +5162,8 @@ test "compositional copies retain the version observed by their immediate source
         \\    borrowed ::= current
         \\    writer ::= borrowed
         \\    deinit(.self = writer)
-        \\    writer&= (.digit = 42)
     ;
+    const prefix = vacant ++ "\n    writer&= (.digit = 42)";
     const suffix =
         \\    observed ::= after&.digit
         \\    deinit(.self = writer)
@@ -5174,6 +5177,11 @@ test "compositional copies retain the version observed by their immediate source
         .name = "copy_renewed_writer",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    after ::= writer\n" ++ suffix }},
     }, .{}));
+    _ = try environment.check(.{
+        .name = "stale_writer_cannot_fill_vacancy",
+        .files = &.{.{ .path = "main.rg", .code = vacant ++ "\n    borrowed&= (.digit = 42)\n    after ::= borrowed\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "borrowed&=" },
+    });
     inline for (.{ "current", "borrowed" }) |source| {
         _ = try environment.check(.{
             .name = "copy_expired_" ++ source,
