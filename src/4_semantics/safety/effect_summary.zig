@@ -2037,7 +2037,8 @@ pub const EffectSummary = struct {
             const actual = ports[index].kind;
             const binds_initialization = formal.kind == .local_control and actual == .occupancy and
                 Property.isLexicalRegion(ports[index].region);
-            if (formal.kind != actual and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
+            const binds_value = Property.isLexicalRegion(ports[index].region) and formal.kind == actual.valueKind();
+            if (formal.kind != actual and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
                 return error.InvalidInterface;
             // Value slots do not reflect writes through aliases. Coalescing
             // two reads is safe, but taking the last output of a changed
@@ -2644,7 +2645,7 @@ pub const EffectSummary = struct {
             }, &resolved);
             resolved.clearRetainingCapacity();
             if (move) |transfer| {
-                if (transfer.source.kind != .value_custody) return error.InvalidProperty;
+                if (transfer.source.kind != .value_custody and !(transfer.source.kind == .custody and Property.isLexicalRegion(transfer.source.region))) return error.InvalidProperty;
                 const source = coordinates.get(transfer.source) orelse return error.InvalidInterface;
                 const writer = coordinates.get(.{ .region = access.origin.region, .kind = .value_generation }) orelse return error.InvalidInterface;
                 if (!try builder.checkAvailability(allocator, value, kind, false, transfer.occupied) or
@@ -2701,6 +2702,12 @@ pub const EffectSummary = struct {
         }
         for (self.ports, 0..) |property, port| {
             const value = versions.at(port);
+            if (prepared) |transfer| {
+                if (port == transfer.source) {
+                    try builder.appendOutput(allocator, try builder.intern(allocator, .vacant_custody));
+                    continue;
+                }
+            }
             const update: ?Id = if (prepared) |transfer| switch (property.kind) {
                 .value_custody => versions.at(transfer.source),
                 .value_generation => transfer.generation,
@@ -2708,7 +2715,6 @@ pub const EffectSummary = struct {
             } else if (initialize and property.kind == .occupancy) .yes else null;
             const output = if (update) |replacement| updated: {
                 if (prepared) |transfer| {
-                    if (port == transfer.source) break :updated try builder.intern(allocator, .vacant_custody);
                     if (port == transfer.writer) break :updated transfer.generation;
                 }
                 const selected = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{
@@ -9830,4 +9836,46 @@ test "compositional lexical frame requires evidence for a constant alias miss" {
         try std.testing.expect(!effect.framedByDistinctBindings(0, &.{ 0, 0 }));
         try std.testing.expect(!effect.framedByDistinctBindings(0, &.{ 0, EffectSummary.discarded_result }));
     }
+}
+
+test "compositional value transfer binds directly to lexical custody and occupancy" {
+    const allocator = std.testing.allocator;
+    const value = [_]Property{
+        .{ .region = 0, .kind = .value_custody },
+        .{ .region = 0, .kind = .value_occupied },
+    };
+    const place = [_]Property{
+        .{ .region = Property.lexicalRegion(3), .kind = .occupancy },
+        .{ .region = Property.lexicalRegion(3), .kind = .custody },
+    };
+    var create: InstructionList = .{};
+    defer create.deinit(allocator);
+    try create.emit(allocator, value[0], .acquire_custody);
+    try create.emit(allocator, value[1], .{ .set = true });
+    var producer = try EffectSummary.publish(allocator, &create, &value);
+    defer producer.deinit(allocator);
+    var live = try producer.composeBound(allocator, &place, &.{ 1, 0 }, null, null);
+    defer live.deinit(allocator);
+    const vacant = [_]EffectSummary.Value{ .{ .boolean = false }, .{ .custody = null } };
+    var output: [2]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try live.executeChecked(allocator, &.{ 3, 3 }, &vacant, &output, 1));
+    try std.testing.expect(output[0].boolean and output[1].custody != null);
+
+    var take: InstructionList = .{};
+    defer take.deinit(allocator);
+    try take.emit(allocator, value[0], .{ .require_available = true });
+    try take.emit(allocator, value[0], .clear_custody);
+    try take.emit(allocator, value[1], .{ .set = false });
+    var consumer = try EffectSummary.publish(allocator, &take, &value);
+    defer consumer.deinit(allocator);
+    var moved = try consumer.composeBound(allocator, &place, &.{ 1, 0 }, &live, null);
+    defer moved.deinit(allocator);
+    try std.testing.expectEqual(.normal, try moved.executeChecked(allocator, &.{ 3, 3 }, &vacant, &output, 1));
+    try std.testing.expectEqualDeep(vacant, output);
+
+    // Independent value coordinates cannot be substituted by arbitrary
+    // external storage that could alias another input later.
+    var external = place;
+    for (&external) |*port| port.region = 3;
+    try std.testing.expectError(error.InvalidInterface, producer.composeBound(allocator, &external, &.{ 1, 0 }, null, null));
 }

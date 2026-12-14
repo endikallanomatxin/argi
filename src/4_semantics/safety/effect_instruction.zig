@@ -41,6 +41,14 @@ pub const Property = struct {
         value_occupied,
         value_generation,
 
+        pub fn valueKind(self: Kind) Kind {
+            return switch (self) {
+                .custody => .value_custody,
+                .occupancy => .value_occupied,
+                else => self,
+            };
+        }
+
         pub fn isBoolean(self: Kind) bool {
             return !self.isGeneration() and self != .acquisition_receipt and self != .acquisition_origin and !self.isCustody() and self != .reference_origin;
         }

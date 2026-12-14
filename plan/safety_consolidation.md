@@ -7,9 +7,12 @@
 
 **A place keeps one current state across direct access, borrowing, calls
 and cleanup.** See the [design invariant](sparse_effect_graph.md#one-current-state-per-place).
-This is a migration target. The current checker still opens a temporary
-occupied receiver for an owner borrow and requires preservation on return.
-That excludes a vacant destination and a source that becomes vacant.
+Whole lexical owners now use their place's occupancy and custody directly.
+Borrowing captures the current generation. By-value parameters still use a
+temporary receiver when addressed, and a consumed field needs a receiver
+distinct from its parent. The checker still requires an occupied owner on
+borrow and preservation on return. Fixture 173 therefore remains blocked.
+Derive the post-call cleanup from the bound effect before lifting those checks.
 
 ### What the last attempt established
 
