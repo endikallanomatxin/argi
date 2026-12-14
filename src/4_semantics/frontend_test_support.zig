@@ -3532,7 +3532,7 @@ test "production compositional safety composes cleanup of a receiver with borrow
     });
 }
 
-test "production compositional safety rejects cleanup outside the owned receiver" {
+test "production compositional safety rejects cleanup borrowing mutable module storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
@@ -3540,15 +3540,16 @@ test "production compositional safety rejects cleanup outside the owned receiver
         .name = "nonlocal_cleanup_effect",
         .files = &.{.{ .path = "main.rg", .code =
         \\counter :: Int32 = 0
+        \\increment := (.p: $&Int32) -> () { p& = p& + 1 }
         \\Owner := (.number: Int32)
         \\implement Deinit#(Owner) (
-        \\    .deinit = (.self: $&Owner) -> () { counter = counter + 1 }
+        \\    .deinit = (.self: $&Owner) -> () { increment($&counter) }
         \\)
         \\main := () -> () {
         \\    value: Owner = (.number = 7)
         \\}
         }},
-        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects", .marker = "counter = counter + 1" },
+        .diagnostic = .{ .message = "does not yet support the reachable cleanup effects", .marker = "$&counter" },
     });
 }
 
@@ -5399,5 +5400,44 @@ test "compositional Virtual invalidation survives an empty implementation" {
         .name = "virtual_stale_after_edit",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "    if previous&!= 41 { abort }\n}" }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
+test "compositional module scalar updates preserve destructor execution and RHS obligations" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const result = try environment.execute(.{
+        .name = "module_drop_count",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\count :: Int32 = 0
+        \\Resource := (.value: Int32)
+        \\implement Deinit#(Resource) (
+        \\    .deinit = (.self: $&Resource) -> () { count = count + 1 }
+        \\)
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    {
+        \\        first ::= Resource(1)
+        \\        second ::= Resource(2)
+        \\        deinit($&first)
+        \\    }
+        \\    if count != 2 { status_code = 1 }
+        \\}
+        }},
+    }, .{});
+    try std.testing.expectEqual(0, result);
+    _ = try environment.check(.{
+        .name = "module_uninitialized_rhs",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\count :: Int32 = 0
+        \\Resource := (.value: Int32)
+        \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})
+        \\main := () -> () {
+        \\    missing ::= Resource(7)
+        \\    deinit($&missing)
+        \\    count = count + missing.value
+        \\}
+        }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
 }

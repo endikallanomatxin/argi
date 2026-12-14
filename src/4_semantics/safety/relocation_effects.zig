@@ -1901,6 +1901,14 @@ pub const ReducedRelocations = struct {
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
+                            if (staticStoreValue(graph, node)) |value| {
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                try self.requirePlainValue(allocator, graph, value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;
+                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                                break :blk try identity.publishOnInterface(allocator, &stream);
+                            }
                             if (storeOperand(graph, statement)) |store| {
                                 var path: std.ArrayList(Projection) = .empty;
                                 defer path.deinit(allocator);
@@ -2446,10 +2454,10 @@ pub const ReducedRelocations = struct {
             const access = signature.declared_access orelse return error.UnsupportedForeign;
             if (access.len != 0) return error.UnsupportedForeign;
             for (input[0 .. input.len - 1]) |binding| {
-                if (!foreignScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
+                if (!plainScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
             }
             for (results) |binding| {
-                if (!foreignScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
+                if (!plainScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
             }
 
             var ports: std.ArrayList(Property) = .empty;
@@ -2494,7 +2502,37 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn foreignScalar(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
+        // A literal-initialized module scalar is occupied throughout execution.
+        // This permits direct value access only. Its address has no lexical
+        // region and cannot be passed as a reference. Isolated execution
+        // remains rejected at the unit boundary.
+        fn staticScalar(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) bool {
+            const binding = graph.binding(id);
+            if (binding.deferred_initialization or !plainScalar(graph, binding.ty)) return false;
+            const initializer = binding.initialization orelse return false;
+            return switch (graph.node(initializer).content) {
+                .int_literal, .float_literal, .char_literal => graph.isModuleBinding(id),
+                else => false,
+            };
+        }
+
+        fn staticStoreValue(graph: *const Graph.GlobalSemanticGraph, node: @FieldType(Graph.Node, "content")) ?Site {
+            const binding = switch (node) {
+                .assignment => |write| write.binding,
+                .pointer_assignment => |write| blk: {
+                    const address = graph.node(write.pointer).content;
+                    if (address != .address_of) return null;
+                    const place = graph.node(address.address_of).content;
+                    if (place != .binding_use) return null;
+                    break :blk place.binding_use;
+                },
+                else => return null,
+            };
+            if (graph.binding(binding).mutability != .variable or !staticScalar(graph, binding)) return null;
+            return if (node == .assignment) node.assignment.value else node.pointer_assignment.value;
+        }
+
+        fn plainScalar(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
             return value_shape.describe(graph, ty) == .scalar and valueFact(graph, ty) == .initialization;
         }
 
@@ -3839,7 +3877,10 @@ pub const ReducedRelocations = struct {
                     },
                     .binding_use => |binding| {
                         if (!locals.contains(binding) and std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) != null) continue;
-                        const coordinate = locals.get(binding) orelse return error.UnsupportedBody;
+                        const coordinate = locals.get(binding) orelse {
+                            if (staticScalar(graph, binding)) continue;
+                            return error.UnsupportedBody;
+                        };
                         // Boolean slots retain their actual value. Their
                         // initialization requires a separate fact.
                         if (valueFact(graph, ty) != .initialization) return error.UnsupportedBody;

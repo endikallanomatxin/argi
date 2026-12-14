@@ -152,7 +152,12 @@ A successful local test cannot establish equivalence through aliases or erasure.
   Keep independent concrete oracles. Migrate tests that still depend on
   legacy inference before deleting their last useful assertions.
 - Separate frontend acceptance from graph inspection. The Virtual
-  relocation fixture still stops at cleanup before its graph assertions.
+  relocation fixture now reaches the owner call after checking the
+  destructor. Borrowing currently opens an occupied temporary and requires
+  preservation. Instead bind the actual occupancy and custody of both
+  owners, including the vacant destination. Derive cleanup flag changes
+  from the same transition in both backends. Test six drops, a stale
+  source alias and an occupied destination before accepting the fixture.
   Keep the independent descriptor checks for missing and reversed moves.
   Direct invalidation of plain inputs now checks all arguments before
   retiring generations on normal return, including for an empty method.
@@ -161,6 +166,10 @@ A successful local test cannot establish equivalence through aliases or erasure.
 - Keep cleanup activation, call argument snapshots, replacement plans,
   proof invalidation and codegen annotations consistent with the new
   checker. Recheck persistent sessions after failed submissions and edits.
+- Direct accesses to literal-initialized module scalars rely on stable
+  occupancy and the current rejection of isolated execution boundaries.
+  Before permitting module borrows or concurrent entry, represent their
+  shared access effects explicitly, including accesses in destructors.
 
 ## Release evidence
 
