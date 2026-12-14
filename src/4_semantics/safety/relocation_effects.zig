@@ -1385,7 +1385,7 @@ pub const ReducedRelocations = struct {
                             var activation_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer activation_ops.deinit(allocator);
                             var path: std.ArrayList(Projection) = .empty;
-                            const owner = if (through) null else ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup);
+                            var owner: ?[2]Property = if (through) null else ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup);
                             if (block.cleanup == .field or block.cleanup == .variant) {
                                 const step = if (block.cleanup == .field) block.cleanup.field else block.cleanup.variant;
                                 var ancestor: ?u32 = step;
@@ -1434,6 +1434,10 @@ pub const ReducedRelocations = struct {
                                     } else try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
                                     if (parent.originProperty() != null) return error.UnsupportedCleanup;
                                     try requireObservationAccess(allocator, parent, statement, .{ .value = true }, &sites, &activation_ops);
+                                    if (path.items.len == 1) {
+                                        owner = storageOwnerPorts(parent.region);
+                                        try requireCustody(allocator, null, owner.?[0], true, statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
+                                    }
                                     break :blk place.indirect;
                                 } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
                                 if (try relocation.forwardedBinding(graph, base) != binding) return error.UnsupportedCleanup;
@@ -1456,12 +1460,12 @@ pub const ReducedRelocations = struct {
                             }
                             if (explicit and !through) try requireOwner(allocator, graph, boundary.items, value_ports.items, binding, owner.?[1].region, path.items, statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
                             const owner_path = custodyPath(path.items);
-                            const custody = if (owner_path.len == 0) owner.?[0] else blk: {
+                            const custody = if (owner_path.len == 0 or (through and owner != null)) owner.?[0] else blk: {
                                 const leaf = findValuePort(value_ports.items, binding, owner_path, .value_custody) orelse
                                     findValuePort(boundary.items, binding, owner_path, .value_custody) orelse return error.UnsupportedCleanup;
                                 break :blk leaf.property;
                             };
-                            const projected = through or partial;
+                            const projected = owner == null or partial;
                             const trivial = if (publication) |callee| callee.effects.effects.items.len == 1 and callee.effects.effects.items[0].identity else false;
                             // Every destruction has the same postcondition. A
                             // destructor call delays it until normal return.
@@ -1501,6 +1505,8 @@ pub const ReducedRelocations = struct {
                                 const effects = callee.effects.effects.items;
                                 const receiver = if (projected or block.cleanup == .field)
                                     field_receiver orelse return error.UnsupportedCleanup
+                                else if (custody.kind == .custody)
+                                    custody.region
                                 else
                                     try lexicalOwner(binding);
                                 const direct = owner != null and owner.?[0].region == receiver;
@@ -2804,8 +2810,12 @@ pub const ReducedRelocations = struct {
             return path[0..end];
         }
 
+        fn storageOwnerPorts(region: u32) [2]Property {
+            return .{ .{ .region = region, .kind = .custody }, .{ .region = region, .kind = .occupancy } };
+        }
+
         fn ownerPorts(region: u32) [2]Property {
-            if (Property.isLexicalRegion(region)) return .{ .{ .region = region, .kind = .custody }, .{ .region = region, .kind = .occupancy } };
+            if (Property.isLexicalRegion(region)) return storageOwnerPorts(region);
             return .{ .{ .region = region, .kind = .value_custody }, .{ .region = region, .kind = .value_occupied } };
         }
 
@@ -2813,7 +2823,7 @@ pub const ReducedRelocations = struct {
         // Custody remains available to the structural transfer until commit.
         fn vacate(allocator: std.mem.Allocator, operations: *std.ArrayList(effect_instruction.Instruction), occupancy: Property) !void {
             try operations.append(allocator, booleanWrite(occupancy, false));
-            if (Property.isLexicalRegion(occupancy.region))
+            if (occupancy.kind == .occupancy)
                 try operations.append(allocator, semantics.retireObservation(occupancy.region));
         }
 
@@ -5207,7 +5217,7 @@ pub const ReducedRelocations = struct {
                     return .{ .indirect = selection.base };
                 }
                 const node = graph.node(operand).content;
-                if (node != .address_of) return error.UnsupportedCleanup;
+                if (node != .address_of) return .{ .indirect = operand };
                 return resolvePlace(graph, node.address_of, capture);
             }
 

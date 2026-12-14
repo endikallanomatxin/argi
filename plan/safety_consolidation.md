@@ -70,7 +70,18 @@ paths. A single destination can still have exponentially many paths and
 the pairwise exclusion check is quadratic in the uses of one token.
 The proof conservatively includes unresolved infeasible paths.
 
-Next, address divergent entry requirements. Stored observations
+Destruction through a formal reference uses the referent's own custody,
+occupancy and generation. Both the direct and forwarded summaries prove
+vacancy while preserving the backing. Fixtures 174X and 181X must reach
+contract comparison at erasure. Destroying a source or transferring it
+on just one path cannot implement an unconditional relocation.
+
+Next, account for destruction as a terminal use of the consumed token at
+the caller. The current borrowed-place proof accepts retention and transfer
+only. A vacant exit alone cannot establish destruction. Follow the consumed
+token through moves, including a move into a temporary that is subsequently
+destroyed. Check that the same token cannot also reach a second receiver.
+Also address divergent entry requirements. Stored observations
 in relocated values and borrowed layouts with indexed or conditional
 child custody still need explicit transport before they can be accepted.
 An unsupported diagnostic is not evidence that the intended check ran.

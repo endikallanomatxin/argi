@@ -5358,6 +5358,17 @@ test "compositional Virtual relocation requires the declared transition" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
+    for ([_][]const u8{
+        "174X_virtual_relocates_missing",
+        "181X_virtual_relocates_conditional_body",
+    }) |fixture| {
+        const path = try std.fs.path.join(allocator, &.{ "tests/feature_tests/polymorphism", fixture });
+        defer allocator.free(path);
+        _ = try environment.checkModule(allocator, path, .{
+            .message = "Virtual implementation cannot prove relocates(destination, source)",
+            .marker = "mover ::=",
+        });
+    }
     const prefix =
         \\Mover#(.Participant: Type): Contract = (
         \\    .transfer: (.self: &Participant, .source: $&Resource, .destination: $&Resource) -> ()
@@ -5380,12 +5391,12 @@ test "compositional Virtual relocation requires the declared transition" {
     _ = try environment.check(.{
         .name = "virtual_missing_transfer",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ " }" }},
-        .diagnostic = .{ .message = "Virtual implementation does not prove the declared relocation" },
+        .diagnostic = .{ .message = "Virtual implementation cannot prove relocates(destination, source)" },
     });
     _ = try environment.check(.{
         .name = "virtual_reversed_transfer",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ " relocate(destination, source) }" }},
-        .diagnostic = .{ .message = "Virtual implementation does not prove the declared relocation" },
+        .diagnostic = .{ .message = "Virtual implementation cannot prove relocates(destination, source)" },
     });
 }
 
@@ -5727,4 +5738,55 @@ test "compositional cleanup follows executed transfers across conditional return
             .files = &.{.{ .path = "main.rg", .code = code ++ "\nmain := () -> (.status_code: Int32 = 0) { status_code = run(" ++ skip ++ ") }" }},
         }, .{}));
     }
+}
+
+test "compositional destruction through a formal vacates the referent and preserves its backing" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        // Specialize both helpers for summary inspection without executing a caller.
+        .name = "borrowed_destruction",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Resource := (.value: Int32)
+        \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})
+        \\retire_resource := (.resource: $&Resource) -> () { deinit(resource) }
+        \\relay_resource := (.resource: $&Resource) -> () { retire_resource(resource) }
+        \\main := () -> () { if false { x ::= Resource(1) relay_resource($&x) } }
+        }},
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(allocator, graph);
+                defer publisher.deinit();
+                var checked: usize = 0;
+                for (graph.functions.items, 0..) |function, index| {
+                    if (function.body == null) continue;
+                    const name = graph.text(graph.declarationSourceName(function.declaration));
+                    if (!std.mem.eql(u8, name, "relay_resource") and !std.mem.eql(u8, name, "retire_resource")) continue;
+                    const pub_flow = try publisher.inferFlow(@enumFromInt(index));
+                    try std.testing.expectEqual(@as(usize, 1), pub_flow.effects.effects.items.len);
+                    const effect = pub_flow.effects.effects.items[0];
+                    const mapping = try allocator.alloc(u32, effect.ports.len);
+                    defer allocator.free(mapping);
+                    @memset(mapping, 0);
+                    var properties: usize = 0;
+                    for (effect.ports, 0..) |port, i| {
+                        const leaf = effect.exitLeaf(i, mapping, null) orelse return error.UnknownExit;
+                        switch (port.kind) {
+                            .generation => try std.testing.expect(leaf == .fresh),
+                            .occupancy => try std.testing.expect(leaf == .boolean and !leaf.boolean),
+                            .custody => try std.testing.expect(leaf == .vacant_custody),
+                            .backing_valid => try std.testing.expect(effect.exitPreservesEntry(i)),
+                            else => continue,
+                        }
+                        properties += 1;
+                    }
+                    try std.testing.expectEqual(@as(usize, 4), properties);
+                    checked += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 2), checked);
+            }
+        }.check,
+    });
 }

@@ -92,7 +92,7 @@ pub const Checker = struct {
                 }
                 if (err == error.VirtualRelocationNotProven) {
                     const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared relocation", .{});
+                    try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove relocates(destination, source)", .{});
                     return error.Reported;
                 }
                 if (err == error.VirtualInputNotPreserved) {
