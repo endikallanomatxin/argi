@@ -5,69 +5,66 @@
 
 ## Next integration slice
 
-**A value containing an optional reference must keep its exact observation
-and its dependencies across calls.** Pair it with a choice containing an
-owner. Both use a discriminant and structural payload paths. Only the
-owning case transfers cleanup obligations.
+**A place keeps one current state across direct access, borrowing, calls
+and cleanup.** See the [design invariant](sparse_effect_graph.md#one-current-state-per-place).
+This is a migration target. The current checker still opens a temporary
+occupied receiver for an owner borrow and requires preservation on return.
+That excludes a vacant destination and a source that becomes vacant.
 
-1. Reduce to a record with an optional borrowed field. Compare direct
-   construction, copying, return through two helpers and selection through
-   a borrowed record. Check absent, present, retargeted and expired cases.
-   Validate the selected payload only under its active guard.
+### What the last attempt established
 
-   The two-call and record replacement tests now cover by-value and borrowed
-   selection, inactive siblings, field swaps and stale observations. Keep
-   indirect replacement and forwarding a saved borrow of a replaced record
-   separate from those controls.
-2. Use the same paths for an optional nested owner. Exercise move, partial
-   destruction, explicit cleanup followed by scope exit and implicit cleanup.
-   An inactive payload must neither be read nor destroyed. Count actual
-   destructors in native and VM runs. Keep both `optional nested owner`
-   tests as gates. Implicit cleanup now follows the active variant through
-   forwarding and extraction. The counter must read one for a present owner
-   and zero for an absent one. Explicit field destruction after extraction
-   also runs once. The lexical field destruction test checks sibling cleanup
-   order and rejects repeated destruction, reading, writing and moving an
-   incomplete owner. A parent with its own destructor still needs a checked
-   partial-storage fallback before allowing explicit field destruction.
-3. Apply the same rules to a collection view. Establish a nonempty array,
-   capture a view, call a helper that pushes in a loop and compare reading
-   the saved view with taking a fresh view. Include reserved capacity.
-   Check the shape dependency even if the physical backing survives.
+At `6a393ab4f`, the descriptor and destructor in
+[173_virtual_relocates](../tests/feature_tests/polymorphism/173_virtual_relocates/main.rg)
+pass their earlier blockers. The owner call still fails. An unmerged
+attempt classified each formal's final occupancy before binding the call.
+The single move had constant exits. The two-move helper retained conditional
+writes through aliases. Counting consumed and initialized arguments would
+also miss a transfer from the wrong source. Keep that experiment out of
+production.
 
-   Typed selection through a borrowed record now keeps the backing and
-   anchor separate from the address of the record field. Direct reference
-   results of `depend_on` and `restrict_reference` retain both snapshots
-   through forwarding calls. Only the original referent supplies access
-   permissions and occupancy. An opaque selection now
-   survives view construction. Unchanged selected exits do not demand a
-   read of the element. Forwarding still cannot initialize an empty slot.
-   The native and frontend controls extract the base through `data`.
-   A by-value match on a projected optional reference snapshots its tag
-   and payload together. Borrowing and moving from a field still need the
-   original place. A separate record test reads the returned reference
-   and rejects the same read after relocation.
-   Direct and saved matches on trivially copyable call results now use
-   the same lexical snapshot. The counter and expired-payload controls
-   cover both forms. Fresh and saved array reads now both stop at the
-   offset reference returned inside the success variant of `get_reference`
-   in `ArrayView.rg`. Direct offset assignment from a saved base now
-   preserves a symbolic lifetime dependency. Repeated derivation folds
-   to one root. It does not identify an element or authorize a read.
-   Keep the nested result and the missing access proof separate.
+### Acceptance sequence
 
-   Apply the [opaque storage audit](#opaque-storage-audit) before extending
-   the checker to infer collection arithmetic.
-4. In parallel with these controls, isolate the aggregate write through
-   a reference in `core/system/file_system/File.rg` that blocks System
-   programs. Compare direct assignment, a borrowed destination and a
-   forwarding call. Reuse the same destination evaluation and replacement
-   semantics. Rerun the unmodified programs after each blocker is removed.
+1. **Bind the place.** Compare an inline move with the same move through
+   one helper, two helpers and Virtual dispatch. Start with a live source
+   and a deinitialized destination. Observe both before the call. Check
+   the actual storage versions and custody after it. A borrow alone must
+   preserve existing observations and leave a vacant slot vacant.
+2. **Bind aliases before deriving cleanup.** Exercise two transfers on
+   disjoint slots, then reuse the first source as the second destination.
+   Compare each final owner and generation with inline execution. Reject
+   overlapping operands of one move, occupied destinations, stale reads,
+   duplicate consumption and reversed provenance. Exercise a branch that
+   skips the transfer and a failure before commit. No unconditional flag
+   update may cover incompatible outcomes.
+3. **Observe execution.** Use the same evaluated arguments for safety and
+   [cleanup annotations](../src/4_semantics/safety/annotations.zig). Check
+   both [bytecode](../src/5_codegen/bytecode/lower.zig) and
+   [LLVM](../src/5_codegen/llvm/codegen.zig). Require six drops in fixture
+   173, two in 178 with saved aliases and check destructor identities
+   in a separate control. Run the
+   neighboring negative fixtures 174X–177X, 181X and 182X. A rejection
+   must reach the intended obligation.
+4. **Remove duplication.** Replace the occupied temporary in `ownerBorrow`
+   and the preservation-only restriction in `verifyBorrowedRecordEffects`
+   as the graph assumes their responsibilities. Review `owner_slots`,
+   `openReceiver` and the separate cleanup path. Retain checks for
+   incomplete aggregates, inactive payloads and borrowed children.
+   Reject a design that needs a second interpreter of owner transitions
+   to emit cleanup flags.
 
-Keep the focused CAllocator tests independent of System. A positive control
-must reach its result. A negative must fail for the intended obligation at
-the relevant operation. Unsupported lowering, a crash or a timeout leaves
-the property untested.
+### Regression controls and remaining gaps
+
+| Area | Keep as evidence | Still open |
+| --- | --- | --- |
+| Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Indirect replacement, saved borrows of replaced records, partial destruction under a parent destructor |
+| Virtual | Missing and reversed moves, invalidation by an empty implementation | Conditional outcomes, receiver domains and dispatch through stored handles |
+| Collections | Isolated CAllocator growth, push/pop and saved base through `data` | Read through the success payload of `get_reference`. Compare fresh and stale views after growth and with spare capacity. A lifetime dependency alone grants no element access |
+| System | Keep the isolated controls independent of System | Compare direct, borrowed and forwarded aggregate writes in `core/system/file_system/File.rg`, then rerun the original programs |
+
+Use the [frontend tests](../src/4_semantics/frontend_test_support.zig)
+and [program pairs](safety_repros/README.md). Frontend acceptance, graph
+inspection and execution are separate checks. Unsupported lowering,
+a crash or a timeout leaves the intended property untested.
 
 ## Opaque storage audit
 
@@ -151,18 +148,6 @@ A successful local test cannot establish equivalence through aliases or erasure.
   operation. Identify the code it makes redundant in the same change.
   Keep independent concrete oracles. Migrate tests that still depend on
   legacy inference before deleting their last useful assertions.
-- Separate frontend acceptance from graph inspection. The Virtual
-  relocation fixture now reaches the owner call after checking the
-  destructor. Borrowing currently opens an occupied temporary and requires
-  preservation. Instead bind the actual occupancy and custody of both
-  owners, including the vacant destination. Derive cleanup flag changes
-  from the same transition in both backends. Test six drops, a stale
-  source alias and an occupied destination before accepting the fixture.
-  Keep the independent descriptor checks for missing and reversed moves.
-  Direct invalidation of plain inputs now checks all arguments before
-  retiring generations on normal return, including for an empty method.
-  Field dispatch through access-only contracts, receiver domains and
-  conditional outcomes still need a general contract application path.
 - Keep cleanup activation, call argument snapshots, replacement plans,
   proof invalidation and codegen annotations consistent with the new
   checker. Recheck persistent sessions after failed submissions and edits.

@@ -48,6 +48,43 @@ borrowed or owning payloads. Today the lowering still has separate paths
 for several of these operations. Remove them as the structural rules
 pass the [integration cases](safety_consolidation.md).
 
+### One current state per place
+
+Design target. At each program point, all accesses selecting the same
+place must see the same current occupancy, generation and responsibility
+for its contents. A selection can be conditional. Keep its guard linked
+to those properties. Distinct formal names alone prove no separation.
+
+A by-value parameter has a private slot. Its contents can include an
+observation of caller storage. Replacing the slot and writing through
+the observation have different effects. Copying an observation preserves
+its target and saved generation. Renewing one copy must leave older
+copies stale. A pointer value, its slot and its referent can all have
+different lifetimes.
+
+The current [property kinds](../src/4_semantics/safety/effect_instruction.zig)
+encode both the meaning of a fact and whether aliasing writes affect it.
+Simply merging `value_occupied` with `occupancy` or `value_custody` with
+`custody` would let writes update unrelated copies. Instead distinguish
+a version of a place from a captured value in the graph's use of the
+fact. A move consumes the source responsibility and transfers it once.
+It changes which place holds that responsibility. The two places keep
+their own identities. Access authority remains a separate obligation.
+
+Materialize a place when an operation needs its identity. A private
+scalar may need only an initialization fact. Taking its address must
+expose the reaching state, including vacancy. Ending a borrow ends the
+grant. It cannot reset the contents or manufacture a new generation of
+the referent. End storage when its actual lifetime ends.
+
+A callee publishes changes to its symbolic inputs. Connect evaluated
+arguments before deciding which caller slots change. For two moves,
+the second destination may alias the first source. The first source's
+final occupancy can therefore be conditional even if both transfers
+are unconditional. Derive cleanup changes from the resulting transition,
+including guards for distinct return outcomes. Preserve checks before a
+failure or divergence. A discarded return value cannot erase an obligation.
+
 ## Composition and reduction
 
 1. Copy the reduced callee into the caller's graph. Bind ports, fresh names
