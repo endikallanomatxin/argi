@@ -99,13 +99,12 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedConditionalCleanup, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
-            error.UnsupportedConditionalCleanup => error.UnsupportedConditionalCleanup,
             error.UnsupportedCleanup => error.UnsupportedCleanup,
             error.UnsupportedReplacement => error.UnsupportedReplacement,
             error.UnsupportedVirtual => error.UnsupportedVirtual,
@@ -1301,7 +1300,7 @@ pub const ReducedRelocations = struct {
                                 try close_borrows.appendSlice(allocator, continuation);
                                 continuation = close_borrows.items;
                             }
-                            try self.bindPlaces(allocator, graph, call_site, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items, &sites, &reads);
+                            try bindPlaces(allocator, graph, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items, &sites, &reads);
                             if (selected_origins.items.len != 0) {
                                 const arena = edge_arena.allocator();
                                 const selected_call: EffectSummary.SelectedCall = .{
@@ -4901,32 +4900,58 @@ pub const ReducedRelocations = struct {
             binding: Graph.GlobalBindingId,
             site: Site,
             writable: bool,
-            cleanup: ?enum { preserve, consume, initialize, refill } = null,
-            exit: std.meta.Tag(EffectSummary.OwnerExit) = undefined,
-            renewed: bool = false,
-            // Possible destinations of this entry token on one normal exit.
-            uses: ?*const Use = null,
+            // Only entry requirements cross the join. The graph retains
+            // the actual occupancy and custody on every exit.
+            occupied: ?bool = null,
+            seen: bool = false,
+            flow: struct {
+                uses: ?*const Use = null,
+                outgoing: bool = false,
+                changed: bool = false,
+                emptied: bool = false,
+                renewed: bool = true,
+            } = .{},
             const Use = struct {
                 when: []const EffectSummary.BoundView.Decisions.Choice,
                 next: ?*const Use,
             };
 
-            fn transfer(place: *BorrowedPlace, arena: std.mem.Allocator, decisions: *const EffectSummary.BoundView.Decisions) !void {
-                var cursor = place.uses;
+            fn claim(place: *BorrowedPlace, arena: std.mem.Allocator, decisions: *const EffectSummary.BoundView.Decisions) !void {
+                var cursor = place.flow.uses;
                 while (cursor) |prior| : (cursor = prior.next) {
                     if (!decisions.excludes(prior.when)) return error.UnsupportedBody;
                 }
                 const use = try arena.create(Use);
-                use.* = .{ .when = try arena.dupe(EffectSummary.BoundView.Decisions.Choice, decisions.path.items), .next = place.uses };
-                place.uses = use;
+                use.* = .{ .when = try arena.dupe(EffectSummary.BoundView.Decisions.Choice, decisions.path.items), .next = place.flow.uses };
+                place.flow.uses = use;
+            }
+
+            // Disjoint guards of depth d each cover exactly 2^-d of the
+            // assignments. Carry pairs towards bit zero to check totality
+            // exactly, including guards deeper than the machine word.
+            fn covered(place: BorrowedPlace, allocator: std.mem.Allocator, bits: *std.ArrayList(bool)) !bool {
+                bits.clearRetainingCapacity();
+                var cursor = place.flow.uses;
+                while (cursor) |use| : (cursor = use.next) {
+                    var depth = use.when.len;
+                    if (depth >= bits.items.len) try bits.appendNTimes(allocator, false, depth + 1 - bits.items.len);
+                    while (bits.items[depth]) {
+                        if (depth == 0) return false;
+                        bits.items[depth] = false;
+                        depth -= 1;
+                    }
+                    bits.items[depth] = true;
+                }
+                return bits.items.len != 0 and bits.items[0] and std.mem.indexOfScalar(bool, bits.items[1..], true) == null;
             }
         };
 
-        // Bind once per place. Only the cleanup flags are projected here;
-        // the composed graph itself carries all writes and obligations.
-        fn bindPlaces(self: *Publisher, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, site: Site, borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, alternatives: []const EffectSummary, values: []const FlowPublication.Port, sites: *Sites, reads: *std.ArrayList(effect_instruction.Instruction)) !void {
+        // Bind each place once. All exits share the same entry state.
+        fn bindPlaces(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, alternatives: []const EffectSummary, values: []const FlowPublication.Port, sites: *Sites, reads: *std.ArrayList(effect_instruction.Instruction)) !void {
             var decisions: EffectSummary.BoundView.Decisions = .{};
             defer decisions.deinit(allocator);
+            var bits: std.ArrayList(bool) = .empty;
+            defer bits.deinit(allocator);
             for (alternatives) |*effect| {
                 const view: EffectSummary.BoundView = .{ .effect = effect, .ports = ports, .binding = binding, .decisions = &decisions };
                 if (!try view.mayReturn()) continue;
@@ -4934,14 +4959,12 @@ pub const ReducedRelocations = struct {
                 var paths = std.heap.ArenaAllocator.init(allocator);
                 defer paths.deinit();
                 defer {
-                    for (borrowed.values()) |*place| place.uses = null;
+                    for (borrowed.values()) |*place| place.flow = .{};
                 }
-                var destinations: usize = 0;
-                // Split only the terms for one destination. Its source may
-                // depend on control even when its cleanup delta does not.
+                // Project each destination independently. Retaining a token
+                // and forwarding it are competing uses of that same token.
                 for (borrowed.keys(), borrowed.values()) |region, *place| {
-                    var first = true;
-                    place.renewed = true;
+                    place.seen = true;
                     while (true) {
                         const change = try EffectSummary.OwnerExit.resolve(view, allocator, region);
                         if (change != .preserved) {
@@ -4957,76 +4980,50 @@ pub const ReducedRelocations = struct {
                                 const actual = try view.post(allocator, leaf.property) orelse return error.UnsupportedProjection;
                                 if (!std.meta.eql(actual, expected)) return error.UnsupportedProjection;
                                 const version = try view.post(allocator, fieldVersion(leaf.property.region)) orelse return error.UnsupportedProjection;
-                                if (version != .fresh) place.renewed = false;
+                                if (version != .fresh) place.flow.renewed = false;
                             }
                             if (change == .received) {
                                 const source = borrowed.getPtr(change.received.source) orelse return error.UnsupportedBody;
-                                try source.transfer(paths.allocator(), &decisions);
+                                source.flow.outgoing = true;
+                                try source.claim(paths.allocator(), &decisions);
                             }
                         }
-                        if (!first and place.exit != std.meta.activeTag(change)) return error.UnsupportedConditionalCleanup;
-                        place.exit = std.meta.activeTag(change);
-                        first = false;
-                        if (change == .received and !change.received.renewed) place.renewed = false;
+                        switch (change) {
+                            .preserved => try place.claim(paths.allocator(), &decisions),
+                            .vacant => place.flow.emptied = true,
+                            .received => |receipt| if (!receipt.renewed) {
+                                place.flow.renewed = false;
+                            },
+                        }
+                        if (change != .preserved) place.flow.changed = true;
                         if (!decisions.advance()) break;
                     }
-                    if (place.exit == .received) destinations += 1;
                 }
-                // Each destination receives one token under every assignment.
-                // Disjoint use guards give injectivity. Equal cardinality then
-                // proves conservation without multiplying independent paths.
-                var sources: usize = 0;
                 for (borrowed.values()) |*place| {
-                    // A vacant intermediate may be filled, emptied and filled
-                    // again. Renewal alone says nothing about entry custody.
-                    const outgoing = place.uses != null;
-                    if (outgoing) {
-                        if (!place.renewed or place.exit == .preserved) return error.UnsupportedBody;
-                        sources += 1;
-                    } else if (place.exit == .vacant) return error.UnsupportedBody;
-                    const delta: @TypeOf(place.cleanup) = switch (place.exit) {
-                        .preserved => .preserve,
-                        .vacant => .consume,
-                        .received => if (outgoing) .refill else .initialize,
-                    };
-                    if (place.cleanup != null and place.cleanup != delta) return error.UnsupportedConditionalCleanup;
-                    place.cleanup = delta;
+                    const flow = place.flow;
+                    if (flow.outgoing) {
+                        if (!flow.renewed or !try place.covered(allocator, &bits)) return error.UnsupportedBody;
+                    } else if (flow.emptied) return error.UnsupportedBody;
+                    if (!flow.changed) continue;
+                    if (place.occupied) |required| if (required != flow.outgoing) return error.UnsupportedBody;
+                    place.occupied = flow.outgoing;
                 }
-                if (sources != destinations) return error.UnsupportedBody;
             }
 
-            var consumed: std.ArrayList(Site) = .empty;
-            defer consumed.deinit(allocator);
-            var initialized: std.ArrayList(Site) = .empty;
-            defer initialized.deinit(allocator);
+            // The executed transfer writes the referent cleanup flags in
+            // both backends. Replaying a net change here loses control flow.
             for (borrowed.keys(), borrowed.values()) |region, place| {
-                const delta = place.cleanup orelse continue;
-                if (delta == .preserve) {
+                if (!place.seen) continue;
+                const occupied = place.occupied orelse {
                     try requireOwner(allocator, graph, &.{}, values, place.binding, region, &.{}, place.site, DiagnosticSite.read_occupancy_step, sites, reads);
                     continue;
-                }
-                const occupied = delta != .initialize;
+                };
                 const step = if (occupied) DiagnosticSite.move_occupancy_step else semantics.destination_occupancy_step;
                 try appendAccessCheck(allocator, sites, reads, place.site, step, .{
                     .target = .{ .region = region, .kind = .occupancy },
                     .action = .{ .require = occupied },
                 });
                 try requireCustody(allocator, null, .{ .region = region, .kind = .custody }, occupied, place.site, step, sites, reads);
-                if (delta == .consume) try consumed.append(allocator, place.site);
-                if (!occupied) try initialized.append(allocator, place.site);
-            }
-            if (consumed.items.len == 0 and initialized.items.len == 0) return;
-            if (self.annotations) |annotations| {
-                const storage = try annotations.storageAllocator(allocator);
-                const cleanup: @import("annotations.zig").CallEffects = .{
-                    .consumed_auto_deinits = try storage.dupe(Site, consumed.items),
-                    .initialized_auto_deinits = try storage.dupe(Site, initialized.items),
-                };
-                switch (graph.node(site).content) {
-                    .virtual_call => |dispatch| try annotations.setVirtualCall(allocator, dispatch, cleanup),
-                    .function_call => try annotations.setCall(allocator, site, cleanup),
-                    else => return error.UnsupportedBody,
-                }
             }
         }
 
@@ -5933,4 +5930,37 @@ test "compositional alternatives share one diagnostic identity without conflatin
     projection.call = @enumFromInt(8);
     try std.testing.expect(first != try R.DiagnosticProjection.resolve(&projection, allocator, origin));
     try std.testing.expectEqual(@as(usize, 3), sites.count());
+}
+
+test "compositional custody claims cover each assignment exactly once" {
+    const Place = ReducedRelocations.Publisher.BorrowedPlace;
+    const allocator = std.testing.allocator;
+    var bits: std.ArrayList(bool) = .empty;
+    defer bits.deinit(allocator);
+    // Each of two controls may be absent, false or true. Compare every
+    // subset of the nine guards against four independent concrete runs.
+    for (0..512) |subset| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var place: Place = .{ .binding = @enumFromInt(0), .site = @enumFromInt(0), .writable = true };
+        var hits = [_]usize{0} ** 4;
+        var disjoint = true;
+        for (0..9) |guard| {
+            if (subset & (@as(usize, 1) << @intCast(guard)) == 0) continue;
+            var decisions: EffectSummary.BoundView.Decisions = .{};
+            for ([_]usize{ guard % 3, guard / 3 }, 0..) |digit, port| {
+                if (digit != 0) try decisions.path.append(arena.allocator(), .{ .port = @intCast(port), .yes = digit == 2 });
+            }
+            place.claim(arena.allocator(), &decisions) catch |err| switch (err) {
+                error.UnsupportedBody => disjoint = false,
+                else => return err,
+            };
+            for (&hits, 0..) |*count, assignment| {
+                const x = guard % 3;
+                const y = guard / 3;
+                if ((x == 0 or x == 1 + assignment % 2) and (y == 0 or y == 1 + assignment / 2)) count.* += 1;
+            }
+        }
+        try std.testing.expectEqual(std.mem.allEqual(usize, &hits, 1), disjoint and try place.covered(allocator, &bits));
+    }
 }

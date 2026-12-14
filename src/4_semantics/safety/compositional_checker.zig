@@ -109,7 +109,6 @@ pub const Checker = struct {
                 return self.reject(failure_source, switch (reason) {
                     error.UnsupportedBody => "the effects in this function body",
                     error.UnsupportedCleanup => "the reachable cleanup effects",
-                    error.UnsupportedConditionalCleanup => "calls that require different cleanup flags on different return paths",
                     error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                     error.UnsupportedVirtual => "this Virtual dispatch or contract",
                     error.UnsupportedForeign => "this foreign signature or access contract",

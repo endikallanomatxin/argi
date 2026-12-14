@@ -17,7 +17,7 @@ still use a temporary receiver when addressed.
 [173_virtual_relocates](../tests/feature_tests/polymorphism/173_virtual_relocates/main.rg)
 executes through both the VM and LLVM. The call boundary resolves exact
 place identities, matches each outgoing custody token to its destination,
-and derives cleanup from the net change. The VM also checks a helper which
+and checks entry obligations. The VM also checks a helper which
 refills its first source through a different argument. A failed separation
 obligation rules out normal cleanup while remaining in the composed graph.
 
@@ -45,21 +45,24 @@ Elementary writes and composed post-values use the same memory frontier.
 A proven separation permits adjacent definitions to commute. An unknown
 alias preserves their order. Earlier checks retain their captured terms.
 
-Each reachable normal exit must conserve custody independently. Two
-permutations can use the same cleanup annotation when every place agrees
-on its transition. The summary retains the actual source on each path.
-The VM checks a literal control, a forwarded symbolic boolean and a
-runtime branch with two possible permutations. A path that returns before
-transferring requires conditional cleanup and is rejected explicitly.
+Each reachable normal exit must conserve custody independently. A
+transfer updates the evaluated referents' flags in
+[VM storage](../src/execution/storage.zig) and
+[LLVM](../src/5_codegen/llvm/codegen.zig). Callers must never replay these
+updates on return. A skipped transfer leaves both flags alone. Tests
+compare destructor order on both paths and reject a subsequent read of
+the skipped destination. A boolean guard with known opposite arms
+constrains the underlying control input and all correlated outputs.
 
 For a factored output, project one place at a time. Follow the control
 decisions demanded by its occupancy, custody, generation and child paths.
-Each receiving place must receive exactly one entry token on every path.
-Two uses of the same source must disagree on at least one shared decision.
-This makes the mapping injective for every assignment. Equal source and
-destination counts then prove that every source is accounted for. A source
-must renew its generation. The converse fails for a vacant intermediate
-that is filled, drained and filled again.
+An entry token may stay in place or move. Two claims must disagree on at
+least one shared decision. Each path fixes d distinct boolean inputs and
+covers exactly 2^-d of assignments. Disjoint paths account for the whole
+token exactly when their weights sum to one. Binary carries prove this
+without rounding or enumerating assignments. A transferred source must
+renew its generation. The converse fails for a vacant intermediate that
+is filled, drained and filled again.
 
 Only the projection needs these paths. The published graph keeps the
 conditional terms. Independent destinations do not multiply each other's
@@ -67,7 +70,7 @@ paths. A single destination can still have exponentially many paths and
 the pairwise exclusion check is quadratic in the uses of one token.
 The proof conservatively includes unresolved infeasible paths.
 
-Next, handle different cleanup across normal exits. Stored observations
+Next, address divergent entry requirements. Stored observations
 in relocated values and borrowed layouts with indexed or conditional
 child custody still need explicit transport before they can be accepted.
 An unsupported diagnostic is not evidence that the intended check ran.

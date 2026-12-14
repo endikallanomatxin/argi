@@ -5670,9 +5670,9 @@ test "compositional cleanup projects custody after checking each normal exit" {
     const skipped = try std.mem.replaceOwned(u8, allocator, forwarded, swapped, "        return");
     defer allocator.free(skipped);
     _ = try environment.check(.{
-        .name = "owner_symbolic_incompatible_cleanup",
+        .name = "owner_symbolic_skipped_destination",
         .files = &.{.{ .path = "main.rg", .code = skipped }},
-        .diagnostic = .{ .message = "compositional safety does not yet support calls that require different cleanup flags on different return paths", .marker = "route(flag" },
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "value != 2" },
     });
     // The branch depends on runtime data. Its two custody permutations
     // have identical cleanup flags even before the condition is known.
@@ -5682,8 +5682,49 @@ test "compositional cleanup projects custody after checking each normal exit" {
         .files = &.{.{ .path = "main.rg", .code = dynamic ++ transfers }},
     }, .{}));
     _ = try environment.check(.{
-        .name = "owner_incompatible_cleanup",
+        .name = "owner_skipped_destination",
         .files = &.{.{ .path = "main.rg", .code = dynamic ++ "        return\n" ++ rest }},
-        .diagnostic = .{ .message = "compositional safety does not yet support calls that require different cleanup flags on different return paths", .marker = "route(true" },
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "value != 2" },
     });
+}
+
+test "compositional cleanup follows executed transfers across conditional returns" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const code =
+        \\Resource := (.value: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Resource) (
+        \\    .deinit = (.self: $&Resource) -> () {
+        \\        drops = drops * 10 + self&.value
+        \\    }
+        \\)
+        \\route := (.swap: Bool, .a: $&Resource, .b: $&Resource, .c: $&Resource, .d: $&Resource) -> () {
+        \\    if swap {
+        \\        return
+        \\    } else {
+        \\        relocate(a, d)
+        \\        relocate(b, c)
+        \\    }
+        \\}
+        \\run := (.flag: Bool) -> (.status_code: Int32 = 0) {
+        \\    {
+        \\        a ::= Resource(1)
+        \\        b ::= Resource(2)
+        \\        c ::= Resource(3)
+        \\        d ::= Resource(4)
+        \\        deinit($&c)
+        \\        deinit($&d)
+        \\        route(flag, $&a, $&b, $&c, $&d)
+        \\    }
+        \\    if flag { if drops != 3421 { status_code = 3 } } else { if drops != 3412 { status_code = 4 } }
+        \\}
+    ;
+    inline for (.{ "false", "true" }) |skip| {
+        try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+            .name = "owner_skip_" ++ skip,
+            .files = &.{.{ .path = "main.rg", .code = code ++ "\nmain := () -> (.status_code: Int32 = 0) { status_code = run(" ++ skip ++ ") }" }},
+        }, .{}));
+    }
 }

@@ -545,6 +545,22 @@ pub const EffectSummary = struct {
                     return true;
                 }
             }
+            // A boolean selection with known arms constrains its decision
+            // on this path. All correlated outputs use that same input.
+            const predicate = self.effect.nodes.items[@intFromEnum(check.operand)];
+            if (predicate == .select and predicate.select.control) {
+                const edge = predicate.select;
+                if (self.knownValue(edge.value)) |yes| {
+                    if (self.knownValue(edge.fallback)) |no| {
+                        if (yes == no) {
+                            check.operand = if (yes) .yes else .no;
+                        } else {
+                            check.operand = try self.intern(allocator, .{ .input = edge.read });
+                            check.expected = check.expected == yes;
+                        }
+                    }
+                }
+            }
             if (self.proves(check.operand, check.expected)) return true;
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
                 try self.appendCheck(allocator, check);
