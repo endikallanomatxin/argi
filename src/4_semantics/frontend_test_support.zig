@@ -96,16 +96,16 @@ pub const Environment = struct {
     /// Use the ordinary source collector, including import discovery and core origins.
     /// Case buffers and compilation work belong to the caller; cached modules belong to self.
     pub fn checkModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic) !Stats {
-        return self.inspectModule(allocator, directory, expected, null);
+        return self.inspectModule(allocator, directory, expected, null, null);
     }
 
-    fn inspectModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic, check_graph: ?GraphCheck) !Stats {
+    fn inspectModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
         errdefer std.debug.print("real-core module case: {s}\n", .{directory});
         const root = try std.fs.path.resolve(allocator, &.{directory});
         defer allocator.free(root);
         var files = try sf.collectModuleWithOptions(&allocator, self.io, .{ .source_overrides = self.core.items }, root);
         defer sf.freeList(&allocator, &files);
-        return self.run(allocator, files.items, root, expected, null, check_graph);
+        return self.run(allocator, files.items, root, expected, execution, check_graph);
     }
 
     fn run(self: *Environment, a: std.mem.Allocator, files: []const sf.SourceFile, root: []const u8, expected_diagnostic: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
@@ -1199,7 +1199,7 @@ test "safety effect graph infers retirement from the real relocation implementat
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
             var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
@@ -1281,7 +1281,7 @@ test "safety effect graph projects relocation from a Virtual contract" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
             for (graph.functions.items, 0..) |function, index| {
@@ -1350,7 +1350,7 @@ test "safety effect graph derives a four-region interface from compiled calls" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             for (graph.functions.items, 0..) |function, index| {
                 if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
@@ -1381,7 +1381,8 @@ test "sparse compositional graph matches inferred relocation effects against con
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, struct {
+    var status: i128 = undefined;
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, .{ .limits = .{}, .result = &status }, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
             for (graph.functions.items) |function| {
@@ -1487,13 +1488,14 @@ test "sparse compositional graph matches inferred relocation effects against con
             return error.MissingRelocationPair;
         }
     }.check);
+    try std.testing.expectEqual(@as(i128, 0), status);
 }
 
 test "sparse compositional graph publishes temporal invalidation from a Virtual contract" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/82_virtual_safety_contract_invalidate_input", null, struct {
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/82_virtual_safety_contract_invalidate_input", null, null, struct {
         fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
             const effects = @import("safety/effect_graph.zig");
             const reduced_effects = @import("safety/relocation_effects.zig");
@@ -5440,4 +5442,38 @@ test "compositional module scalar updates preserve destructor execution and RHS 
         }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
+}
+
+test "compositional cleanup follows custody when a helper refills its first source" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_chain",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Resource := (.value: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Resource) (
+        \\    .deinit = (.self: $&Resource) -> () {
+        \\        drops = drops + self&.value
+        \\    }
+        \\)
+        \\pair := (.a: $&Resource, .b: $&Resource, .c: $&Resource, .d: $&Resource) -> () {
+        \\    relocate(a, b)
+        \\    relocate(c, d)
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    {
+        \\        a ::= Resource(1)
+        \\        b ::= Resource(10)
+        \\        c ::= Resource(100)
+        \\        deinit($&b)
+        \\        pair($&a, $&b, $&c, $&a)
+        \\        if a.value != 100 { status_code = 1 }
+        \\        if b.value != 1 { status_code = 2 }
+        \\    }
+        \\    if drops != 111 { status_code = 3 }
+        \\}
+        }},
+    }, .{}));
 }

@@ -757,7 +757,7 @@ pub const ReducedRelocations = struct {
                 if (ownerRegion(boundary.items, value_ports.items, binding) == region) {
                     // The local already owns occupancy and custody. Materialize
                     // only the remaining properties of its addressable place.
-                    for ([_]Property.Kind{ .generation, .authority, .generation_snapshot, .read_authority, .backing_valid }) |kind|
+                    for ([_]Property.Kind{ .generation, .authority, .read_authority, .backing_valid }) |kind|
                         try ports.append(allocator, .{ .region = region, .kind = kind });
                 } else try appendStoragePorts(allocator, &ports, region);
             }
@@ -985,6 +985,8 @@ pub const ReducedRelocations = struct {
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
+                            var borrowed: std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace) = .empty;
+                            defer borrowed.deinit(allocator);
                             var close_borrows: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer close_borrows.deinit(allocator);
                             if (invocation.capture) |capture| {
@@ -1019,15 +1021,21 @@ pub const ReducedRelocations = struct {
                                         const actual = graph.node(other.value).content;
                                         if (actual == .move_value and try moveBinding(graph, other.value) == borrow.binding) return error.UnsupportedBody;
                                     }
-                                    try requireOwner(allocator, graph, boundary.items, value_ports.items, borrow.binding, owner, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
+                                    if (borrow.region != owner) try requireOwner(allocator, graph, boundary.items, value_ports.items, borrow.binding, owner, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
                                     if (borrow.region == owner) {
-                                        try reads.append(allocator, booleanWrite(.{ .region = owner, .kind = .authority }, shape.reference.mutability == .read_write));
-                                        try reads.append(allocator, captureGeneration(owner));
+                                        const slot = try borrowed.getOrPut(allocator, owner);
+                                        const writable = shape.reference.mutability == .read_write;
+                                        if (slot.found_existing) {
+                                            if (slot.value_ptr.writable != writable) return error.UnsupportedBody;
+                                            continue;
+                                        }
+                                        slot.value_ptr.* = .{ .binding = borrow.binding, .site = argument.value, .writable = writable };
+                                        try reads.append(allocator, booleanWrite(.{ .region = owner, .kind = .authority }, writable));
                                         continue;
                                     }
                                     // Materialize the whole slot for the duration of this call.
                                     // Stored references retain their own generations beyond it.
-                                    try reads.appendSlice(allocator, &openReceiver(borrow.region, shape.reference.mutability == .read_write));
+                                    try reads.appendSlice(allocator, &startLexicalStorage(borrow.region, shape.reference.mutability == .read_write));
                                     try reads.append(allocator, booleanWrite(.{ .region = borrow.region, .kind = .occupancy }, true));
                                     try close_borrows.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = borrow.region, .cause = .scope } } });
                                     continue;
@@ -1257,6 +1265,7 @@ pub const ReducedRelocations = struct {
                                 try close_borrows.appendSlice(allocator, continuation);
                                 continuation = close_borrows.items;
                             }
+                            try self.bindPlaces(allocator, graph, call_site, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items, &sites, &reads);
                             if (selected_origins.items.len != 0) {
                                 const arena = edge_arena.allocator();
                                 const selected_call: EffectSummary.SelectedCall = .{
@@ -1269,7 +1278,6 @@ pub const ReducedRelocations = struct {
                                     .input_count = formal_inputs.len,
                                 };
                                 for (alternatives) |*alternative| {
-                                    try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
                                     if (alternative.has_normal_exit) {
                                         for (formal_inputs, 0..) |formal, port| {
                                             if (alternative.exitPreservesEntry(port)) continue;
@@ -1277,9 +1285,8 @@ pub const ReducedRelocations = struct {
                                             // Only renewal requires additional type information.
                                             if (formal.property.kind == .generation_snapshot and !formal.stored_observation) {
                                                 for (formal_inputs, 0..) |current, generation| {
-                                                    if (selected_origins.items[generation] != null and
-                                                        current.property.kind == .generation and current.property.region == formal.property.region and
-                                                        alternative.exitRenewsObservation(generation, port)) break;
+                                                    if (current.property.kind == .generation and current.property.region == formal.property.region and
+                                                        (selected_origins.items[generation] == null or alternative.exitRenewsObservation(generation, port))) break;
                                                 } else return error.UnsupportedBody;
                                                 continue;
                                             }
@@ -1315,7 +1322,6 @@ pub const ReducedRelocations = struct {
                             defer if (read_effect) |*effect| effect.deinit(allocator);
                             for (alternatives) |*alternative| {
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                try verifyBorrowedRecordEffects(graph, ports.items, mapping[0..formal_inputs.len], alternative);
                                 var bound = try alternative.composeCall(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
                                     .context = &context,
                                     .resolve = DiagnosticProjection.resolve,
@@ -1454,7 +1460,7 @@ pub const ReducedRelocations = struct {
 
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
-                                const open = openReceiver(receiver, true) ++ moveCustody(custody, .{ .region = receiver, .kind = .custody }) ++
+                                const open = startLexicalStorage(receiver, true) ++ moveCustody(custody, .{ .region = receiver, .kind = .custody }) ++
                                     [_]effect_instruction.Instruction{booleanWrite(.{ .region = receiver, .kind = .occupancy }, true)};
                                 var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 try arguments_ops.appendSlice(arena, activation_ops.items);
@@ -1478,13 +1484,12 @@ pub const ReducedRelocations = struct {
                                 }
                                 if (direct) {
                                     try arguments_ops.append(arena, booleanWrite(.{ .region = receiver, .kind = .authority }, true));
-                                    try arguments_ops.append(arena, captureGeneration(receiver));
                                 } else try arguments_ops.appendSlice(arena, &open);
                                 const mapping = try arena.alloc(u32, callee.inputs.len);
                                 var origins: std.ArrayList(?Property) = .empty;
                                 for (callee.inputs, mapping, 0..) |formal, *slot, ordinal| {
                                     if (formal.projections.len == 0) {
-                                        slot.* = try propertyCoordinate(ports.items, .{ .region = receiver, .kind = formal.property.kind });
+                                        slot.* = try propertyCoordinate(ports.items, .{ .region = receiver, .kind = if (formal.property.kind == .generation_snapshot) .generation else formal.property.kind });
                                         continue;
                                     }
                                     if (formal.projections[0] != .dereference) return error.UnsupportedCleanup;
@@ -2683,24 +2688,6 @@ pub const ReducedRelocations = struct {
             return if (Property.isLexicalRegion(region)) region else null;
         }
 
-        fn captureGeneration(region: u32) effect_instruction.Instruction {
-            return .{ .operation = .{ .property = .{
-                .target = .{ .region = region, .kind = .generation_snapshot },
-                .source = .{ .region = region, .kind = .generation },
-                .action = .copy,
-            } } };
-        }
-
-        fn openReceiver(region: u32, writable: bool) [2]effect_instruction.Instruction {
-            return startLexicalStorage(region, writable) ++ [_]effect_instruction.Instruction{
-                .{ .operation = .{ .property = .{
-                    .target = .{ .region = region, .kind = .generation_snapshot },
-                    .source = .{ .region = region, .kind = .generation },
-                    .action = .copy,
-                } } },
-            };
-        }
-
         fn startLexicalStorage(region: u32, writable: bool) [1]effect_instruction.Instruction {
             return .{.{ .operation = .{ .open_lexical_storage = .{ .region = region, .writable = writable } } }};
         }
@@ -3263,7 +3250,7 @@ pub const ReducedRelocations = struct {
         fn resolveArgumentReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, argument: Site, formal: FlowPublication.Port, borrow: ?OwnerBorrow) !ReferenceOperand {
             if (borrow) |slot| if (formal.projections.len == 0) return .{
                 .region = slot.region,
-                .observation = .{ .region = slot.region, .kind = .generation_snapshot },
+                .observation = .{ .region = slot.region, .kind = .generation },
             };
             if (formal.projections.len == 0 and graph.node(argument).content == .address_of and
                 graph.node(graph.node(argument).content.address_of).content == .struct_field_access)
@@ -4842,7 +4829,78 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn verifyBorrowedRecordEffects(graph: *const Graph.GlobalSemanticGraph, ports: []const Property, binding: []const u32, effect: *const EffectSummary) !void {
+        const BorrowedPlace = struct {
+            binding: Graph.GlobalBindingId,
+            site: Site,
+            writable: bool,
+            change: ?EffectSummary.OwnerExit = null,
+            transferred: bool = false,
+        };
+
+        // Bind once per place. Only the cleanup flags are projected here;
+        // the composed graph itself carries all writes and obligations.
+        fn bindPlaces(self: *Publisher, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, site: Site, borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, alternatives: []const EffectSummary, values: []const FlowPublication.Port, sites: *Sites, reads: *std.ArrayList(effect_instruction.Instruction)) !void {
+            for (alternatives) |*effect| {
+                const view: EffectSummary.BoundView = .{ .effect = effect, .ports = ports, .binding = binding };
+                if (!view.mayReturn()) continue;
+                try verifyBorrowedRecordEffects(graph, borrowed, ports, binding, effect);
+                for (borrowed.keys(), borrowed.values()) |region, *place| {
+                    const next = try EffectSummary.OwnerExit.resolve(view, region);
+                    if (place.change) |previous| if (!std.meta.eql(previous, next)) return error.UnsupportedBody;
+                    place.change = next;
+                }
+            }
+
+            // Match outgoing obligations by provenance before deriving
+            // occupancy. A slot may be emptied and refilled by the same call.
+            for (borrowed.values()) |place| {
+                const change = place.change orelse continue;
+                if (change != .received) continue;
+                const origin = borrowed.getPtr(change.received.source) orelse return error.UnsupportedBody;
+                if (origin.transferred or origin.change.? == .preserved) return error.UnsupportedBody;
+                origin.transferred = true;
+            }
+
+            var consumed: std.ArrayList(Site) = .empty;
+            defer consumed.deinit(allocator);
+            var initialized: std.ArrayList(Site) = .empty;
+            defer initialized.deinit(allocator);
+            for (borrowed.keys(), borrowed.values()) |region, place| {
+                const change = place.change orelse continue;
+                if (change == .preserved) {
+                    try requireOwner(allocator, graph, &.{}, values, place.binding, region, &.{}, place.site, DiagnosticSite.read_occupancy_step, sites, reads);
+                    continue;
+                }
+                if (!place.writable) return error.UnsupportedBody;
+                // The envelope alone cannot account for changes to payload leaves.
+                for (values) |leaf| if (leaf.binding == place.binding and leaf.property.kind != .occupancy and leaf.property.kind != .custody) return error.UnsupportedBody;
+                if (change == .vacant and !place.transferred) return error.UnsupportedBody;
+                if (change == .received and place.transferred and !change.received.renewed) return error.UnsupportedBody;
+                const step = if (place.transferred) DiagnosticSite.move_occupancy_step else semantics.destination_occupancy_step;
+                try appendAccessCheck(allocator, sites, reads, place.site, step, .{
+                    .target = .{ .region = region, .kind = .occupancy },
+                    .action = .{ .require = place.transferred },
+                });
+                try requireCustody(allocator, null, .{ .region = region, .kind = .custody }, place.transferred, place.site, step, sites, reads);
+                if (change == .vacant) try consumed.append(allocator, place.site);
+                if (!place.transferred) try initialized.append(allocator, place.site);
+            }
+            if (consumed.items.len == 0 and initialized.items.len == 0) return;
+            if (self.annotations) |annotations| {
+                const storage = try annotations.storageAllocator(allocator);
+                const cleanup: @import("annotations.zig").CallEffects = .{
+                    .consumed_auto_deinits = try storage.dupe(Site, consumed.items),
+                    .initialized_auto_deinits = try storage.dupe(Site, initialized.items),
+                };
+                switch (graph.node(site).content) {
+                    .virtual_call => |dispatch| try annotations.setVirtualCall(allocator, dispatch, cleanup),
+                    .function_call => try annotations.setCall(allocator, site, cleanup),
+                    else => return error.UnsupportedBody,
+                }
+            }
+        }
+
+        fn verifyBorrowedRecordEffects(graph: *const Graph.GlobalSemanticGraph, borrowed: *const std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, effect: *const EffectSummary) !void {
             if (!effect.has_normal_exit) return;
             for (binding, 0..) |coordinate, formal| {
                 if (coordinate >= ports.len) continue;
@@ -4863,7 +4921,7 @@ pub const ReducedRelocations = struct {
                 if (effect.framedByDistinctBindings(formal, binding)) continue;
                 const ty = graph.binding(local).ty;
                 if (wholeOwnerResult(graph, ty)) {
-                    if (!effect.exitPreservesEntry(formal)) return error.UnsupportedBody;
+                    if (!borrowed.contains(actual.region) and !effect.exitPreservesEntry(formal)) return error.UnsupportedBody;
                     continue;
                 }
                 if (!referenceResult(graph, ty)) continue;
@@ -4930,10 +4988,7 @@ pub const ReducedRelocations = struct {
 
         fn referenceCoordinate(ports: []const Property, reference: ReferenceOperand, kind: Property.Kind) !u32 {
             const property: Property = switch (kind) {
-                .generation_snapshot => if (reference.observation.kind != .generation)
-                    reference.observation
-                else
-                    .{ .kind = kind, .region = reference.region },
+                .generation_snapshot => reference.observation,
                 .reference_origin, .backing_valid => .{ .kind = kind, .region = reference.bundle_region orelse reference.region },
                 else => .{ .kind = kind, .region = reference.region },
             };

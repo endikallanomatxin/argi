@@ -2038,7 +2038,10 @@ pub const EffectSummary = struct {
             const binds_initialization = formal.kind == .local_control and actual == .occupancy and
                 Property.isLexicalRegion(ports[index].region);
             const binds_value = Property.isLexicalRegion(ports[index].region) and formal.kind == actual.valueKind();
-            if (formal.kind != actual and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
+            // An address expression borrows the entry generation directly.
+            // Its temporary observation has no caller slot to write back.
+            const captures = ordinal < input_count and formal.kind == .generation_snapshot and actual == .generation;
+            if (formal.kind != actual and !captures and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
                 return error.InvalidInterface;
             // Value slots do not reflect writes through aliases. Coalescing
             // two reads is safe, but taking the last output of a changed
@@ -2205,6 +2208,7 @@ pub const EffectSummary = struct {
         defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
+            if (self.ports[formal].kind == .generation_snapshot and ports[port].kind == .generation) continue;
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
             if (ports[port].kind == .generation_snapshot or ports[port].kind == .reference_origin) {
                 // Two formal observations can be copied from the same
@@ -2221,7 +2225,7 @@ pub const EffectSummary = struct {
         }
         if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
             for (binding, 0..) |port, formal| {
-                if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null) or !ports[port].kind.followsStorageAlias()) continue;
+                if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null) or !ports[port].kind.followsStorageAlias() or self.ports[formal].kind == .generation_snapshot) continue;
                 if (self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
                 // second write. Its producer already reaches every alias.
@@ -4297,6 +4301,96 @@ pub const EffectSummary = struct {
         vacant_custody,
         absent_observation,
         absent_receipt,
+    };
+
+    /// Partial evaluation over an input binding. A sentinel is never a
+    /// place. Different symbolic coordinates are not proof of separation.
+    pub const BoundView = struct {
+        effect: *const EffectSummary,
+        ports: []const Property,
+        binding: []const u32,
+
+        fn actual(self: BoundView, formal: usize) ?Property {
+            if (formal >= self.binding.len) return null;
+            const port = self.binding[formal];
+            return if (port < self.ports.len) self.ports[port] else null;
+        }
+
+        fn leaf(self: BoundView, root: Id) ?Node {
+            var id = root;
+            while (true) {
+                const node = self.effect.nodes.items[@intFromEnum(id)];
+                if (node != .select) return node;
+                const edge = node.select;
+                if (edge.control) return null;
+                const a = self.actual(edge.read) orelse return null;
+                const b = self.actual(edge.write) orelse return null;
+                if (a.region != b.region and !(Property.isLexicalRegion(a.region) and Property.isLexicalRegion(b.region))) return null;
+                id = if (a.region == b.region) edge.value else edge.fallback;
+            }
+        }
+
+        // A failed obligation excludes the normal exit only. The original
+        // graph must still be composed to report all reachable violations.
+        pub fn mayReturn(self: BoundView) bool {
+            if (!self.effect.has_normal_exit) return false;
+            for (self.effect.checks.items) |check| {
+                if (check.other != null) continue;
+                const operand = self.leaf(check.operand) orelse continue;
+                if (operand == .constant and operand.constant != check.expected) return false;
+            }
+            return true;
+        }
+
+        fn exit(self: BoundView, port: usize) ?ExitLeaf {
+            return switch (self.leaf(self.effect.outputs.items[port]) orelse return null) {
+                .input => |index| .{ .entry = self.actual(index) orelse return null },
+                .constant => |value| .{ .boolean = value },
+                .fresh => |name| .{ .fresh = name },
+                .vacant_custody => .vacant_custody,
+                else => null,
+            };
+        }
+    };
+
+    // Normal exits determine the cleanup delta. A transfer is a linear
+    // relation between places, not two independent flag assignments.
+    pub const OwnerExit = union(enum) {
+        preserved,
+        vacant,
+        received: struct { source: u32, renewed: bool },
+
+        pub fn resolve(view: BoundView, region: u32) !OwnerExit {
+            const effect = view.effect;
+            const ports = view.ports;
+            const binding = view.binding;
+            var occupied: ?bool = null;
+            var custody: ?EffectSummary.ExitLeaf = null;
+            var renewed = false;
+            for (binding, 0..) |coordinate, formal| {
+                if (coordinate >= ports.len or ports[coordinate].region != region) continue;
+                const property = ports[coordinate];
+                switch (effect.ports[formal].kind) {
+                    .occupancy, .custody, .generation, .backing_valid => {},
+                    else => continue,
+                }
+                if (effect.exitPreservesEntry(formal)) continue;
+                const leaf = view.exit(formal) orelse return error.UnsupportedBody;
+                if (leaf == .entry and std.meta.eql(leaf.entry, property)) continue;
+                switch (property.kind) {
+                    .occupancy => occupied = if (leaf == .boolean) leaf.boolean else return error.UnsupportedBody,
+                    .custody => custody = leaf,
+                    .generation => renewed = if (leaf == .fresh) true else return error.UnsupportedBody,
+                    else => return error.UnsupportedBody,
+                }
+            }
+            if (occupied == null and custody == null and !renewed) return .preserved;
+            const token = custody orelse return error.UnsupportedBody;
+            if (occupied == false and token == .vacant_custody and renewed) return .vacant;
+            if (occupied == true and token == .entry and token.entry.kind == .custody)
+                return .{ .received = .{ .source = token.entry.region, .renewed = renewed } };
+            return error.UnsupportedBody;
+        }
     };
 
     /// Inspect a normal exit under a particular storage binding. Entry

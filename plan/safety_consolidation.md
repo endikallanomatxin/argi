@@ -8,22 +8,23 @@
 **A place keeps one current state across direct access, borrowing, calls
 and cleanup.** See the [design invariant](sparse_effect_graph.md#one-current-state-per-place).
 Whole lexical owners now use their place's occupancy and custody directly.
-Borrowing captures the current generation. By-value parameters still use a
-temporary receiver when addressed, and a consumed field needs a receiver
-distinct from its parent. The checker still requires an occupied owner on
-borrow and preservation on return. Fixture 173 therefore remains blocked.
-Derive the post-call cleanup from the bound effect before lifting those checks.
+An address expression captures the entry generation without a writable
+snapshot slot. A saved reference needs its own snapshot. By-value parameters
+still use a temporary receiver when addressed.
 
-### What the last attempt established
+### What the current binding proves
 
-At `6a393ab4f`, the descriptor and destructor in
 [173_virtual_relocates](../tests/feature_tests/polymorphism/173_virtual_relocates/main.rg)
-pass their earlier blockers. The owner call still fails. An unmerged
-attempt classified each formal's final occupancy before binding the call.
-The single move had constant exits. The two-move helper retained conditional
-writes through aliases. Counting consumed and initialized arguments would
-also miss a transfer from the wrong source. Keep that experiment out of
-production.
+executes through both the VM and LLVM. The call boundary resolves exact
+place identities, matches each outgoing custody token to its destination,
+and derives cleanup from the net change. The VM also checks a helper which
+refills its first source through a different argument. A failed separation
+obligation rules out normal cleanup while remaining in the composed graph.
+
+Next, bind saved observations to the same places without recreating current
+state or renewing old aliases. Verify 178 and 182X together. Payload leaves
+and differing cleanup across normal exits still require separate evidence.
+An unsupported diagnostic is not evidence that the intended check ran.
 
 ### Acceptance sequence
 
