@@ -4311,13 +4311,52 @@ pub const EffectSummary = struct {
         ports: []const Property,
         binding: []const u32,
 
+        decisions: *Decisions,
+
+        /// A projection asks only about terms it actually reads. Keep one
+        /// path through those terms, keyed by caller coordinate so repeated
+        /// arguments and separate outputs observe the same decision.
+        pub const Decisions = struct {
+            pub const Choice = struct { port: u32, yes: bool };
+
+            pub fn excludes(self: *const Decisions, other: []const Choice) bool {
+                for (other) |a| for (self.path.items) |b| {
+                    if (a.port == b.port and a.yes != b.yes) return true;
+                };
+                return false;
+            }
+
+            path: std.ArrayList(Choice) = .empty,
+
+            pub fn deinit(self: *Decisions, allocator: std.mem.Allocator) void {
+                self.path.deinit(allocator);
+            }
+
+            pub fn advance(self: *Decisions) bool {
+                while (self.path.pop()) |last| {
+                    if (last.yes) continue;
+                    self.path.appendAssumeCapacity(.{ .port = last.port, .yes = true });
+                    return true;
+                }
+                return false;
+            }
+
+            fn resolve(self: *Decisions, port: u32, allocator: ?std.mem.Allocator) !?bool {
+                if (boundControl(port)) |literal| return literal == .yes;
+                for (self.path.items) |choice| if (choice.port == port) return choice.yes;
+                // Checks can rule out a path, but must never force a split.
+                try self.path.append(allocator orelse return null, .{ .port = port, .yes = false });
+                return false;
+            }
+        };
+
         fn actual(self: BoundView, formal: usize) ?Property {
             if (formal >= self.binding.len) return null;
             const port = self.binding[formal];
             return if (port < self.ports.len) self.ports[port] else null;
         }
 
-        fn leaf(self: BoundView, root: Id) ?Node {
+        fn leaf(self: BoundView, root: Id, allocator: ?std.mem.Allocator) !?Node {
             var id = root;
             while (true) {
                 const node = self.effect.nodes.items[@intFromEnum(id)];
@@ -4325,8 +4364,10 @@ pub const EffectSummary = struct {
                 const edge = node.select;
                 if (edge.control) {
                     if (edge.read >= self.binding.len) return null;
-                    const choice = boundControl(self.binding[edge.read]) orelse return null;
-                    id = if (choice == .yes) edge.value else edge.fallback;
+                    const port = self.binding[edge.read];
+                    if (port >= self.ports.len and boundControl(port) == null) return null;
+                    const choice = try self.decisions.resolve(port, allocator) orelse return null;
+                    id = if (choice) edge.value else edge.fallback;
                     continue;
                 }
                 const a = self.actual(edge.read) orelse return null;
@@ -4338,11 +4379,11 @@ pub const EffectSummary = struct {
 
         // A failed obligation excludes the normal exit only. The original
         // graph must still be composed to report all reachable violations.
-        pub fn mayReturn(self: BoundView) bool {
+        pub fn mayReturn(self: BoundView) !bool {
             if (!self.effect.has_normal_exit) return false;
             for (self.effect.checks.items) |check| {
                 if (check.other != null) continue;
-                const operand = self.leaf(check.operand) orelse continue;
+                const operand = try self.leaf(check.operand, null) orelse continue;
                 if (operand == .constant and operand.constant != check.expected) return false;
             }
             return true;
@@ -4350,13 +4391,13 @@ pub const EffectSummary = struct {
 
         /// Query the post-value of a caller position. An untouched input
         /// keeps its own value. Multiple writers must agree after binding.
-        pub fn post(self: BoundView, property: Property) ?ExitLeaf {
+        pub fn post(self: BoundView, allocator: std.mem.Allocator, property: Property) !?ExitLeaf {
             var result: ?ExitLeaf = null;
             for (self.binding, 0..) |_, formal| {
                 const actual_property = self.actual(formal) orelse continue;
                 if (!std.meta.eql(actual_property, property) or self.effect.ports[formal].kind != property.kind) continue;
                 if (self.effect.exitPreservesEntry(formal)) continue;
-                const value = self.exit(formal) orelse return null;
+                const value = try self.exit(allocator, formal) orelse return null;
                 if (value == .entry and std.meta.eql(value.entry, property)) continue;
                 if (result) |previous| if (!std.meta.eql(previous, value)) return null;
                 result = value;
@@ -4364,8 +4405,8 @@ pub const EffectSummary = struct {
             return result orelse .{ .entry = property };
         }
 
-        fn exit(self: BoundView, port: usize) ?ExitLeaf {
-            return switch (self.leaf(self.effect.outputs.items[port]) orelse return null) {
+        fn exit(self: BoundView, allocator: std.mem.Allocator, port: usize) !?ExitLeaf {
+            return switch (try self.leaf(self.effect.outputs.items[port], allocator) orelse return null) {
                 .input => |index| .{ .entry = self.actual(index) orelse return null },
                 .constant => |value| .{ .boolean = value },
                 .fresh => |name| .{ .fresh = name },
@@ -4382,11 +4423,11 @@ pub const EffectSummary = struct {
         vacant,
         received: struct { source: u32, renewed: bool },
 
-        pub fn resolve(view: BoundView, region: u32) !OwnerExit {
-            const state = view.post(.{ .region = region, .kind = .occupancy }) orelse return error.UnsupportedBody;
-            const token = view.post(.{ .region = region, .kind = .custody }) orelse return error.UnsupportedBody;
-            const version = view.post(.{ .region = region, .kind = .generation }) orelse return error.UnsupportedBody;
-            const backing = view.post(.{ .region = region, .kind = .backing_valid }) orelse return error.UnsupportedBody;
+        pub fn resolve(view: BoundView, allocator: std.mem.Allocator, region: u32) !OwnerExit {
+            const state = try view.post(allocator, .{ .region = region, .kind = .occupancy }) orelse return error.UnsupportedBody;
+            const token = try view.post(allocator, .{ .region = region, .kind = .custody }) orelse return error.UnsupportedBody;
+            const version = try view.post(allocator, .{ .region = region, .kind = .generation }) orelse return error.UnsupportedBody;
+            const backing = try view.post(allocator, .{ .region = region, .kind = .backing_valid }) orelse return error.UnsupportedBody;
             if (backing != .entry or backing.entry.region != region or backing.entry.kind != .backing_valid) return error.UnsupportedBody;
             const renewed = version == .fresh;
             if (!renewed and (version != .entry or version.entry.region != region or version.entry.kind != .generation)) return error.UnsupportedBody;

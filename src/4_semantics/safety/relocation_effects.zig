@@ -4902,60 +4902,97 @@ pub const ReducedRelocations = struct {
             site: Site,
             writable: bool,
             cleanup: ?enum { preserve, consume, initialize, refill } = null,
-            // Scratch for one normal exit. Provenance stays in the graph.
-            change: EffectSummary.OwnerExit = undefined,
-            transferred: bool = false,
+            exit: std.meta.Tag(EffectSummary.OwnerExit) = undefined,
+            renewed: bool = false,
+            // Possible destinations of this entry token on one normal exit.
+            uses: ?*const Use = null,
+            const Use = struct {
+                when: []const EffectSummary.BoundView.Decisions.Choice,
+                next: ?*const Use,
+            };
+
+            fn transfer(place: *BorrowedPlace, arena: std.mem.Allocator, decisions: *const EffectSummary.BoundView.Decisions) !void {
+                var cursor = place.uses;
+                while (cursor) |prior| : (cursor = prior.next) {
+                    if (!decisions.excludes(prior.when)) return error.UnsupportedBody;
+                }
+                const use = try arena.create(Use);
+                use.* = .{ .when = try arena.dupe(EffectSummary.BoundView.Decisions.Choice, decisions.path.items), .next = place.uses };
+                place.uses = use;
+            }
         };
 
         // Bind once per place. Only the cleanup flags are projected here;
         // the composed graph itself carries all writes and obligations.
         fn bindPlaces(self: *Publisher, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, site: Site, borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, alternatives: []const EffectSummary, values: []const FlowPublication.Port, sites: *Sites, reads: *std.ArrayList(effect_instruction.Instruction)) !void {
+            var decisions: EffectSummary.BoundView.Decisions = .{};
+            defer decisions.deinit(allocator);
             for (alternatives) |*effect| {
-                const view: EffectSummary.BoundView = .{ .effect = effect, .ports = ports, .binding = binding };
-                if (!view.mayReturn()) continue;
+                const view: EffectSummary.BoundView = .{ .effect = effect, .ports = ports, .binding = binding, .decisions = &decisions };
+                if (!try view.mayReturn()) continue;
                 try verifyBorrowedRecordEffects(graph, borrowed, ports, binding, effect);
+                var paths = std.heap.ArenaAllocator.init(allocator);
+                defer paths.deinit();
+                defer {
+                    for (borrowed.values()) |*place| place.uses = null;
+                }
+                var destinations: usize = 0;
+                // Split only the terms for one destination. Its source may
+                // depend on control even when its cleanup delta does not.
                 for (borrowed.keys(), borrowed.values()) |region, *place| {
-                    place.change = try EffectSummary.OwnerExit.resolve(view, region);
-                    place.transferred = false;
-                }
-                // Validate the entire linear mapping within this exit before
-                // projecting away the source identities for code generation.
-                for (borrowed.values()) |place| {
-                    if (place.change != .received) continue;
-                    const origin = borrowed.getPtr(place.change.received.source) orelse return error.UnsupportedBody;
-                    if (origin.transferred or origin.change == .preserved) return error.UnsupportedBody;
-                    origin.transferred = true;
-                }
-                for (borrowed.values()) |*place| {
-                    const change = place.change;
-                    if (change != .preserved) {
-                        if (!place.writable) return error.UnsupportedBody;
-                        for (values) |leaf| {
-                            if (leaf.binding != place.binding or leaf.property.kind == .occupancy or leaf.property.kind == .custody) continue;
-                            if (leaf.property.kind != .value_custody) return error.UnsupportedProjection;
-                            const expected: EffectSummary.ExitLeaf = if (change == .received) blk: {
-                                const source = borrowed.get(change.received.source) orelse return error.UnsupportedProjection;
-                                const member = findValuePort(values, source.binding, leaf.projections, .value_custody) orelse return error.UnsupportedProjection;
-                                break :blk .{ .entry = member.property };
-                            } else .vacant_custody;
-                            const actual = view.post(leaf.property) orelse return error.UnsupportedProjection;
-                            if (!std.meta.eql(actual, expected)) return error.UnsupportedProjection;
-                            if (place.transferred) {
-                                const version = view.post(fieldVersion(leaf.property.region)) orelse return error.UnsupportedProjection;
-                                if (version != .fresh) return error.UnsupportedProjection;
+                    var first = true;
+                    place.renewed = true;
+                    while (true) {
+                        const change = try EffectSummary.OwnerExit.resolve(view, allocator, region);
+                        if (change != .preserved) {
+                            if (!place.writable) return error.UnsupportedBody;
+                            for (values) |leaf| {
+                                if (leaf.binding != place.binding or leaf.property.kind == .occupancy or leaf.property.kind == .custody) continue;
+                                if (leaf.property.kind != .value_custody) return error.UnsupportedProjection;
+                                const expected: EffectSummary.ExitLeaf = if (change == .received) blk: {
+                                    const source = borrowed.get(change.received.source) orelse return error.UnsupportedProjection;
+                                    const member = findValuePort(values, source.binding, leaf.projections, .value_custody) orelse return error.UnsupportedProjection;
+                                    break :blk .{ .entry = member.property };
+                                } else .vacant_custody;
+                                const actual = try view.post(allocator, leaf.property) orelse return error.UnsupportedProjection;
+                                if (!std.meta.eql(actual, expected)) return error.UnsupportedProjection;
+                                const version = try view.post(allocator, fieldVersion(leaf.property.region)) orelse return error.UnsupportedProjection;
+                                if (version != .fresh) place.renewed = false;
+                            }
+                            if (change == .received) {
+                                const source = borrowed.getPtr(change.received.source) orelse return error.UnsupportedBody;
+                                try source.transfer(paths.allocator(), &decisions);
                             }
                         }
-                        if (change == .vacant and !place.transferred) return error.UnsupportedBody;
-                        if (change == .received and place.transferred and !change.received.renewed) return error.UnsupportedBody;
+                        if (!first and place.exit != std.meta.activeTag(change)) return error.UnsupportedConditionalCleanup;
+                        place.exit = std.meta.activeTag(change);
+                        first = false;
+                        if (change == .received and !change.received.renewed) place.renewed = false;
+                        if (!decisions.advance()) break;
                     }
-                    const delta: @TypeOf(place.cleanup) = switch (change) {
+                    if (place.exit == .received) destinations += 1;
+                }
+                // Each destination receives one token under every assignment.
+                // Disjoint use guards give injectivity. Equal cardinality then
+                // proves conservation without multiplying independent paths.
+                var sources: usize = 0;
+                for (borrowed.values()) |*place| {
+                    // A vacant intermediate may be filled, emptied and filled
+                    // again. Renewal alone says nothing about entry custody.
+                    const outgoing = place.uses != null;
+                    if (outgoing) {
+                        if (!place.renewed or place.exit == .preserved) return error.UnsupportedBody;
+                        sources += 1;
+                    } else if (place.exit == .vacant) return error.UnsupportedBody;
+                    const delta: @TypeOf(place.cleanup) = switch (place.exit) {
                         .preserved => .preserve,
                         .vacant => .consume,
-                        .received => if (place.transferred) .refill else .initialize,
+                        .received => if (outgoing) .refill else .initialize,
                     };
                     if (place.cleanup != null and place.cleanup != delta) return error.UnsupportedConditionalCleanup;
                     place.cleanup = delta;
                 }
+                if (sources != destinations) return error.UnsupportedBody;
             }
 
             var consumed: std.ArrayList(Site) = .empty;

@@ -5650,6 +5650,30 @@ test "compositional cleanup projects custody after checking each normal exit" {
         .name = "owner_route",
         .files = &.{.{ .path = "main.rg", .code = code }},
     }, .{}));
+    const cycle = prefix ++ "\n    if swap {\n        relocate(a, c)\n        relocate(c, d)\n        relocate(b, c)\n" ++ rest;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_vacant_intermediate",
+        .files = &.{.{ .path = "main.rg", .code = cycle }},
+    }, .{}));
+    // Keep the control symbolic until the outer call. Each destination
+    // sees a different conditional source under the same caller decision.
+    const wrapper = try std.mem.replaceOwned(u8, allocator, code, "main := ()", "run := (.flag: Bool)");
+    defer allocator.free(wrapper);
+    const symbolic = try std.mem.replaceOwned(u8, allocator, wrapper, "route(true,", "route(flag,");
+    defer allocator.free(symbolic);
+    const forwarded = try std.mem.concat(allocator, u8, &.{ symbolic, "\nmain := () -> (.status_code: Int32 = 0) { status_code = run(true) }" });
+    defer allocator.free(forwarded);
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_symbolic_route",
+        .files = &.{.{ .path = "main.rg", .code = forwarded }},
+    }, .{}));
+    const skipped = try std.mem.replaceOwned(u8, allocator, forwarded, swapped, "        return");
+    defer allocator.free(skipped);
+    _ = try environment.check(.{
+        .name = "owner_symbolic_incompatible_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = skipped }},
+        .diagnostic = .{ .message = "compositional safety does not yet support calls that require different cleanup flags on different return paths", .marker = "route(flag" },
+    });
     // The branch depends on runtime data. Its two custody permutations
     // have identical cleanup flags even before the condition is known.
     const dynamic = prefix ++ "\n    if a&.value == 1 {\n";

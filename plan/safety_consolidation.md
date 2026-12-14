@@ -48,10 +48,24 @@ alias preserves their order. Earlier checks retain their captured terms.
 Each reachable normal exit must conserve custody independently. Two
 permutations can use the same cleanup annotation when every place agrees
 on its transition. The summary retains the actual source on each path.
-The VM checks a literal control and a runtime branch with two possible
-permutations. A path that returns before transferring requires conditional
-cleanup and is rejected explicitly. Unresolved control terms inside a
-single factored ownership output still need a symbolic projection.
+The VM checks a literal control, a forwarded symbolic boolean and a
+runtime branch with two possible permutations. A path that returns before
+transferring requires conditional cleanup and is rejected explicitly.
+
+For a factored output, project one place at a time. Follow the control
+decisions demanded by its occupancy, custody, generation and child paths.
+Each receiving place must receive exactly one entry token on every path.
+Two uses of the same source must disagree on at least one shared decision.
+This makes the mapping injective for every assignment. Equal source and
+destination counts then prove that every source is accounted for. A source
+must renew its generation. The converse fails for a vacant intermediate
+that is filled, drained and filled again.
+
+Only the projection needs these paths. The published graph keeps the
+conditional terms. Independent destinations do not multiply each other's
+paths. A single destination can still have exponentially many paths and
+the pairwise exclusion check is quadratic in the uses of one token.
+The proof conservatively includes unresolved infeasible paths.
 
 Next, handle different cleanup across normal exits. Stored observations
 in relocated values and borrowed layouts with indexed or conditional
