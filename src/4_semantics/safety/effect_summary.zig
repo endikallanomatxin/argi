@@ -1310,15 +1310,32 @@ pub const EffectSummary = struct {
                 if (old.previous) |previous| self.writes.getPtr(previous).?.next = old.next else order.first = old.next;
                 if (old.next) |next| self.writes.getPtr(next).?.previous = old.previous else order.last = old.previous;
             }
-            entry.value_ptr.* = .{ .value = value, .previous = order.last };
-            if (order.last) |last| self.writes.getPtr(last).?.next = port else order.first = port;
-            order.last = port;
+            // Order independent definitions by interface coordinate. Only the
+            // pending memory frontier moves. Previously read terms and checks
+            // already capture their own versions. An unknown alias is a barrier.
+            var previous = order.last;
+            var next: ?u32 = null;
+            if (kind.followsStorageAlias() and self.known_alias.separated.count() != 0) {
+                const ports = self.effect.ports;
+                while (previous) |prior| {
+                    if (prior < port or self.known_alias.get(aliasRegion(ports, prior), aliasRegion(ports, port)) != false) break;
+                    next = prior;
+                    previous = self.writes.get(prior).?.previous;
+                }
+            }
+            entry.value_ptr.* = .{ .value = value, .previous = previous, .next = next };
+            if (previous) |p| self.writes.getPtr(p).?.next = port else order.first = port;
+            if (next) |n| self.writes.getPtr(n).?.previous = port else order.last = port;
         }
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
+            return self.readFrom(allocator, port, ports, null);
+        }
+
+        fn readFrom(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property, base: ?Id) !Id {
             const property = ports[port];
             if (!property.kind.followsStorageAlias())
-                return if (self.writes.get(port)) |entry| entry.value else self.intern(allocator, .{ .input = port });
+                return if (self.writes.get(port)) |entry| entry.value else base orelse try self.intern(allocator, .{ .input = port });
             const order = self.write_order.get(property.kind);
             var direct = self.writes.get(port);
             // An established alias can hide the entire earlier write prefix.
@@ -1335,7 +1352,7 @@ pub const EffectSummary = struct {
                 }
             }
             var candidate = if (direct) |write_entry| write_entry.next else order.first;
-            var value = if (direct) |write_entry| write_entry.value else try self.intern(allocator, .{ .input = port });
+            var value = if (direct) |write_entry| write_entry.value else base orelse try self.intern(allocator, .{ .input = port });
             while (candidate) |write_port| {
                 const write_entry = self.writes.get(write_port).?;
                 candidate = write_entry.next;
@@ -2203,9 +2220,6 @@ pub const EffectSummary = struct {
         const exits = try allocator.alloc(?Id, ports.len);
         defer allocator.free(exits);
         @memset(exits, null);
-        const Kind = @FieldType(Property, "kind");
-        var changed = std.EnumArray(Kind, std.ArrayList(u32)).initFill(.empty);
-        defer for (&changed.values) |*list| list.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
             if (self.ports[formal].kind == .generation_snapshot and ports[port].kind == .generation) continue;
@@ -2235,7 +2249,7 @@ pub const EffectSummary = struct {
                         if (binding[producer] >= ports.len) break;
                     } else continue;
                 }
-                try changed.getPtr(ports[port].kind).append(allocator, port);
+                try builder.write(allocator, port, ports[port].kind, exits[port].?);
             }
         }
         const SelectedWrite = struct { property: Property, location: Id, value: Id };
@@ -2267,21 +2281,8 @@ pub const EffectSummary = struct {
         for (ports, 0..) |property, index| {
             var output = exits[index] orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
-                var value = if (prefix) |effect|
-                    prior.root(effect.outputs.items[index])
-                else
-                    try builder.intern(allocator, .{ .input = port });
-                for (changed.get(property.kind).items) |bound_port| {
-                    const candidate = exits[bound_port].?;
-                    if (value == candidate or builder.known_alias.get(property.region, ports[bound_port].region) == false) continue;
-                    value = try builder.intern(allocator, .{ .select = .{
-                        .read = port,
-                        .write = bound_port,
-                        .value = candidate,
-                        .fallback = value,
-                    } });
-                }
-                break :build value;
+                const base = if (prefix) |effect| prior.root(effect.outputs.items[index]) else null;
+                break :build try builder.readFrom(allocator, port, ports, base);
             };
             for (selected_writes.items) |write| {
                 if (write.property.kind != property.kind) continue;
@@ -4342,6 +4343,22 @@ pub const EffectSummary = struct {
             return true;
         }
 
+        /// Query the post-value of a caller position. An untouched input
+        /// keeps its own value. Multiple writers must agree after binding.
+        pub fn post(self: BoundView, property: Property) ?ExitLeaf {
+            var result: ?ExitLeaf = null;
+            for (self.binding, 0..) |_, formal| {
+                const actual_property = self.actual(formal) orelse continue;
+                if (!std.meta.eql(actual_property, property) or self.effect.ports[formal].kind != property.kind) continue;
+                if (self.effect.exitPreservesEntry(formal)) continue;
+                const value = self.exit(formal) orelse return null;
+                if (value == .entry and std.meta.eql(value.entry, property)) continue;
+                if (result) |previous| if (!std.meta.eql(previous, value)) return null;
+                result = value;
+            }
+            return result orelse .{ .entry = property };
+        }
+
         fn exit(self: BoundView, port: usize) ?ExitLeaf {
             return switch (self.leaf(self.effect.outputs.items[port]) orelse return null) {
                 .input => |index| .{ .entry = self.actual(index) orelse return null },
@@ -4361,31 +4378,17 @@ pub const EffectSummary = struct {
         received: struct { source: u32, renewed: bool },
 
         pub fn resolve(view: BoundView, region: u32) !OwnerExit {
-            const effect = view.effect;
-            const ports = view.ports;
-            const binding = view.binding;
-            var occupied: ?bool = null;
-            var custody: ?EffectSummary.ExitLeaf = null;
-            var renewed = false;
-            for (binding, 0..) |coordinate, formal| {
-                if (coordinate >= ports.len or ports[coordinate].region != region) continue;
-                const property = ports[coordinate];
-                switch (effect.ports[formal].kind) {
-                    .occupancy, .custody, .generation, .backing_valid => {},
-                    else => continue,
-                }
-                if (effect.exitPreservesEntry(formal)) continue;
-                const leaf = view.exit(formal) orelse return error.UnsupportedBody;
-                if (leaf == .entry and std.meta.eql(leaf.entry, property)) continue;
-                switch (property.kind) {
-                    .occupancy => occupied = if (leaf == .boolean) leaf.boolean else return error.UnsupportedBody,
-                    .custody => custody = leaf,
-                    .generation => renewed = if (leaf == .fresh) true else return error.UnsupportedBody,
-                    else => return error.UnsupportedBody,
-                }
-            }
-            if (occupied == null and custody == null and !renewed) return .preserved;
-            const token = custody orelse return error.UnsupportedBody;
+            const state = view.post(.{ .region = region, .kind = .occupancy }) orelse return error.UnsupportedBody;
+            const token = view.post(.{ .region = region, .kind = .custody }) orelse return error.UnsupportedBody;
+            const version = view.post(.{ .region = region, .kind = .generation }) orelse return error.UnsupportedBody;
+            const backing = view.post(.{ .region = region, .kind = .backing_valid }) orelse return error.UnsupportedBody;
+            if (backing != .entry or backing.entry.region != region or backing.entry.kind != .backing_valid) return error.UnsupportedBody;
+            const renewed = version == .fresh;
+            if (!renewed and (version != .entry or version.entry.region != region or version.entry.kind != .generation)) return error.UnsupportedBody;
+            if (state == .entry and state.entry.region == region and state.entry.kind == .occupancy and
+                token == .entry and token.entry.region == region and token.entry.kind == .custody and !renewed) return .preserved;
+            if (state != .boolean) return error.UnsupportedBody;
+            const occupied = state.boolean;
             if (occupied == false and token == .vacant_custody and renewed) return .vacant;
             if (occupied == true and token == .entry and token.entry.kind == .custody)
                 return .{ .received = .{ .source = token.entry.region, .renewed = renewed } };
@@ -9972,4 +9975,25 @@ test "compositional value transfer binds directly to lexical custody and occupan
     var external = place;
     for (&external) |*port| port.region = 3;
     try std.testing.expectError(error.InvalidInterface, producer.composeBound(allocator, &external, &.{ 1, 0 }, null, null));
+}
+
+test "compositional memory frontier only commutes independent writes" {
+    const allocator = std.testing.allocator;
+    const a: Property = .{ .region = 1, .kind = .occupancy };
+    const b: Property = .{ .region = 2, .kind = .occupancy };
+    const observer: Property = .{ .region = 3, .kind = .occupancy };
+    const ports = [_]Property{ a, b, observer };
+    const separation: elementary.Instruction = .{ .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ a, b } } }, .diagnostic = @enumFromInt(0) };
+    const clear: elementary.Instruction = .{ .operation = .{ .property = .{ .target = a, .action = .{ .set = false } } } };
+    const fill: elementary.Instruction = .{ .operation = .{ .property = .{ .target = b, .action = .{ .set = true } } } };
+    for ([_]bool{ true, false }) |independent| {
+        const start: usize = @intFromBool(!independent);
+        var forward: elementary.Instruction.Cursor = .{ .remaining = ([_]elementary.Instruction{ separation, clear, fill })[start..] };
+        var reverse: elementary.Instruction.Cursor = .{ .remaining = ([_]elementary.Instruction{ separation, fill, clear })[start..] };
+        var left = try EffectSummary.publishInstructions(allocator, &ports, &forward);
+        defer left.deinit(allocator);
+        var right = try EffectSummary.publishInstructions(allocator, &ports, &reverse);
+        defer right.deinit(allocator);
+        try std.testing.expectEqual(independent, try left.matchesContract(allocator, &right));
+    }
 }

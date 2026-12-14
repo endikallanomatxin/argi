@@ -31,9 +31,23 @@ field observations, including copies.
 Local and borrowed fields use the same custody paths. Destruction retires
 the selected subtree on normal return. Keep both controls for a saved
 sibling and a stale child, plus the failed write through an older copy
-after destruction. Next, bind transfers involving independently owned
-children and different cleanup across normal exits. A whole-envelope
-transfer alone cannot certify either.
+after destruction.
+
+The relocation primitive publishes one reusable effect over its formal
+places. Virtual relocation clauses use the same structural transfer.
+Every independently owned field must deliver its exact token to the
+corresponding destination path and expire the source version. The VM
+compares destructor identities and stale observations for a two-owner
+record moved directly, through one and two helpers and through Virtual.
+A partially destroyed source must fail at the move.
+
+Elementary writes and composed post-values use the same memory frontier.
+A proven separation permits adjacent definitions to commute. An unknown
+alias preserves their order. Earlier checks retain their captured terms.
+
+Next, handle different cleanup across normal exits. Stored observations
+in relocated values and borrowed layouts with indexed or conditional
+child custody still need explicit transport before they can be accepted.
 An unsupported diagnostic is not evidence that the intended check ran.
 
 ### Acceptance sequence

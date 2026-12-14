@@ -1721,7 +1721,13 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                 } else return error.MissingRelocation;
                 const publication = try publisher.inferFlow(function);
                 try std.testing.expectEqual(publication, try publisher.inferFlow(function));
-                try std.testing.expectEqual(@as(usize, 2), publisher.flows.count());
+                var functions = publisher.flows.keyIterator();
+                var primitives: usize = 0;
+                while (functions.next()) |id| {
+                    if (graph.function(id.*).safety_primitive == .relocate) primitives += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), primitives);
+                try std.testing.expectEqual(@as(usize, 3), publisher.flows.count());
                 const fixed = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "fixed"))
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
@@ -5527,6 +5533,74 @@ test "compositional field snapshots expire on both local and by-value moves" {
             .name = std.fmt.comptimePrint("read_after_move_{d}", .{index}),
             .files = &.{.{ .path = "main.rg", .code = prefix ++ move ++ read ++ "\n}" }},
             .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "saved&" },
+        });
+    }
+}
+
+test "compositional place transfer preserves child custody through helper calls" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.digit: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
+        \\    drops = drops * 10 + self&.digit
+        \\})
+        \\Pair := (.left: Item, .right: Item)
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    deinit($&self&.left)
+        \\    deinit($&self&.right)
+        \\})
+        \\Mover#(.Participant: Type): Contract = (
+        \\    .dispatch : (.self: &Participant, .source: $&Pair, .destination: $&Pair) -> ()
+        \\    where relocates(destination, source)
+        \\)
+        \\Manager := (.unused: Int32)
+        \\implement Mover#(Manager) (.dispatch = _impl_dispatch_Manager)
+        \\_impl_dispatch_Manager := (.self: &Manager, .source: $&Pair, .destination: $&Pair) -> () {
+        \\    relocate(source, destination)
+        \\}
+        \\via_virtual := (.from: $&Pair, .to: $&Pair) -> () {
+        \\    manager ::= Manager(0)
+        \\    mover ::= Virtual#(Mover)(&manager)
+        \\    dispatch(&mover, from, to)
+        \\}
+        \\transfer := (.from: $&Pair, .to: $&Pair) -> () { relocate(from, to) }
+        \\forward := (.from: $&Pair, .to: $&Pair) -> () { transfer(from, to) }
+        \\partial := (.from: $&Pair, .to: $&Pair) -> () {
+        \\    deinit($&from&.left)
+        \\    relocate(.source = from, .destination = to)
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    if true {
+        \\        a :: Pair = (.left = (.digit = 1), .right = (.digit = 2))
+        \\        b :: Pair = (.left = (.digit = 3), .right = (.digit = 4))
+        \\        previous := &a.left.digit
+        \\        deinit($&b)
+    ;
+    const suffix =
+        \\        if b.left.digit != 1 { abort }
+        \\        if b.right.digit != 2 { abort }
+        \\    }
+        \\    status_code = drops
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "pair_partial_source",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        partial($&a, $&b)\n" ++ suffix }},
+        .diagnostic = .{ .message = "relocate source is not fully initialized", .marker = "relocate(.source = from" },
+    });
+    inline for (.{ "relocate", "transfer", "forward", "via_virtual" }) |operation| {
+        const moved = prefix ++ "\n        " ++ operation ++ "($&a, $&b)\n";
+        try std.testing.expectEqual(@as(i128, 3412), try environment.execute(.{
+            .name = "pair_" ++ operation,
+            .files = &.{.{ .path = "main.rg", .code = moved ++ suffix }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = "pair_stale_" ++ operation,
+            .files = &.{.{ .path = "main.rg", .code = moved ++ "        if previous&!= 1 { abort }\n" ++ suffix }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "previous&" },
         });
     }
 }

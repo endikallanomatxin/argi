@@ -211,10 +211,6 @@ pub const ReducedRelocations = struct {
                 if (!referenceResult(graph, ty) and !wholeOwnerResult(graph, ty) and valueFact(graph, ty) == null)
                     return error.UnsupportedResultType;
             }
-            const body = signature.body orelse return error.UnsupportedBody;
-            const Flow = @import("structured_flow.zig").Flow;
-            const flow = try Flow.lowerEffects(allocator, graph, body);
-            defer flow.deinit(allocator);
             var ports: std.ArrayList(Property) = .empty;
             defer ports.deinit(allocator);
             var boundary: std.ArrayList(FlowPublication.Port) = .empty;
@@ -247,6 +243,33 @@ pub const ReducedRelocations = struct {
                 }
             }
 
+            var paths: std.heap.ArenaAllocator = .init(allocator);
+            errdefer paths.deinit();
+            var next_region = storage_formals.items.len;
+            if (signature.safety_primitive == .relocate) {
+                if (input.len != 2 or storage_formals.items.len != 2 or results.len != 0) return error.InvalidInterface;
+                for (input) |binding| {
+                    const target = value_shape.describe(graph, graph.binding(binding).ty).reference.child;
+                    if (value_shape.containsObservation(graph, target)) return error.UnsupportedProjection;
+                    try appendValuePorts(graph, allocator, paths.allocator(), binding, target, &next_region, &ports, &boundary, .{ .through = 1 });
+                }
+                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                defer operations.deinit(allocator);
+                try transferPlaces(allocator, boundary.items, input[0], input[1], &operations);
+                var sites: Sites = .empty;
+                defer sites.deinit(allocator);
+                for (operations.items) |*op| if (op.diagnostic) |diagnostic| {
+                    op.diagnostic = try recordDiagnostic(allocator, &sites, null, @intFromEnum(diagnostic));
+                };
+                const inputs = try boundary.toOwnedSlice(allocator);
+                errdefer allocator.free(inputs);
+                return publishInstructions(allocator, ports.items, inputs, results, &.{}, paths, sites.keys(), operations.items);
+            }
+
+            const body = signature.body orelse return error.UnsupportedBody;
+            const Flow = @import("structured_flow.zig").Flow;
+            const flow = try Flow.lowerEffects(allocator, graph, body);
+            defer flow.deinit(allocator);
             var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
             defer body_nodes.deinit();
             var traversed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
@@ -257,14 +280,16 @@ pub const ReducedRelocations = struct {
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
                     if (call.callee_value == null)
-                        try self.demandForwardedPointees(graph, allocator, call, input, &traversed);
+                        try self.demandForwardedPointees(graph, allocator, call.input, call.callee, input, &traversed);
                 }
                 if (node.content == .address_of) {
                     const target = graph.node(node.content.address_of).content;
                     if (target == .binding_use) try traversed.put(allocator, target.binding_use, {});
                 }
                 if (node.content == .virtual_call) {
-                    const handle = graph.node(graph.virtual_calls.items[@intFromEnum(node.content.virtual_call)].handle).content;
+                    const call = graph.virtual_calls.items[@intFromEnum(node.content.virtual_call)];
+                    try self.demandForwardedPointees(graph, allocator, call.input, null, input, &traversed);
+                    const handle = graph.node(call.handle).content;
                     if (handle == .binding_use) try traversed.put(allocator, handle.binding_use, {});
                 }
                 if (node.content != .struct_field_access) continue;
@@ -276,9 +301,6 @@ pub const ReducedRelocations = struct {
                 if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
             }
 
-            var paths: std.heap.ArenaAllocator = .init(allocator);
-            errdefer paths.deinit();
-            var next_region = storage_formals.items.len;
             for (input) |binding| {
                 const ty = graph.binding(binding).ty;
                 const owner = wholeOwnerResult(graph, ty);
@@ -1006,7 +1028,9 @@ pub const ReducedRelocations = struct {
                                     self.failure = .{ .function = function, .site = argument.value };
                                 };
                                 const operand = graph.node(argument.value);
-                                if (operand.content == .binding_use)
+                                // Passing a reference loads the handle. Only the
+                                // callee's accesses require the referent's contents.
+                                if (operand.content == .binding_use and value_shape.describe(graph, graph.binding(operand.content.binding_use).ty) != .reference)
                                     try requireIntact(allocator, graph, boundary.items, null, operand.content.binding_use, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
                                 // Only an access-only summary may use the enclosing
                                 // footprint in place of a projected storage identity.
@@ -1926,29 +1950,6 @@ pub const ReducedRelocations = struct {
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = operation } }} };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
-                            if (node == .function_call and node.function_call.callee_value == null and
-                                graph.function(node.function_call.callee).safety_primitive == .relocate)
-                            {
-                                const operands = try semantics.operandExpressions(graph, node.function_call);
-                                const from = try resolveReference(graph, allocator, boundary.items, &snapshots, operands[0], &.{});
-                                const to = try resolveReference(graph, allocator, boundary.items, &snapshots, operands[1], &.{});
-                                var recipe = semantics.observedRelocation(.{ from.region, to.region }, .{
-                                    from.observation,
-                                    to.observation,
-                                });
-                                for (recipe.storage[0..recipe.len]) |*instruction| {
-                                    if (instruction.diagnostic) |diagnostic| {
-                                        instruction.diagnostic = try recordDiagnostic(allocator, &sites, statement, @intFromEnum(diagnostic));
-                                    }
-                                }
-                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                defer operations.deinit(allocator);
-                                for (operands) |operand|
-                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &operations);
-                                try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-                                break :blk try identity.publishOnInterface(allocator, &instructions);
-                            }
                             if (staticStoreValue(graph, node)) |value| {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
@@ -2538,19 +2539,23 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
                 try operations.append(allocator, booleanWrite(property, true));
             }
-            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-            var effect = try EffectSummary.publishInstructions(allocator, ports.items, &instructions);
+            return publishInstructions(allocator, ports.items, inputs, results, outputs, .init(allocator), sites.keys(), operations.items);
+        }
+
+        fn publishInstructions(allocator: std.mem.Allocator, ports: []const Property, inputs: []const FlowPublication.Port, results: []const Graph.GlobalBindingId, outputs: []const FlowPublication.Port, paths: std.heap.ArenaAllocator, sites: []const DiagnosticSite, operations: []const effect_instruction.Instruction) !FlowPublication {
+            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations };
+            var effect = try EffectSummary.publishInstructions(allocator, ports, &instructions);
             errdefer effect.deinit(allocator);
             var effects: EffectSummary.Closure = .{};
             try effects.effects.ensureUnusedCapacity(allocator, 1);
             errdefer effects.effects.deinit(allocator);
-            const diagnostic_sites = try allocator.dupe(DiagnosticSite, sites.keys());
+            const diagnostic_sites = try allocator.dupe(DiagnosticSite, sites);
             effects.effects.appendAssumeCapacity(effect);
             return .{
                 .effects = effects,
                 .diagnostic_sites = diagnostic_sites,
                 .inputs = inputs,
-                .paths = .init(allocator),
+                .paths = paths,
                 .results = results,
                 .outputs = outputs,
             };
@@ -2817,6 +2822,35 @@ pub const ReducedRelocations = struct {
             try vacate(allocator, operations, owner[1]);
         }
 
+        fn transferPlaces(allocator: std.mem.Allocator, layout: []const FlowPublication.Port, source: Graph.GlobalBindingId, destination: Graph.GlobalBindingId, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            var regions: [2]u32 = undefined;
+            var observations: [2]Property = undefined;
+            for ([_]Graph.GlobalBindingId{ source, destination }, &regions, &observations) |binding, *region, *observation| {
+                const port = findValuePort(layout, binding, &.{}, .generation) orelse return error.UnsupportedProjection;
+                region.* = port.property.region;
+                observation.* = .{ .region = region.*, .kind = .generation_snapshot };
+            }
+            const recipe = semantics.observedRelocation(regions, observations);
+            try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
+            for (layout) |port| {
+                if (port.binding != source or port.projections.len == 0) continue;
+                switch (port.property.kind) {
+                    .value_generation => try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .fresh } } }),
+                    .value_custody => {
+                        const target = findValuePort(layout, destination, port.projections, .value_custody) orelse return error.UnsupportedProjection;
+                        for ([_]Property{ port.property, target.property }, [_]bool{ true, false }) |property, live| {
+                            try operations.append(allocator, .{
+                                .operation = .{ .property = .{ .target = property, .action = .{ .require_available = live } } },
+                                .diagnostic = @enumFromInt(if (live) semantics.source_occupancy_step else semantics.destination_occupancy_step),
+                            });
+                        }
+                        try operations.appendSlice(allocator, &moveCustody(port.property, target.property));
+                    },
+                    else => return error.UnsupportedProjection,
+                }
+            }
+        }
+
         fn moveCustody(source: Property, destination: Property) [2]effect_instruction.Instruction {
             return .{
                 .{ .operation = .{ .property = .{ .target = destination, .source = source, .action = .copy } } },
@@ -2952,6 +2986,11 @@ pub const ReducedRelocations = struct {
 
                 pub fn visit(self: *@This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     const leaf = value_shape.Value.fromType(self.graph, leaf_ty);
+                    // A borrowed layout currently names independent fields.
+                    // Never collapse indexed or conditional child custody
+                    // into an unconditional token on the enclosing place.
+                    if (self.side == .through and (shape == .array or shape == .choice or shape == .unresolved_payload) and
+                        value_shape.containsCustody(self.graph, leaf_ty)) return error.UnsupportedProjection;
                     // The envelope can carry custody, a discriminant, both
                     // or neither. Each payload contributes its own leaves.
                     if (path.len == 0 and self.side != .through) {
@@ -4469,16 +4508,8 @@ pub const ReducedRelocations = struct {
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                 defer operations.deinit(allocator);
                 for (contract.relocations) |move| {
-                    var regions: [2]u32 = undefined;
-                    var observations: [2]Property = undefined;
-                    for ([_]u32{ move.source, move.destination }, &regions, &observations) |index, *region, *observation| {
-                        if (index >= inputs.len) return error.InvalidInterface;
-                        const port = findValuePort(publication.inputs, inputs[index], &.{}, .generation) orelse return error.UnsupportedVirtual;
-                        region.* = port.property.region;
-                        observation.* = .{ .region = region.*, .kind = .generation_snapshot };
-                    }
-                    const recipe = semantics.observedRelocation(regions, observations);
-                    try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
+                    if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
+                    try transferPlaces(allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
                 }
                 var expected: ?EffectSummary = null;
                 defer if (expected) |*summary| summary.deinit(allocator);
@@ -4639,17 +4670,26 @@ pub const ReducedRelocations = struct {
             return graph.virtualizes.items[@intFromEnum(id)];
         }
 
-        fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, call: @FieldType(Graph.Node.Content, "function_call"), formals: []const Graph.GlobalBindingId, traversed: *std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
-            const function = graph.function(call.callee);
-            if (function.safety_primitive != .none or function.body == null) return;
-            const arguments = selectedCallArguments(graph, call.input, function.input) catch return;
+        fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, formals: []const Graph.GlobalBindingId, traversed: *std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
+            if (target) |id| {
+                const function = graph.function(id);
+                if (function.safety_primitive != .relocate and (function.safety_primitive != .none or function.body == null)) return;
+            }
+            const packet = graph.node(input).content;
+            if (packet != .struct_value_literal) return;
+            const fields = packet.struct_value_literal.fields;
+            const arguments = graph.value_fields.items[fields.start..][0..fields.len];
             for (arguments) |argument| {
                 const node = graph.node(argument.value).content;
                 if (node != .binding_use or std.mem.indexOfScalar(Graph.GlobalBindingId, formals, node.binding_use) == null)
                     continue;
                 const shape = value_shape.describe(graph, graph.binding(node.binding_use).ty);
                 if (shape == .virtual) {
-                    const callee = try self.discoverFlow(call.callee) orelse continue;
+                    const id = target orelse {
+                        try traversed.put(allocator, node.binding_use, {});
+                        continue;
+                    };
+                    const callee = try self.discoverFlow(id) orelse continue;
                     for (callee.inputs) |port| {
                         if (port.property.kind != .generation or !std.mem.eql(u8, graph.text(graph.binding(port.binding).name), graph.text(argument.name))) continue;
                         try traversed.put(allocator, node.binding_use, {});
@@ -4830,7 +4870,7 @@ pub const ReducedRelocations = struct {
 
                     else => {},
                 }
-                if (primitive != .none) return null;
+                if (primitive != .none and primitive != .relocate) return null;
                 return .{ .callee = call.callee, .input = call.input };
             }
             if (node != .virtual_call) return null;
@@ -4899,8 +4939,25 @@ pub const ReducedRelocations = struct {
                     continue;
                 }
                 if (!place.writable) return error.UnsupportedBody;
-                // The envelope alone cannot account for changes to payload leaves.
-                for (values) |leaf| if (leaf.binding == place.binding and leaf.property.kind != .occupancy and leaf.property.kind != .custody) return error.UnsupportedBody;
+                for (values) |leaf| {
+                    if (leaf.binding != place.binding or leaf.property.kind == .occupancy or leaf.property.kind == .custody) continue;
+                    if (leaf.property.kind != .value_custody) return error.UnsupportedProjection;
+                    const expected: EffectSummary.ExitLeaf = if (change == .received) blk: {
+                        const source = borrowed.get(change.received.source) orelse return error.UnsupportedProjection;
+                        const member = findValuePort(values, source.binding, leaf.projections, .value_custody) orelse return error.UnsupportedProjection;
+                        break :blk .{ .entry = member.property };
+                    } else .vacant_custody;
+                    for (alternatives) |*effect| {
+                        const view: EffectSummary.BoundView = .{ .effect = effect, .ports = ports, .binding = binding };
+                        if (!view.mayReturn()) continue;
+                        const actual = view.post(leaf.property) orelse return error.UnsupportedProjection;
+                        if (!std.meta.eql(actual, expected)) return error.UnsupportedProjection;
+                        if (place.transferred) {
+                            const version = view.post(fieldVersion(leaf.property.region)) orelse return error.UnsupportedProjection;
+                            if (version != .fresh) return error.UnsupportedProjection;
+                        }
+                    }
+                }
                 if (change == .vacant and !place.transferred) return error.UnsupportedBody;
                 if (change == .received and place.transferred and !change.received.renewed) return error.UnsupportedBody;
                 const step = if (place.transferred) DiagnosticSite.move_occupancy_step else semantics.destination_occupancy_step;
