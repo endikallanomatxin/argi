@@ -4483,6 +4483,7 @@ pub const EffectSummary = struct {
                 .constant => |value| .{ .boolean = value },
                 .fresh => |name| .{ .fresh = name },
                 .vacant_custody => .vacant_custody,
+                .absent_observation => .absent_observation,
                 else => null,
             };
         }

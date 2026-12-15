@@ -250,8 +250,8 @@ pub const ReducedRelocations = struct {
                 if (input.len != 2 or storage_formals.items.len != 2 or results.len != 0) return error.InvalidInterface;
                 for (input) |binding| {
                     const target = value_shape.describe(graph, graph.binding(binding).ty).reference.child;
-                    if (value_shape.containsObservation(graph, target)) return error.UnsupportedProjection;
-                    try appendValuePorts(graph, allocator, paths.allocator(), binding, target, &next_region, &ports, &boundary, .{ .through = 1 });
+                    if (value_shape.containsObservation(graph, target) and !wholeOwnerResult(graph, target)) return error.UnsupportedProjection;
+                    try appendValuePorts(graph, allocator, paths.allocator(), binding, target, &next_region, &ports, &boundary, .contents);
                 }
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                 defer operations.deinit(allocator);
@@ -2716,7 +2716,9 @@ pub const ReducedRelocations = struct {
             return .{ .operation = .{ .property = .{ .target = property, .action = .{ .set = value } } } };
         }
 
-        const ReferenceBoundary = union(enum) { input, through: usize, result, local };
+        // A contents boundary transports a borrowed value without
+        // traversing the references stored inside it.
+        const ReferenceBoundary = union(enum) { input, through: usize, contents, result, local };
 
         fn ownerRecordLiteral(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
             const literal = graph.node(initializer).content;
@@ -2842,6 +2844,20 @@ pub const ReducedRelocations = struct {
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
             for (layout) |port| {
                 if (port.binding != source or port.projections.len == 0) continue;
+                if (port.stored_observation) {
+                    const target = findValuePort(layout, destination, port.projections, port.property.kind) orelse return error.UnsupportedProjection;
+                    try operations.appendSlice(allocator, &.{
+                        .{ .operation = .{ .property = .{ .target = target.property, .source = port.property, .action = .copy } } },
+                        .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_observation } } },
+                    });
+                    continue;
+                }
+                // The selected storage keeps its own state when the
+                // observation naming it moves between fields.
+                if (findValuePort(layout, source, port.projections, .reference_origin) != null) {
+                    if (try isAddressPort(graph, port)) return error.UnsupportedProjection;
+                    continue;
+                }
                 switch (port.property.kind) {
                     .value_generation => try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .fresh } } }),
                     .value_custody => {
@@ -2979,11 +2995,16 @@ pub const ReducedRelocations = struct {
                 boundary: *std.ArrayList(FlowPublication.Port),
                 whole_owner: bool,
                 side: ReferenceBoundary,
-                replaceable: bool = false,
+                owned_field: bool = false,
+
+                fn borrowed(self: @This()) bool {
+                    return self.side == .through or self.side == .contents;
+                }
 
                 fn project(self: @This(), path: []const Projection) ![]const Projection {
                     const depth: usize = switch (self.side) {
                         .input, .result, .local => 0,
+                        .contents => 1,
                         .through => |count| count,
                     };
                     const projections = try self.paths.alloc(Projection, path.len + depth);
@@ -2997,11 +3018,11 @@ pub const ReducedRelocations = struct {
                     // A borrowed layout currently names independent fields.
                     // Never collapse indexed or conditional child custody
                     // into an unconditional token on the enclosing place.
-                    if (self.side == .through and (shape == .array or shape == .choice or shape == .unresolved_payload) and
+                    if (self.borrowed() and (shape == .array or shape == .choice or shape == .unresolved_payload) and
                         value_shape.containsCustody(self.graph, leaf_ty)) return error.UnsupportedProjection;
                     // The envelope can carry custody, a discriminant, both
                     // or neither. Each payload contributes its own leaves.
-                    if (path.len == 0 and self.side != .through) {
+                    if (path.len == 0 and !self.borrowed()) {
                         if (self.whole_owner) {
                             const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                             self.next_region.* += 1;
@@ -3017,14 +3038,14 @@ pub const ReducedRelocations = struct {
                     if (self.whole_owner and path.len != 0 and
                         path[path.len - 1] == .field and value_shape.containsCustody(self.graph, leaf_ty))
                     {
-                        self.replaceable = self.side == .through;
+                        self.owned_field = true;
                         const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
                         self.next_region.* += 1;
                         const projections = try self.project(path);
                         for ([_]Property.Kind{ .value_custody, .value_generation }) |kind| {
                             // A move transports custody. The version belongs
                             // to the place and only crosses a borrowed boundary.
-                            if (kind == .value_generation and self.side != .through) continue;
+                            if (kind == .value_generation and !self.borrowed()) continue;
                             const property: Property = .{ .region = region, .kind = kind };
                             try self.ports.append(self.allocator, property);
                             try self.boundary.append(self.allocator, .{
@@ -3034,7 +3055,7 @@ pub const ReducedRelocations = struct {
                             });
                         }
                     }
-                    if (shape == .choice and ((self.side != .through and (path.len == 0 or value_shape.containsCustody(self.graph, leaf_ty))) or value_shape.containsObservation(self.graph, leaf_ty))) {
+                    if (shape == .choice and ((!self.borrowed() and (path.len == 0 or value_shape.containsCustody(self.graph, leaf_ty))) or value_shape.containsObservation(self.graph, leaf_ty))) {
                         try appendVariantPorts(self.allocator, self.binding, self.paths, try self.project(path), shape.choice.len, self.next_region, self.ports, self.boundary);
                         return true;
                     }
@@ -3064,9 +3085,15 @@ pub const ReducedRelocations = struct {
                     // A by-value address can be forwarded without access, or
                     // used to select storage. Keep its origin and the possible
                     // referent together until publication removes unused ports.
-                    const properties: []const Property = if (self.replaceable or (leaf.carries_address and self.side == .input))
+                    // Safe references move with the owner. A raw address or
+                    // erased capture needs its own field replacement evidence.
+                    const replaceable = self.borrowed() and (self.owned_field or (self.whole_owner and shape == .reference));
+                    const properties: []const Property = if (self.side == .contents) blk: {
+                        if (shape != .reference or !replaceable) return error.UnsupportedProjection;
+                        break :blk observation[0..2];
+                    } else if (replaceable or (leaf.carries_address and self.side == .input))
                         &stored
-                    else if (self.side == .result or self.side == .local or (shape != .reference and self.side != .through))
+                    else if (self.side == .result or self.side == .local or (shape != .reference and !self.borrowed()))
                         &observation
                     else
                         &referent;
@@ -3075,7 +3102,7 @@ pub const ReducedRelocations = struct {
                         try self.boundary.append(self.allocator, .{
                             .binding = self.binding,
                             .property = property,
-                            .stored_observation = self.replaceable and (property.kind == .reference_origin or property.kind == .generation_snapshot),
+                            .stored_observation = replaceable and (property.kind == .reference_origin or property.kind == .generation_snapshot),
                             .projections = projections,
                         });
                     }
@@ -3224,7 +3251,9 @@ pub const ReducedRelocations = struct {
                 .address_of => {
                     const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, &.{}, false) orelse return error.UnsupportedStorageEstablishment;
                     if (reference.observation.kind == .generation) {
-                        try transportObservation(allocator, reference.region, reference, expression, sites, reads);
+                        // Taking an address requires live backing. Only the
+                        // destination of the value receives a snapshot.
+                        try appendAccessCheck(allocator, sites, reads, expression, DiagnosticSite.read_backing_step, semantics.requireLiveBacking(reference.region));
                     } else {
                         try requireObservationAccess(allocator, reference, expression, .address, sites, reads);
                     }
@@ -3411,6 +3440,7 @@ pub const ReducedRelocations = struct {
                     }
                     const place = graph.node(target).content;
                     if (place != .binding_use) return error.UnsupportedBody;
+                    if (ownerBorrow(graph, snapshots, boundary, current)) |owner| return owner;
                     const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
                     return .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
                 },
@@ -4989,14 +5019,23 @@ pub const ReducedRelocations = struct {
                             if (!place.writable) return error.UnsupportedBody;
                             for (values) |leaf| {
                                 if (leaf.binding != place.binding or leaf.property.kind == .occupancy or leaf.property.kind == .custody) continue;
-                                if (leaf.property.kind != .value_custody) return error.UnsupportedProjection;
+                                const kind = leaf.property.kind;
+                                if (kind == .backing_valid) {
+                                    // Moving a safe reference must frame its referent.
+                                    const backing = try view.post(allocator, leaf.property) orelse return error.UnsupportedProjection;
+                                    if (backing != .entry or !std.meta.eql(backing.entry, leaf.property)) return error.UnsupportedProjection;
+                                    continue;
+                                }
+                                const observation = kind == .reference_origin or kind == .generation_snapshot;
+                                if (!observation and kind != .value_custody) return error.UnsupportedProjection;
                                 const expected: EffectSummary.ExitLeaf = if (change == .received) blk: {
                                     const source = borrowed.get(change.received.source) orelse return error.UnsupportedProjection;
-                                    const member = findValuePort(values, source.binding, leaf.projections, .value_custody) orelse return error.UnsupportedProjection;
+                                    const member = findValuePort(values, source.binding, leaf.projections, kind) orelse return error.UnsupportedProjection;
                                     break :blk .{ .entry = member.property };
-                                } else .vacant_custody;
+                                } else if (observation) .absent_observation else .vacant_custody;
                                 const actual = try view.post(allocator, leaf.property) orelse return error.UnsupportedProjection;
                                 if (!std.meta.eql(actual, expected)) return error.UnsupportedProjection;
+                                if (observation) continue;
                                 const version = try view.post(allocator, fieldVersion(leaf.property.region)) orelse return error.UnsupportedProjection;
                                 if (version != .fresh) place.flow.renewed = false;
                             }

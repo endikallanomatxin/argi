@@ -107,9 +107,18 @@ when a later operation overwrites all normal results.
 
 ### Next structural boundary
 
-Stored observations
-in relocated values and borrowed layouts with indexed or conditional
-child custody still need explicit transport before they can be accepted.
+A borrowed record can expose its contents without traversing the
+referents of its fields. A stored safe reference contributes its origin
+and captured generation. Move both together and clear the source pair.
+Keep the referent's backing and authority independent. Taking an address
+requires live backing. Only storing the result needs a snapshot slot.
+
+Check both direct relocation and a forwarding call. Destroying the old
+destination referent must leave the transferred observation usable.
+Destroying the source referent before or after transfer must fail at
+the subsequent read. This control covers safe references in owner
+records. Opaque addresses, erased captures and indexed or conditional
+child custody need their own evidence before broadening that boundary.
 An unsupported diagnostic is not evidence that the intended check ran.
 
 ### Acceptance sequence

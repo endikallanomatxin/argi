@@ -5886,3 +5886,38 @@ test "compositional choice retains its destructor when the payload only borrows"
         }},
     }, .{}));
 }
+
+test "compositional relocation transports the stored observation without recapturing it" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.value: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Holder := (.view: &Item)
+        \\implement Deinit#(Holder) (.deinit = (.self: $&Holder) -> () {})
+        \\forward := (.a: $&Holder, .b: $&Holder) -> () { relocate(a, b) }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x ::= Item(42)
+        \\    y ::= Item(13)
+        \\    a ::= Holder(&x)
+        \\    b ::= Holder(&y)
+        \\    deinit($&b)
+    ;
+    inline for (.{ "relocate", "forward" }) |move| {
+        const transfer = "\n    " ++ move ++ "($&a, $&b)";
+        const read = "\n    status_code = b.view&.value\n}";
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = "owner_view_" ++ move,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ transfer ++ "\n    deinit($&y)" ++ read }},
+        }, .{}));
+        const expire = "\n    deinit($&x)";
+        inline for (.{ expire ++ transfer, transfer ++ expire }, 0..) |operations, index| {
+            _ = try environment.check(.{
+                .name = std.fmt.comptimePrint("owner_view_stale_{s}_{d}", .{ move, index }),
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ operations ++ read }},
+                .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "value\n}" },
+            });
+        }
+    }
+}
