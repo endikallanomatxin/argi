@@ -47,8 +47,8 @@ trusted_opaque_drop := #(.t: Type) (.slot: $&t) -> () {
     -- Ownership finalization supplies the selected whole-value/structural cleanup plan.
 }
 
--- The caller guarantees every opaque runtime value in `storage` was already
--- destroyed. This discharges only the checker's domain-level hidden temporal
--- dependencies; it does not free storage or refresh its generation.
+-- The caller guarantees that every value has moved out or been destroyed.
+-- This local promise concerns occupancy only. It cannot consume custody,
+-- free storage, refresh a generation or revive a retired domain owner.
 trusted_opaque_mark_empty := #(.t: Type) (.storage: $&t) -> () {
 }

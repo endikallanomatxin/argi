@@ -62,6 +62,8 @@ reserve := #(.t: Type) (
         index = index + 1
     }
 
+    -- The logical traversal covered both parts of the old ring.
+    trusted_opaque_mark_empty(.storage = $&self&._ring._allocation)
     deinit(.self = $&self&._ring._allocation)
     _invalidate_ring_buffer_shape($&self&._ring)
     self&._ring = (

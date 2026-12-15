@@ -282,6 +282,8 @@ _map_reserve_hash_map := #(
         index = index + 1
     }
 
+    -- Every occupied bucket moved. Empty buckets and tombstones own no entry.
+    trusted_opaque_mark_empty(.storage = $&self&._table._entries)
     deinit(.self = $&self&._table._entries)
     deinit(.self = $&self&._table._slots)
     _hash_invalidate(self)

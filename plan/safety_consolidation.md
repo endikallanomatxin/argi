@@ -199,7 +199,16 @@ are review targets. Verify each against the active checker and both backends.
   separation. The active transfer path covers plain payloads. Extending it
   to owners requires preserving their obligations across partial transfers
   and errors. A claim of emptiness must never discharge known custody.
-  Audit every length mutation and early exit before relying on that claim.
+  DynamicArray growth, deque reserve and hash map rehash mark the old
+  domain empty only after the complete successful traversal and before
+  releasing its backing. Allocation failure precedes the traversal. Partial
+  shifts cannot make that promise. Revisit this boundary if a transfer can
+  return early after moving an element.
+* Metadata operations check the selected place, its enclosing owners and
+  the generation observed by the argument. They need no payload read.
+  The projected-owner regression distinguishes a destroyed field, an
+  expired saved reference and a live sibling. These checks do not prove
+  traversal completeness or account for owners hidden in opaque slots.
 * Keep repeated establishment and release in the ordinary cycle analysis.
   The retired experimental history counter had no production producer.
   Representing multiple surviving owners in an opaque domain remains open.

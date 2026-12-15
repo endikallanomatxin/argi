@@ -226,6 +226,8 @@ _grow_dynamic_array := #(.t: Type) (
                 i = i + 1
             }
 
+            -- The entire live prefix moved into the new reservation.
+            trusted_opaque_mark_empty(.storage = $&array&._allocation)
             backing ::= $&array&._allocation
             deinit(.self = backing)
             backing&= ~new_allocation
