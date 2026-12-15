@@ -2715,9 +2715,11 @@ pub const CodeGenerator = struct {
         const callee = self.graph.functions.items[@intFromEnum(call.callee)];
         if (callee.safety_primitive == .float_math) return try self.floatMath(call.input, callee);
         if (callee.safety_primitive == .relocate) return self.opaqueRelocate(call.input);
-        if (callee.safety_primitive == .trusted_opaque_move or callee.safety_primitive == .trusted_opaque_move_in) return self.opaqueStore(call.input, callee.safety_primitive);
-        if (callee.safety_primitive == .trusted_opaque_move_out) return self.opaqueTake(call.input);
-        if (callee.safety_primitive == .trusted_opaque_relocate) return self.opaqueRelocate(call.input);
+        if (@import("../../4_semantics/primitives/registry.zig").opaqueTransfer(callee.safety_primitive)) |move| {
+            if (move.source == .value) return self.opaqueStore(call.input, move);
+            if (move.destination == .result) return self.opaqueTake(call.input, move);
+            return self.opaqueRelocate(call.input);
+        }
         var indirect_signature: ?ExternSignature = null;
         defer if (indirect_signature) |signature| {
             signature.plan.deinit(self.allocator);
@@ -2801,16 +2803,17 @@ pub const CodeGenerator = struct {
         c.LLVMPositionBuilderAtEnd(self.builder, valid);
     }
 
-    fn opaqueStore(self: *CodeGenerator, input_id: graph_mod.GlobalNodeId, primitive: primitives.SafetyPrimitive) !?TypedValue {
+    const OpaqueTransfer = @import("../../4_semantics/primitives/registry.zig").OpaqueTransfer;
+
+    fn opaqueStore(self: *CodeGenerator, input_id: graph_mod.GlobalNodeId, move: OpaqueTransfer) !?TypedValue {
         // Owning argument preparation may wrap the record in a value sequence.
         // Consume its evaluated ABI record rather than requiring literal syntax.
         const input = (try self.visitNode(input_id)) orelse return CodegenError.ValueNotFound;
         if (c.LLVMGetTypeKind(input.type_ref) != c.LLVMStructTypeKind) return CodegenError.InvalidType;
         // Explicit primitive inputs precede any completed capability inputs.
-        const transition = @import("../../4_semantics/primitives/registry.zig").opaqueCleanupTransition(primitive) orelse return CodegenError.InvalidType;
-        const destination_index = transition.input;
-        const source_index = destination_index + 1;
-        if (c.LLVMCountStructElementTypes(input.type_ref) <= source_index)
+        const destination_index = move.destination.slot;
+        const source_index = move.source.value;
+        if (c.LLVMCountStructElementTypes(input.type_ref) <= @max(source_index, destination_index))
             return CodegenError.InvalidType;
         const destination = c.LLVMBuildExtractValue(self.builder, input.value_ref, destination_index, "opaque.destination");
         const source = c.LLVMBuildExtractValue(self.builder, input.value_ref, source_index, "opaque.source");
@@ -2832,20 +2835,25 @@ pub const CodeGenerator = struct {
             .reference_type = try self.optionalReferenceValueType(ty),
         };
         try target.commit(self, .{ .value_ref = source, .type_ref = target.type_ref, .ty = ty, .reference_view = source_evidence });
-        if (view) |evidence| try self.setReferentCleanup(evidence, ty, transition.enabled);
+        if (view) |evidence| try self.setReferentCleanup(evidence, ty, move.cleanup().?.enabled);
         return null;
     }
 
-    fn opaqueTake(self: *CodeGenerator, input_id: graph_mod.GlobalNodeId) !?TypedValue {
+    fn opaqueTake(self: *CodeGenerator, input_id: graph_mod.GlobalNodeId, move: OpaqueTransfer) !?TypedValue {
         const input = switch (self.graph.nodes.items[@intFromEnum(input_id)].content) {
             .struct_value_literal => |literal| literal,
             else => return CodegenError.InvalidType,
         };
         const fields = self.graph.value_fields.items[input.fields.start..][0..input.fields.len];
-        if (fields.len != 2) return CodegenError.InvalidType;
-        _ = try self.visitNode(fields[0].value);
-        const slot = (try self.visitNode(fields[1].value)) orelse return CodegenError.ValueNotFound;
-        const pointer_ty = self.graph.nodes.items[@intFromEnum(fields[1].value)].ty orelse return CodegenError.InvalidType;
+        const source = move.source.slot;
+        if (source >= fields.len) return CodegenError.InvalidType;
+        var selected: ?TypedValue = null;
+        for (fields, 0..) |field, ordinal| {
+            const evaluated = try self.visitNode(field.value);
+            if (ordinal == source) selected = evaluated;
+        }
+        const slot = selected orelse return CodegenError.ValueNotFound;
+        const pointer_ty = self.graph.nodes.items[@intFromEnum(fields[source].value)].ty orelse return CodegenError.InvalidType;
         const child = switch (self.graph.types.items[@intFromEnum(pointer_ty)]) {
             .pointer => |pointer| pointer.child,
             else => return CodegenError.InvalidType,
@@ -2853,7 +2861,7 @@ pub const CodeGenerator = struct {
         const type_ref = try self.toLLVMType(child);
         const references: ?c.LLVMValueRef = if (slot.reference_view) |view| try reference_evidence.referencesPointer(self.builder, view) else null;
         const value: TypedValue = .{ .value_ref = c.LLVMBuildLoad2(self.builder, type_ref, slot.value_ref, "opaque.take"), .type_ref = type_ref, .ty = child, .reference_view = try self.loadReferenceView(child, references) };
-        if (slot.reference_view) |view| try self.setReferentCleanup(view, child, @import("../../4_semantics/primitives/registry.zig").opaqueCleanupTransition(.trusted_opaque_move_out).?.enabled);
+        if (slot.reference_view) |view| try self.setReferentCleanup(view, child, move.cleanup().?.enabled);
         return value;
     }
 

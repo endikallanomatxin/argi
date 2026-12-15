@@ -102,7 +102,7 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -114,6 +114,7 @@ pub const ReducedRelocations = struct {
             error.UnsupportedForeign => error.UnsupportedForeign,
             error.UnsupportedAcquisition => error.UnsupportedAcquisition,
             error.UnsupportedStorageEstablishment => error.UnsupportedStorageEstablishment,
+            error.UnsupportedOpaquePayload => error.UnsupportedOpaquePayload,
             error.UnsupportedInheritedAccess => error.UnsupportedInheritedAccess,
             error.UnsupportedProjection => error.UnsupportedProjection,
             error.UnsupportedResultType => error.UnsupportedResultType,
@@ -1698,7 +1699,6 @@ pub const ReducedRelocations = struct {
                                     var stream: effect_instruction.Instruction.Cursor = .{ .remaining = ops.items };
                                     break :blk try identity.publishOnInterface(allocator, &stream);
                                 }
-                                const extract = transfer.value == .opaque_move_out;
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
                                 const fresh = transfer.value == .fresh_storage;
                                 const derived = transfer.value == .selected_storage;
@@ -1706,10 +1706,8 @@ pub const ReducedRelocations = struct {
                                 const attach = (fresh or derived or view or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
-                                // Plain payloads have no hidden dependencies or custody.
-                                // The trusted transfer supplies only slot occupancy.
-                                const insert = transfer.opaque_state == .store_hidden;
-                                const slot_transfer = extract or insert or transfer.opaque_state == .relocate_hidden;
+                                const movement = registry.opaqueTransfer(primitive);
+                                const slot_transfer = if (movement) |move| move.storage != null or move.source == .slot else false;
                                 const empty_domain = transfer.opaque_state == .mark_empty and transfer.value == .opaque_mark_empty;
                                 if (slot_transfer or transfer.input == .none and (empty_domain or (transfer.opaque_state == .none and
                                     (receipt_check or attach or transfer.observed_storage_input != null))))
@@ -1719,6 +1717,10 @@ pub const ReducedRelocations = struct {
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
                                     const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
+                                    const payload_result = if (slot_transfer)
+                                        try opaqueResult(graph, function_info, movement.?, write, ports.items)
+                                    else
+                                        null;
                                     // Only transient anchors can use an enclosing footprint.
                                     // Escaping observations must preserve the exact selection.
                                     const anchor = if (empty_domain) try borrowFootprint(graph, try primitiveArgument(graph, formals, arguments, 0), .read_write) else null;
@@ -1739,16 +1741,6 @@ pub const ReducedRelocations = struct {
                                             dependency = parent;
                                         }
                                     }
-                                    if (extract) {
-                                        const update = write orelse return error.UnsupportedBody;
-                                        if (update.kind != .initialization or update.field != null or ports.items[update.target].kind != .local_control)
-                                            return error.UnsupportedBody;
-                                    } else if (insert) {
-                                        const move = registry.opaqueMoveOperands(primitive, arguments.len) orelse return error.InvalidInterface;
-                                        const source = try primitiveArgument(graph, formals, arguments, @intCast(move.owner));
-                                        if (valueFact(graph, graph.node(source).ty orelse return error.UnsupportedBody) != .initialization)
-                                            return error.UnsupportedBody;
-                                    }
                                     for (accesses) |access| {
                                         if (access.backing or access.target.projections.len != 0 or access.target.storage_domain != null)
                                             return error.UnsupportedBody;
@@ -1758,13 +1750,11 @@ pub const ReducedRelocations = struct {
                                         } else if (slot_transfer and access.mode == .write) {
                                             // The trusted slot contract covers occupancy and separation.
                                             // Both endpoints still require live backing and write access.
-                                            const pointer = value_shape.describe(graph, graph.node(argument).ty orelse return error.UnsupportedBody);
-                                            if (pointer != .reference or !value_shape.isPlainValue(graph, pointer.reference.child)) return error.UnsupportedBody;
                                             const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
                                             try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = snapshots.checked_inputs.items }, &sites, &reads);
-                                            if (extract) try reads.append(allocator, booleanWrite(ports.items[write.?.target], true));
                                         } else return error.UnsupportedBody;
                                     }
+                                    if (payload_result) |target| try reads.append(allocator, booleanWrite(target, true));
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
                                         const receipt = try resolveCapability(graph, allocator, demand, &.{}, &acquisitions, boundary.items, value_ports.items);
@@ -4418,6 +4408,36 @@ pub const ReducedRelocations = struct {
             const region = reference.region;
             try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
             try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step, semantics.requireObservedGeneration(reference.region, reference.observation));
+        }
+
+        fn slotPayload(graph: *const Graph.GlobalSemanticGraph, inputs: []const Graph.Field, slot: u32) !Graph.GlobalTypeId {
+            if (slot >= inputs.len) return error.InvalidInterface;
+            const pointer = value_shape.describe(graph, inputs[slot].ty);
+            if (pointer != .reference or pointer.reference.mutability != .read_write) return error.InvalidInterface;
+            return pointer.reference.child;
+        }
+
+        // A transfer has one payload type, regardless of how its endpoints
+        // were evaluated. Resolve the contract before evaluating a moved
+        // argument. Publish the result only after both endpoints succeed.
+        fn opaqueResult(graph: *const Graph.GlobalSemanticGraph, function: Graph.Function, movement: @import("../primitives/registry.zig").OpaqueTransfer, write: ?ValueWrite, ports: []const Property) !?Property {
+            const inputs = graph.fields.items[function.input.start..][0..function.input.len];
+            const payload = switch (movement.source) {
+                .slot => |slot| try slotPayload(graph, inputs, slot),
+                .value => |value| if (value < inputs.len) inputs[value].ty else return error.InvalidInterface,
+            };
+            const target = switch (movement.destination) {
+                .slot => |slot| try slotPayload(graph, inputs, slot),
+                .result => if (function.output.len == 1) graph.fields.items[function.output.start].ty else return error.InvalidInterface,
+            };
+            if (!@import("../global/types.zig").equal(graph, payload, target)) return error.InvalidInterface;
+            if (!value_shape.isPlainValue(graph, payload)) return error.UnsupportedOpaquePayload;
+            if (movement.source == .value and valueFact(graph, payload) != .initialization) return error.UnsupportedBody;
+            if (movement.destination != .result) return null;
+            const update = write orelse return error.UnsupportedBody;
+            if (update.kind != .initialization or update.field != null or ports[update.target].kind != .local_control)
+                return error.UnsupportedBody;
+            return ports[update.target];
         }
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {

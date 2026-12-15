@@ -351,14 +351,8 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         .select_storage => &.{},
         .prepare_storage_metadata => &.{.{ .target = window_backing, .mode = .write, .backing = true }},
         .execution_complete => &.{.{ .target = .{ .input_index = 0 }, .mode = .write }},
-        .trusted_opaque_move => &.{.{ .target = .{ .input_index = exact_opaque_move.destination }, .mode = .write }},
-        .trusted_opaque_move_in => &.{.{ .target = .{ .input_index = domain_opaque_move.destination }, .mode = .write }},
-        .trusted_opaque_move_out => &.{.{ .target = .{ .input_index = 1 }, .mode = .write }},
+        inline .trusted_opaque_move, .trusted_opaque_move_in, .trusted_opaque_move_out, .trusted_opaque_relocate => |op| comptime opaqueTransfer(op).?.accesses(),
         .relocate => &relocation_accesses,
-        .trusted_opaque_relocate => &.{
-            .{ .target = .{ .input_index = 0 }, .mode = .write },
-            .{ .target = .{ .input_index = 1 }, .mode = .write },
-        },
         // Selected cleanup may touch captured or opaque resources beyond
         // its direct input slots. Raw storage ABI
         // operations also lack a language storage identity for their addresses.
@@ -395,36 +389,62 @@ pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").Gl
     return output.pointer.mutability == .read_only and child == .builtin and child.builtin == .Any;
 }
 
-// Successful opaque transfers change obligations on the evaluated referent,
-// never on the slot holding its reference. Data initialization remains separate.
-pub fn opaqueCleanupTransition(primitive: primitives.SafetyPrimitive) ?struct { input: u32, enabled: bool } {
+/// A transfer moves one payload between two endpoints. The storage
+/// argument names the retention domain and is never the payload slot.
+pub const OpaqueTransfer = struct {
+    source: union(enum) { value: u32, slot: u32 },
+    destination: union(enum) { slot: u32, result },
+    storage: ?u32 = null,
+
+    pub const Cleanup = struct { input: u32, enabled: bool };
+
+    // Relocation updates both referents in its own backend instruction.
+    pub fn cleanup(self: OpaqueTransfer) ?Cleanup {
+        if (self.source == .value) return .{ .input = self.destination.slot, .enabled = true };
+        if (self.destination == .result) return .{ .input = self.source.slot, .enabled = false };
+        return null;
+    }
+
+    fn write(input: u32) safety.InputAccess {
+        return .{ .target = .{ .input_index = input }, .mode = .write };
+    }
+
+    fn accesses(comptime self: OpaqueTransfer) []const safety.InputAccess {
+        return switch (self.source) {
+            .value => &.{write(self.destination.slot)},
+            .slot => |source| switch (self.destination) {
+                .result => &.{write(source)},
+                .slot => |target| &.{ write(source), write(target) },
+            },
+        };
+    }
+};
+
+pub fn opaqueTransfer(primitive: primitives.SafetyPrimitive) ?OpaqueTransfer {
     return switch (primitive) {
-        .trusted_opaque_move => .{ .input = exact_opaque_move.destination, .enabled = true },
-        .trusted_opaque_move_in => .{ .input = domain_opaque_move.destination, .enabled = true },
-        .trusted_opaque_move_out => .{ .input = 1, .enabled = false },
-        .trusted_opaque_drop => .{ .input = 0, .enabled = false },
+        .trusted_opaque_move => .{ .source = .{ .value = 1 }, .destination = .{ .slot = 0 } },
+        .trusted_opaque_move_in => .{ .storage = 0, .source = .{ .value = 2 }, .destination = .{ .slot = 1 } },
+        .trusted_opaque_move_out => .{ .storage = 0, .source = .{ .slot = 1 }, .destination = .result },
+        .trusted_opaque_relocate => .{ .source = .{ .slot = 0 }, .destination = .{ .slot = 1 } },
         else => null,
     };
 }
 
-/// Operand positions come from primitive identity, not completed arity.
-/// Auxiliary capability inputs do not change the represented operand positions.
+pub fn opaqueCleanupTransition(primitive: primitives.SafetyPrimitive) ?OpaqueTransfer.Cleanup {
+    if (primitive == .trusted_opaque_drop) return .{ .input = 0, .enabled = false };
+    return (opaqueTransfer(primitive) orelse return null).cleanup();
+}
+
 pub const OpaqueMoveOperands = struct {
     destination: u32,
     owner: usize,
     storage: ?usize,
 };
 
-const exact_opaque_move: OpaqueMoveOperands = .{ .destination = 0, .owner = 1, .storage = null };
-const domain_opaque_move: OpaqueMoveOperands = .{ .destination = 1, .owner = 2, .storage = 0 };
-
 pub fn opaqueMoveOperands(primitive: primitives.SafetyPrimitive, argument_count: usize) ?OpaqueMoveOperands {
-    const operands: OpaqueMoveOperands = switch (primitive) {
-        .trusted_opaque_move => exact_opaque_move,
-        .trusted_opaque_move_in => domain_opaque_move,
-        else => return null,
-    };
-    return if (argument_count > operands.owner) operands else null;
+    const transfer = opaqueTransfer(primitive) orelse return null;
+    if (transfer.source != .value or transfer.source.value >= argument_count) return null;
+    return .{ .destination = transfer.destination.slot, .owner = transfer.source.value, .storage = if (transfer.storage) |index| index else null };
 }
 
 test "opaque move operand identity survives additional capability inputs" {
@@ -438,6 +458,20 @@ test "opaque move operand identity survives additional capability inputs" {
     }
     try std.testing.expectEqual(null, opaqueMoveOperands(.trusted_opaque_move_in, 2));
     try std.testing.expectEqual(null, opaqueMoveOperands(.relocate, 4));
+}
+
+test "opaque transfer footprints distinguish payload slots from retention domains" {
+    const extract = memoryAccesses(.trusted_opaque_move_out).?;
+    try std.testing.expectEqual(1, extract.len);
+    try std.testing.expectEqual(1, extract[0].target.input_index);
+    try std.testing.expect(!opaqueCleanupTransition(.trusted_opaque_move_out).?.enabled);
+    const relocate = memoryAccesses(.trusted_opaque_relocate).?;
+    try std.testing.expectEqual(2, relocate.len);
+    for (relocate, 0..) |access, ordinal| {
+        try std.testing.expectEqual(ordinal, access.target.input_index);
+        try std.testing.expect(access.mode == .write);
+    }
+    try std.testing.expect(opaqueCleanupTransition(.trusted_opaque_relocate) == null);
 }
 
 test "trusted primitive paths accept native separators without weakening identity" {
