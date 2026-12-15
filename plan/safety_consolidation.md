@@ -9,7 +9,11 @@
 and cleanup.** See the [design invariant](sparse_effect_graph.md#one-current-state-per-place).
 Whole lexical owners now use their place's occupancy and custody directly.
 An address expression captures the entry generation without a writable
-snapshot slot. A saved reference needs its own snapshot. By-value parameters
+snapshot slot. A saved reference captures its origin, generation and backing validity
+at the definition. Each copy reads its immediate producer. Retargeting
+the source field leaves that copy unchanged. Resolve projected borrows
+after connecting the copies so that a borrow through a copied parameter
+still depends on the selected owner's field generation. By-value parameters
 still use a temporary receiver when addressed.
 
 ### What the current binding proves
@@ -214,8 +218,9 @@ preparation. The backend checks layout and bounds. A copied numeric
 token cannot prove provenance or exclusive preparation.
 
 Keep the copied-selector controls in the opaque transfer tests.
-Extracting through a saved field succeeds once. Extracting through the
-original and then the field must fail at the second transfer. Independent
+Extracting through a local, a field or a chain of copies succeeds once.
+Extracting through the original and then any copy must fail at the second
+transfer. Independent
 selections of the same backing and anchor keep independent uses under
 the library's slot premise. Test equality up to renaming and removal of
 consumed selection terms. This covers one selection event. Reselecting

@@ -3157,6 +3157,16 @@ test "production compositional safety consumes only the projected owner" {
         });
     }
     const use_projection = "\n    destroy_left(.p = self)\n    read ::= alias&.digit\n" ++ suffix;
+    const through_copies = declaration ++ "\n    first ::= self\n    copy ::= first\n    alias ::= &copy&.";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "field_cleanup_copied_sibling",
+        .files = &.{.{ .path = "main.rg", .code = through_copies ++ "right" ++ use_projection }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "field_cleanup_copied_owner",
+        .files = &.{.{ .path = "main.rg", .code = through_copies ++ "left" ++ use_projection }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "field_cleanup_borrowed_sibling",
         .files = &.{.{ .path = "main.rg", .code = declaration ++ "\n    alias ::= &self&.right" ++ use_projection }},
@@ -4930,18 +4940,24 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
         .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n" ++ repeat ++ "\n" ++ caller }},
         .diagnostic = .{ .message = "opaque transfer requires an available slot selection" },
     });
-    const saved = "Holder := (.view: $&UIntNative)\n" ++ setup ++ "\n    saved ::= Holder(selected)\n";
-    const via_field = "    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = saved.view).result\n";
-    _ = try environment.check(.{
-        .name = "typed_heap_field_extract",
-        .files = &.{.{ .path = "main.rg", .code = saved ++ via_field ++ caller }},
-    });
     const first = "    first ::= trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = selected).result\n";
-    _ = try environment.check(.{
-        .name = "typed_heap_repeated_field_extract",
-        .files = &.{.{ .path = "main.rg", .code = saved ++ first ++ via_field ++ caller }},
-        .diagnostic = .{ .message = "opaque transfer requires an available slot selection", .marker = "value = trusted_opaque_move_out" },
-    });
+    inline for (.{
+        .{ "field", "saved ::= Holder(selected)", "saved.view" },
+        .{ "local", "saved ::= selected", "saved" },
+        .{ "chain", "holder ::= Holder(selected)\n    alias ::= holder.view\n    saved ::= alias", "saved" },
+    }) |route| {
+        const saved = "Holder := (.view: $&UIntNative)\n" ++ setup ++ "\n    " ++ route[1] ++ "\n";
+        const read = "    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = " ++ route[2] ++ ").result\n";
+        _ = try environment.check(.{
+            .name = "typed_heap_extract_" ++ route[0],
+            .files = &.{.{ .path = "main.rg", .code = saved ++ read ++ caller }},
+        });
+        _ = try environment.check(.{
+            .name = "typed_heap_repeat_" ++ route[0],
+            .files = &.{.{ .path = "main.rg", .code = saved ++ first ++ read ++ caller }},
+            .diagnostic = .{ .message = "opaque transfer requires an available slot selection", .marker = "value = trusted_opaque_move_out" },
+        });
+    }
 }
 
 test "compositional array growth returns replacement backing through a borrowed owner" {
@@ -5923,6 +5939,31 @@ test "compositional choice retains its destructor when the payload only borrows"
         \\}
         }},
     }, .{}));
+}
+
+test "compositional reference copies retain the target before field reassignment" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Record := (.ref: &Int32)
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    a :: Int32 = 42
+        \\    b :: Int32 = 7
+        \\    record :: Record = (.ref = &a)
+        \\    saved ::= record.ref
+        \\    record.ref = &b
+        \\    vacant :: Int32
+    ;
+    const read = "\n    status_code = saved&\n}";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "saved_before_retarget",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    relocate($&b, $&vacant)" ++ read }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "expired_before_retarget",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    relocate($&a, $&vacant)" ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
 }
 
 test "compositional relocation transports the stored observation without recapturing it" {

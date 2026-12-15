@@ -72,7 +72,7 @@ pub const ReducedRelocations = struct {
 
         const Slot = struct {
             region: u32,
-            selection: ?*const Selection = null,
+            selection: ?*Selection = null,
             copy_from: ?u32 = null,
 
             fn observed(self: Slot) !ReferenceOperand {
@@ -701,44 +701,12 @@ pub const ReducedRelocations = struct {
             }
 
             snapshots.aggregate_ports = value_ports.items;
-            // Resolve after all stable slots are known, independent of flow
-            // block order. Descendants observe the enclosing owner's version.
-            // Flow blocks are not in definition order. Resolve each chain of
-            // stable copies once, retaining its immediate producer for SSA.
+            // Blocks need not follow definition order. Link copies to their
+            // immediate producers and share the root place of each chain
+            // before resolving any borrow through those copies.
             var copies: std.ArrayList(*Snapshots.Slot) = .empty;
             defer copies.deinit(allocator);
             var slots = snapshots.coordinates.iterator();
-            while (slots.next()) |entry| {
-                const local = entry.key_ptr.*;
-                const slot = entry.value_ptr;
-                if (Property.isLexicalRegion(slot.region) or value_shape.describe(graph, graph.binding(local).ty) != .reference) continue;
-                const value = graph.binding(local).initialization orelse return error.InvalidInterface;
-                var reverse: std.ArrayList(Projection) = .empty;
-                defer reverse.deinit(allocator);
-                const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
-                const lexical = if (base == value) blk: {
-                    const address = graph.node(value).content;
-                    if (address != .address_of) continue;
-                    const root = try peelFields(graph, address.address_of, null);
-                    const place = graph.node(root).content;
-                    if (place != .binding_use) continue;
-                    const region = ownerRegion(&.{}, value_ports.items, place.binding_use) orelse continue;
-                    if (!Property.isLexicalRegion(region)) continue;
-                    break :blk ReferenceOperand{ .region = region, .observation = .{ .region = region, .kind = .generation } };
-                } else null;
-                const selection = try paths.allocator().create(Snapshots.Selection);
-                slot.selection = selection;
-                selection.* = .{
-                    .base = base,
-                    .reverse = try paths.allocator().dupe(Projection, reverse.items),
-                    .source = lexical orelse resolveReference(graph, allocator, boundary.items, &snapshots, base, &.{}) catch |err| switch (err) {
-                        error.UnsupportedBody => null,
-                        else => return err,
-                    },
-                };
-                selection.resolveOwner(if (lexical != null) value_ports.items else boundary.items);
-            }
-            slots = snapshots.coordinates.iterator();
             while (slots.next()) |entry| {
                 const local = entry.key_ptr.*;
                 const slot = entry.value_ptr;
@@ -747,7 +715,41 @@ pub const ReducedRelocations = struct {
                 var binding = local;
                 while (origin.selection == null and origin.copy_from == null) {
                     const value = graph.binding(binding).initialization orelse break;
+                    if (graph.node(value).content == .address_of) {
+                        var reverse: std.ArrayList(Projection) = .empty;
+                        defer reverse.deinit(allocator);
+                        const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
+                        const selection = try paths.allocator().create(Snapshots.Selection);
+                        selection.* = .{
+                            .base = base,
+                            .reverse = try paths.allocator().dupe(Projection, reverse.items),
+                            .source = null,
+                        };
+                        if (base == value) {
+                            const root = try peelFields(graph, graph.node(value).content.address_of, null);
+                            const place = graph.node(root).content;
+                            if (place != .binding_use) break;
+                            const region = ownerRegion(&.{}, value_ports.items, place.binding_use) orelse break;
+                            if (!Property.isLexicalRegion(region)) break;
+                            selection.source = .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
+                            selection.resolveOwner(value_ports.items);
+                        }
+                        origin.selection = selection;
+                        break;
+                    }
                     binding = referenceCopyBinding(graph, value) orelse relocation.forwardedBinding(graph, value) catch break;
+                    // Formal referents already have a place in the function
+                    // interface. Preserve that path for projected custody checks.
+                    if (findValuePort(boundary.items, binding, &.{}, .generation)) |_| {
+                        const selection = try paths.allocator().create(Snapshots.Selection);
+                        selection.* = .{
+                            .base = value,
+                            .reverse = &.{},
+                            .source = storedReference(boundary.items, &snapshots, binding, &.{}),
+                        };
+                        origin.selection = selection;
+                        break;
+                    }
                     const source = snapshots.coordinates.getPtr(binding) orelse break;
                     if (Property.isLexicalRegion(source.region)) break;
                     origin.copy_from = source.region;
@@ -755,10 +757,20 @@ pub const ReducedRelocations = struct {
                     origin = source;
                 }
                 while (copies.pop()) |copy| copy.selection = origin.selection;
-                if (slot.selection) |selection| {
-                    try ports.appendSlice(allocator, &referencePorts(slot.region));
-                    if (selection.owner != null) try ports.append(allocator, fieldVersion(slot.region));
-                } else try ports.append(allocator, snapshot(&snapshots, local, slot.region));
+                try ports.appendSlice(allocator, &referencePorts(slot.region));
+            }
+            slots = snapshots.coordinates.iterator();
+            while (slots.next()) |entry| {
+                const slot = entry.value_ptr;
+                const selection = slot.selection orelse continue;
+                if (selection.source == null) {
+                    selection.source = resolveReference(graph, allocator, boundary.items, &snapshots, selection.base, &.{}) catch |err| switch (err) {
+                        error.UnsupportedBody => continue,
+                        else => return err,
+                    };
+                    selection.resolveOwner(boundary.items);
+                }
+                if (selection.owner != null) try ports.append(allocator, fieldVersion(slot.region));
             }
 
             for ([_][]const FlowPublication.Port{ boundary.items, value_ports.items }) |layout| {
@@ -2123,24 +2135,19 @@ pub const ReducedRelocations = struct {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
-                                    if (slot.selection) |selection| {
-                                        var source = if (slot.copy_from) |producer|
-                                            ReferenceOperand.stored(producer)
-                                        else
-                                            selection.source orelse return error.UnsupportedBody;
-                                        if (slot.copy_from == null) try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
-                                        if (slot.copy_from == null) {
+                                    var source = if (slot.copy_from) |producer|
+                                        ReferenceOperand.stored(producer)
+                                    else if (slot.selection) |selection|
+                                        selection.source orelse return error.UnsupportedBody
+                                    else
+                                        try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{});
+                                    if (slot.copy_from == null and graph.node(initializer).content == .address_of) {
+                                        if (slot.selection) |selection| {
+                                            try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
                                             if (selection.owner) |field| source.projection = fieldVersion(field.region);
                                         }
-                                        try transportObservation(allocator, region, source, initializer, &sites, &operations);
-                                    } else {
-                                        const source = try resolveReference(graph, allocator, boundary.items, &snapshots, initializer, &.{});
-                                        try operations.append(allocator, .{ .operation = .{ .property = .{
-                                            .target = snapshot(&snapshots, local, region),
-                                            .source = source.observation,
-                                            .action = .copy,
-                                        } } });
                                     }
+                                    try transportObservation(allocator, region, source, initializer, &sites, &operations);
                                     if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
                                         continue;
                                     var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -3492,41 +3499,13 @@ pub const ReducedRelocations = struct {
                         };
                         continue;
                     }
-                    if (snapshots.coordinates.get(binding)) |slot| if (slot.selection) |selection| {
+                    const slot = snapshots.coordinates.get(binding) orelse return error.UnsupportedBody;
+                    if (Property.isLexicalRegion(slot.region)) return error.UnsupportedBody;
+                    if (slot.selection) |selection| {
                         if (selection.reverse.len != 0) return error.UnsupportedProjection;
                         return try slot.observed();
-                    };
-                    var origin = binding;
-                    for (0..graph.bindings.items.len) |_| {
-                        const declaration = graph.binding(origin);
-                        if (snapshots.coordinates.contains(origin)) {
-                            if (declaration.initialization) |initializer| {
-                                const node = graph.node(initializer).content;
-                                if (node == .struct_field_access) {
-                                    const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, initializer, &.{}, false) orelse return null;
-                                    return .{
-                                        .region = reference.region,
-                                        .observation = snapshot(snapshots, binding, reference.region),
-                                        .bundle_region = reference.bundle_region,
-                                    };
-                                }
-                                if (node == .address_of) {
-                                    const place = graph.node(node.address_of).content;
-                                    if (place == .binding_use) {
-                                        const region = lexicalBindingRegion(snapshots, place.binding_use) orelse return error.UnsupportedBody;
-                                        if (!snapshots.coordinates.contains(binding)) return error.UnsupportedBody;
-                                        return .{ .region = region, .observation = snapshot(snapshots, binding, region) };
-                                    }
-                                }
-                            }
-                        }
-                        origin = try referenceAliasBinding(graph, snapshots, origin);
-                        for (boundary) |port| {
-                            if (port.binding == origin and port.projections.len == 0 and port.property.kind == .generation)
-                                return .{ .region = port.property.region, .observation = snapshot(snapshots, binding, port.property.region) };
-                        }
                     }
-                    return error.UnsupportedBody;
+                    return ReferenceOperand.stored(slot.region);
                 },
                 else => return error.UnsupportedBody,
             };
@@ -3551,16 +3530,6 @@ pub const ReducedRelocations = struct {
             if (node != .function_call) return null;
             const operand = referenceCopyOperand(graph, node.function_call) orelse return null;
             return relocation.forwardedBinding(graph, operand) catch null;
-        }
-
-        fn referenceAliasBinding(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, binding: Graph.GlobalBindingId) !Graph.GlobalBindingId {
-            if (snapshots.coordinates.contains(binding)) {
-                if (graph.binding(binding).initialization) |initializer| {
-                    if (referenceCopyBinding(graph, initializer)) |source| return source;
-                    return relocation.forwardedBinding(graph, initializer);
-                }
-            }
-            return relocation.aliasInitializer(graph, binding);
         }
 
         fn referencePorts(region: u32) [3]Property {
