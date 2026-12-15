@@ -702,6 +702,18 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    pointer = range&.original
         \\}
         \\test_live := (.storage: RawPointer#(UInt8)) -> () { _require_live_storage(.storage = storage) }
+        \\test_prepare_retired := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    heap :: CAllocator = (.ffi = ffi)
+        \\    attempt ::= allocate_bytes(.self = $&heap, .size = 512, .alignment = 8)
+        \\    match attempt {
+        \\        ..error _ {}
+        \\        ..ok ~owner {
+        \\            window ::= _storage_window(.allocation = &owner).window
+        \\            deinit($&owner)
+        \\            state ::= _prepare_storage_metadata#(.t: String)(.window = window).state
+        \\        }
+        \\    }
+        \\}
         \\test_region := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
@@ -843,23 +855,37 @@ test "compositional safety checks deferred native acquisition outcomes" {
         }},
         .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage" },
     });
+    inline for (.{ "UIntNative", "String" }) |element| {
+        _ = try environment.check(.{
+            .name = "typed_heap_cleanup_loop_" ++ element,
+            .files = &.{.{ .path = "main.rg", .code = (
+                \\main := () -> () {
+                \\    ffi ::= ForeignFunctionInterface()
+                \\    heap :: CAllocator = (.ffi = $&ffi)
+                \\    i :: UIntNative = 0
+                \\    while i < 10000 {
+                \\        attempt ::= allocate#(.t:
+            ) ++ element ++
+                \\)(.self = $&heap, .count = 4)
+                \\        match attempt {
+                \\            ..error _ {}
+                \\            ..ok ~owner {}
+                \\        }
+                \\        i = i + 1
+                \\    }
+                \\}
+            }},
+        });
+    }
     _ = try environment.check(.{
-        .name = "typed_heap_cleanup_loop",
+        .name = "prepare_retired_window",
         .files = &.{.{ .path = "main.rg", .code =
         \\main := () -> () {
         \\    ffi ::= ForeignFunctionInterface()
-        \\    heap :: CAllocator = (.ffi = $&ffi)
-        \\    i :: UIntNative = 0
-        \\    while i < 10000 {
-        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&heap, .count = 4)
-        \\        match attempt {
-        \\            ..error _ {}
-        \\            ..ok ~owner {}
-        \\        }
-        \\        i = i + 1
-        \\    }
+        \\    test_prepare_retired(.ffi = $&ffi)
         \\}
         }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "reference requires live backing storage", .marker = "_prepare_storage_metadata#(.t: String)" },
     });
     _ = try environment.check(.{
         .name = "heap_cleanup_loop",

@@ -176,6 +176,7 @@ are review targets. Verify each against the active checker and both backends.
 | Operation | Library obligation | Checker obligation |
 | --- | --- | --- |
 | Acquire and establish | Justify physical provenance, extent and alignment at the acquisition boundary | Consume a valid receipt once. Failure produces no usable region |
+| Prepare companion storage | Supply a fresh, reserved prefix and authentic window geometry | Validate the backing observation, parent lifetime and write authority. Preserve the occupancy and custody of payload slots |
 | Select and read | Justify membership and initialization of the selected element separately | Retain backing and shape generations, check authority and preserve payload dependencies. A bound alone grants no read |
 | Insert, extract or relocate | Justify vacancy, occupied source, separation and coverage of the opaque traversal as applicable | Enforce known moves, transfer custody once and invalidate affected observations. Preserve outstanding owners on failure |
 | Mark empty and retire | Account for every hidden element, including partial cleanup | Reject contradictory known custody. Keep domain emptiness, temporal retirement and physical release distinct |
@@ -204,6 +205,20 @@ value. Its input can retain both the origin for forwarding and the
 referent for access. Publish only dependencies used by the effect.
 The deferred acquisition tests exercise a live input in a loop, a retired
 window through this wrapper and an escaping forwarded address.
+
+The typed reservation loop exercises both scalar and String elements
+through CAllocator. Preparation for plain values still evaluates its
+arguments. When the prefix is written, the registry selects the same
+base as slot selection. A window retained across release must fail at
+preparation. The backend checks layout and bounds. A copied numeric
+token cannot prove provenance or exclusive preparation.
+
+An empty `DynamicArray#(String)` also needs its element cleanup body
+checked. With CAllocator and explicit outcome matching, the next boundary
+is the owner result of `trusted_opaque_move_out` in `MaybeUninit.rg`.
+An extraction must preserve the stored owner's dependencies and transfer
+its custody. Synthesizing a fresh owner would lose both provenance and
+the connection to the outstanding obligation in the domain.
 
 For each premise, record the exact operands and scope, every writer that
 can break it, where it is checked or promised, and the effects on success,

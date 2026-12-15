@@ -268,7 +268,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .establish_inherited_storage => .{ .value = .inherited_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 1 }} },
         .retire_storage => .{ .value = .retire_storage, .observed_storage_input = .{ .input_index = 0 } },
         .establish_storage => .{ .value = .fresh_storage, .consumes_storage_input = 0, .required_live_inputs = &.{.{ .input_index = 4 }} },
-        .select_storage => .{ .value = .selected_storage, .observed_storage_input = .{ .input_index = 0, .projections = &.{.{ .field = 0 }} }, .required_live_inputs = &.{.{ .input_index = 2 }} },
+        .select_storage => .{ .value = .selected_storage, .observed_storage_input = window_backing, .required_live_inputs = &.{.{ .input_index = 2 }} },
         .require_live_storage => .{ .value = .empty, .observed_storage_input = .{ .input_index = 0 } },
         .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference => .{ .value = .reference_view },
         .read_reference => .{ .value = .reference_copy },
@@ -312,6 +312,10 @@ const relocation_accesses = blk: {
     break :blk accesses;
 };
 
+// The window ABI carries the original reservation separately from the
+// numeric payload offset. Both selection and preparation use that witness.
+const window_backing: safety.InputPath = .{ .input_index = 0, .projections = &.{.{ .field = 0 }} };
+
 pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.InputAccess {
     return switch (primitive) {
         .float_math,
@@ -344,10 +348,8 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         // Both native page acquisition adapters select fresh OS storage.
         // Their scalar inputs cannot designate a range owned by the caller.
         .native_allocated_storage, .raw_allocated_storage => &.{},
-        // Selection does not access payload bytes. Preparation writes
-        // through a raw range whose footprint is not yet resolved.
         .select_storage => &.{},
-        .prepare_storage_metadata => null,
+        .prepare_storage_metadata => &.{.{ .target = window_backing, .mode = .write, .backing = true }},
         .execution_complete => &.{.{ .target = .{ .input_index = 0 }, .mode = .write }},
         .trusted_opaque_move => &.{.{ .target = .{ .input_index = exact_opaque_move.destination }, .mode = .write }},
         .trusted_opaque_move_in => &.{.{ .target = .{ .input_index = domain_opaque_move.destination }, .mode = .write }},

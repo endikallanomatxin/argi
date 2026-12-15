@@ -86,8 +86,10 @@ pub const ReducedRelocations = struct {
         coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Slot) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
         aggregate_ports: []const FlowPublication.Port = &.{},
+        checked_inputs: std.ArrayList(u32) = .empty,
 
         fn deinit(self: *Snapshots, allocator: std.mem.Allocator) void {
+            self.checked_inputs.deinit(allocator);
             self.coordinates.deinit(allocator);
             self.virtual_descriptors.deinit(allocator);
         }
@@ -805,11 +807,9 @@ pub const ReducedRelocations = struct {
             defer edge_arena.deinit();
             // The caller validates the acquisition and its parent at every
             // observed raw input. Copies retain that input's storage identity.
-            var checked_inputs: std.ArrayList(u32) = .empty;
-            defer checked_inputs.deinit(allocator);
             for (boundary.items) |port| {
                 if (port.property.kind == .generation and try isAddressPort(graph, port))
-                    try checked_inputs.append(allocator, port.property.region);
+                    try snapshots.checked_inputs.append(allocator, port.property.region);
             }
             const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1);
             defer allocator.free(edges);
@@ -1206,7 +1206,7 @@ pub const ReducedRelocations = struct {
                                     const operand = try self.forwardedObservationOperand(argument);
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, operand, selection, ownerBorrow(graph, &snapshots, boundary.items, argument));
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
-                                        try validateBacking(checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
+                                        try validateBacking(snapshots.checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(allocator, ports.items, formal_inputs, port_index, reference, &selected_origins);
                                     continue;
                                 }
@@ -1560,7 +1560,7 @@ pub const ReducedRelocations = struct {
                                     }
                                     const reference = storedReference(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
-                                        try validateBacking(checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
+                                        try validateBacking(snapshots.checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
                                 if (origins.items.len == 0) {
@@ -1749,7 +1749,7 @@ pub const ReducedRelocations = struct {
                                             if (pointer != .reference or !value_shape.isPlainValue(graph, pointer.reference.child)) return error.UnsupportedBody;
                                             const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
                                             const origin = reference.originProperty() orelse return error.UnsupportedInheritedAccess;
-                                            try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = checked_inputs.items }, &sites, &reads);
+                                            try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = snapshots.checked_inputs.items }, &sites, &reads);
                                             try clearObservation(allocator, origin.region, &reads);
                                             if (extract) try reads.append(allocator, booleanWrite(ports.items[write.?.target], true));
                                         } else return error.UnsupportedBody;
@@ -1786,7 +1786,7 @@ pub const ReducedRelocations = struct {
                                         backing = address.bundle_region;
                                         if (address.originProperty() == null) {
                                             // Only a formal backing can defer its provenance proof to the caller.
-                                            try requireFormalBacking(checked_inputs.items, address);
+                                            try requireFormalBacking(snapshots.checked_inputs.items, address);
                                             try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &reads);
                                             try requireLiveObservation(allocator, address, statement, .observe, &sites, &reads);
                                             // Retirement must leave independent borrowed capabilities intact.
@@ -1806,7 +1806,7 @@ pub const ReducedRelocations = struct {
                                         } else try reads.append(allocator, .{
                                             .operation = .{ .observe_storage = .{
                                                 .retire = retire,
-                                                .checked_inputs = if (retire) &.{} else checked_inputs.items,
+                                                .checked_inputs = if (retire) &.{} else snapshots.checked_inputs.items,
                                                 .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
                                                 .validation = try observationValidation(allocator, address, statement, .observe, &sites),
                                             } },
@@ -2002,6 +2002,7 @@ pub const ReducedRelocations = struct {
                                             }
                                             // Bytes of an initialized plain field
                                             // carry no independent safety state.
+                                            if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;
                                             var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                             break :blk try identity.publishOnInterface(allocator, &stream);
                                         }
@@ -4053,12 +4054,23 @@ pub const ReducedRelocations = struct {
                         switch (callee.safety_primitive) {
                             .none => try self.requireConstructedResult(call.callee, null),
                             .prepare_storage_metadata => {
-                                // Both backends return zero without accessing memory.
-                                // Argument evaluation remains observable.
-                                const element = try @import("../global/types.zig").storageParticipant(graph, call.callee);
-                                if (!value_shape.isPlainValue(graph, element)) return error.UnsupportedBody;
-                                for (try selectedCallArguments(graph, call.input, callee.input)) |argument|
+                                const arguments = try selectedCallArguments(graph, call.input, callee.input);
+                                for (arguments) |argument|
                                     try self.lowerArgument(allocator, graph, argument.value, inputs, boundary, snapshots, locals, ports, sites, operations);
+                                // Plain elements have no companion state. Otherwise
+                                // preparation writes the reserved prefix without
+                                // reading or initializing any payload slot.
+                                const element = try @import("../global/types.zig").storageParticipant(graph, call.callee);
+                                if (value_shape.isPlainValue(graph, element)) continue;
+                                const accesses = @import("../primitives/registry.zig").memoryAccesses(callee.safety_primitive) orelse return error.UnsupportedBody;
+                                const formals = graph.fields.items[callee.input.start..][0..callee.input.len];
+                                for (accesses) |access| {
+                                    if (!access.backing or access.mode != .write or access.target.storage_domain != null) return error.UnsupportedBody;
+                                    const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
+                                    const address = try resolveReference(graph, allocator, boundary, snapshots, argument, access.target.projections);
+                                    try validateBacking(snapshots.checked_inputs.items, allocator, allocator, address, site, sites, operations);
+                                    try requireObservationAccess(allocator, address, site, .backing_write, sites, operations);
+                                }
                                 continue;
                             },
                             else => return error.UnsupportedBody,
@@ -4260,18 +4272,18 @@ pub const ReducedRelocations = struct {
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
             site: Site,
-            demand: union(enum) { address, value: bool, opaque_slot: []const u32 },
+            demand: union(enum) { address, value: bool, backing_write, opaque_slot: []const u32 },
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const writable = switch (demand) {
                 .address => false,
                 .value => |write| write,
-                .opaque_slot => true,
+                .backing_write, .opaque_slot => true,
             };
             const requires_value = demand == .value;
             if (reference.originProperty()) |origin| {
-                const validation = try observationValidation(allocator, reference, site, if (demand == .opaque_slot) .write else .read, sites);
+                const validation = try observationValidation(allocator, reference, site, if (demand == .opaque_slot or demand == .backing_write) .write else .read, sites);
                 try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                     .origin = origin,
                     .use = .{ .read = .{
