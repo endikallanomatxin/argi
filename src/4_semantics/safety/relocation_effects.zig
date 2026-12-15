@@ -34,6 +34,7 @@ pub const ReducedRelocations = struct {
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
+        pub const domain_required_step = std.math.maxInt(u32) - 28;
         pub const slot_required_step = std.math.maxInt(u32) - 27;
         pub const destroy_occupancy_step = std.math.maxInt(u32) - 26;
         pub const cleanup_retirement_step = std.math.maxInt(u32) - 25;
@@ -1003,7 +1004,7 @@ pub const ReducedRelocations = struct {
                                     if (ordinal == dispatch.self_input_index or value_shape.describe(graph, ty) == .reference) {
                                         const pointer = if (ordinal == dispatch.self_input_index) handle.address_of else argument.value;
                                         const permission = if (ordinal == dispatch.self_input_index) dispatch.self_permission else value_shape.describe(graph, ty).reference.mutability;
-                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, pointer, call_site, permission == .read_write, &sites, &reads);
+                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, pointer, call_site, if (permission == .read_write) .write else .read, &sites, &reads);
                                     } else if (value_shape.Value.fromType(graph, ty).carries_address) {
                                         if (write != null) return error.UnsupportedVirtual;
                                         try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
@@ -1031,7 +1032,7 @@ pub const ReducedRelocations = struct {
                             var close_borrows: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer close_borrows.deinit(allocator);
                             if (invocation.capture) |capture| {
-                                if (capture.slot) |slot| try requireStorageAccess(allocator, graph, boundary.items, &snapshots, slot, call_site, false, &sites, &reads);
+                                if (capture.slot) |slot| try requireStorageAccess(allocator, graph, boundary.items, &snapshots, slot, call_site, .read, &sites, &reads);
                                 try requireLiveObservation(allocator, capture.reference, call_site, .observe, &sites, &reads);
                             }
                             for (arguments, 0..) |argument, argument_index| {
@@ -1045,7 +1046,7 @@ pub const ReducedRelocations = struct {
                                 // Passing a reference loads the handle. Only the
                                 // callee's accesses require the referent's contents.
                                 if (operand.content == .binding_use and value_shape.describe(graph, graph.binding(operand.content.binding_use).ty) != .reference)
-                                    try requireIntact(allocator, graph, boundary.items, null, operand.content.binding_use, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
+                                    try requireIntact(.value, allocator, graph, boundary.items, null, operand.content.binding_use, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
                                 // Only an access-only summary may use the enclosing
                                 // footprint in place of a projected storage identity.
                                 if (operand.content == .address_of and graph.node(operand.content.address_of).content == .struct_field_access) {
@@ -1053,7 +1054,7 @@ pub const ReducedRelocations = struct {
                                     if (pointer != .reference) return error.UnsupportedBody;
                                     const base = try borrowFootprint(graph, argument.value, pointer.reference.mutability);
                                     if (base == argument.value or !try callee.permitsEnclosingFootprint(allocator, graph, argument.name)) return error.UnsupportedBody;
-                                    try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, pointer.reference.mutability == .read_write, &sites, &reads);
+                                    try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, if (pointer.reference.mutability == .read_write) .write else .read, &sites, &reads);
                                     continue;
                                 }
                                 if (ownerBorrow(graph, &snapshots, boundary.items, argument.value)) |borrow| {
@@ -1122,7 +1123,7 @@ pub const ReducedRelocations = struct {
                                     const pointer = value_shape.describe(graph, graph.binding(binding).ty);
                                     if (pointer != .reference or !value_shape.isPlainValue(graph, pointer.reference.child)) return error.UnsupportedVirtual;
                                     const port = findValuePort(callee.inputs, binding, &.{}, .generation) orelse return error.UnsupportedVirtual;
-                                    const reference = try resolveReadReference(graph, allocator, boundary.items, &snapshots, arguments[ordinal].value, &sites, &reads, null);
+                                    const reference = try resolveReadReference(graph, allocator, boundary.items, &snapshots, arguments[ordinal].value, &sites, &reads);
                                     try requireObservationAccess(allocator, reference, call_site, .{ .value = true }, &sites, &reads);
                                     try updates.append(allocator, semantics.retireObservation(port.property.region));
                                 }
@@ -1456,7 +1457,7 @@ pub const ReducedRelocations = struct {
                                 } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
                                 if (try relocation.forwardedBinding(graph, base) != binding) return error.UnsupportedCleanup;
                                 std.mem.reverse(Projection, path.items);
-                                if (through) try requireIntact(allocator, graph, boundary.items, snapshots.atOperand(graph, operand), binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
+                                if (through) try requireIntact(.value, allocator, graph, boundary.items, snapshots.atOperand(graph, operand), binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
                                 if (self.annotations) |annotations| {
                                     try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = operand });
                                 }
@@ -1724,11 +1725,14 @@ pub const ReducedRelocations = struct {
                                         try opaqueResult(graph, function_info, movement.?, write, ports.items)
                                     else
                                         null;
-                                    // Only transient anchors can use an enclosing footprint.
-                                    // Escaping observations must preserve the exact selection.
-                                    const anchor = if (empty_domain) try borrowFootprint(graph, try primitiveArgument(graph, formals, arguments, 0), .read_write) else null;
-                                    for (arguments, 0..) |argument, ordinal| {
-                                        const operand = if (ordinal == 0) anchor orelse argument.value else argument.value;
+                                    for (arguments) |argument| {
+                                        // Only transient anchors can use an enclosing footprint.
+                                        // Retain the full operand for the lifetime check below.
+                                        const operand = for (transfer.required_live_inputs) |path| {
+                                            if (path.input_index >= formals.len) return error.InvalidInterface;
+                                            if (!attach and std.mem.eql(u8, graph.text(formals[path.input_index].name), graph.text(argument.name)))
+                                                break try borrowFootprint(graph, argument.value, .read_write);
+                                        } else argument.value;
                                         try self.lowerArgument(allocator, graph, operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                     }
                                     var dependency: ?ReferenceOperand = if (view)
@@ -1737,11 +1741,12 @@ pub const ReducedRelocations = struct {
                                         null;
                                     for (transfer.required_live_inputs) |path| {
                                         if (path.projections.len != 0 or path.storage_domain != null) return error.UnsupportedBody;
-                                        const argument = anchor orelse try primitiveArgument(graph, formals, arguments, path.input_index);
-                                        const parent = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, try self.forwardedObservationOperand(argument), statement, .observe, &sites, &reads);
+                                        const argument = try self.forwardedObservationOperand(try primitiveArgument(graph, formals, arguments, path.input_index));
                                         if (attach) {
                                             if (dependency != null) return error.InvalidInterface;
-                                            dependency = parent;
+                                            dependency = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
+                                        } else {
+                                            try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
                                         }
                                     }
                                     for (accesses) |access| {
@@ -1749,7 +1754,7 @@ pub const ReducedRelocations = struct {
                                             return error.UnsupportedBody;
                                         const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
                                         if (access.mode == .read) {
-                                            try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, false, &sites, &reads);
+                                            try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .read, &sites, &reads);
                                         } else if (slot_transfer and access.mode == .write) {
                                             // The trusted slot contract covers occupancy and separation.
                                             // Both endpoints still require live backing and write access.
@@ -1784,7 +1789,7 @@ pub const ReducedRelocations = struct {
                                         if (path.storage_domain != null) return error.UnsupportedBody;
                                         const operand = try primitiveArgument(graph, formals, arguments, path.input_index);
                                         const address = if (path.projections.len == 0)
-                                            try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads, null)
+                                            try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads)
                                         else
                                             try resolveReference(graph, allocator, boundary.items, &snapshots, operand, path.projections);
                                         backing = address.bundle_region;
@@ -2046,7 +2051,7 @@ pub const ReducedRelocations = struct {
                                 const region = reference.region;
                                 for (boundary.items) |root| {
                                     if (root.property.region != region or root.property.kind != .generation or root.projections.len != 0) continue;
-                                    try requireIntact(allocator, graph, boundary.items, null, root.binding, path.items, statement, DiagnosticSite.write_occupancy_step, &sites, &operations);
+                                    try requireIntact(.value, allocator, graph, boundary.items, null, root.binding, path.items, statement, DiagnosticSite.write_occupancy_step, &sites, &operations);
                                     break;
                                 }
                                 if (origin == null)
@@ -3258,7 +3263,7 @@ pub const ReducedRelocations = struct {
                         // an active payload can demand the stored observation.
                         return requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                     }
-                    _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads, null);
+                    _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads);
                     try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                 },
                 .choice_literal => |literal| {
@@ -3984,7 +3989,7 @@ pub const ReducedRelocations = struct {
                             .action = .{ .require = true },
                         });
                     },
-                    .dereference => |read| try requireStorageAccess(allocator, graph, boundary, snapshots, read.pointer, site, false, sites, operations),
+                    .dereference => |read| try requireStorageAccess(allocator, graph, boundary, snapshots, read.pointer, site, .read, sites, operations),
                     .array_index => |access| {
                         // This summary represents whole-array initialization.
                         // Bounds are checked by the native array operation.
@@ -4041,7 +4046,7 @@ pub const ReducedRelocations = struct {
                         defer path.deinit(allocator);
                         const storage = try StorageOperand.resolvePlace(graph, site, .{ .allocator = allocator, .reverse = &path });
                         if (storage == .indirect) {
-                            try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, site, false, sites, operations);
+                            try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, site, .read, sites, operations);
                             continue;
                         }
                         const base = graph.node(storage.direct).content;
@@ -4114,7 +4119,7 @@ pub const ReducedRelocations = struct {
         fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
             const storage = try StorageOperand.resolvePlace(graph, expression, null);
             if (storage == .indirect)
-                try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, expression, false, sites, operations);
+                try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, expression, .read, sites, operations);
         }
 
         const Transition = struct {
@@ -4172,12 +4177,15 @@ pub const ReducedRelocations = struct {
 
         // A whole-slot occupancy proof does not cover a subobject consumed
         // through its owner. Only intersecting custody paths constrain a use.
-        fn requireIntact(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, selected: ?Snapshots.Slot, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn requireIntact(scope: enum { place, value }, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, selected: ?Snapshots.Slot, binding: Graph.GlobalBindingId, path: []const Projection, site: Site, step: u32, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const ty = graph.binding(binding).ty;
             const indirect = value_shape.describe(graph, ty) == .reference;
             const child = if (indirect) value_shape.projectedType(graph, ty, .dereference) orelse return error.UnsupportedBody else ty;
             fields: for (boundary) |leaf| {
                 const member = leaf.ownedPath(binding, indirect) orelse continue;
+                // A place can still host a domain after some of its children
+                // have moved. Only it and its enclosing owners need to exist.
+                if (scope == .place and member.len > path.len) continue;
                 // An unselected variant carries no positive custody obligation.
                 // Its fields are checked on the extracted owner instead.
                 if (!indirect) for (member) |projection| {
@@ -4190,8 +4198,8 @@ pub const ReducedRelocations = struct {
 
         fn requireOwner(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, region: u32, path: []const Projection, site: Site, step: u32, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             try appendAccessCheck(allocator, sites, operations, site, step, booleanCheck(region, ownerPorts(region)[1].kind));
-            try requireIntact(allocator, graph, boundary, null, binding, path, site, step, sites, operations);
-            try requireIntact(allocator, graph, values, null, binding, path, site, step, sites, operations);
+            try requireIntact(.value, allocator, graph, boundary, null, binding, path, site, step, sites, operations);
+            try requireIntact(.value, allocator, graph, values, null, binding, path, site, step, sites, operations);
         }
 
         fn requireStorageAccess(
@@ -4201,22 +4209,33 @@ pub const ReducedRelocations = struct {
             snapshots: *const Snapshots,
             pointer: Site,
             site: Site,
-            writable: bool,
+            mode: StorageAccess,
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
             const capture: ProjectionBuffer = .{ .allocator = allocator, .reverse = &path };
-            _ = try StorageOperand.resolvePlace(graph, site, capture);
-            const reference = try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations, capture);
-            try requireObservationAccess(allocator, reference, site, .{ .value = writable }, sites, operations);
+            const base = if (mode == .observe)
+                try borrowRoot(graph, pointer, null, capture)
+            else blk: {
+                _ = try StorageOperand.resolvePlace(graph, site, capture);
+                break :blk try borrowRoot(graph, pointer, .read_only, capture);
+            };
+            try requireReferenceLoad(allocator, graph, boundary, snapshots, base, sites, operations);
+            const reference = try resolveReferenceBase(graph, allocator, boundary, snapshots, base, sites, operations, capture);
+            if (mode == .observe) {
+                try requireLiveObservation(allocator, reference, site, .observe, sites, operations);
+                // Metadata needs the selected place, never the contents of
+                // unrelated fields or permission to read the payload.
+                if (path.items.len == 0) return;
+            } else try requireObservationAccess(allocator, reference, site, .{ .value = mode == .write }, sites, operations);
             const lexical = Property.isLexicalRegion(reference.region);
             const layout = if (lexical) snapshots.aggregate_ports else boundary;
             const root = FlowPublication.Port.placeRoot(layout, reference.region) orelse return;
             std.mem.reverse(Projection, path.items);
-            try requireIntact(allocator, graph, layout, snapshots.atOperand(graph, pointer), root.binding, path.items, site, DiagnosticSite.read_occupancy_step, sites, operations);
+            const diagnostic: u32 = if (mode == .observe) DiagnosticSite.domain_required_step else DiagnosticSite.read_occupancy_step;
+            try requireIntact(if (mode == .observe) .place else .value, allocator, graph, layout, snapshots.atOperand(graph, base), root.binding, path.items, site, diagnostic, sites, operations);
         }
 
         fn requireObservationAccess(
@@ -4313,7 +4332,7 @@ pub const ReducedRelocations = struct {
         ) anyerror!ReferenceOperand {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
             const reference = switch (mode) {
-                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations, null),
+                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations),
                 .observe, .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
             };
             try requireLiveObservation(allocator, reference, site, mode, sites, operations);
@@ -4328,10 +4347,21 @@ pub const ReducedRelocations = struct {
             pointer: Site,
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !ReferenceOperand {
+            if (try borrowRoot(graph, pointer, .read_only, null) != pointer) return error.UnsupportedBody;
+            return resolveReferenceBase(graph, allocator, boundary, snapshots, pointer, sites, operations, null);
+        }
+
+        fn resolveReferenceBase(
+            graph: *const Graph.GlobalSemanticGraph,
+            allocator: std.mem.Allocator,
+            boundary: []const FlowPublication.Port,
+            snapshots: *const Snapshots,
+            base: Site,
+            sites: *Sites,
+            operations: *std.ArrayList(effect_instruction.Instruction),
             capture: ?ProjectionBuffer,
         ) !ReferenceOperand {
-            const base = try borrowRoot(graph, pointer, .read_only, capture);
-            if (base != pointer and capture == null) return error.UnsupportedBody;
             const place = try StorageOperand.resolvePlace(graph, base, null);
             if (place == .direct and graph.node(place.direct).content == .binding_use) {
                 const binding = graph.node(place.direct).content.binding_use;
@@ -4340,7 +4370,7 @@ pub const ReducedRelocations = struct {
                     defer member.deinit(allocator);
                     _ = try peelFields(graph, base, .{ .allocator = allocator, .reverse = &member });
                     std.mem.reverse(Projection, member.items);
-                    try requireOwner(allocator, graph, boundary, snapshots.aggregate_ports, binding, region, member.items, pointer, DiagnosticSite.read_occupancy_step, sites, operations);
+                    try requireOwner(allocator, graph, boundary, snapshots.aggregate_ports, binding, region, member.items, base, DiagnosticSite.read_occupancy_step, sites, operations);
                     return resolveReferenceValue(graph, allocator, boundary, snapshots, base, &.{}, true);
                 }
             }
@@ -4354,7 +4384,7 @@ pub const ReducedRelocations = struct {
                             const path = capture orelse return error.UnsupportedBody;
                             try path.reverse.appendSlice(path.allocator, selection.reverse);
                         }
-                        try checkSelection(allocator, slot, pointer, sites, operations);
+                        try checkSelection(allocator, slot, base, sites, operations);
                         return slot.observed();
                     }
                 }

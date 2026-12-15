@@ -3131,6 +3131,21 @@ test "production compositional safety consumes only the projected owner" {
         .name = "field_cleanup_order",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= alias&.right.digit\n" ++ suffix }},
     }, .{}));
+    const domain = declaration ++ "\n    alias ::= $&self&.left\n    destroy_left(.p = self)\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "live_sibling_domain",
+        .files = &.{.{ .path = "main.rg", .code = domain ++ "    trusted_opaque_mark_empty(.storage = $&self&.right)\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "retired_owner_domain",
+        .files = &.{.{ .path = "main.rg", .code = domain ++ "    trusted_opaque_mark_empty(.storage = $&self&.left)\n" ++ suffix }},
+        .diagnostic = .{ .message = "opaque storage requires a live domain owner", .marker = "trusted_opaque_mark_empty" },
+    });
+    _ = try environment.check(.{
+        .name = "expired_domain_observation",
+        .files = &.{.{ .path = "main.rg", .code = domain ++ "    trusted_opaque_mark_empty(.storage = alias)\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "alias)\n" },
+    });
     const destroy_borrow = declaration ++ "\n    alias ::= $&self&.left\n    deinit(.self = alias)\n";
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "destroy_borrowed_field",
