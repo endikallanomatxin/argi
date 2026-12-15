@@ -5282,19 +5282,18 @@ pub const ReducedRelocations = struct {
 
         fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?Store {
             return switch (graph.node(site).content) {
-                .pointer_assignment => |write| store: {
-                    const address = graph.node(write.pointer).content;
-                    if (address != .address_of) break :store .{ .target = .{ .indirect = write.pointer }, .value = write.value };
-                    break :store switch (graph.node(address.address_of).content) {
-                        .struct_field_access => |field| .{
-                            .target = StorageOperand.fromPlace(graph, field.value),
-                            .value = write.value,
-                            .selection = .{ .field = field.field_index },
-                        },
-                        .array_index => |element| arrayStore(graph, element.array_ptr, element.index, write.value),
-                        else => null,
-                    };
+                .function_call => |call| store: {
+                    if (call.callee_value != null) return null;
+                    const function = graph.function(call.callee);
+                    const move = @import("../primitives/registry.zig").opaqueTransfer(function.safety_primitive) orelse return null;
+                    // With no retention domain a value-to-slot transfer is
+                    // an ordinary evaluated store. Preserve the source move.
+                    if (move.source != .value or move.storage != null) return null;
+                    const arguments = selectedCallArguments(graph, call.input, function.input) catch return null;
+                    if (arguments.len != 2) return null;
+                    break :store pointerStore(graph, arguments[move.destination.slot].value, arguments[move.source.value].value);
                 },
+                .pointer_assignment => |write| pointerStore(graph, write.pointer, write.value),
                 .struct_field_store => |write| .{
                     .target = StorageOperand.fromAddress(graph, write.struct_ptr),
                     .address = if (graph.node(write.struct_ptr).content == .address_of) write.struct_ptr else null,
@@ -5302,6 +5301,21 @@ pub const ReducedRelocations = struct {
                     .selection = .{ .field = write.field_index },
                 },
                 .array_store => |write| arrayStore(graph, write.array_ptr, write.index, write.value),
+                else => null,
+            };
+        }
+
+        fn pointerStore(graph: *const Graph.GlobalSemanticGraph, pointer: Site, value: Site) ?Store {
+            const address = graph.node(pointer).content;
+            if (address != .address_of) return .{ .target = .{ .indirect = pointer }, .value = value };
+            return switch (graph.node(address.address_of).content) {
+                .struct_field_access => |field| .{
+                    .target = StorageOperand.fromPlace(graph, field.value),
+                    .value = value,
+                    .selection = .{ .field = field.field_index },
+                },
+                .array_index => |element| arrayStore(graph, element.array_ptr, element.index, value),
+                .binding_use => .{ .target = .{ .indirect = pointer }, .value = value },
                 else => null,
             };
         }

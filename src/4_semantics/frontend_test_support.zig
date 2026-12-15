@@ -6000,3 +6000,35 @@ test "compositional relocation transports the stored observation without recaptu
         }
     }
 }
+
+test "compositional exact opaque moves and writes share destination validation and source consumption" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\main := () -> (.status_code: Int32) {
+        \\    source :: Int32 = 42
+        \\    slot :: Int32 = 7
+        \\    saved ::= $&slot
+    ;
+    inline for (.{
+        .{ "ordinary", "saved&= ~source" },
+        .{ "opaque", "trusted_opaque_move#(Int32)(.destination = saved, .source = ~source)" },
+    }) |route| {
+        const store = "\n    " ++ route[1] ++ "\n";
+        const read = "    status_code = slot\n}";
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = route[0] ++ "_saved_destination",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ store ++ read }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = route[0] ++ "_consumed_source",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ store ++ "    status_code = source\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "source\n}" },
+        });
+        _ = try environment.check(.{
+            .name = route[0] ++ "_expired_destination",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    vacant :: Int32\n    relocate($&slot, $&vacant)" ++ store ++ read }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = route[1] },
+        });
+    }
+}

@@ -4,5 +4,5 @@ const expectFrontendFailure = support.expectFrontendFailure;
 pub const isolation: support.Isolation = .fixture;
 
 test "feature_tests/ownership/111X_trusted_opaque_move_use_after_move" {
-    try expectFrontendFailure("tests/feature_tests/ownership/111X_trusted_opaque_move_use_after_move", "binding 'value' was moved and cannot be used again");
+    try expectFrontendFailure("tests/feature_tests/ownership/111X_trusted_opaque_move_use_after_move", "cannot read an uninitialized value");
 }

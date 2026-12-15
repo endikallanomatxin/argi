@@ -217,11 +217,22 @@ base as slot selection. A window retained across release must fail at
 preparation. The backend checks layout and bounds. A copied numeric
 token cannot prove provenance or exclusive preparation.
 
+An exact value-to-slot transfer with no retention domain uses the
+ordinary pointer store. Its source is evaluated after destination
+validation and before commit. Consuming a local initialization bit cannot
+retarget that pointer. A nested opaque selection consumption could erase
+a saved alias, so it remains unsupported during staged evaluation.
+The direct and wrapped scalar fixtures (106, 109–115) check execution,
+source consumption and primitive identity. The saved-destination tests
+compare ordinary and trusted writes, including stale targets.
+This covers exact scalar stores. Owners in opaque collections still need
+the retention domain below.
+
 Keep the copied-selector controls in the opaque transfer tests.
 Extracting through a local, a field or a chain of copies succeeds once.
 Extracting through the original and then any copy must fail at the second
-transfer. Independent
-selections of the same backing and anchor keep independent uses under
+transfer. Independent selections of the same backing and anchor keep
+independent uses under
 the library's slot premise. Test equality up to renaming and removal of
 consumed selection terms. This covers one selection event. Reselecting
 an empty physical slot would violate the library's occupancy promise.

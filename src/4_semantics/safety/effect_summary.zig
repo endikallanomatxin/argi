@@ -2856,12 +2856,20 @@ pub const EffectSummary = struct {
             current.deinit(allocator);
             current = checked;
             if (staged and current.has_normal_exit) {
+                // Commit follows the evaluated pointer. Private control and
+                // initialization bits may change without retargeting it or
+                // retiring storage. Consuming a selection can clear aliases.
                 for (access.use.write.operands) |operand| switch (operand.operation) {
                     .property => |property| switch (property.action) {
                         .require, .require_identity, .require_location, .require_available => {},
+                        .set, .copy => if (!property.target.kind.isControl()) return error.UnsupportedProjection,
                         else => return error.UnsupportedProjection,
                     },
-                    .access_observation => |nested| if (nested.use == .write or nested.use == .initialize) return error.UnsupportedProjection,
+                    .access_observation => |nested| switch (nested.use) {
+                        .observe, .available => {},
+                        .read => |read| if (read.consume_slot != null) return error.UnsupportedProjection,
+                        .write, .initialize => return error.UnsupportedProjection,
+                    },
                     else => return error.UnsupportedProjection,
                 };
                 var evaluated = try current.thenAccessInstructions(allocator, access.use.write.operands);
