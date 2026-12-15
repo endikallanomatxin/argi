@@ -34,6 +34,7 @@ pub const ReducedRelocations = struct {
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
+        pub const slot_required_step = std.math.maxInt(u32) - 27;
         pub const destroy_occupancy_step = std.math.maxInt(u32) - 26;
         pub const cleanup_retirement_step = std.math.maxInt(u32) - 25;
         pub const separation_step = @import("relocation_semantics.zig").separation_step;
@@ -1748,9 +1749,7 @@ pub const ReducedRelocations = struct {
                                             const pointer = value_shape.describe(graph, graph.node(argument).ty orelse return error.UnsupportedBody);
                                             if (pointer != .reference or !value_shape.isPlainValue(graph, pointer.reference.child)) return error.UnsupportedBody;
                                             const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
-                                            const origin = reference.originProperty() orelse return error.UnsupportedInheritedAccess;
                                             try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = snapshots.checked_inputs.items }, &sites, &reads);
-                                            try clearObservation(allocator, origin.region, &reads);
                                             if (extract) try reads.append(allocator, booleanWrite(ports.items[write.?.target], true));
                                         } else return error.UnsupportedBody;
                                     }
@@ -4290,7 +4289,10 @@ pub const ReducedRelocations = struct {
                         .validation = validation,
                         .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
                         .write_authority = if (writable) try recordDiagnostic(allocator, sites, site, DiagnosticSite.write_authority_step) else null,
-                        .opaque_inputs = if (demand == .opaque_slot) demand.opaque_slot else null,
+                        .consume_slot = if (demand == .opaque_slot) .{
+                            .checked_inputs = demand.opaque_slot,
+                            .unavailable = try recordDiagnostic(allocator, sites, site, DiagnosticSite.slot_required_step),
+                        } else null,
                         .occupancy = if (requires_value) try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step) else null,
                     } },
                 } } });

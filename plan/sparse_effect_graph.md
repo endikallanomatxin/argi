@@ -201,6 +201,15 @@ hold. It cannot reuse the implementer's private proof for an unrelated
 selection. A promise of initialization cannot revive a region, authorize
 access, duplicate a receipt or cancel known destruction obligations.
 
+An opaque selection has an identity separate from its backing and
+anchor. Both halves of the observation share one name. Copies keep it,
+including copies through record fields. Composition renames the selection
+with the other fresh identities. A transfer checks both lifetimes and
+the backing authority before consuming that name in reaching observation
+outputs. Prior obligations keep their original operands. Two selections
+can share both dependencies without being copies. Their names prove
+neither physical separation nor independent ownership.
+
 **Audit the invariant's writers.** A method that changes a private length
 or capacity can invalidate a trusted read elsewhere. Include every writer,
 including helpers in other bundled core modules with private access. The

@@ -129,6 +129,7 @@ pub const Checker = struct {
                         const failure = site.operation orelse site.call;
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
                         switch (site.step) {
+                            Reduced.DiagnosticSite.slot_required_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires an available slot selection", .{}),
                             Reduced.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),
                             Reduced.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding storage acquisition receipt", .{}),
                             @import("relocation_semantics.zig").source_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate source is not fully initialized", .{}),

@@ -213,6 +213,14 @@ base as slot selection. A window retained across release must fail at
 preparation. The backend checks layout and bounds. A copied numeric
 token cannot prove provenance or exclusive preparation.
 
+Keep the copied-selector controls in the opaque transfer tests.
+Extracting through a saved field succeeds once. Extracting through the
+original and then the field must fail at the second transfer. Independent
+selections of the same backing and anchor keep independent uses under
+the library's slot premise. Test equality up to renaming and removal of
+consumed selection terms. This covers one selection event. Reselecting
+an empty physical slot would violate the library's occupancy promise.
+
 An empty `DynamicArray#(String)` also needs its element cleanup body
 checked. With CAllocator and explicit outcome matching, the next boundary
 is the owner result of `trusted_opaque_move_out` in `MaybeUninit.rg`.

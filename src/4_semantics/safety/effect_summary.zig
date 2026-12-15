@@ -20,7 +20,9 @@ pub const EffectSummary = struct {
         lifetime_root: Id,
         /// Product of dependencies for an unresolved subplace. Neither
         /// coordinate can be used as the storage identity of the subplace.
-        dependent: [2]Id,
+        /// A name identifies one selection event across copies. Different
+        /// names imply neither different addresses nor disjoint ranges.
+        dependent: struct { name: u32, parts: [2]Id },
         /// Only the first observation supplies the referent. The second
         /// bounds its lifetime without contributing access permissions.
         restricted: [2]Id,
@@ -35,10 +37,19 @@ pub const EffectSummary = struct {
         absent_receipt,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
 
+        fn identityName(node: *Node) ?*u32 {
+            return switch (node.*) {
+                .fresh, .fresh_receipt, .fresh_custody => |*name| name,
+                .dependent => |*selection| &selection.name,
+                else => null,
+            };
+        }
+
         fn operands(node: Node) [2]?Id {
             return switch (node) {
                 .lifetime_root => |base| .{ base, null },
-                .dependent, .restricted, .projected => |pair| .{ pair[0], pair[1] },
+                .dependent => |selection| .{ selection.parts[0], selection.parts[1] },
+                .restricted, .projected => |pair| .{ pair[0], pair[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
             };
@@ -47,7 +58,8 @@ pub const EffectSummary = struct {
         fn operandPtr(node: *Node, operand: u1) *Id {
             return switch (node.*) {
                 .lifetime_root => |*base| base,
-                .dependent, .restricted, .projected => |*pair| &pair[operand],
+                .dependent => |*selection| &selection.parts[operand],
+                .restricted, .projected => |*pair| &pair[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
             };
@@ -636,9 +648,13 @@ pub const EffectSummary = struct {
         }
 
         fn freshIdentity(self: *Builder, allocator: std.mem.Allocator, comptime kind: enum { fresh, fresh_custody, fresh_receipt }) !Id {
+            return self.intern(allocator, @unionInit(Node, @tagName(kind), try self.freshName()));
+        }
+
+        fn freshName(self: *Builder) !u32 {
             const name = self.next_fresh;
             self.next_fresh = std.math.add(u32, name, 1) catch return error.GraphTooLarge;
-            return self.intern(allocator, @unionInit(Node, @tagName(kind), name));
+            return name;
         }
 
         fn intern(self: *Builder, allocator: std.mem.Allocator, original: Node) !Id {
@@ -1108,12 +1124,12 @@ pub const EffectSummary = struct {
                             (select.control and boundControl(select.read) != null) or
                             (!select.control and self.known_alias.relation(aliasRegion(self.effect.ports, select.read), aliasRegion(self.effect.ports, select.write), select.relation) != null);
                     },
-                    .fresh, .fresh_receipt, .fresh_custody => |*name| {
-                        name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
-                        const next = std.math.add(u32, name.*, 1) catch return error.GraphTooLarge;
-                        self.next_fresh = @max(self.next_fresh, next);
-                    },
                     else => {},
+                }
+                if (node.identityName()) |name| {
+                    name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
+                    const next = std.math.add(u32, name.*, 1) catch return error.GraphTooLarge;
+                    self.next_fresh = @max(self.next_fresh, next);
                 }
                 const connects = node == .input and (prefix != null or boundControl(node.input) != null);
                 const id = try self.stageCopiedTerm(allocator, &copy, node, connects, changed, source.owner == null);
@@ -1752,13 +1768,14 @@ pub const EffectSummary = struct {
                     continue;
                 },
                 .derive_storage => |derive| {
+                    const name = try builder.freshName();
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot }) |kind| {
                         const target = coordinates.get(.{ .region = derive.target, .kind = kind }) orelse return error.InvalidInterface;
                         const backing = coordinates.get(.{ .region = derive.backing, .kind = kind }) orelse return error.InvalidInterface;
-                        const pair = try builder.intern(allocator, .{ .dependent = .{
+                        const pair = try builder.intern(allocator, .{ .dependent = .{ .name = name, .parts = .{
                             try builder.read(allocator, backing, ports),
                             try builder.read(allocator, target, ports),
-                        } });
+                        } } });
                         try builder.write(allocator, target, kind, pair);
                     }
                     continue;
@@ -2466,7 +2483,7 @@ pub const EffectSummary = struct {
                 if (selection != .read) return error.UnsupportedInheritedAccess;
                 // Both kinds constrain backing validity. Only a restriction
                 // has a target whose storage properties can be read directly.
-                const pair = if (node == .dependent) node.dependent else node.restricted;
+                const pair = if (node == .dependent) node.dependent.parts else node.restricted;
                 switch (selection.read) {
                     .backing_valid => {},
                     .generation, .occupancy, .read_authority, .authority, .custody => if (node == .dependent) return error.UnsupportedInheritedAccess,
@@ -2609,8 +2626,9 @@ pub const EffectSummary = struct {
             const origins = builder.effect.nodes.items[@intFromEnum(self.origin)];
             const snapshots = builder.effect.nodes.items[@intFromEnum(self.snapshot)];
             if (origins != .dependent or snapshots != .dependent) return error.UnsupportedInheritedAccess;
+            if (origins.dependent.name != snapshots.dependent.name) return error.UnsupportedInheritedAccess;
             var pair: [2]Observation = undefined;
-            for (&pair, origins.dependent, snapshots.dependent) |*part, origin, snapshot|
+            for (&pair, origins.dependent.parts, snapshots.dependent.parts) |*part, origin, snapshot|
                 part.* = .{ .origin = origin, .snapshot = snapshot };
             return pair;
         }
@@ -2654,6 +2672,19 @@ pub const EffectSummary = struct {
         }
     };
 
+    // Consumption affects reaching copies, including those under control
+    // decisions. Earlier checks retain their original terms. A separate
+    // selection from the same backing has its own trusted slot premise.
+    const ConsumeSelection = struct {
+        name: u32,
+
+        fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            if (node == .dependent and node.dependent.name == self.name)
+                return builder.intern(allocator, .absent_observation);
+            return builder.intern(allocator, node);
+        }
+    };
+
     fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: union(enum) { complete, validate, commit, backing: []const u32 }) !EffectSummary {
         if (!self.has_normal_exit) return self.share();
 
@@ -2674,7 +2705,8 @@ pub const EffectSummary = struct {
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
         var location = versions.at(origin);
-        const opaque_inputs = if (access.use == .read) access.use.read.opaque_inputs else null;
+        var consumed: ?ConsumeSelection = null;
+        const slot = if (access.use == .read) access.use.read.consume_slot else null;
         const move = if (access.use == .initialize) access.use.initialize else null;
         var prepared: ?struct { source: u32, writer: u32, generation: Id } = null;
         if (access.use == .available or move != null) {
@@ -2712,15 +2744,20 @@ pub const EffectSummary = struct {
                 .origin = versions.at(origin),
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
-            if (opaque_inputs != null) {
+            if (slot) |transfer| {
+                if (builder.effect.nodes.items[@intFromEnum(observation.origin)] == .absent_observation) {
+                    _ = try builder.recordCheck(allocator, .{ .operand = .no, .expected = true, .origin = transfer.unavailable });
+                    return builder.sealTerminal(allocator);
+                }
                 const parts = try observation.dependencies(&builder);
+                consumed = .{ .name = builder.effect.nodes.items[@intFromEnum(observation.origin)].dependent.name };
                 if (!try parts[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
                 observation = parts[0];
                 location = observation.origin;
             }
             if (!try observation.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
-            if (phase == .backing or opaque_inputs != null) {
-                const parent = try observation.parent(&builder, allocator, versions, coordinates, opaque_inputs orelse phase.backing);
+            if (phase == .backing or slot != null) {
+                const parent = try observation.parent(&builder, allocator, versions, coordinates, if (slot) |transfer| transfer.checked_inputs else phase.backing);
                 if (!try parent.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
             }
         }
@@ -2746,6 +2783,15 @@ pub const EffectSummary = struct {
         }
         for (self.ports, 0..) |property, port| {
             const value = versions.at(port);
+            if (consumed) |selection| {
+                if (property.kind == .reference_origin or property.kind == .generation_snapshot) {
+                    const node = builder.effect.nodes.items[@intFromEnum(value)];
+                    if (node == .dependent or node == .select) {
+                        try builder.appendOutput(allocator, try mapDecisionLeaves(&builder, allocator, value, selection, &resolved));
+                        continue;
+                    }
+                }
+            }
             if (prepared) |transfer| {
                 if (port == transfer.source) {
                     try builder.appendOutput(allocator, try builder.intern(allocator, .vacant_custody));
@@ -2772,7 +2818,7 @@ pub const EffectSummary = struct {
             } else value;
             try builder.appendOutput(allocator, output);
         }
-        builder.effect.checks_only = self.checks_only and !initialize and move == null;
+        builder.effect.checks_only = self.checks_only and !initialize and move == null and consumed == null;
         return builder.seal(allocator);
     }
 
@@ -3321,7 +3367,7 @@ pub const EffectSummary = struct {
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
             .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
-            .dependent, .restricted, .projected => |pair| for (pair) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term)]),
+            .dependent, .restricted, .projected => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -3804,31 +3850,28 @@ pub const EffectSummary = struct {
                 self.boolean_interface and pair.left == pair.right) continue;
             const entry = try seen.getOrPut(allocator, pair);
             if (entry.found_existing) continue;
-            const left = self.nodes.items[@intFromEnum(pair.left)];
-            const right = other.nodes.items[@intFromEnum(pair.right)];
+            var left = self.nodes.items[@intFromEnum(pair.left)];
+            var right = other.nodes.items[@intFromEnum(pair.right)];
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            if (left.identityName()) |name| {
+                const right_name = right.identityName().?.*;
+                const binding = try fresh_names.getOrPut(allocator, name.*);
+                if (binding.found_existing) {
+                    if (binding.value_ptr.* != right_name) return false;
+                } else {
+                    if ((try used_names.getOrPut(allocator, right_name)).found_existing) return false;
+                    binding.value_ptr.* = right_name;
+                }
+            }
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
                 .vacant_custody, .absent_observation, .absent_receipt => {},
                 .input => |port| if (port != right.input) return false,
                 .lifetime_root => |base| try pending.append(allocator, .{ .left = base, .right = right.lifetime_root }),
                 .storage_identity => |port| if (port != right.storage_identity) return false,
-                .fresh, .fresh_receipt, .fresh_custody => |name| {
-                    const right_name = switch (right) {
-                        .fresh, .fresh_receipt, .fresh_custody => |value| value,
-                        else => unreachable,
-                    };
-                    const binding = try fresh_names.getOrPut(allocator, name);
-                    if (binding.found_existing) {
-                        if (binding.value_ptr.* != right_name) return false;
-                    } else {
-                        const used = try used_names.getOrPut(allocator, right_name);
-                        if (used.found_existing) return false;
-                        binding.value_ptr.* = right_name;
-                    }
-                },
-                .dependent, .restricted, .projected => |terms| for (terms, right.operands()) |a, b|
-                    try pending.append(allocator, .{ .left = a, .right = b.? }),
+                .fresh, .fresh_receipt, .fresh_custody => {},
+                .dependent, .restricted, .projected => for (left.operands(), right.operands()) |a, b|
+                    try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
                     const rhs = right.select;
                     if (predicateKey(self.ports, select) !=
@@ -9625,8 +9668,8 @@ test "compositional subplace dependencies survive rebinding but prove no element
     defer rebound.deinit(a);
     for (0..2) |i| {
         const node = rebound.nodes.items[@intFromEnum(rebound.outputs.items[i])];
-        try std.testing.expectEqual(i + 2, rebound.nodes.items[@intFromEnum(node.dependent[0])].input);
-        try std.testing.expectEqual(i, rebound.nodes.items[@intFromEnum(node.dependent[1])].input);
+        try std.testing.expectEqual(i + 2, rebound.nodes.items[@intFromEnum(node.dependent.parts[0])].input);
+        try std.testing.expectEqual(i, rebound.nodes.items[@intFromEnum(node.dependent.parts[1])].input);
     }
     try std.testing.expectEqual(@as(?u32, null), try rebound.selectedStorage(a, ports[0]));
     var compare: elementary.Instruction.Cursor = .{ .remaining = &.{
@@ -9654,6 +9697,8 @@ test "compositional opaque slot access retains independent snapshots and backing
         .{ .region = 2, .kind = .reference_origin },    .{ .region = 2, .kind = .generation_snapshot },
         .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
         .{ .region = 2, .kind = .backing_valid },       .{ .region = 3, .kind = .backing_valid },
+        .{ .region = 4, .kind = .reference_origin },    .{ .region = 4, .kind = .generation_snapshot },
+        .{ .region = 4, .kind = .backing_valid },
     };
     var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[1] }, .destination = 2 } } },
@@ -9665,24 +9710,54 @@ test "compositional opaque slot access retains independent snapshots and backing
     const stale: DiagnosticId = @enumFromInt(0);
     const dead: DiagnosticId = @enumFromInt(1);
     const denied: DiagnosticId = @enumFromInt(2);
-    var checked = try selected.thenAccessInstructions(a, &.{.{ .operation = .{ .access_observation = .{
+    const consume: elementary.Instruction = .{ .operation = .{ .access_observation = .{
         .origin = ports[10],
         .use = .{ .read = .{
             .validation = .{ .generation = ports[11], .backing = dead, .temporal = stale },
             .authority = denied,
             .write_authority = denied,
             .occupancy = null,
-            .opaque_inputs = &.{0},
+            .consume_slot = .{ .checked_inputs = &.{0}, .unavailable = @enumFromInt(3) },
         } },
-    } } }});
+    } } };
+    var checked = try selected.thenAccessInstructions(a, &.{consume});
     defer checked.deinit(a);
+    // Keep an alias in another bundle. Repeating the same derivation
+    // creates a new selection even when both dependency pairs coincide.
+    const save: elementary.Instruction = .{ .operation = .{ .observe = .{
+        .source = .{ .region = 3, .bundle_region = 3, .observation = ports[11] },
+        .destination = 4,
+    } } };
+    var aliased = try selected.thenAccessInstructions(a, &.{save});
+    defer aliased.deinit(a);
+    var cleared = try aliased.thenAccessInstructions(a, &.{consume});
+    defer cleared.deinit(a);
+    for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(cleared.exitIsAbsentObservation(port));
+    for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
+
+    var independent = try aliased.then(a, &selected);
+    defer independent.deinit(a);
+    try std.testing.expect(!try aliased.sameEffect(a, &independent));
+    var repeated = try independent.then(a, &selected);
+    defer repeated.deinit(a);
+    try std.testing.expect(try repeated.sameEffect(a, &independent));
+    var remaining = try repeated.thenAccessInstructions(a, &.{consume});
+    defer remaining.deinit(a);
+    var use_saved = consume;
+    use_saved.operation.access_observation.origin = ports[14];
+    use_saved.operation.access_observation.use.read.validation.generation = ports[15];
+    var emptied = try remaining.thenAccessInstructions(a, &.{use_saved});
+    defer emptied.deinit(a);
+    try std.testing.expect(emptied.has_normal_exit);
+    for (emptied.nodes.items) |node| try std.testing.expect(node != .dependent);
+
     const backing: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const anchor: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     const yes: EffectSummary.Value = .{ .boolean = true };
-    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3 };
+    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3, 4, 4, 4 };
     var output: [ports.len]EffectSummary.Value = undefined;
     for (0..64) |bits| {
-        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes };
+        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes, .absent_observation, .absent_observation, yes };
         if (bits & 1 != 0) input[7].boolean = false;
         if (bits & 2 != 0) input[6] = backing;
         if (bits & 4 != 0) input[2].boolean = false;

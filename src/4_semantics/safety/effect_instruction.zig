@@ -216,7 +216,7 @@ pub const Instruction = struct {
                 write_authority: ?DiagnosticId = null,
                 /// An explicit opaque transfer supplies element occupancy.
                 /// The backing and anchor still require ordinary validation.
-                opaque_inputs: ?[]const u32 = null,
+                consume_slot: ?struct { checked_inputs: []const u32, unavailable: DiagnosticId } = null,
             },
             write: struct {
                 validation: Validation,

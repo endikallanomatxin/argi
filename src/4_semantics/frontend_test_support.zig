@@ -4919,7 +4919,7 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
         _ = try environment.check(.{
             .name = "typed_heap_reuse_" ++ slot,
             .files = &.{.{ .path = "main.rg", .code = relocate ++ "\n    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = " ++ slot ++ ").result\n" ++ caller }},
-            .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+            .diagnostic = .{ .message = "opaque transfer requires an available slot selection" },
         });
     }
     const repeat =
@@ -4928,7 +4928,19 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
     _ = try environment.check(.{
         .name = "typed_heap_repeated_extraction",
         .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n" ++ repeat ++ "\n" ++ caller }},
-        .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+        .diagnostic = .{ .message = "opaque transfer requires an available slot selection" },
+    });
+    const saved = "Holder := (.view: $&UIntNative)\n" ++ setup ++ "\n    saved ::= Holder(selected)\n";
+    const via_field = "    value = trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = saved.view).result\n";
+    _ = try environment.check(.{
+        .name = "typed_heap_field_extract",
+        .files = &.{.{ .path = "main.rg", .code = saved ++ via_field ++ caller }},
+    });
+    const first = "    first ::= trusted_opaque_move_out#(.t: UIntNative, .storage_type: Allocation)(.storage = owner, .slot = selected).result\n";
+    _ = try environment.check(.{
+        .name = "typed_heap_repeated_field_extract",
+        .files = &.{.{ .path = "main.rg", .code = saved ++ first ++ via_field ++ caller }},
+        .diagnostic = .{ .message = "opaque transfer requires an available slot selection", .marker = "value = trusted_opaque_move_out" },
     });
 }
 
