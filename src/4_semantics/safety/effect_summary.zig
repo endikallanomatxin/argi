@@ -4439,6 +4439,19 @@ pub const EffectSummary = struct {
             };
         }
 
+        pub fn requiresVacantCustody(self: BoundView, region: u32) !bool {
+            for (self.effect.checks.items) |check| {
+                if (!check.expected) continue;
+                const rhs = check.other orelse continue;
+                if (self.effect.nodes.items[@intFromEnum(rhs)] != .vacant_custody) continue;
+                const term = try self.leaf(check.operand, null) orelse continue;
+                if (term != .input) continue;
+                const property = self.actual(term.input) orelse continue;
+                if (property.kind == .custody and property.region == region) return true;
+            }
+            return false;
+        }
+
         fn required(self: BoundView, property: Property, expected: bool) bool {
             for (self.binding, 0..) |_, formal| {
                 const actual_property = self.actual(formal) orelse continue;

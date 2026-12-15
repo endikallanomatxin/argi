@@ -255,7 +255,7 @@ pub const ReducedRelocations = struct {
                 }
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                 defer operations.deinit(allocator);
-                try transferPlaces(allocator, boundary.items, input[0], input[1], &operations);
+                try transferPlaces(graph, allocator, boundary.items, input[0], input[1], &operations);
                 var sites: Sites = .empty;
                 defer sites.deinit(allocator);
                 for (operations.items) |*op| if (op.diagnostic) |diagnostic| {
@@ -1061,7 +1061,7 @@ pub const ReducedRelocations = struct {
                                             if (slot.value_ptr.writable != writable) return error.UnsupportedBody;
                                             continue;
                                         }
-                                        slot.value_ptr.* = .{ .binding = owner_binding, .site = argument.value, .writable = writable };
+                                        slot.value_ptr.* = .{ .binding = owner_binding, .writable = writable };
                                         try reads.append(allocator, booleanWrite(.{ .region = owner, .kind = .authority }, writable));
                                         continue;
                                     }
@@ -1300,7 +1300,7 @@ pub const ReducedRelocations = struct {
                                 try close_borrows.appendSlice(allocator, continuation);
                                 continuation = close_borrows.items;
                             }
-                            try bindPlaces(allocator, graph, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items, &sites, &reads);
+                            try bindPlaces(allocator, graph, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items);
                             if (selected_origins.items.len != 0) {
                                 const arena = edge_arena.allocator();
                                 const selected_call: EffectSummary.SelectedCall = .{
@@ -2829,7 +2829,7 @@ pub const ReducedRelocations = struct {
             try vacate(allocator, operations, owner[1]);
         }
 
-        fn transferPlaces(allocator: std.mem.Allocator, layout: []const FlowPublication.Port, source: Graph.GlobalBindingId, destination: Graph.GlobalBindingId, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn transferPlaces(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, layout: []const FlowPublication.Port, source: Graph.GlobalBindingId, destination: Graph.GlobalBindingId, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             var regions: [2]u32 = undefined;
             var observations: [2]Property = undefined;
             for ([_]Graph.GlobalBindingId{ source, destination }, &regions, &observations) |binding, *region, *observation| {
@@ -2837,7 +2837,8 @@ pub const ReducedRelocations = struct {
                 region.* = port.property.region;
                 observation.* = .{ .region = region.*, .kind = .generation_snapshot };
             }
-            const recipe = semantics.observedRelocation(regions, observations);
+            const child = value_shape.projectedType(graph, graph.binding(source).ty, .dereference) orelse return error.UnsupportedProjection;
+            const recipe = semantics.observedRelocation(regions, observations, value_shape.containsCustody(graph, child));
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
             for (layout) |port| {
                 if (port.binding != source or port.projections.len == 0) continue;
@@ -4518,7 +4519,7 @@ pub const ReducedRelocations = struct {
                 defer operations.deinit(allocator);
                 for (contract.relocations) |move| {
                     if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
-                    try transferPlaces(allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
+                    try transferPlaces(graph, allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
                 }
                 var expected: ?EffectSummary = null;
                 defer if (expected) |*summary| summary.deinit(allocator);
@@ -4907,12 +4908,7 @@ pub const ReducedRelocations = struct {
 
         const BorrowedPlace = struct {
             binding: Graph.GlobalBindingId,
-            site: Site,
             writable: bool,
-            // Only entry requirements cross the join. The graph retains
-            // the actual occupancy and custody on every exit.
-            occupied: ?bool = null,
-            seen: bool = false,
             flow: struct {
                 uses: ?*const Use = null,
                 outgoing: bool = false,
@@ -4955,7 +4951,7 @@ pub const ReducedRelocations = struct {
         };
 
         // Bind each place once. All exits share the same entry state.
-        fn bindPlaces(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, alternatives: []const EffectSummary, values: []const FlowPublication.Port, sites: *Sites, reads: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn bindPlaces(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), ports: []const Property, binding: []const u32, alternatives: []const EffectSummary, values: []const FlowPublication.Port) !void {
             var decisions: EffectSummary.BoundView.Decisions = .{};
             defer decisions.deinit(allocator);
             var bits: std.ArrayList(bool) = .empty;
@@ -4987,7 +4983,6 @@ pub const ReducedRelocations = struct {
                 // Project each destination independently. Retaining a token
                 // and forwarding it are competing uses of that same token.
                 for (borrowed.keys(), borrowed.values()) |region, *place| {
-                    place.seen = true;
                     while (true) {
                         const change = try EffectSummary.OwnerExit.resolve(view, allocator, region);
                         if (change != .preserved) {
@@ -5022,31 +5017,13 @@ pub const ReducedRelocations = struct {
                         if (!decisions.advance()) break;
                     }
                 }
-                for (borrowed.values()) |*place| {
-                    const flow = place.flow;
-                    if (flow.outgoing) {
-                        if (!flow.renewed or !try place.covered(allocator, &bits)) return error.UnsupportedBody;
-                    }
-                    if (!flow.changed) continue;
-                    if (place.occupied) |required| if (required != flow.outgoing) return error.UnsupportedBody;
-                    place.occupied = flow.outgoing;
+                // Entry obligations are emitted by the operations that
+                // use each place and retain their original control guards.
+                for (borrowed.keys(), borrowed.values()) |region, place| {
+                    if (place.flow.outgoing) {
+                        if (!place.flow.renewed or !try place.covered(allocator, &bits)) return error.UnsupportedBody;
+                    } else if (place.flow.changed and !try view.requiresVacantCustody(region)) return error.UnsupportedBody;
                 }
-            }
-
-            // The executed transfer writes the referent cleanup flags in
-            // both backends. Replaying a net change here loses control flow.
-            for (borrowed.keys(), borrowed.values()) |region, place| {
-                if (!place.seen) continue;
-                const occupied = place.occupied orelse {
-                    try requireOwner(allocator, graph, &.{}, values, place.binding, region, &.{}, place.site, DiagnosticSite.read_occupancy_step, sites, reads);
-                    continue;
-                };
-                const step = if (occupied) DiagnosticSite.move_occupancy_step else semantics.destination_occupancy_step;
-                try appendAccessCheck(allocator, sites, reads, place.site, step, .{
-                    .target = .{ .region = region, .kind = .occupancy },
-                    .action = .{ .require = occupied },
-                });
-                try requireCustody(allocator, null, .{ .region = region, .kind = .custody }, occupied, place.site, step, sites, reads);
             }
         }
 
@@ -5635,7 +5612,7 @@ pub const ReducedRelocations = struct {
                         self.instructions = semantics.observedRelocation(regions, .{
                             snapshot(snapshots, operands[0], regions[0]),
                             snapshot(snapshots, operands[1], regions[1]),
-                        });
+                        }, false);
                     },
                     .invalidate => |effect| {
                         const region = @intFromEnum(effect.region);
@@ -5965,7 +5942,7 @@ test "compositional custody claims cover each assignment exactly once" {
     for (0..512) |subset| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        var place: Place = .{ .binding = @enumFromInt(0), .site = @enumFromInt(0), .writable = true };
+        var place: Place = .{ .binding = @enumFromInt(0), .writable = true };
         var hits = [_]usize{0} ** 4;
         var disjoint = true;
         for (0..9) |guard| {

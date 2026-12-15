@@ -5699,6 +5699,42 @@ test "compositional cleanup projects custody after checking each normal exit" {
     });
 }
 
+test "compositional cleanup preserves opposite entry requirements under one caller decision" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const code =
+        \\Resource := (.digit: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () { drops = drops * 10 + self&.digit })
+        \\route := (.reverse: Bool, .a: $&Resource, .b: $&Resource) -> () {
+        \\    if reverse { relocate(b, a) } else { relocate(a, b) }
+        \\}
+        \\run := (.reverse: Bool) -> () {
+        \\    a ::= Resource(1)
+        \\    b ::= Resource(2)
+        \\    if reverse { deinit($&a) } else { deinit($&b) }
+        \\    route(reverse, $&a, $&b)
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    run(true)
+        \\    run(false)
+        \\    if drops != 1221 { status_code = 1 }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "owner_direction",
+        .files = &.{.{ .path = "main.rg", .code = code }},
+    }, .{}));
+    const wrong = try std.mem.replaceOwned(u8, allocator, code, "route(reverse,", "route(false,");
+    defer allocator.free(wrong);
+    _ = try environment.check(.{
+        .name = "owner_direction_wrong",
+        .files = &.{.{ .path = "main.rg", .code = wrong }},
+        .diagnostic = .{ .message = "relocate source is not fully initialized", .marker = "relocate(a, b)" },
+    });
+}
+
 test "compositional cleanup follows executed transfers across conditional returns" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

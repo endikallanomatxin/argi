@@ -58,7 +58,7 @@ pub const steps = [_]RelocationStep{
 
 const elementary = @import("effect_instruction.zig");
 pub const Instructions = struct {
-    storage: [2 * steps.len]elementary.Instruction = undefined,
+    storage: [2 * steps.len + 2]elementary.Instruction = undefined,
     len: usize = 0,
 };
 
@@ -70,6 +70,10 @@ pub fn retireObservation(region: u32) elementary.Instruction {
 }
 
 pub fn instructions(operands: [2]u32) Instructions {
+    return transfer(operands, false);
+}
+
+fn transfer(operands: [2]u32, owns: bool) Instructions {
     var result: Instructions = .{};
     var emitted = std.ArrayList(elementary.Instruction).initBuffer(&result.storage);
     for (steps) |step| {
@@ -89,10 +93,17 @@ pub fn instructions(operands: [2]u32) Instructions {
                 .operation = .{ .property = .{ .target = .{ .region = region, .kind = .authority }, .action = .{ .require = true } } },
                 .diagnostic = @enumFromInt(emitted.items.len),
             }),
-            .require_occupancy => |expected| emitted.appendAssumeCapacity(.{
-                .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .require = expected == .occupied } } },
-                .diagnostic = @enumFromInt(if (step.port == 0) source_occupancy_step else destination_occupancy_step),
-            }),
+            .require_occupancy => |expected| {
+                const occupancy: elementary.Instruction = .{
+                    .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .require = expected == .occupied } } },
+                    .diagnostic = @enumFromInt(if (step.port == 0) source_occupancy_step else destination_occupancy_step),
+                };
+                emitted.appendAssumeCapacity(occupancy);
+                if (owns) emitted.appendAssumeCapacity(.{
+                    .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .action = .{ .require_available = expected == .occupied } } },
+                    .diagnostic = occupancy.diagnostic,
+                });
+            },
             .update => |update| {
                 emitted.appendAssumeCapacity(.{
                     .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .set = update.value == .occupied } } },
@@ -129,8 +140,8 @@ pub fn requireObservedGeneration(region: u32, observation: elementary.Property) 
     };
 }
 
-pub fn observedRelocation(operands: [2]u32, observations: [2]elementary.Property) Instructions {
-    const base = instructions(operands);
+pub fn observedRelocation(operands: [2]u32, observations: [2]elementary.Property, owns: bool) Instructions {
+    const base = transfer(operands, owns);
     var result: Instructions = .{ .len = base.len + 4 };
     result.storage[0..3].* = .{
         .{ .operation = .{ .property = requireLiveBacking(operands[0]) }, .diagnostic = @enumFromInt(source_backing_step) },
