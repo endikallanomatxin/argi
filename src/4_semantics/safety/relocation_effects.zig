@@ -950,7 +950,11 @@ pub const ReducedRelocations = struct {
                     };
                     const destruction = if (statement_site) |site| try cleanupAt(graph, &snapshots, site) else null;
                     if (if (write) |update| update.operand else if (destruction == null) statement_site else null) |site| {
-                        const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
+                        const result = if (write != null and write.?.kind == .reference and write.?.field == null)
+                            try ValueSource.callDestination(graph, edge_arena.allocator(), site)
+                        else
+                            ValueSource{ .site = site, .path = &.{} };
+                        const projection: CallProjection = if (write != null) callProjection(graph, result.site) else .{ .site = site, .index = 0 };
                         const call_site = projection.site;
                         const result_index = projection.index;
                         if (write) |update| if (update.binding) |binding| {
@@ -1264,11 +1268,12 @@ pub const ReducedRelocations = struct {
                                             (statement_site == null or graph.node(statement_site.?).content != .binding_declaration))
                                             return error.UnsupportedBody;
                                         const destination = update.binding orelse return error.UnsupportedBody;
-                                        if (!@import("../global/types.zig").equal(graph, graph.binding(destination).ty, graph.binding(formal.binding).ty))
+                                        const result_type = if (result.path.len == 0) graph.binding(destination).ty else graph.node(result.site).ty orelse return error.UnsupportedBody;
+                                        if (!@import("../global/types.zig").equal(graph, result_type, graph.binding(formal.binding).ty))
                                             return error.UnsupportedBody;
                                         const property = for (value_ports.items) |actual| {
                                             if (actual.binding == destination and actual.property.kind.valueKind() == formal.property.kind.valueKind() and
-                                                FlowPublication.sameProjectionPath(actual.projections, formal.projections))
+                                                result.matches(actual.projections, formal.projections))
                                                 break actual.property;
                                         } else return error.UnsupportedBody;
                                         for (ports.items, 0..) |candidate, coordinate| {
@@ -1310,6 +1315,11 @@ pub const ReducedRelocations = struct {
                             if (block.action == .condition) {
                                 storage_start[0] = guardInstruction(ports.items[write.?.target], edge.outcome == .matched);
                                 continuation = storage_start[0..1];
+                            }
+                            if (result.path.len != 0) {
+                                // Only normal returns finish the surrounding constructor.
+                                // The call has already populated the selected subtree.
+                                try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, write.?.binding orelse return error.InvalidInterface, site, .{ .destination = result.path }, &sites, &close_borrows);
                             }
                             if (close_borrows.items.len != 0) {
                                 try close_borrows.appendSlice(allocator, continuation);
@@ -1896,7 +1906,7 @@ pub const ReducedRelocations = struct {
                                             try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                         } else {
                                             const first = operations.items.len;
-                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, update.operand, &.{}, &sites, &operations);
+                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, update.operand, .whole, &sites, &operations);
                                             if (graph.node(statement).content == .assignment) {
                                                 for (operations.items[first..]) |*instruction| {
                                                     if (instruction.operation == .property and instruction.operation.property.target.kind == .acquisition_receipt)
@@ -2284,7 +2294,7 @@ pub const ReducedRelocations = struct {
                                     if (property) |guard| try operations.append(allocator, guardInstruction(guard, tag));
                                     if (wholeOwnerResult(graph, payload_ty) or referenceResult(graph, payload_ty)) {
                                         if (active == null or variantCount(graph, payload_ty) != 0) return error.UnsupportedBody;
-                                        try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, selection.expression, &.{.{ .variant = variant }}, &sites, &operations);
+                                        try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, selection.expression, .{ .source = &.{.{ .variant = variant }} }, &sites, &operations);
                                     } else {
                                         if (valueFact(graph, payload_ty) != .initialization) return error.UnsupportedBody;
                                         try operations.append(allocator, booleanWrite(ports.items[target], true));
@@ -3215,7 +3225,7 @@ pub const ReducedRelocations = struct {
                 }
                 try self.lowerArgument(allocator, graph, value, inputs, boundary, snapshots, locals, ports, sites, operations);
             }
-            try self.transferValue(allocator, graph, boundary, snapshots, acquisitions, destination, root, &.{}, sites, operations);
+            try self.transferValue(allocator, graph, boundary, snapshots, acquisitions, destination, root, .whole, sites, operations);
             try operations.appendSlice(allocator, postconditions.items);
         }
 
@@ -3711,6 +3721,36 @@ pub const ReducedRelocations = struct {
             site: Site,
             path: []const Projection,
 
+            // A constructor with one evaluated child can route the child's
+            // result directly into its final ports. Stop at siblings because
+            // their evaluation order must be represented explicitly.
+            fn callDestination(graph: *const Graph.GlobalSemanticGraph, arena: std.mem.Allocator, root: Site) !ValueSource {
+                const direct = ValueSource{ .site = root, .path = &.{} };
+                var path: std.ArrayList(Projection) = .empty;
+                var site = root;
+                while (true) {
+                    const step: Projection = switch (graph.node(site).content) {
+                        .choice_literal => .{ .variant = try literalVariant(graph, site) },
+                        .struct_value_literal => |literal| if (literal.fields.len == 1) .{ .field = 0 } else return direct,
+                        else => break,
+                    };
+                    site = try child(graph, site, step) orelse return direct;
+                    try path.append(arena, step);
+                }
+                if (path.items.len == 0) return direct;
+                const producer = graph.node(callProjection(graph, site).site).content;
+                if (producer != .function_call or producer.function_call.callee_value != null or
+                    graph.function(producer.function_call.callee).safety_primitive != .none or
+                    !referenceResult(graph, graph.node(site).ty orelse return error.UnsupportedBody)) return direct;
+                return .{ .site = site, .path = path.items };
+            }
+
+            fn matches(self: ValueSource, destination: []const Projection, source: []const Projection) bool {
+                return destination.len == self.path.len + source.len and
+                    FlowPublication.sameProjectionPath(destination[0..self.path.len], self.path) and
+                    FlowPublication.sameProjectionPath(destination[self.path.len..], source);
+            }
+
             fn child(graph: *const Graph.GlobalSemanticGraph, site: Site, step: Projection) !?Site {
                 return switch (graph.node(site).content) {
                     .choice_literal => |choice| if (step != .variant)
@@ -3757,6 +3797,13 @@ pub const ReducedRelocations = struct {
             }
         };
 
+        // A match extracts a subtree. A nested call already wrote one.
+        const TransferProjection = union(enum) {
+            whole,
+            source: []const Projection,
+            destination: []const Projection,
+        };
+
         fn transferValue(
             self: *Publisher,
             allocator: std.mem.Allocator,
@@ -3766,16 +3813,21 @@ pub const ReducedRelocations = struct {
             acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
             binding: Graph.GlobalBindingId,
             root: Site,
-            prefix: []const Projection,
+            route: TransferProjection,
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
+            const prefix: []const Projection = if (route == .source) route.source else &.{};
             const values = snapshots.aggregate_ports;
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
             try path.appendSlice(allocator, prefix);
             for (values) |leaf| {
                 if (leaf.binding != binding) continue;
+                // A discriminant belongs to the parent of its variant.
+                const location = if (leaf.property.kind == .variant_tag) leaf.projections[0 .. leaf.projections.len - 1] else leaf.projections;
+                if (route == .destination and location.len >= route.destination.len and
+                    FlowPublication.sameProjectionPath(location[0..route.destination.len], route.destination)) continue;
                 const target = leaf.property;
                 switch (target.kind) {
                     .custody, .value_custody, .variant_tag, .acquisition_receipt, .reference_origin => {},

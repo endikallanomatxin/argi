@@ -185,6 +185,22 @@ are review targets. Verify each against the active checker and both backends.
 | Insert, extract or relocate | Justify vacancy, occupied source, separation and coverage of the opaque traversal as applicable | Enforce known moves, transfer custody once and invalidate affected observations. Preserve outstanding owners on failure |
 | Mark empty and retire | Account for every hidden element, including partial cleanup | Reject contradictory known custody. Keep domain emptiness, temporal retirement and physical release distinct |
 
+### Reading a selected slot
+
+The `array_view_live` and `array_view_stale` controls now carry the call
+result through the success constructor. Naming the intermediate reference
+produces the same remaining failure. Both reach the attempt to read a
+dependent selection. The `nested_call_some` and `nested_call_stale`
+frontend cases isolate the constructor transport with a lexical referent.
+
+Keep the range selector usable for vacant storage. A read needs a separate
+local premise that the selected slot is occupied. Bind it to that selection
+and its current version. Check backing, anchor and authority independently.
+An observation of an occupied slot must expire on removal or replacement
+even if the reservation survives. Require controls for stale copies and
+reused positions before admitting such reads. Neither a shared anchor nor
+a fresh selection event establishes equality of physical slots.
+
 ### Decisions from the first audit
 
 * Keep byte containment and disjointness in ordinary Argi. The checks

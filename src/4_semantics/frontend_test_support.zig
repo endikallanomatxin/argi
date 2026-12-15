@@ -424,6 +424,8 @@ test "production compositional safety preserves observation snapshots and absenc
         \\    number :: Int32 = 42
         \\    saved: ?&Int32 =
     ;
+    const nested = "forward := (.p: &Int32) -> (.q: &Int32) { q = p }\n" ++ prefix ++
+        " ..some(.value = forward(.p = &number).q)\n    copied ::= saved\n";
     const some = prefix ++ " ..some(.value = &number)\n    copied ::= saved\n";
     const none = prefix ++ " ..none\n    copied ::= saved\n";
     const suffix =
@@ -431,6 +433,16 @@ test "production compositional safety preserves observation snapshots and absenc
         \\    status_code = read(.input = returned)
         \\}
     ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "nested_call_some",
+        .files = &.{.{ .path = "main.rg", .code = nested ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "nested_call_stale",
+        .files = &.{.{ .path = "main.rg", .code = nested ++
+            "    other :: Int32\n    relocate(.source = $&number, .destination = $&other)\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "stored_some",
         .files = &.{.{ .path = "main.rg", .code = some ++ suffix }},
