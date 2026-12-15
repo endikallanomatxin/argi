@@ -33,3 +33,13 @@ using `-Dtest-filter='compositional array growth'`. Pair the ordinary
 [loop parameter](../../tests/feature_tests/collections/183_dynamic_array_push_through_loop_parameter/main.rg)
 with the [saved view](../../tests/feature_tests/collections/184X_loop_push_invalidates_array_view/main.rg).
 These controls distinguish compiler integration from the loop proof.
+
+## Integration baseline
+
+During the guarded custody migration after `e78b6afd1`, both isolated
+CAllocator growth programs emitted objects. Thirteen System programs,
+including the stale controls, stopped at the aggregate write through
+`p` in `File.init_stdin`. The three decision programs stopped at
+unsupported effects or replacement. None of these rejections establishes
+the intended negative. Recheck the first diagnostic after changes to
+typed writes. Keep the System and isolated results separate.

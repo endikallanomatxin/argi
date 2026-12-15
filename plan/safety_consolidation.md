@@ -85,7 +85,29 @@ alone cannot certify consumption. A slot used as a temporary may enter
 and exit vacant even though its generation changes. The caller must
 establish vacancy whenever no entry token from that slot is accounted for.
 
-Next, address divergent entry requirements. Stored observations
+### Guarded entry requirements
+
+A caller may vacate A when a flag is true and B otherwise. A helper can
+use that same flag to choose B to A or A to B. Each operation requires
+a live source and an empty destination only on the path executing it.
+The two exits cannot supply a common occupancy requirement. Keep those
+checks on the graph when the caller binds the flag and places. A constant
+direction incompatible with either incoming state must fail at the move.
+
+A preceding write can make the checked token conditional on aliasing.
+Resolve that selection with the same bound identities used for outputs.
+An unresolved selection cannot certify vacancy. A vacancy check proves
+absence of an incoming token and never counts as destruction.
+
+The remaining per-exit conservation proof is a migration constraint.
+Retire it only when each operation preserves linearity through alias
+substitution, branch joins and projection. Test loss and duplication of
+tokens independently of final occupancy. Keep earlier violations even
+when a later operation overwrites all normal results.
+
+### Next structural boundary
+
+Stored observations
 in relocated values and borrowed layouts with indexed or conditional
 child custody still need explicit transport before they can be accepted.
 An unsupported diagnostic is not evidence that the intended check ran.
