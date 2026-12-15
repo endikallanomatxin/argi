@@ -142,7 +142,7 @@ pub const Action = union(enum) {
     require_available: bool,
     consume_receipt,
     destroy_custody,
-    move_receipt,
+    move_linear,
     issue_receipt_if,
     clear_custody,
     require_identity: bool,
@@ -181,12 +181,12 @@ pub const Instruction = struct {
                 .require_identity => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
                 .fresh => if (target != source or (target != .generation and target != .value_generation and target != .acquisition_receipt)) return error.InvalidProperty,
-                .copy => if (target == .acquisition_receipt or !target.canCopyFrom(source)) return error.InvalidProperty,
+                .copy => if (target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
                 .name_lexical_storage => if (source != target or target != .reference_origin or !Property.isLexicalRegion(self.target.region)) return error.InvalidProperty,
                 .issue_receipt_if => if (target != .acquisition_receipt or source != .control) return error.InvalidProperty,
-                .move_receipt => if (target != .acquisition_receipt or source != target) return error.InvalidProperty,
+                .move_linear => if (!target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_receipt => if (source != target or (target != .acquisition_receipt and target != .acquisition_origin)) return error.InvalidProperty,
                 .require_available => if (source != target or (!target.isCustody() and target != .acquisition_receipt)) return error.InvalidProperty,
                 .destroy_custody => if (target != .custody or self.source != null) return error.InvalidProperty,

@@ -177,7 +177,7 @@ pub const EffectSummary = struct {
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: AliasFacts = .{},
         identity_equality: Equivalence = .{},
-        checked_identities: std.AutoHashMapUnmanaged(CheckKey, bool) = .empty,
+        inequalities: std.AutoHashMapUnmanaged(CheckKey, void) = .empty,
 
         checked_predicates: std.AutoHashMapUnmanaged(PredicateKey, usize) = .empty,
         check_hashes: std.ArrayList(u64) = .empty,
@@ -230,7 +230,7 @@ pub const EffectSummary = struct {
             self.passed.deinit(allocator);
             self.known_alias.deinit(allocator);
             self.identity_equality.deinit(allocator);
-            self.checked_identities.deinit(allocator);
+            self.inequalities.deinit(allocator);
             self.checked_predicates.deinit(allocator);
             self.check_hashes.deinit(allocator);
             self.writes.deinit(allocator);
@@ -313,23 +313,25 @@ pub const EffectSummary = struct {
             right: u32,
         };
 
-        // Opposite expectations contradict only when they refer to the
-        // same exact term pair. Predicate equivalence is checked separately.
-        fn previousIdentityCheck(self: *Builder, allocator: std.mem.Allocator, check: Check) !?bool {
+        // Equalities already live in identity_equality. Only negative
+        // predicates need a pair index. An inequality is not transitive.
+        fn knownUnequal(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
             const left = @intFromEnum(check.operand);
             const right = @intFromEnum(check.other.?);
-            const entry = try self.checked_identities.getOrPut(allocator, .{
-                .left = @min(left, right),
-                .right = @max(left, right),
-            });
-            if (entry.found_existing) return entry.value_ptr.*;
-            entry.value_ptr.* = check.expected;
-            return null;
+            const pair: CheckKey = .{ .left = @min(left, right), .right = @max(left, right) };
+            if (check.expected) return self.inequalities.contains(pair);
+            return (try self.inequalities.getOrPut(allocator, pair)).found_existing;
         }
 
         const PredicateKey = struct { left: u64, right: u64, collision: usize = 0 };
 
         fn seenIdentityPredicate(self: *Builder, allocator: std.mem.Allocator, check: Check) !bool {
+            // Exact term pairs were already checked. Interned leaves without
+            // private names have no further equivalences under renaming.
+            for ([_]Id{ check.operand, check.other.? }) |id| {
+                var node = self.effect.nodes.items[@intFromEnum(id)];
+                if (node.operands()[0] != null or node.identityName() != null) break;
+            } else return false;
             const start = self.check_hashes.items.len;
             try self.check_hashes.resize(allocator, self.effect.nodes.items.len);
             for (self.effect.nodes.items[start..], start..) |node, index|
@@ -430,6 +432,8 @@ pub const EffectSummary = struct {
             // element generations. Never reduce such a comparison to true.
             if (self.unresolved(left) or self.unresolved(right)) return error.UnsupportedInheritedAccess;
             if (self.compareIdentityLeaves(left, right)) |result| return result;
+            if (self.effect.nodes.items[@intFromEnum(left)] != .select and self.effect.nodes.items[@intFromEnum(right)] != .select)
+                return null;
             const Pair = struct { left: Id, right: Id };
             const root: Pair = .{ .left = left, .right = right };
             var pending: std.ArrayList(Pair) = .empty;
@@ -555,9 +559,9 @@ pub const EffectSummary = struct {
                     check.other = null;
                 } else {
                     check.other = other;
-                    if (try self.previousIdentityCheck(allocator, check)) |previous| {
-                        if (previous == check.expected) return true;
-                        check.operand = if (check.expected) .no else .yes;
+                    if (try self.knownUnequal(allocator, check)) {
+                        if (!check.expected) return true;
+                        check.operand = .no;
                         check.other = null;
                         try self.appendCheck(allocator, check);
                         return false;
@@ -1908,14 +1912,14 @@ pub const EffectSummary = struct {
                     } });
                     try builder.write(allocator, port, property.kind, value);
                 },
-                .move_receipt => {
+                .move_linear => {
                     const source = coordinates.get(operation.operand()) orelse return error.InvalidInterface;
                     if (source == port) continue;
                     const value = try builder.read(allocator, source, ports);
-                    const absent = try builder.intern(allocator, .absent_receipt);
+                    const absent = try builder.intern(allocator, if (property.kind.isCustody()) .vacant_custody else .absent_receipt);
                     if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
                         return builder.sealTerminal(allocator);
-                    try builder.write(allocator, source, property.kind, absent);
+                    try builder.write(allocator, source, operation.operand().kind, absent);
                     try builder.write(allocator, port, property.kind, value);
                 },
                 .destroy_custody => {
@@ -3220,6 +3224,17 @@ pub const EffectSummary = struct {
             var key: EffectKey = .{ .hash = try effect.rootHash() };
             while (index.get(key)) |candidate| : (key.collision += 1) {
                 if (try self.effects.items[candidate].sameEffect(allocator, effect)) return null;
+            }
+            // A disabled continuation can still report earlier violations.
+            // A returning path with the same ordered prefix already covers
+            // all of them, including after publication drops that terminal.
+            if (!effect.has_normal_exit) {
+                const count = effect.checks.items.len;
+                for (self.effects.items) |*candidate| {
+                    if (!candidate.has_normal_exit or candidate.checks.items.len < count) continue;
+                    if (try candidate.sameCheckPrefix(allocator, count, effect, count)) return null;
+                }
+                return key;
             }
             // A trailing silent guard can only remove normal transitions.
             // Compare all surviving roots together so the proof also preserves
@@ -4679,7 +4694,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_identity, .require_available, .consume_receipt, .destroy_custody, .move_receipt => @enumFromInt(self.operations.items.len),
+                .require, .require_identity, .require_available, .consume_receipt, .destroy_custody, .move_linear => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -6094,7 +6109,7 @@ test "sparse compositional graph indexes distinct generation obligations" {
     defer builder.interned.deinit(allocator);
     defer builder.uses.deinit(allocator);
     defer builder.identity_equality.deinit(allocator);
-    defer builder.checked_identities.deinit(allocator);
+    defer builder.inequalities.deinit(allocator);
     defer builder.checked_predicates.deinit(allocator);
     defer builder.check_hashes.deinit(allocator);
     try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
@@ -7486,8 +7501,7 @@ test "sparse compositional graph factors custody transfer on a captured variant"
     var success: InstructionList = .{};
     defer success.deinit(allocator);
     try success.emit(allocator, tag, .{ .require = true });
-    try success.emitFrom(allocator, destination, source, .copy);
-    try success.emit(allocator, source, .clear_custody);
+    try success.emitFrom(allocator, destination, source, .move_linear);
     var transfer = try EffectSummary.publishBlock(allocator, &success, &ports, 0);
     defer transfer.deinit(allocator);
 
@@ -7531,8 +7545,7 @@ test "sparse compositional graph closes retries with custody and stale observati
     var commit: InstructionList = .{};
     defer commit.deinit(allocator);
     try commit.emit(allocator, occupied, .{ .require = true });
-    try commit.emitFrom(allocator, destination, source, .copy);
-    try commit.emit(allocator, source, .clear_custody);
+    try commit.emitFrom(allocator, destination, source, .move_linear);
     try commit.emit(allocator, occupied, .{ .set = false });
     try commit.emit(allocator, generation, .fresh);
     var success = try EffectSummary.publishBlock(allocator, &commit, &ports, 0);
@@ -8368,7 +8381,7 @@ test "compositional acquisition receipts remain distinct from storage generation
     defer issued.deinit(allocator);
     try std.testing.expectError(error.ObservableInput, issued.composeCall(allocator, ports[1..], &.{ EffectSummary.discarded_result, 0, 1 }, null, null, 0, null));
     var copy: elementary.Instruction.Cursor = .{ .remaining = &.{.{
-        .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .move_receipt } },
+        .operation = .{ .property = .{ .target = copied, .source = receipt, .action = .move_linear } },
         .diagnostic = @enumFromInt(17),
     }} };
     var duplicate: elementary.Instruction.Cursor = .{ .remaining = &.{.{
@@ -8425,7 +8438,7 @@ test "compositional acquisition closure preserves consecutive resource identitie
     var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emit(allocator, previous, .clear_receipt);
-    try block.emitFrom(allocator, previous, current, .move_receipt);
+    try block.emitFrom(allocator, previous, current, .move_linear);
     try block.emit(allocator, current, .fresh);
     var acquire = try EffectSummary.publish(allocator, &block, &ports);
     defer acquire.deinit(allocator);
@@ -8546,7 +8559,7 @@ test "compositional receipt branches follow the transferred value" {
     var block: InstructionList = .{};
     defer block.deinit(allocator);
     try block.emitFrom(allocator, source, outcome, .issue_receipt_if);
-    try block.emitFrom(allocator, destination, source, .move_receipt);
+    try block.emitFrom(allocator, destination, source, .move_linear);
     var producer = try EffectSummary.publish(allocator, &block, &ports);
     defer producer.deinit(allocator);
 
@@ -9281,7 +9294,7 @@ test "compositional lexical storage identity comes from its position" {
 test "compositional check indexing preserves distinct producers" {
     const allocator = std.testing.allocator;
     var builder: EffectSummary.Builder = .{};
-    defer builder.checked_identities.deinit(allocator);
+    defer builder.inequalities.deinit(allocator);
     defer builder.checked_predicates.deinit(allocator);
     defer builder.check_hashes.deinit(allocator);
     const first: EffectSummary.Check = .{
@@ -9290,14 +9303,14 @@ test "compositional check indexing preserves distinct producers" {
         .origin = null,
         .expected = false,
     };
-    try std.testing.expectEqual(null, try builder.previousIdentityCheck(allocator, first));
+    try std.testing.expect(!try builder.knownUnequal(allocator, first));
     var second = first;
     second.operand = @enumFromInt(4);
-    try std.testing.expectEqual(null, try builder.previousIdentityCheck(allocator, second));
+    try std.testing.expect(!try builder.knownUnequal(allocator, second));
     second.operand = first.other.?;
     second.other = first.operand;
     second.expected = true;
-    try std.testing.expectEqual(@as(?bool, false), try builder.previousIdentityCheck(allocator, second));
+    try std.testing.expect(try builder.knownUnequal(allocator, second));
 }
 
 test "compositional repeated acquisition requires disposal even after ending validity" {
@@ -10233,4 +10246,34 @@ test "compositional discharge is observable until its entry token becomes local"
     defer closed.deinit(allocator);
     for (closed.checks.items) |check| try std.testing.expect(!check.consumes);
     try std.testing.expect(try closed.exitProvesVacantCustody(allocator, 0, null));
+}
+
+test "compositional custody moves preserve identity across storage and value boundaries" {
+    const a = std.testing.allocator;
+    inline for (.{ Property.Kind.custody, Property.Kind.value_custody }) |source_kind| {
+        inline for (.{ Property.Kind.custody, Property.Kind.value_custody }) |target_kind| {
+            const source: Property = .{ .region = 0, .kind = source_kind };
+            const target: Property = .{ .region = 1, .kind = target_kind };
+            const ports = [_]Property{ source, target };
+            var duplicate: InstructionList = .{};
+            defer duplicate.deinit(a);
+            try duplicate.emitFrom(a, target, source, .copy);
+            try std.testing.expectError(error.InvalidProperty, EffectSummary.publish(a, &duplicate, &ports));
+
+            var code: InstructionList = .{};
+            defer code.deinit(a);
+            try code.emitFrom(a, target, source, .move_linear);
+            var move = try EffectSummary.publish(a, &code, &ports);
+            defer move.deinit(a);
+            const vacant: EffectSummary.Value = .{ .custody = null };
+            const held: EffectSummary.Value = .{ .custody = 42 };
+            const other: EffectSummary.Value = .{ .custody = 17 };
+            var output: [2]EffectSummary.Value = undefined;
+            for ([_]EffectSummary.Value{ vacant, held }) |input| {
+                try std.testing.expectEqual(.normal, try move.executeChecked(a, &.{ 0, 1 }, &.{ input, vacant }, &output, 1));
+                try std.testing.expectEqualDeep([_]EffectSummary.Value{ vacant, input }, output);
+                try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try move.executeChecked(a, &.{ 0, 1 }, &.{ input, other }, &output, 1));
+            }
+        }
+    }
 }

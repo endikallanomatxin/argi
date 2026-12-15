@@ -108,11 +108,14 @@ fn transfer(operands: [2]u32, owns: bool) Instructions {
                 emitted.appendAssumeCapacity(.{
                     .operation = .{ .property = .{ .target = .{ .region = region, .kind = .occupancy }, .action = .{ .set = update.value == .occupied } } },
                 });
-                emitted.appendAssumeCapacity(.{ .operation = .{ .property = .{
-                    .target = .{ .region = region, .kind = .custody },
-                    .source = if (update.value == .occupied) .{ .region = operands[0], .kind = .custody } else null,
-                    .action = if (update.value == .occupied) .copy else .clear_custody,
-                } } });
+                if (update.value == .occupied) emitted.appendAssumeCapacity(.{
+                    .operation = .{ .property = .{
+                        .target = .{ .region = region, .kind = .custody },
+                        .source = .{ .region = operands[0], .kind = .custody },
+                        .action = .move_linear,
+                    } },
+                    .diagnostic = @enumFromInt(destination_occupancy_step),
+                });
                 if (update.retires_entry) emitted.appendAssumeCapacity(retireObservation(region));
             },
         }

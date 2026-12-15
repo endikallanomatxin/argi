@@ -1532,7 +1532,10 @@ pub const ReducedRelocations = struct {
 
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
-                                const open = startLexicalStorage(receiver, true) ++ moveCustody(custody, .{ .region = receiver, .kind = .custody }) ++
+                                const open = startLexicalStorage(receiver, true) ++ [_]effect_instruction.Instruction{.{
+                                    .operation = .{ .property = .{ .target = .{ .region = receiver, .kind = .custody }, .source = custody, .action = .move_linear } },
+                                    .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
+                                }} ++
                                     [_]effect_instruction.Instruction{booleanWrite(.{ .region = receiver, .kind = .occupancy }, true)};
                                 var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 try arguments_ops.appendSlice(arena, activation_ops.items);
@@ -2859,24 +2862,14 @@ pub const ReducedRelocations = struct {
                     .value_generation => try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .fresh } } }),
                     .value_custody => {
                         const target = findValuePort(layout, destination, port.projections, .value_custody) orelse return error.UnsupportedProjection;
-                        for ([_]Property{ port.property, target.property }, [_]bool{ true, false }) |property, live| {
-                            try operations.append(allocator, .{
-                                .operation = .{ .property = .{ .target = property, .action = .{ .require_available = live } } },
-                                .diagnostic = @enumFromInt(if (live) semantics.source_occupancy_step else semantics.destination_occupancy_step),
-                            });
-                        }
-                        try operations.appendSlice(allocator, &moveCustody(port.property, target.property));
+                        try operations.appendSlice(allocator, &.{
+                            .{ .operation = .{ .property = .{ .target = port.property, .action = .{ .require_available = true } } }, .diagnostic = @enumFromInt(semantics.source_occupancy_step) },
+                            .{ .operation = .{ .property = .{ .target = target.property, .source = port.property, .action = .move_linear } }, .diagnostic = @enumFromInt(semantics.destination_occupancy_step) },
+                        });
                     },
                     else => return error.UnsupportedProjection,
                 }
             }
-        }
-
-        fn moveCustody(source: Property, destination: Property) [2]effect_instruction.Instruction {
-            return .{
-                .{ .operation = .{ .property = .{ .target = destination, .source = source, .action = .copy } } },
-                .{ .operation = .{ .property = .{ .target = source, .action = .clear_custody } } },
-            };
         }
 
         fn variantTag(inputs: []const FlowPublication.Port, values: []const FlowPublication.Port, binding: Graph.GlobalBindingId, variant: u32) ?Property {
@@ -3820,7 +3813,7 @@ pub const ReducedRelocations = struct {
                     .custody, .value_custody => {
                         if (node != null and (node.? == .move_value or node.? == .binding_use)) {
                             const origin = try source.?.property(allocator, graph, boundary, values, target.kind);
-                            try operations.appendSlice(allocator, &moveCustody(origin, target));
+                            try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .source = origin, .action = .move_linear });
                         } else try operations.append(allocator, .{ .operation = .{ .property = .{
                             .target = target,
                             .action = if (source == null) .clear_custody else .acquire_custody,
@@ -3842,7 +3835,7 @@ pub const ReducedRelocations = struct {
                         try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_vacancy_step, .{
                             .target = target,
                             .source = receipt,
-                            .action = if (receipt != null) .move_receipt else .{ .require_available = false },
+                            .action = if (receipt != null) .move_linear else .{ .require_available = false },
                         });
                     },
                     else => unreachable,

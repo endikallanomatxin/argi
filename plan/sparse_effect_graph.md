@@ -114,6 +114,23 @@ is guaranteed. A round trip move can restore custody while invalidating a
 saved observation. Keep [target coverage](reference_target_coverage.md)
 distinct from validity. Do not equate silent guards with safety checks.
 
+### Linear transport
+
+Use `move_linear` for a receipt or a custody token crossing a known
+value or storage boundary. The destination must be vacant before the
+source is cleared. Transfer the exact term, including conditional absence.
+An operation requiring a live source checks it separately. This permits
+transporting inactive fields without manufacturing an owner. Plain copy
+rejects linear properties. Moving occupancy, retiring generations and
+consuming a token in a destructor remain separate effects.
+
+An opaque selection is permission to access a slot under the library's
+local premise. It cannot serve as the destination token itself. The
+selection is spent during insertion, while responsibility for the payload
+must survive in its containing domain. Extraction needs a corresponding
+transfer out of that domain. Keep these endpoints unsupported until the
+domain can retain the obligation through growth and partial cleanup.
+
 ## Cyclic boundaries with dynamic storage
 
 The worklist stores alternatives and uses equivalent roots plus limited
