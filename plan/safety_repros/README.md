@@ -43,3 +43,17 @@ including the stale controls, stopped at the aggregate write through
 unsupported effects or replacement. None of these rejections establishes
 the intended negative. Recheck the first diagnostic after changes to
 typed writes. Keep the System and isolated results separate.
+
+## Isolated owner transfer
+
+Run `array_owner_custody` with CAllocator to reach insertion without
+System, String construction or generic error unwrapping. At `01fa2f31a`
+the first unsupported operation is `trusted_opaque_move_in` in
+`MaybeUninit.rg`. Even an empty array of owners requires the corresponding
+extraction during cleanup analysis.
+
+The program grows from capacity one. No destructor may run during growth.
+At scope exit, four calls with weights 1, 5, 25 and 125 must sum to 156.
+With four calls, each base-five digit counts destructions of one input
+without carrying. This distinguishes duplicate destruction paired with a
+lost owner from correct cleanup, independently of destruction order.
