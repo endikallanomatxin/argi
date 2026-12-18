@@ -160,7 +160,7 @@ An unsupported diagnostic is not evidence that the intended check ran.
 | Area | Keep as evidence | Still open |
 | --- | --- | --- |
 | Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Indirect replacement, saved borrows of replaced records, partial destruction under a parent destructor |
-| Virtual | Missing and reversed moves, invalidation by an empty implementation | Conditional outcomes, receiver domains and dispatch through stored handles |
+| Virtual | Missing and reversed moves, invalidation by an empty implementation, access through field and parameter handles with distinct receiver layouts | Conditional outcomes, receiver domains and transport of owned results through erased calls |
 | Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check multiple Virtual implementations, mutable views and payload dependencies |
 | System | Keep the isolated controls independent of System | Compare direct, borrowed and forwarded aggregate writes in `core/system/file_system/File.rg`, then rerun the original programs |
 
@@ -184,6 +184,22 @@ are review targets. Verify each against the active checker and both backends.
 | Select and read | Justify membership and initialization of the selected element separately | Retain backing and shape generations, check authority and preserve payload dependencies. A bound alone grants no read |
 | Insert, extract or relocate | Justify vacancy, occupied source, separation and coverage of the opaque traversal as applicable | Enforce known moves, transfer custody once and invalidate affected observations. Preserve outstanding owners on failure |
 | Mark empty and retire | Account for every hidden element, including partial cleanup | Reject contradictory known custody. Keep domain emptiness, temporal retirement and physical release distinct |
+
+### Erased access and result transport
+
+An indirect call can use the same access contract through a field, a
+by-value parameter or a borrowed handle. Check the handle load separately
+from the captured receiver. Each reachable implementation must discharge
+its entry requirements using those accesses and preserve the safety
+state of the inputs. A dereference hidden inside the receiver requires
+an additional contract. Keep that negative alongside the stale receiver.
+
+Compare `array_view_failed_growth` with `array_view_two_allocators`.
+Both must preserve the observation on failure. The latter also requires
+an erased success result that transports custody and dependencies. A
+plain access contract cannot express that result. Do not select one
+implementation's layout for another or infer success from the failure
+behavior of the test provider.
 
 ### Reading a selected slot
 
