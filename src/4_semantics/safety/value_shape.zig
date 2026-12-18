@@ -272,35 +272,71 @@ fn isRegularRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalT
     return layout == .regular;
 }
 
-pub const ChoicePayload = enum { plain, borrowed, owned, unsupported };
-
-/// Classify the payload independently of the tag and the envelope's
-/// destructor. A reference leaf observes storage but never owns it.
-pub fn choicePayload(semantic: *const graph.GlobalSemanticGraph, ty: ?graph.GlobalTypeId) ChoicePayload {
-    const payload = ty orelse return .plain;
-    const value = Value.fromType(semantic, payload);
-    if (value.observesStorage()) return .borrowed;
-    if (value.requires_custody) return .owned;
-    return if (isPlainValue(semantic, payload)) .plain else .unsupported;
+pub fn independentFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    return !types.isCUnion(semantic, types.representationType(semantic, ty) orelse return false);
 }
 
-pub fn owningChoiceVariant(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.GlobalVariantId {
-    const shape = describe(semantic, ty);
-    if (shape != .choice) return null;
-    const range = shape.choice;
-    if (range.len != 2) return null;
-    var owner: ?graph.GlobalVariantId = null;
-    for (semantic.variants.items[range.start..][0..range.len], range.start..) |variant, index| {
-        switch (choicePayload(semantic, variant.payload_type)) {
-            .plain => {},
-            .owned => {
-                if (owner != null) return null;
-                owner = @enumFromInt(index);
-            },
-            .borrowed, .unsupported => return null,
-        }
+/// A whole owner can move opaque bits, but every retained observation
+/// still needs an addressable path. Copying needs a representation for
+/// every leaf and cannot duplicate custody.
+pub const Transport = struct {
+    custody: bool,
+    observations: bool,
+    paths: bool,
+    copyable: bool,
+
+    pub fn movesOwner(self: Transport) bool {
+        return self.custody and self.paths;
     }
-    return owner;
+
+    pub fn copiesObservations(self: Transport) bool {
+        return self.observations and self.copyable;
+    }
+
+    pub fn carriesState(self: Transport) bool {
+        return self.movesOwner() or self.copiesObservations();
+    }
+};
+
+pub fn transport(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) Transport {
+    const value = Value.fromType(semantic, ty);
+    // A raw address is represented by a record but has one observation
+    // port just like a reference. Never descend into its numeric bits.
+    if (value.observesStorage()) return .{
+        .custody = value.requires_custody,
+        .observations = true,
+        .paths = true,
+        .copyable = !value.requires_custody,
+    };
+    const structural = switch (value.shape) {
+        .record => independentFields(semantic, ty),
+        .choice => true,
+        else => false,
+    };
+    if (!structural) {
+        const observation = containsObservation(semantic, ty);
+        return .{
+            .custody = containsCustody(semantic, ty),
+            .observations = observation,
+            .paths = !observation,
+            .copyable = value.shape != .record and isPlainValue(semantic, ty),
+        };
+    }
+    var result = Transport{
+        .custody = value.requires_custody,
+        .observations = false,
+        .paths = true,
+        .copyable = !value.requires_custody,
+    };
+    var children: Children = .{ .shape = value.shape };
+    while (children.next(semantic)) |child| {
+        const part = transport(semantic, child.ty);
+        result.custody = result.custody or part.custody;
+        result.observations = result.observations or part.observations;
+        result.paths = result.paths and part.paths;
+        result.copyable = result.copyable and part.copyable;
+    }
+    return result;
 }
 
 /// A binary choice can keep only its tag when payloads carry no
@@ -311,7 +347,7 @@ pub fn plainBinaryChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.G
     const variants = shape.choice;
     if (variants.len != 2) return null;
     for (semantic.variants.items[variants.start..][0..variants.len]) |alternative| {
-        if (choicePayload(semantic, alternative.payload_type) != .plain) return null;
+        if (alternative.payload_type) |payload| if (!isPlainValue(semantic, payload)) return null;
     }
     return variants;
 }
@@ -334,6 +370,10 @@ test "safety classifies observations structurally through choice and array proje
     });
     try semantic.variants.append(allocator, .{ .name = .{ .start = 0, .len = 0 }, .source = .{ .file_index = 0, .offset = 0 }, .value = 0, .payload_type = array });
 
+    const nested = transport(&semantic, choice);
+    try std.testing.expect(nested.observations and !nested.paths and !nested.copyable);
+    try std.testing.expect(transport(&semantic, reference).copiesObservations());
+    try std.testing.expect(transport(&semantic, plain_array).copyable);
     try std.testing.expect(containsObservation(&semantic, choice));
     try std.testing.expect(!isPlainValue(&semantic, choice));
     try std.testing.expect(!isPlainExecutionStorage(&semantic, choice));
