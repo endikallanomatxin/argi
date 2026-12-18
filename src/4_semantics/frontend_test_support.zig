@@ -4030,6 +4030,70 @@ test "production compositional safety checks erased arguments through owner clea
     }
 }
 
+test "compositional Virtual access follows the captured receiver across distinct implementations" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Reader#(.T: Type): Contract = (
+        \\    .read: (.self: &T) -> (.result: Int32) where {}
+        \\)
+        \\Cell := (.number: Int32)
+        \\implement Reader#(Cell) (
+        \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number }
+        \\)
+        \\use := (.reader: &Virtual#(Reader)) -> (.result: Int32) { result = read(reader) }
+        \\copy := (.reader: Virtual#(Reader)) -> (.result: Int32) { result = read(&reader) }
+    ;
+    const direct = prefix ++ "\n" ++
+        \\Other := (.unused: UIntNative, .value: Int32)
+        \\implement Reader#(Other) (
+        \\    .read = (.self: &Other) -> (.result: Int32) { result = self&.value }
+        \\)
+        \\main := () -> (.status_code: Int32) {
+        \\    cell :: Cell = (.number = 42)
+        \\    other :: Other = (.unused = 0, .value = 7)
+        \\    a := Virtual#(Reader)(&cell)
+        \\    b := Virtual#(Reader)(&other)
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "multiple_readers",
+        .files = &.{.{ .path = "main.rg", .code = direct ++ "\n" ++
+            \\    if use(&b) != 7 { abort }
+            \\    if copy(a) != 42 { abort }
+            \\    if copy(b) != 7 { abort }
+            \\    status_code = use(&a)
+            \\}
+        }},
+    }, .{}));
+    inline for (.{ "use(&b)", "copy(b)" }) |call| {
+        _ = try environment.check(.{
+            .name = "stale_reader",
+            .files = &.{.{ .path = "main.rg", .code = direct ++
+                "\n    target :: Other\n    relocate(.source = $&other, .destination = $&target)\n    status_code = " ++ call ++ "\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "hidden_reader_access",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\Hidden := (.value: &Int32)
+            \\implement Reader#(Hidden) (
+            \\    .read = (.self: &Hidden) -> (.result: Int32) { result = self&.value& }
+            \\)
+            \\main := () -> (.status_code: Int32) {
+            \\    cell ::= Cell(42)
+            \\    a := Virtual#(Reader)(&cell)
+            \\    number :: Int32 = 7
+            \\    hidden ::= Hidden(&number)
+            \\    b := Virtual#(Reader)(&hidden)
+            \\    if use(&a) != 42 { abort }
+            \\    status_code = use(&b)
+            \\}
+        }},
+        .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation" },
+    });
+}
+
 test "production compositional safety checks erased receiver requirements at dispatch" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

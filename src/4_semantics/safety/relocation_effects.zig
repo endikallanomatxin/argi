@@ -295,7 +295,8 @@ pub const ReducedRelocations = struct {
                     const call = graph.virtual_calls.items[@intFromEnum(node.content.virtual_call)];
                     try self.demandForwardedPointees(graph, allocator, call.input, null, input, &traversed);
                     const handle = graph.node(call.handle).content;
-                    if (handle == .binding_use) try traversed.put(allocator, handle.binding_use, {});
+                    const source = if (handle == .address_of) graph.node(handle.address_of).content else handle;
+                    if (source == .binding_use) try traversed.put(allocator, source.binding_use, {});
                 }
                 if (node.content != .struct_field_access) continue;
                 const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
@@ -996,38 +997,45 @@ pub const ReducedRelocations = struct {
                             }
                         };
                         const call_node = graph.node(call_site).content;
-                        if (call_node == .virtual_call) {
+                        const resolved = try self.resolveCall(graph, call_site, boundary.items, &snapshots, allocator);
+                        if (resolved == null and call_node == .virtual_call) {
                             const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
                             const handle = graph.node(dispatch.handle).content;
-                            if (handle == .address_of and graph.node(handle.address_of).content == .struct_field_access) {
-                                const parameters = try self.requireErasedAccess(dispatch);
-                                const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
-                                var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                defer reads.deinit(allocator);
-                                for (arguments, 0..) |argument, ordinal| {
-                                    const ty = graph.fields.items[parameters.start + ordinal].ty;
-                                    if (ordinal == dispatch.self_input_index or value_shape.describe(graph, ty) == .reference) {
-                                        const pointer = if (ordinal == dispatch.self_input_index) handle.address_of else argument.value;
-                                        const permission = if (ordinal == dispatch.self_input_index) dispatch.self_permission else value_shape.describe(graph, ty).reference.mutability;
-                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, pointer, call_site, if (permission == .read_write) .write else .read, &sites, &reads);
-                                    } else if (value_shape.Value.fromType(graph, ty).carries_address) {
-                                        if (write != null) return error.UnsupportedVirtual;
-                                        try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
-                                    } else {
-                                        try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
-                                    }
+                            const parameters = try self.requireErasedAccess(dispatch);
+                            const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
+                            var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer reads.deinit(allocator);
+                            for (arguments, 0..) |argument, ordinal| {
+                                const ty = graph.fields.items[parameters.start + ordinal].ty;
+                                if (ordinal == dispatch.self_input_index) {
+                                    // Loading a handle reads its slot. Only the captured
+                                    // receiver needs the method's access permission.
+                                    if (handle == .address_of)
+                                        try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, handle.address_of, &sites, &reads)
+                                    else
+                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, dispatch.handle, call_site, .read, &sites, &reads);
+                                    const receiver = try resolveReference(graph, allocator, boundary.items, &snapshots, dispatch.handle, &.{.dereference});
+                                    try requireObservationAccess(allocator, receiver, call_site, .{ .value = dispatch.self_permission == .read_write }, &sites, &reads);
+                                } else if (value_shape.describe(graph, ty) == .reference) {
+                                    const permission = value_shape.describe(graph, ty).reference.mutability;
+                                    try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument.value, call_site, if (permission == .read_write) .write else .read, &sites, &reads);
+                                } else if (value_shape.Value.fromType(graph, ty).carries_address) {
+                                    if (write != null) return error.UnsupportedVirtual;
+                                    try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
+                                } else {
+                                    try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 }
-                                if (write) |update| {
-                                    const target = ports.items[update.target];
-                                    if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
-                                    try reads.append(allocator, booleanWrite(target, true));
-                                }
-                                const accesses = try edge_arena.allocator().dupe(effect_instruction.Instruction, reads.items);
-                                try row.transitions.append(allocator, .{ .accesses = accesses, .target = edge.destination });
-                                continue;
                             }
+                            if (write) |update| {
+                                const target = ports.items[update.target];
+                                if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
+                                try reads.append(allocator, booleanWrite(target, true));
+                            }
+                            const accesses = try edge_arena.allocator().dupe(effect_instruction.Instruction, reads.items);
+                            try row.transitions.append(allocator, .{ .accesses = accesses, .target = edge.destination });
+                            continue;
                         }
-                        if (try self.resolveCall(graph, call_site, boundary.items, &snapshots, allocator)) |invocation| {
+                        if (resolved) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -4907,7 +4915,7 @@ pub const ReducedRelocations = struct {
                 if (unsupportedFlow(err) != null) return null;
                 return err;
             };
-            return dispatch.callee;
+            return if (dispatch) |known| known.callee else null;
         }
 
         // A unique implementation fixes code and receiver layout only.
@@ -4929,19 +4937,21 @@ pub const ReducedRelocations = struct {
             return selected;
         }
 
-        fn selectDispatch(self: *Publisher, snapshots: *Snapshots, call: Graph.VirtualCall) !Dispatch {
+        fn selectDispatch(self: *Publisher, snapshots: *Snapshots, call: Graph.VirtualCall) !?Dispatch {
             const graph = self.lowering.graph;
             const address = graph.node(call.handle).content;
             const descriptor = switch (address) {
                 .address_of => |target| known: {
                     const handle = graph.node(target).content;
+                    if (handle == .struct_field_access) return null;
                     if (handle != .binding_use) return error.UnsupportedVirtual;
+                    if (graph.binding(handle.binding_use).initialization == null) return null;
                     break :known try self.virtualDescriptor(snapshots, handle.binding_use);
                 },
                 .binding_use => |binding| indirect: {
                     const pointer = value_shape.describe(graph, graph.binding(binding).ty);
                     if (pointer != .reference) return error.UnsupportedVirtual;
-                    break :indirect uniqueDescriptor(graph, pointer.reference.child) orelse return error.UnsupportedVirtual;
+                    break :indirect uniqueDescriptor(graph, pointer.reference.child) orelse return null;
                 },
                 else => return error.UnsupportedVirtual,
             };
@@ -4980,7 +4990,7 @@ pub const ReducedRelocations = struct {
             }
             if (node != .virtual_call) return null;
             const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
-            const dispatch = try self.selectDispatch(snapshots, call);
+            const dispatch = try self.selectDispatch(snapshots, call) orelse return null;
             // The descriptor selects code. Only the handle carries the receiver
             // origin and generation captured when the value was constructed.
             const reference = try resolveReference(graph, allocator, boundary, snapshots, dispatch.handle, if (dispatch.receiver == null) &.{.dereference} else &.{});
