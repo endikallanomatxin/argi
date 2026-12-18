@@ -3,6 +3,55 @@
 [Release order](0.5.md) · [Graph design](sparse_effect_graph.md) ·
 [Programs](safety_repros/README.md)
 
+## Cross-boundary evidence
+
+At `9e7c13157`, Debug object emission with one frontend worker gave the
+following first diagnostics. Paths are relative to `plan/safety_repros`
+or to the indicated category in `tests/feature_tests`. A blocked negative
+provides no evidence of detection. Object emission leaves runtime cleanup
+unverified.
+
+| Boundary | Programs | Observed |
+| --- | --- | --- |
+| Borrow through a wrapper | ownership 170 / 171X | Live write compiled, stale write rejected at the expired generation |
+| Backing lifetime | array_view_live / array_view_stale | Live read compiled, stale read rejected at the backing check |
+| Hidden owner | array_owner_custody / array_owned_strings | Opaque transfer in MaybeUninit / earlier System dependency in File |
+| Erasure | contracts 03 / 05X / array_view_two_allocators | Associated Virtual compiled, escape blocked by unsupported body, distinct providers blocked at dispatch |
+| Cyclic calls | polymorphism 41 | Recursive effects unsupported |
+| Outstanding loan | concurrency 01 / 06X | Both blocked at the execution boundary in future.rg |
+| Host entry | c_interop 134 / 142 | Both blocked before callback analysis |
+
+### Next design decision
+
+Trace one owner containing a borrowed observation through an ordinary
+call, an erased result, an opaque position and a pending task. Use the
+same success and refusal outcomes. At each boundary identify the input
+that supplies each live obligation, its destination on each exit and
+the action that discharges it. Test aliasing after substitution. Keep
+the failure site even when the path has no normal exit.
+
+- A transfer changes who must destroy the resource. Extraction cannot
+  mint fresh acquisition evidence or refresh the captured observation.
+  A failed transfer must account for the original owner or its cleanup.
+- Storage selection may rely on a local audited occupancy claim. That
+  claim cannot establish backing lifetime, authority or custody.
+- Submission can suspend access without moving custody. Completion
+  restores only the loan it matches. Check a conflicting read before
+  completion even if the exit state permits it.
+- Repeat the transfer at one site with two surviving owners. Extract
+  one, keep the other live and try to consume the first twice. Require
+  inclusion under another iteration and the analogous recursive call
+  before relying on an abstract population for cycle termination.
+- At an external entry identify assumptions supplied by the host.
+  At a persistent entry account for resources from the previous invocation
+  and rollback on failure. Never assume a closed, empty initial state there.
+
+Compare the resulting obligations with the existing graph ports before
+adding a representation. Separate facts used only for validation from
+cleanup decisions that LLVM and the VM must execute. Check both backends
+with observable destructor counts. Use the first missing shared semantic
+operation to choose the next implementation, then revisit the whole table.
+
 ## Next integration slice
 
 **A place keeps one current state across direct access, borrowing, calls
