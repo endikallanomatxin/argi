@@ -13,6 +13,7 @@ pub const Flow = struct {
         pub const Action = union(enum) {
             none,
             statement: graph.GlobalNodeId,
+            evaluate: graph.GlobalNodeId,
             // Evaluate the destination once, before preparing the RHS. The
             // write site identifies the same selection at cleanup and commit.
             capture_destination: graph.GlobalNodeId,
@@ -20,6 +21,7 @@ pub const Flow = struct {
             condition: struct {
                 expression: graph.GlobalNodeId,
                 statement: graph.GlobalNodeId,
+                operands_evaluated: bool = false,
                 choice_test: ?primitives.ChoiceTagTest(graph.Ids) = null,
             },
             choice_value: graph.GlobalNodeId,
@@ -365,14 +367,37 @@ const Builder = struct {
     }
 
     fn conditionNode(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId, take: usize, skip: usize) !usize {
-        return self.append(.{
+        const test_info = self.conditionChoiceTest(expression, statement);
+        const decision = try self.append(.{
             .action = .{ .condition = .{
                 .expression = expression,
                 .statement = statement,
-                .choice_test = self.conditionChoiceTest(expression, statement),
+                .choice_test = test_info,
             } },
             .successors = .{ take, skip },
         });
+        if (!self.expand_sequences or test_info != null) return decision;
+        const node = self.semantic.node(expression).content;
+        if (node != .comparison) return decision;
+        const comparison = node.comparison;
+        for ([_]graph.GlobalNodeId{ comparison.left, comparison.right }) |operand| {
+            const ty = self.semantic.node(operand).ty orelse return decision;
+            if (types.isBuiltin(self.semantic, ty, .Bool) or !@import("value_shape.zig").isPlainValue(self.semantic, ty)) return decision;
+        }
+        // The numeric result has no safety payload. Evaluate each operand
+        // once before the decision, also on the next visit to a loop header.
+        self.blocks.items[decision].action.condition.operands_evaluated = true;
+        const right = try self.evaluate(comparison.right, decision);
+        return self.evaluate(comparison.left, right);
+    }
+
+    fn evaluate(self: *Builder, site: graph.GlobalNodeId, next: usize) anyerror!usize {
+        const node = self.semantic.node(site).content;
+        if (node == .binary_operation) {
+            const right = try self.evaluate(node.binary_operation.right, next);
+            return self.evaluate(node.binary_operation.left, right);
+        }
+        return self.append(.{ .action = .{ .evaluate = site }, .successors = .{ next, null } });
     }
 
     fn isBooleanEquality(self: *const Builder, comparison: @FieldType(graph.Node.Content, "comparison")) bool {

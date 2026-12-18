@@ -5310,6 +5310,32 @@ test "compositional restrictions retain both generations across forwarding calls
     }
 }
 
+test "compositional comparisons sequence calls and reads before branching" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\take := (.a: $&Int32, .b: $&Int32) -> (.n: Int32) {
+        \\    relocate(.source = a, .destination = b)
+        \\    n = 42
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    a :: Int32 = 42
+        \\    b :: Int32
+        \\    saved ::= &a
+    ;
+    const call = "take(.a = $&a, .b = $&b)";
+    const end = " { abort }\n}";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "read_before_transfer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nif saved& != " ++ call ++ end }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "read_after_transfer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nif " ++ call ++ " != saved&" ++ end }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "& {" },
+    });
+}
+
 test "compositional opaque slot access tracks array growth and reuse" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
@@ -5342,6 +5368,24 @@ test "compositional opaque slot access tracks array growth and reuse" {
         .name = "live_element",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
     }, .{}));
+    const helpers =
+        \\read := (.p: &UIntNative) -> (.n: UIntNative) { n = p& }
+        \\forward := (.p: &UIntNative) -> (.n: UIntNative) { n = read(.p = p) }
+    ;
+    const check = "if forward(.p = saved) != 1 { abort }";
+    const reserve = "match ensure_capacity(.self = $&owner, .capacity = ";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "failed_growth_keeps_element",
+        .files = &.{.{ .path = "main.rg", .code = helpers ++ "\n" ++ prefix ++ "\n" ++ reserve ++
+            "integer_limits(.value = size_of(.type = UIntNative)).maximum, .allocator = allocator) {\n" ++
+            "..ok _ { abort } ..error _ { " ++ check ++ " } }\n" ++ end }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "forward_expired_element",
+        .files = &.{.{ .path = "main.rg", .code = helpers ++ "\n" ++ prefix ++ "\n" ++ reserve ++
+            "1000, .allocator = allocator) { ..error _ { abort } ..ok _ { " ++ check ++ " } }\n" ++ end }},
+        .diagnostic = .{ .message = "reference requires live backing storage", .marker = "& }" },
+    });
     const replace = "match replace(.self = $&owner, .index = 0, .value = 2, .allocator = allocator)";
     const success = " { ..error _ { abort } ..ok _ {} }";
     try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{

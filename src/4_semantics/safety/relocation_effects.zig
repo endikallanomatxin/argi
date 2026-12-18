@@ -858,7 +858,7 @@ pub const ReducedRelocations = struct {
                     errdefer if (self.failure == null) {
                         const site = switch (block.action) {
                             .capture_destination => |write| write,
-                            .statement => |statement| statement,
+                            .statement, .evaluate => |statement| statement,
                             .condition => |condition| condition.expression,
                             .choice_value, .propagate => |site| site,
                             .switch_case => |case| graph.switches.items[@intFromEnum(case.selection)].expression,
@@ -949,12 +949,13 @@ pub const ReducedRelocations = struct {
                         else => null,
                     };
                     const destruction = if (statement_site) |site| try cleanupAt(graph, &snapshots, site) else null;
-                    if (if (write) |update| update.operand else if (destruction == null) statement_site else null) |site| {
+                    const evaluated_site = if (block.action == .evaluate) block.action.evaluate else if (destruction == null) statement_site else null;
+                    if (if (write) |update| update.operand else evaluated_site) |site| {
                         const result = if (write != null and write.?.kind == .reference and write.?.field == null)
                             try ValueSource.callDestination(graph, edge_arena.allocator(), site)
                         else
                             ValueSource{ .site = site, .path = &.{} };
-                        const projection: CallProjection = if (write != null) callProjection(graph, result.site) else .{ .site = site, .index = 0 };
+                        const projection: CallProjection = if (write != null or block.action == .evaluate) callProjection(graph, result.site) else .{ .site = site, .index = 0 };
                         const call_site = projection.site;
                         const result_index = projection.index;
                         if (write) |update| if (update.binding) |binding| {
@@ -1659,6 +1660,14 @@ pub const ReducedRelocations = struct {
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                     const effect = switch (block.action) {
                         .capture_destination => unreachable,
+                        .evaluate => |operand| blk: {
+                            var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer reads.deinit(allocator);
+                            try self.requirePlainValue(allocator, graph, operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                            if (try appendAccessTransitions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions)) continue;
+                            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
+                            break :blk try identity.publishOnInterface(allocator, &instructions);
+                        },
                         .none => identity.share(),
                         .leave_scope => |scope| blk: {
                             const block_nodes = graph.blocks.items[@intFromEnum(scope)].nodes;
@@ -2189,32 +2198,12 @@ pub const ReducedRelocations = struct {
                                     break :blk try publishGuard(allocator, &identity, ports.items[coordinate], matches == tag);
                                 }
                             }
+                            if (condition.operands_evaluated) {
+                                if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard|
+                                    break :blk try publishGuard(allocator, &identity, guard.outcome, guard.success == expected);
+                                break :blk identity.share();
+                            }
                             const value = graph.node(condition.expression).content;
-                            if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard| {
-                                const coordinate = locals.get(guard.binding) orelse return error.UnsupportedAcquisition;
-                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                    .{
-                                        .operation = .{ .property = booleanCheck(ports.items[coordinate].region, ports.items[coordinate].kind) },
-                                        .diagnostic = try recordDiagnostic(allocator, &sites, condition.expression, DiagnosticSite.read_occupancy_step),
-                                    },
-                                    guardInstruction(guard.outcome, guard.success == expected),
-                                } };
-                                break :blk try identity.publishOnInterface(allocator, &stream);
-                            }
-                            if (value == .comparison and
-                                usesInitializationOnly(graph, value.comparison.left) and
-                                usesInitializationOnly(graph, value.comparison.right))
-                            {
-                                // Both outcomes remain possible. A loop
-                                // can re-evaluate the comparison with new
-                                // operands, so it has no stable guard token.
-                                var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                defer reads.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
-                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions)) continue;
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
-                                break :blk try identity.publishOnInterface(allocator, &instructions);
-                            }
                             const local = if (value == .binding_use) locals.get(value.binding_use) else null;
                             const property = if (local) |coordinate| ports.items[coordinate] else control: {
                                 switch (try relocation.resolveControl(graph, input, condition.expression)) {
@@ -3606,11 +3595,6 @@ pub const ReducedRelocations = struct {
             return index != variants.start;
         }
 
-        fn usesInitializationOnly(graph: *const Graph.GlobalSemanticGraph, site: Site) bool {
-            const ty = graph.node(site).ty orelse return false;
-            return valueFact(graph, ty) == .initialization;
-        }
-
         // Boundary discovery is speculative. Reachable calls report their
         // own unsupported effects when the flow is lowered.
         fn discoverFlow(self: *Publisher, function: Graph.GlobalFunctionId) anyerror!?*const FlowPublication {
@@ -4890,7 +4874,7 @@ pub const ReducedRelocations = struct {
             return .{ .call = node.function_call, .failure = failure };
         }
 
-        fn acquisitionGuard(graph: *const Graph.GlobalSemanticGraph, expression: Site, acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition)) ?struct { binding: Graph.GlobalBindingId, outcome: Property, success: bool } {
+        fn acquisitionGuard(graph: *const Graph.GlobalSemanticGraph, expression: Site, acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition)) ?struct { outcome: Property, success: bool } {
             const node = graph.node(expression).content;
             if (node != .comparison) return null;
             const compare = node.comparison;
@@ -4901,7 +4885,7 @@ pub const ReducedRelocations = struct {
             const literal = if (lhs == .int_literal) lhs.int_literal else rhs.int_literal;
             const acquisition = acquisitions.get(binding) orelse return null;
             if (literal != acquisition.failure.sentinel(graph.target.stdTarget())) return null;
-            return .{ .binding = binding, .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
+            return .{ .outcome = acquisition.outcome, .success = compare.operator == .not_equal };
         }
 
         const Dispatch = struct {

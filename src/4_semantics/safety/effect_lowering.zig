@@ -150,7 +150,7 @@ fn inferRelocationBody(
             },
             .leave_scope => {},
             .capture_destination => return error.UnsupportedReplacement,
-            .condition, .choice_value, .propagate, .switch_case => return error.UnsupportedBody,
+            .evaluate, .condition, .choice_value, .propagate, .switch_case => return error.UnsupportedBody,
         }
         current = block.successors[0] orelse return error.UnsupportedBody;
     }
