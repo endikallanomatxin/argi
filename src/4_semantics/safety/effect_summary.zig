@@ -926,7 +926,7 @@ pub const EffectSummary = struct {
             const location = prior.root(caller.outputs.items[origin_port]);
             var cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer cache.deinit(allocator);
-            return mapDecisionLeaves(self, allocator, location, StorageSelection{
+            return mapTerms(self, allocator, location, StorageSelection{
                 .selection = selection,
                 .versions = .{ .exits = caller.outputs.items, .copy = prior },
                 .coordinates = coordinates,
@@ -2351,7 +2351,7 @@ pub const EffectSummary = struct {
                 // Observation bundles also have a backing field. Only a
                 // storage coordinate has a current generation to write to.
                 if (!coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
-                output = try mapDecisionLeaves(&builder, allocator, write.location, StorageSelection{
+                output = try mapTerms(&builder, allocator, write.location, StorageSelection{
                     .selection = .{ .write = .{ .destination = @intCast(index), .value = write.value } },
                     .versions = .{ .exits = caller.outputs.items, .copy = &prior },
                     .coordinates = coordinates,
@@ -2476,6 +2476,10 @@ pub const EffectSummary = struct {
         require_storage: bool = false,
         checked_inputs: ?[]const u32 = null,
 
+        fn descend(_: StorageSelection, node: Node) bool {
+            return node == .select;
+        }
+
         fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) anyerror!Id {
             const selection = self.selection;
             const versions = self.versions;
@@ -2528,7 +2532,7 @@ pub const EffectSummary = struct {
                     return error.UnsupportedInheritedAccess;
                 var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
                 defer resolved.deinit(allocator);
-                return mapDecisionLeaves(builder, allocator, node.lifetime_root, self, &resolved);
+                return mapTerms(builder, allocator, node.lifetime_root, self, &resolved);
             }
             const location = node;
             const kind = switch (selection) {
@@ -2578,7 +2582,7 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn mapDecisionLeaves(
+    fn mapTerms(
         builder: *Builder,
         allocator: std.mem.Allocator,
         term: Id,
@@ -2589,31 +2593,29 @@ pub const EffectSummary = struct {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
         try pending.append(allocator, root);
-        while (pending.items.len != 0) {
+        visit: while (pending.items.len != 0) {
             const id = pending.items[pending.items.len - 1];
             if (resolved.contains(id)) {
                 _ = pending.pop();
                 continue;
             }
             const node = builder.effect.nodes.items[@intFromEnum(id)];
-            const value = switch (node) {
-                .select => |decision| value: {
-                    var cell = decision;
-                    const selected = builder.followKnownDecision(decision.value);
-                    const fallback = builder.followKnownDecision(decision.fallback);
-                    cell.value = resolved.get(selected) orelse {
-                        try pending.append(allocator, selected);
-                        continue;
+            const value = if (transform.descend(node)) mapped: {
+                var cell = node;
+                for (node.operands(), 0..) |operand, index| {
+                    const child = builder.followKnownDecision(operand orelse continue);
+                    cell.operandPtr(@intCast(index)).* = resolved.get(child) orelse {
+                        try pending.append(allocator, child);
+                        continue :visit;
                     };
-                    cell.fallback = resolved.get(fallback) orelse {
-                        try pending.append(allocator, fallback);
-                        continue;
-                    };
-                    const choice = try builder.intern(allocator, .{ .select = cell });
-                    break :value try builder.reduceDecisionRoot(allocator, choice);
-                },
-                else => try transform.map(builder, allocator, node),
-            };
+                }
+                if (cell == .select) {
+                    const choice = try builder.intern(allocator, cell);
+                    break :mapped try builder.reduceDecisionRoot(allocator, choice);
+                }
+                if (std.meta.eql(cell.operands(), node.operands())) break :mapped id;
+                break :mapped try transform.map(builder, allocator, cell);
+            } else try transform.map(builder, allocator, node);
             try resolved.put(allocator, id, value);
             _ = pending.pop();
         }
@@ -2646,7 +2648,7 @@ pub const EffectSummary = struct {
             for ([_]Property.Kind{ .backing_valid, version }, [_]?DiagnosticId{ diagnostics.backing, diagnostics.temporal }) |kind, diagnostic| {
                 if (diagnostic == null) continue;
                 const temporal = kind != .backing_valid;
-                const value = try mapDecisionLeaves(builder, allocator, self.origin, StorageSelection{
+                const value = try mapTerms(builder, allocator, self.origin, StorageSelection{
                     .selection = .{ .read = kind },
                     .versions = versions,
                     .coordinates = coordinates,
@@ -2669,7 +2671,7 @@ pub const EffectSummary = struct {
             const absent = try builder.intern(allocator, .absent_observation);
             var result: Observation = undefined;
             for ([_]Property.Kind{ .reference_origin, .generation_snapshot }, [_]*Id{ &result.origin, &result.snapshot }) |kind, target| {
-                target.* = try mapDecisionLeaves(builder, allocator, self.origin, StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = absent, .checked_inputs = checked_inputs }, &resolved);
+                target.* = try mapTerms(builder, allocator, self.origin, StorageSelection{ .selection = .{ .read = kind }, .versions = versions, .coordinates = coordinates, .missing = absent, .checked_inputs = checked_inputs }, &resolved);
                 resolved.clearRetainingCapacity();
             }
             return result;
@@ -2682,9 +2684,19 @@ pub const EffectSummary = struct {
     const ConsumeSelection = struct {
         name: u32,
 
+        fn descend(self: @This(), node: Node) bool {
+            return node.operands()[0] != null and !(node == .dependent and node.dependent.name == self.name);
+        }
+
         fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             if (node == .dependent and node.dependent.name == self.name)
                 return builder.intern(allocator, .absent_observation);
+            // Both the referent and every lifetime bound are necessary.
+            // Choices have already been reduced branch by branch.
+            for (node.operands()) |operand| {
+                const child = operand orelse continue;
+                if (builder.effect.nodes.items[@intFromEnum(child)] == .absent_observation) return child;
+            }
             return builder.intern(allocator, node);
         }
     };
@@ -2717,7 +2729,7 @@ pub const EffectSummary = struct {
             const kind: Property.Kind = if (move != null) .value_custody else access.use.available.kind;
             if (phase != .complete or access.origin.kind != .reference_origin or !kind.isCustody()) return error.InvalidProperty;
             // An unknown selection proves neither vacancy nor responsibility.
-            const value = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{
+            const value = try mapTerms(&builder, allocator, location, StorageSelection{
                 .selection = .{ .read = kind },
                 .versions = versions,
                 .coordinates = coordinates,
@@ -2779,7 +2791,7 @@ pub const EffectSummary = struct {
             };
             for (requirements) |requirement| {
                 const diagnostic = requirement.diagnostic orelse continue;
-                const value = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = .no }, &resolved);
+                const value = try mapTerms(&builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = .no }, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = true, .origin = diagnostic }))
                     return builder.sealTerminal(allocator);
@@ -2790,8 +2802,8 @@ pub const EffectSummary = struct {
             if (consumed) |selection| {
                 if (property.kind == .reference_origin or property.kind == .generation_snapshot) {
                     const node = builder.effect.nodes.items[@intFromEnum(value)];
-                    if (node == .dependent or node == .select) {
-                        try builder.appendOutput(allocator, try mapDecisionLeaves(&builder, allocator, value, selection, &resolved));
+                    if (node.operands()[0] != null) {
+                        try builder.appendOutput(allocator, try mapTerms(&builder, allocator, value, selection, &resolved));
                         continue;
                     }
                 }
@@ -2811,7 +2823,7 @@ pub const EffectSummary = struct {
                 if (prepared) |transfer| {
                     if (port == transfer.writer) break :updated transfer.generation;
                 }
-                const selected = try mapDecisionLeaves(&builder, allocator, location, StorageSelection{
+                const selected = try mapTerms(&builder, allocator, location, StorageSelection{
                     .selection = .{ .write = .{ .destination = @intCast(port), .value = replacement } },
                     .versions = versions,
                     .coordinates = coordinates,
@@ -9755,6 +9767,32 @@ test "compositional opaque slot access retains independent snapshots and backing
     defer cleared.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(cleared.exitIsAbsentObservation(port));
     for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
+
+    // Restricting a copy adds a lifetime bound. It cannot shield
+    // either operand from consumption through a different alias.
+    const restrict: elementary.Instruction = .{ .operation = .{ .observe = .{
+        .source = .{ .region = 1, .observation = ports[6] },
+        .destination = 4,
+        .mode = .restrict,
+    } } };
+    var bounded = try aliased.thenAccessInstructions(a, &.{ restrict, restrict });
+    defer bounded.deinit(a);
+    var exhausted = try bounded.thenAccessInstructions(a, &.{consume});
+    defer exhausted.deinit(a);
+    for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(exhausted.exitIsAbsentObservation(port));
+    for (exhausted.nodes.items) |node| try std.testing.expect(node != .dependent and node != .restricted);
+
+    var reselected = try bounded.then(a, &selected);
+    defer reselected.deinit(a);
+    var kept = try reselected.thenAccessInstructions(a, &.{consume});
+    defer kept.deinit(a);
+    for ([_]usize{ 14, 15 }) |port| {
+        const node = kept.nodes.items[@intFromEnum(kept.outputs.items[port])];
+        try std.testing.expect(node == .restricted);
+        const inner = kept.nodes.items[@intFromEnum(node.restricted[0])];
+        try std.testing.expect(inner == .restricted);
+        try std.testing.expect(kept.nodes.items[@intFromEnum(inner.restricted[0])] == .dependent);
+    }
 
     var independent = try aliased.then(a, &selected);
     defer independent.deinit(a);
