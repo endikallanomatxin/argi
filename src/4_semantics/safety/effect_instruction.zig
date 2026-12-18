@@ -237,6 +237,8 @@ pub const Instruction = struct {
 
     operation: union(enum) {
         property: PropertyOperation,
+        /// Execution-scoped permission on a stable module binding.
+        require_module_access: Property,
         stop,
         open_lexical_storage: struct { region: u32, writable: bool },
         establish_storage: struct {

@@ -24,6 +24,23 @@ selected cleanup and a verified contract. The lowering resolves operands
 in evaluation order. It must not infer the meaning of the same access
 again from an initializer after another argument has changed storage.
 
+### Execution permissions
+
+A direct read or write of a supported mutable module scalar requires
+authority even though its occupancy is constant. The graph names the
+module binding in the global semantic unit. Its identity survives argument
+substitution and cannot alias a parameter by numeric coincidence. Reuse
+the ordinary ordered checks for this requirement, including on paths
+that never return. Repeated demands can collapse while the execution's
+grant is invariant. The closed sequential root supplies the grant.
+
+The current erased access contract only accounts for argument regions.
+Reject a hidden module requirement there. Before permitting an execution
+that can suspend or return these grants, bind them to reaching versions
+like other authority inputs. A fixed grant cannot model a change of
+execution, and a module binding ID cannot persist across graph rebuilds
+without rebinding.
+
 ## Architectural decision: what survives a boundary
 
 Design target, December 2026. Keep the reduced DAG. Change the unit of

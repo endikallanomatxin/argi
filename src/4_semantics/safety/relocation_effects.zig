@@ -1995,10 +1995,11 @@ pub const ReducedRelocations = struct {
                                 var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = operation } }} };
                                 break :blk try identity.publishOnInterface(allocator, &instructions);
                             }
-                            if (staticStoreValue(graph, node)) |value| {
+                            if (staticStore(graph, node)) |store| {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try requireModuleAccess(allocator, &operations, &sites, statement, store.binding, true);
                                 if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions)) continue;
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
@@ -2596,7 +2597,14 @@ pub const ReducedRelocations = struct {
             };
         }
 
-        fn staticStoreValue(graph: *const Graph.GlobalSemanticGraph, node: @FieldType(Graph.Node, "content")) ?Site {
+        fn requireModuleAccess(allocator: std.mem.Allocator, operations: *std.ArrayList(effect_instruction.Instruction), sites: *Sites, site: Site, binding: Graph.GlobalBindingId, write: bool) !void {
+            try operations.append(allocator, .{
+                .operation = .{ .require_module_access = .{ .region = @intFromEnum(binding), .kind = if (write) .authority else .read_authority } },
+                .diagnostic = try recordDiagnostic(allocator, sites, site, if (write) DiagnosticSite.write_authority_step else DiagnosticSite.read_authority_step),
+            });
+        }
+
+        fn staticStore(graph: *const Graph.GlobalSemanticGraph, node: @FieldType(Graph.Node, "content")) ?struct { binding: Graph.GlobalBindingId, value: Site } {
             const binding = switch (node) {
                 .assignment => |write| write.binding,
                 .pointer_assignment => |write| blk: {
@@ -2609,7 +2617,7 @@ pub const ReducedRelocations = struct {
                 else => return null,
             };
             if (graph.binding(binding).mutability != .variable or !staticScalar(graph, binding)) return null;
-            return if (node == .assignment) node.assignment.value else node.pointer_assignment.value;
+            return .{ .binding = binding, .value = if (node == .assignment) node.assignment.value else node.pointer_assignment.value };
         }
 
         fn plainScalar(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) bool {
@@ -3971,7 +3979,11 @@ pub const ReducedRelocations = struct {
                     .binding_use => |binding| {
                         if (!locals.contains(binding) and std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) != null) continue;
                         const coordinate = locals.get(binding) orelse {
-                            if (staticScalar(graph, binding)) continue;
+                            if (staticScalar(graph, binding)) {
+                                if (graph.binding(binding).mutability == .variable)
+                                    try requireModuleAccess(allocator, operations, sites, site, binding, false);
+                                continue;
+                            }
                             return error.UnsupportedBody;
                         };
                         // Boolean slots retain their actual value. Their

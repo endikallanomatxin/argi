@@ -4110,6 +4110,31 @@ test "compositional Virtual access follows the captured receiver across distinct
             .diagnostic = .{ .message = "reference observes an expired storage generation" },
         });
     }
+    // Erasing the receiver must not erase a separate execution
+    // requirement, even when the implementation preserves every input.
+    inline for (.{ "result = counter", "counter = 7\n        result = 7" }, 0..) |body, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("hidden_module_access_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+                \\counter :: Int32 = 0
+                \\Other := (.unused: UIntNative)
+                \\implement Reader#(Other) (
+                \\    .read = (.self: &Other) -> (.result: Int32) {
+            ++ "\n        " ++ body ++ "\n" ++
+                \\    }
+                \\)
+                \\main := () -> (.status_code: Int32) {
+                \\    cell ::= Cell(42)
+                \\    a := Virtual#(Reader)(&cell)
+                \\    other ::= Other(0)
+                \\    b := Virtual#(Reader)(&other)
+                \\    if use(&a) != 42 { abort }
+                \\    status_code = use(&b)
+                \\}
+            }},
+            .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation" },
+        });
+    }
     _ = try environment.check(.{
         .name = "hidden_reader_access",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++

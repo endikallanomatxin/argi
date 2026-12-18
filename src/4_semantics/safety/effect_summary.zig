@@ -13,6 +13,9 @@ pub const EffectSummary = struct {
     const Id = enum(u32) { no = 0, yes = 1, _ };
     const Node = union(enum) {
         constant: bool,
+        /// Fixed graph binding identity. Unlike a parameter, it is never
+        /// renamed by call substitution. Only an execution grants access.
+        module_access: Property,
         input: u32,
         storage_identity: u32,
         /// The observed generation bounds a different place. It cannot
@@ -924,7 +927,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .module_access, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1131,7 +1134,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .module_access, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1678,6 +1681,15 @@ pub const EffectSummary = struct {
             }
             const operation = switch (instruction.operation) {
                 .property => |operation| operation,
+                .require_module_access => |permission| {
+                    if (permission.kind != .authority and permission.kind != .read_authority) return error.InvalidProperty;
+                    if (!try builder.recordCheck(allocator, .{
+                        .operand = try builder.intern(allocator, .{ .module_access = permission }),
+                        .origin = instruction.diagnostic orelse return error.InvalidProperty,
+                        .expected = true,
+                    })) return builder.sealTerminal(allocator);
+                    continue;
+                },
                 .open_lexical_storage => |storage| {
                     if (!Property.isLexicalRegion(storage.region)) return error.InvalidProperty;
                     try builder.openStorage(allocator, coordinates, storage.region, storage.writable);
@@ -2401,7 +2413,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
+            .module_access, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -3122,7 +3134,7 @@ pub const EffectSummary = struct {
         fn sameEntryTerm(first: *const EffectSummary, left: Id, second: *const EffectSummary, right: Id) bool {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
-                .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
+                .module_access, .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
                 .lifetime_root, .dependent, .restricted, .borrowed, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
@@ -3430,7 +3442,7 @@ pub const EffectSummary = struct {
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
                 },
-                .lifetime_root, .dependent, .restricted, .borrowed, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
+                .module_access, .lifetime_root, .dependent, .restricted, .borrowed, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -3442,6 +3454,7 @@ pub const EffectSummary = struct {
         std.hash.autoHash(&hash, tag);
         switch (node) {
             .constant => |value| std.hash.autoHash(&hash, value),
+            .module_access => |permission| std.hash.autoHash(&hash, permission),
             .lifetime_root => |base| std.hash.autoHash(&hash, hashes[@intFromEnum(base)]),
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
@@ -3944,6 +3957,7 @@ pub const EffectSummary = struct {
             }
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
+                .module_access => |permission| if (!std.meta.eql(permission, right.module_access)) return false,
                 .vacant_custody, .absent_observation, .absent_receipt => {},
                 .input => |port| if (port != right.input) return false,
                 .lifetime_root => |base| try pending.append(allocator, .{ .left = base, .right = right.lifetime_root }),
@@ -3976,7 +3990,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .module_access, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -4024,6 +4038,12 @@ pub const EffectSummary = struct {
     fn valueAt(self: *const EffectSummary, id: Id, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
         return switch (self.resolveLeafWithInput(id, mapping, overlap, input).?) {
             .constant => |value| .{ .boolean = value },
+            // Parameter coordinates and module binding IDs have separate
+            // namespaces. A plain argument vector grants no ambient access.
+            .module_access => |permission| .{ .boolean = if (@typeInfo(@TypeOf(input)) == .@"struct" and @hasDecl(@TypeOf(input), "allowsModule"))
+                input.allowsModule(permission)
+            else
+                false },
             .vacant_custody => .{ .custody = null },
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
@@ -4664,7 +4684,7 @@ pub const EffectSummary = struct {
                 else => null,
             },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
-            .dependent, .restricted, .borrowed, .projected => null,
+            .module_access, .dependent, .restricted, .borrowed, .projected => null,
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },
@@ -4673,6 +4693,14 @@ pub const EffectSummary = struct {
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
             .select => unreachable,
+        };
+    }
+
+    pub fn moduleRequirement(self: *const EffectSummary, check: Check) ?Property {
+        if (!check.expected or check.other != null or check.origin == null) return null;
+        return switch (self.nodes.items[@intFromEnum(check.operand)]) {
+            .module_access => |permission| permission,
+            else => null,
         };
     }
 
@@ -10407,5 +10435,38 @@ test "compositional custody moves preserve identity across storage and value bou
                 try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try move.executeChecked(a, &.{ 0, 1 }, &.{ input, other }, &output, 1));
             }
         }
+    }
+}
+
+test "compositional module authority survives calls, deduplication and divergence" {
+    const a = std.testing.allocator;
+    const Entry = struct {
+        grant: Property,
+
+        pub fn load(_: @This(), _: Property) EffectSummary.Value {
+            unreachable;
+        }
+
+        pub fn allowsModule(self: @This(), permission: Property) bool {
+            return std.meta.eql(self.grant, permission);
+        }
+    };
+    const read: Property = .{ .region = 7, .kind = .read_authority };
+    const write: Property = .{ .region = 7, .kind = .authority };
+    const unrelated: Property = .{ .region = 8, .kind = .read_authority };
+    const site: DiagnosticId = @enumFromInt(0);
+    var operations: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .require_module_access = read }, .diagnostic = site },
+    } };
+    var access = try EffectSummary.publishInstructions(a, &.{}, &operations);
+    defer access.deinit(a);
+    var twice = try access.then(a, &access);
+    defer twice.deinit(a);
+    try std.testing.expect(try access.sameEffect(a, &twice));
+    var terminal = try twice.thenAccessInstructions(a, &.{.{ .operation = .stop }});
+    defer terminal.deinit(a);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, terminal.checkEntry(&.{}, Entry{ .grant = read }, 0, null));
+    for ([_]Property{ write, unrelated }) |grant| {
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = site }, terminal.checkEntry(&.{}, Entry{ .grant = grant }, 0, null));
     }
 }

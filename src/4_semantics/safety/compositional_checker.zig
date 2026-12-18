@@ -127,9 +127,11 @@ pub const Checker = struct {
                 });
             };
             if (publication.inputs.len != 0) return error.InvalidClosedEffectInterface;
-            // All obligations at a closed root must reduce to constants.
+            // This closed sequential execution owns module storage.
+            // Isolated and external entries are rejected above.
             for (publication.effects.effects.items) |*effect| {
                 for (effect.checks.items) |check| {
+                    if (effect.moduleRequirement(check) != null) continue;
                     if (check.origin) |diagnostic| {
                         const site = publication.diagnostic_sites[@intFromEnum(diagnostic)];
                         const failure = site.operation orelse site.call;
