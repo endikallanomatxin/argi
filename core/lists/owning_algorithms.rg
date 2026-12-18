@@ -7,13 +7,13 @@ _swap_owned_array := #(.t: Type) (
     if left >= self&._length or right >= self&._length { abort }
     a ::= _trusted_uninit_slot#(.t: t)(.allocation = &self&._allocation, .index = left)
     b ::= _trusted_uninit_slot#(.t: t)(.allocation = &self&._allocation, .index = right)
+    _invalidate_dynamic_array_shape#(.t: t)(.array = self)
     first ::= ~_trusted_uninit_take#(.t: t)(.allocation = $&self&._allocation, .slot = a)
     second ::= ~_trusted_uninit_take#(.t: t)(.allocation = $&self&._allocation, .slot = b)
     _trusted_uninit_write#(.t: t)(
         .allocation = $&self&._allocation, .slot = a, .value = ~second
     )
     _trusted_uninit_write#(.t: t)(.allocation = $&self&._allocation, .slot = b, .value = ~first)
-    _invalidate_dynamic_array_shape#(.t: t)(.array = self)
 }
 
 reverse_owned := #(.t: Type) (.self: $&DynamicArray#(.t: t)) -> () {

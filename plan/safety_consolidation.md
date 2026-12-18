@@ -161,7 +161,7 @@ An unsupported diagnostic is not evidence that the intended check ran.
 | --- | --- | --- |
 | Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Indirect replacement, saved borrows of replaced records, partial destruction under a parent destructor |
 | Virtual | Missing and reversed moves, invalidation by an empty implementation | Conditional outcomes, receiver domains and dispatch through stored handles |
-| Collections | Isolated CAllocator growth, push/pop and saved base through `data` | Read through the success payload of `get_reference`. Compare fresh and stale views after growth and with spare capacity. A lifetime dependency alone grants no element access |
+| Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check failed growth, mutable views and payload dependencies |
 | System | Keep the isolated controls independent of System | Compare direct, borrowed and forwarded aggregate writes in `core/system/file_system/File.rg`, then rerun the original programs |
 
 Use the [frontend tests](../src/4_semantics/frontend_test_support.zig)
@@ -187,19 +187,20 @@ are review targets. Verify each against the active checker and both backends.
 
 ### Reading a selected slot
 
-The `array_view_live` and `array_view_stale` controls now carry the call
-result through the success constructor. Naming the intermediate reference
-produces the same remaining failure. Both reach the attempt to read a
-dependent selection. The `nested_call_some` and `nested_call_stale`
-frontend cases isolate the constructor transport with a lexical referent.
+The range selector accepts vacant storage. Only the returned observation
+of `trusted_opaque_borrow` carries a promise of occupancy for the supplied
+generation. The backing grants read authority and its generation and the
+original anchor still constrain the loan. The checker follows consumption
+through nested restrictions and copies. An independently selected address
+has its own event identity. The library must invalidate the shared bound
+before changing an occupied position through any such selection.
 
-Keep the range selector usable for vacant storage. A read needs a separate
-local premise that the selected slot is occupied. Bind it to that selection
-and its current version. Check backing, anchor and authority independently.
-An observation of an occupied slot must expire on removal or replacement
-even if the reservation survives. Require controls for stale copies and
-reused positions before admitting such reads. Neither a shared anchor nor
-a fresh selection event establishes equality of physical slots.
+The `array_view_live` and `array_view_stale` programs exercise the success
+payload of `get_reference` without System. The frontend test also reuses
+a position after pop with spare capacity and compares successful and failed replacements. Keep the uninitialized selection
+negative and the graph controls for missing authority, independent selection
+and consumed aliases. Test failure paths before generalizing the promise
+to any payload with custody or retained dependencies.
 
 ### Decisions from the first audit
 

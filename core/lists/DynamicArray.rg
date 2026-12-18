@@ -1,6 +1,6 @@
 -- A shape generation gives borrowed views an invalidation
--- boundary independent of allocation roots. Structural changes renew it;
--- replacing an element's value without changing shape does not.
+-- boundary independent of allocation roots. Retire loans after fallible
+-- preparation and before removing or replacing any live element.
 _DynamicArrayShape := (.marker: UInt8)
 
 implement Deinit#(_DynamicArrayShape) (
@@ -83,6 +83,7 @@ _init_dynamic_array := #(.t: Type) (
 implement#(.t: Type) Deinit#(DynamicArray#(.t: t)) (
     .deinit = (.self: $&DynamicArray#(.t: t)) -> () {
         -- Lexical owners recursively destroy fields in logical order.
+        _invalidate_dynamic_array_shape#(.t: t)(.array = self)
         i :: UIntNative = 0
 
         while i < self&._length {
@@ -209,6 +210,7 @@ _grow_dynamic_array := #(.t: Type) (
     match allocate_result {
         ..ok ~payload {
             new_allocation ::= ~payload
+            _invalidate_dynamic_array_shape#(.t: t)(.array = array)
             i :: UIntNative = 0
             while i < array&._length {
                 old_slot ::= _trusted_uninit_slot#(.t: t)(
@@ -231,7 +233,6 @@ _grow_dynamic_array := #(.t: Type) (
             backing ::= $&array&._allocation
             deinit(.self = backing)
             backing&= ~new_allocation
-            _invalidate_dynamic_array_shape#(.t: t)(.array = array)
             array&._capacity = new_capacity
             result = ..ok Void()
         }
@@ -281,6 +282,7 @@ insert_growing := #(.t: Type) (
         current_length = self&._length
     }
 
+    _invalidate_dynamic_array_shape#(.t: t)(.array = self)
     cursor ::= current_length
 
     while cursor > index {
@@ -304,7 +306,6 @@ insert_growing := #(.t: Type) (
     _trusted_uninit_write#(.t: t)(
         .allocation = $&self&._allocation, .slot = slot, .value = ~owned
     )
-    _invalidate_dynamic_array_shape#(.t: t)(.array = self)
     self&._length = current_length + one
 
     result = ..ok Void()
@@ -322,6 +323,7 @@ replace := #(.t: Type) (
         return
     }
 
+    _invalidate_dynamic_array_shape#(.t: t)(.array = self)
     slot ::= _trusted_uninit_slot#(.t: t)(.allocation = &self&._allocation, .index = index)
     -- Extract before destroying so nested owners receive ordinary lexical
     -- cleanup. Finish that cleanup before installing the replacement.
@@ -333,8 +335,6 @@ replace := #(.t: Type) (
     _trusted_uninit_write#(.t: t)(
         .allocation = $&self&._allocation, .slot = slot, .value = ~owned
     )
-    -- Replacement ends the old content lifetime even when its address stays.
-    _invalidate_dynamic_array_shape#(.t: t)(.array = self)
 
     result = ..ok Void()
 }
@@ -374,11 +374,11 @@ _trusted_dynamic_array_set := #(.t: Type: ImplicitlyCopyable) (
     ptr ::= _trusted_dynamic_array_element_mutable_reference#(.t: t)(
         .array = array, .offset = index
     ).pointer
+    _invalidate_dynamic_array_shape#(.t: t)(.array = array)
     trusted_opaque_drop(.slot = ptr)
     trusted_opaque_move_in#(.t: t, .storage_type: Allocation)(
         .storage = $&array&._allocation, .destination = ptr, .source = ~value
     )
-    _invalidate_dynamic_array_shape#(.t: t)(.array = array)
 }
 
 implement#(.t: Type) Indexable#(DynamicArray#(.t: t)) (
@@ -464,10 +464,10 @@ implement#(.t: Type) Removable#(DynamicArray#(.t: t)) (
         slot ::= _trusted_uninit_slot#(.t: t)(
             .allocation = &self&._allocation, .index = new_length
         )
+        _invalidate_dynamic_array_shape#(.t: t)(.array = self)
         moved_out ::= _trusted_uninit_take#(.t: t)(
             .allocation = $&self&._allocation, .slot = slot
         )
-        _invalidate_dynamic_array_shape#(.t: t)(.array = self)
         self&._length = new_length
 
         result = ..ok ~moved_out
@@ -487,6 +487,7 @@ implement#(.t: Type) Removable#(DynamicArray#(.t: t)) (
         removed_slot ::= _trusted_uninit_slot#(.t: t)(
             .allocation = &self&._allocation, .index = index
         )
+        _invalidate_dynamic_array_shape#(.t: t)(.array = self)
         moved_out ::= _trusted_uninit_take#(.t: t)(
             .allocation = $&self&._allocation, .slot = removed_slot
         )
@@ -509,7 +510,6 @@ implement#(.t: Type) Removable#(DynamicArray#(.t: t)) (
             cursor = cursor + one
         }
 
-        _invalidate_dynamic_array_shape#(.t: t)(.array = self)
         self&._length = new_length
 
         result = ..ok ~moved_out

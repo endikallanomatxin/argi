@@ -5310,6 +5310,63 @@ test "compositional restrictions retain both generations across forwarding calls
     }
 }
 
+test "compositional opaque slot access tracks array growth and reuse" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    allocator ::= Virtual#(Allocator)($&heap)
+        \\    attempt ::= DynamicArray#(UIntNative)(.allocator = allocator, .capacity = 1)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+        \\            match push($&owner, .value = 1, .allocator = allocator) {
+        \\                ..error _ { abort }
+        \\                ..ok _ {}
+        \\            }
+        \\            match get_reference(&owner, .index = 0) {
+        \\                ..error _ { abort }
+        \\                ..ok saved {
+    ;
+    const end =
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const suffix = "if saved& != 1 { abort }\n" ++ end;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "live_element",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    }, .{}));
+    const replace = "match replace(.self = $&owner, .index = 0, .value = 2, .allocator = allocator)";
+    const success = " { ..error _ { abort } ..ok _ {} }";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "failed_replacement_keeps_element",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++
+            "\nmatch replace(.self = $&owner, .index = 1, .value = 2, .allocator = allocator) { ..ok _ { abort } ..error _ {} }\n" ++ suffix }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "fresh_replacement_element",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ replace ++ success ++
+            "\nmatch get_reference(&owner, .index = 0) { ..error _ { abort } ..ok updated { if updated& != 2 { abort } } }\n" ++ end }},
+    }, .{}));
+    inline for (.{
+        .{ "replaced_element", replace ++ success, "reference observes an expired storage generation" },
+        .{ "grown_element", "match ensure_capacity(.self = $&owner, .capacity = 1000, .allocator = allocator) { ..error _ { abort } ..ok _ {} }", "reference requires live backing storage" },
+        .{ "reused_element", "match pop(.self = $&owner) { ..error _ { abort } ..ok _ {} }\n push_assume_capacity($&owner, .value = 2)", "reference observes an expired storage generation" },
+    }) |case| {
+        _ = try environment.check(.{
+            .name = case[0],
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ case[1] ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = case[2], .marker = "saved&" },
+        });
+    }
+}
+
 test "compositional array view transports an opaque element without reading it" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
