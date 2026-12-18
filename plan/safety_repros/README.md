@@ -21,7 +21,7 @@ a syntax update before the checker can see its original semantics.
 | Family | Positive controls | Required rejection |
 | --- | --- | --- |
 | Dynamic array | `dynamic_array_straight`, `dynamic_array_reserved`, `dynamic_array_growth` | `dynamic_array_stale` reads an element through an alias saved before reserve |
-| Element observation without System | `array_view_live` reads the saved element | `array_view_stale` reads the same element after successful growth. Require a retired backing or expired generation diagnostic at the saved read. |
+| Element observation without System | `array_view_live` reads the saved element and `array_view_failed_growth` reads it through two functions after the allocator rejects the second request | `array_view_stale` reads the same element after successful growth. Require a retired backing or expired generation diagnostic at the saved read. |
 | Owned elements | `array_owned_strings_straight`, `array_owned_strings`, `array_owned_strings_loop_refreshed` | `array_owned_strings_stale` and `array_owned_strings_loop_saved` retain old observations |
 | String | `string_straight`, `string_growth` | `string_stale` uses an expired borrow |
 | Allocation outcomes | `allocation_outcome_forwarding` preserves success and failure through wrappers | Add a negative for duplicated or forged authority when integrating |

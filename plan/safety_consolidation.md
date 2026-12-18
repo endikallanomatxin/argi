@@ -161,7 +161,7 @@ An unsupported diagnostic is not evidence that the intended check ran.
 | --- | --- | --- |
 | Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Indirect replacement, saved borrows of replaced records, partial destruction under a parent destructor |
 | Virtual | Missing and reversed moves, invalidation by an empty implementation | Conditional outcomes, receiver domains and dispatch through stored handles |
-| Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check failed growth, mutable views and payload dependencies |
+| Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check multiple Virtual implementations, mutable views and payload dependencies |
 | System | Keep the isolated controls independent of System | Compare direct, borrowed and forwarded aggregate writes in `core/system/file_system/File.rg`, then rerun the original programs |
 
 Use the [frontend tests](../src/4_semantics/frontend_test_support.zig)
@@ -197,7 +197,12 @@ before changing an occupied position through any such selection.
 
 The `array_view_live` and `array_view_stale` programs exercise the success
 payload of `get_reference` without System. The frontend test also reuses
-a position after pop with spare capacity and compares successful and failed replacements. Keep the uninitialized selection
+a position after pop with spare capacity and compares successful and failed
+replacements. The size overflow path fails before calling the allocator.
+`array_view_failed_growth` counts both allocator invocations and refuses
+the second. The error branch can still read the old observation through
+two calls in a comparison. Check both operand orders when one call moves
+the referent. Keep the uninitialized selection
 negative and the graph controls for missing authority, independent selection
 and consumed aliases. Test failure paths before generalizing the promise
 to any payload with custody or retained dependencies.
