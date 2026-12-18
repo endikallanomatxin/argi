@@ -5021,9 +5021,8 @@ pub const ReducedRelocations = struct {
                 for (effect.checks.items, 0..) |check, index| {
                     if (!check.consumes) continue;
                     while (true) {
-                        if (try view.consumedEntry(allocator, index)) |token| {
-                            if (token.kind != .custody) return error.UnsupportedProjection;
-                            if (borrowed.getPtr(token.region)) |source| {
+                        if (try view.consumedCustodyRegion(allocator, index)) |region| {
+                            if (borrowed.getPtr(region)) |source| {
                                 source.flow.outgoing = true;
                                 try source.claim(paths.allocator(), &decisions);
                             }

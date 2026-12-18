@@ -26,6 +26,21 @@ to compare the obligations these probes expose. Revisit the table after a
 shared semantic change. Check observable destructor counts on both backends
 separately from static acceptance.
 
+### Two owners across a call
+
+The frontend test `compositional cleanup follows the surviving owner`
+checks eight combinations of direct and forwarded calls, selected owner
+and aliased captures. Move both arguments into lexical owners. One is
+destroyed before return and the other after the caller retires p. Only
+the latter destructor can observe expiration. The result depends on the
+selected capture, even when both arguments refer to p. A consuming check
+must resolve its token after substitution whether the actual carrier is
+a lexical place or another parameter.
+
+This establishes the named case for static checking. It leaves hidden
+membership, erasure and pending loans open. The next comparison needs
+the same two cleanup sites when the selection hides the other member.
+
 ## Next integration slice
 
 **A place keeps one current state across direct access, borrowing, calls

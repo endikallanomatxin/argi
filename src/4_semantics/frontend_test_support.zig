@@ -3606,6 +3606,43 @@ test "production compositional safety composes cleanup of a receiver with borrow
     });
 }
 
+test "compositional cleanup follows the surviving owner across call boundaries and aliasing" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32, .borrow: &Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () { self&.number = self&.borrow& })
+        \\pick := (.x: Owner, .y: Owner, .first: Bool) -> (.result: Owner) {
+        \\    a ::= ~x
+        \\    b ::= ~y
+        \\    if first { result = ~a } else { result = ~b }
+        \\}
+        \\wrap := (.x: Owner, .y: Owner, .first: Bool) -> (.result: Owner) {
+        \\    result = pick(~x, ~y, first)
+        \\}
+        \\main := () -> () {
+        \\    p :: Int32 = 42
+        \\    q :: Int32 = 9
+        \\    target :: Int32
+        \\    x: Owner = (.number = 1, .borrow = &p)
+    ;
+    // The other owner has already run its destructor when p expires.
+    inline for (.{ "pick", "wrap" }) |call| {
+        inline for (.{ true, false }) |use_first| {
+            const first = if (use_first) "true" else "false";
+            inline for (.{ "p", "q" }) |second| {
+                const stale = use_first or std.mem.eql(u8, second, "p");
+                _ = try environment.check(.{
+                    .name = "owner_selection_" ++ call ++ first ++ second,
+                    .files = &.{.{ .path = "main.rg", .code = prefix ++
+                        "\n    y: Owner = (.number = 2, .borrow = &" ++ second ++ ")\n    z := " ++ call ++ "(~x, ~y, " ++ first ++ ")\n    relocate(.source = $&p, .destination = $&target)\n}" }},
+                    .diagnostic = if (stale) .{ .message = "reference observes an expired storage generation", .marker = "& })" } else null,
+                });
+            }
+        }
+    }
+}
+
 test "production compositional safety rejects cleanup borrowing mutable module storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

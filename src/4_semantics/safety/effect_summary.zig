@@ -4555,11 +4555,17 @@ pub const EffectSummary = struct {
             return true;
         }
 
-        pub fn consumedEntry(self: BoundView, allocator: std.mem.Allocator, index: usize) !?Property {
+        /// Resolve after binding. The same incoming obligation may be
+        /// carried by a value parameter or a lexical storage position.
+        pub fn consumedCustodyRegion(self: BoundView, allocator: std.mem.Allocator, index: usize) !?u32 {
             const check = self.effect.checks.items[index];
             std.debug.assert(check.consumes);
             return switch (try self.leaf(check.operand, allocator) orelse return error.UnsupportedProjection) {
-                .input => |formal| self.actual(formal) orelse return error.UnsupportedProjection,
+                .input => |formal| blk: {
+                    const actual_port = self.actual(formal) orelse return error.UnsupportedProjection;
+                    if (!actual_port.kind.isCustody()) return error.InvalidInterface;
+                    break :blk actual_port.region;
+                },
                 .fresh_custody => null,
                 else => error.UnsupportedProjection,
             };
