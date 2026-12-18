@@ -4555,7 +4555,7 @@ pub const ReducedRelocations = struct {
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
                         !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
-                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates"))
+                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                     }
@@ -4566,6 +4566,15 @@ pub const ReducedRelocations = struct {
                 const allocator = self.lowering.allocator;
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                 defer operations.deinit(allocator);
+                // A transfer preserves the complete result, including each
+                // capture. No fresh owner or extra dependency is implied.
+                for (contract.transfers) |transfer| {
+                    if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
+                    const result = publication.results[transfer.output_index];
+                    if (!value_shape.transport(graph, graph.binding(result).ty).movesOwner()) return error.UnsupportedVirtual;
+                    if (!publication.provesForwardedResult(result, inputs[transfer.input_index]))
+                        return error.VirtualTransferNotProven;
+                }
                 for (contract.relocations) |move| {
                     if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
                     try transferPlaces(graph, allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
@@ -4584,6 +4593,16 @@ pub const ReducedRelocations = struct {
                     }
                     for (publication.inputs, 0..) |port, coordinate| {
                         const kind = port.property.kind;
+                        if (kind == .value_custody or kind == .value_occupied) {
+                            const transferred = for (contract.transfers) |transfer| {
+                                if (inputs[transfer.input_index] == port.binding) break true;
+                            } else false;
+                            if (transferred) {
+                                if (kind == .value_occupied and effect.exitIsBooleanConstant(coordinate, false)) continue;
+                                if (kind == .value_custody and try effect.exitProvesVacantCustody(allocator, coordinate, null)) continue;
+                                return error.VirtualTransferNotProven;
+                            }
+                        }
                         if (kind.isControl() or effect.exitPreservesEntry(coordinate)) continue;
                         // An alias reflection grants no permission of its own.
                         // Every actual writer must pass this same loop.
@@ -4624,7 +4643,12 @@ pub const ReducedRelocations = struct {
             const allocator = self.lowering.allocator;
             const allowed = try allocator.alloc(bool, publication.inputs.len + publication.outputs.len);
             defer allocator.free(allowed);
-            for (publication.results, 0..) |result, ordinal| {
+            results: for (publication.results, 0..) |result, ordinal| {
+                // Exact forwarding already proves every result path
+                // against its input, including conditional absence.
+                for (contract.transfers) |transfer| {
+                    if (transfer.output_index == ordinal) continue :results;
+                }
                 // Check the complement of declared outcomes too. An omitted
                 // variant inherits only the unconditional permissions.
                 const variants = variantCount(self.lowering.graph, self.lowering.graph.binding(result).ty);
@@ -5536,9 +5560,7 @@ pub const ReducedRelocations = struct {
         /// Certify that every normal return forwards the same complete
         /// owner, including the observations of each represented field.
         pub fn provesExactMovedInput(self: *const FlowPublication, source: Graph.GlobalBindingId) bool {
-            if (self.results.len != 1 or self.outputs.len < 2 or self.outputs[0].property.kind != .value_custody)
-                return false;
-            return self.provesForwardedResult(self.results[0], source, &.{});
+            return self.results.len == 1 and self.provesForwardedResult(self.results[0], source);
         }
 
         pub fn provesExactReference(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
@@ -5585,7 +5607,12 @@ pub const ReducedRelocations = struct {
             return incoming;
         }
 
-        fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId, prefix: []const Projection) bool {
+        fn provesForwardedResult(self: *const FlowPublication, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
+            // Require a represented root. An empty projection cannot prove
+            // transfer just because there are no remaining fields to check.
+            for (self.outputs) |port| {
+                if (port.binding == result and port.property.kind == .value_custody and port.projections.len == 0) break;
+            } else return false;
             var returns = false;
             for (self.effects.effects.items) |*effect| {
                 if (!effect.has_normal_exit) continue;
@@ -5605,12 +5632,7 @@ pub const ReducedRelocations = struct {
                         continue;
                     }
                     const incoming = self.forwardedPort(effect, coordinate, port.property.kind) orelse return false;
-                    if (incoming.binding != source or
-                        incoming.projections.len != prefix.len + port.projections.len) return false;
-                    for (incoming.projections[0..prefix.len], prefix) |left, right|
-                        if (!left.eql(right)) return false;
-                    for (incoming.projections[prefix.len..], port.projections) |left, right|
-                        if (!left.eql(right)) return false;
+                    if (incoming.binding != source or !sameProjectionPath(incoming.projections, port.projections)) return false;
                 }
             }
             return returns;

@@ -37,9 +37,13 @@ selected capture, even when both arguments refer to p. A consuming check
 must resolve its token after substitution whether the actual carrier is
 a lexical place or another parameter.
 
-This establishes the named case for static checking. It leaves hidden
-membership, erasure and pending loans open. The next comparison needs
-the same two cleanup sites when the selection hides the other member.
+The Virtual transfer test uses the same forwarding proof on an owner
+with a captured observation. A helper can preserve the owner. Rebuilding
+it with the same capture fails the contract. Retiring the capture before
+cleanup fails at the destructor. This checks descriptor conformance and
+a statically resolved call. It leaves dispatch through the public effect
+alone, hidden membership and pending loans open. Keep the two cleanup
+sites distinguishable when selection hides the other member.
 
 ## Next integration slice
 

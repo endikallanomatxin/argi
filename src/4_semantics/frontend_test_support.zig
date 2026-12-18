@@ -4627,6 +4627,48 @@ test "production compositional safety publishes individually written record fiel
     });
 }
 
+test "compositional Virtual transfers preserve the owner and its cleanup observation" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32, .borrow: &Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () { self&.number = self&.borrow& })
+        \\Relay#(.T: Type): Contract = (
+        \\    .relay: (.self: &T, .item: Owner) -> (.result: Owner) where transfers(result, item)
+        \\)
+        \\Cell := (.number: Int32)
+        \\forward := (.input: Owner) -> (.output: Owner) { output = ~input }
+        \\implement Relay#(Cell) (
+        \\    .relay = (.self: &Cell, .item: Owner) -> (.result: Owner) {
+    ;
+    const caller =
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    cell ::= Cell(1)
+        \\    handle ::= Virtual#(Relay)(&cell)
+        \\    p :: Int32 = 42
+        \\    x: Owner = (.number = 1, .borrow = &p)
+        \\    z := relay(&handle, ~x)
+    ;
+    const valid = prefix ++ "\n        result = forward(~item)\n" ++ caller;
+    _ = try environment.check(.{
+        .name = "virtual_forward_owner",
+        .files = &.{.{ .path = "main.rg", .code = valid ++ "\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_forward_expired",
+        .files = &.{.{ .path = "main.rg", .code = valid ++ "\n    target :: Int32\n    relocate($&p, $&target)\n}" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "& })" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_rebuilt_owner",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++
+            "\n        old ::= ~item\n        result = (.number = 1, .borrow = old.borrow)\n" ++ caller ++ "\n}" }},
+        .diagnostic = .{ .message = "cannot prove transfers" },
+    });
+}
+
 test "production compositional safety bounds Virtual observations by the active outcome" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
