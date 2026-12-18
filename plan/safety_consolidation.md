@@ -21,36 +21,10 @@ unverified.
 | Outstanding loan | concurrency 01 / 06X | Both blocked at the execution boundary in future.rg |
 | Host entry | c_interop 134 / 142 | Both blocked before callback analysis |
 
-### Next design decision
-
-Trace one owner containing a borrowed observation through an ordinary
-call, an erased result, an opaque position and a pending task. Use the
-same success and refusal outcomes. At each boundary identify the input
-that supplies each live obligation, its destination on each exit and
-the action that discharges it. Test aliasing after substitution. Keep
-the failure site even when the path has no normal exit.
-
-- A transfer changes who must destroy the resource. Extraction cannot
-  mint fresh acquisition evidence or refresh the captured observation.
-  A failed transfer must account for the original owner or its cleanup.
-- Storage selection may rely on a local audited occupancy claim. That
-  claim cannot establish backing lifetime, authority or custody.
-- Submission can suspend access without moving custody. Completion
-  restores only the loan it matches. Check a conflicting read before
-  completion even if the exit state permits it.
-- Repeat the transfer at one site with two surviving owners. Extract
-  one, keep the other live and try to consume the first twice. Require
-  inclusion under another iteration and the analogous recursive call
-  before relying on an abstract population for cycle termination.
-- At an external entry identify assumptions supplied by the host.
-  At a persistent entry account for resources from the previous invocation
-  and rollback on failure. Never assume a closed, empty initial state there.
-
-Compare the resulting obligations with the existing graph ports before
-adding a representation. Separate facts used only for validation from
-cleanup decisions that LLVM and the VM must execute. Check both backends
-with observable destructor counts. Use the first missing shared semantic
-operation to choose the next implementation, then revisit the whole table.
+Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries)
+to compare the obligations these probes expose. Revisit the table after a
+shared semantic change. Check observable destructor counts on both backends
+separately from static acceptance.
 
 ## Next integration slice
 

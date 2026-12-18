@@ -24,6 +24,106 @@ selected cleanup and a verified contract. The lowering resolves operands
 in evaluation order. It must not infer the meaning of the same access
 again from an initializer after another argument has changed storage.
 
+## Architectural decision: what survives a boundary
+
+Design target, December 2026. Keep the reduced DAG. Change the unit of
+reasoning from matching input and output slots to **what the continuation
+can still observe or owes**. Two summaries are interchangeable only if
+every admissible substitution and continuation sees the same normal
+behavior and reachable violations. For a conservative approximation allow
+more possible behavior, never stronger guarantees. Include the context
+checking a declared access bound among those continuations.
+
+A boundary hides names in three different ways.
+
+* A call hides local storage. Substitute the actual observations and keep
+  reachable private identities existentially bound in the result. A local
+  name disappearing does not end a resource moved into a result.
+* Erasure hides a representation. The implementation must be safe under
+  the public preconditions and all its possible outcomes must satisfy
+  the public effect. Caller obligations follow the public effect even
+  when only one implementation is reachable today.
+* A cycle hides how many times a transfer occurred. Its invariant must
+  cover every entry and successor including the residual obligations.
+  Equality of two particular DAGs is useful for reuse, insufficient as
+  a termination argument.
+
+### One example across boundaries
+
+Let x and y own distinct resources with destructors that use observations
+of p and q respectively. The observations can alias after substitution.
+Move both into d, extract one into z, retire p, then clean up z and d.
+A second program swaps the extracted element. Both programs have one
+owner left in d and one in z. Their possible failing cleanup sites differ.
+A count plus a set of roots loses which destructor needs which observation.
+That approximation may require checking both roots at both sites. It
+cannot justify choosing a convenient live root at either site.
+
+The same example distinguishes ordinary transport, hidden storage,
+erasure and execution. Keep the following facts correlated under the same
+decision in the graph. The table describes denotations, not new node kinds.
+
+| Boundary | Success | Refusal or alternative | What must remain distinguishable |
+| --- | --- | --- | --- |
+| Ordinary move into a field | Selected field receives x and its saved p | Another arm keeps x with its previous owner | Field generation versus p's generation |
+| Opaque insertion and extraction | d receives x, then z takes a selected member | A failed reservation precedes transfer, a partial traversal leaves a remainder | Selected member and remaining members cannot both own the same instance |
+| Virtual factory | Returned owner carries its permitted captures | Empty outcome still accounts for consumed inputs | A fresh owner need not have fresh backing |
+| Worker submission | Accepted request carries the payload or borrows it under a loan | Rejected start leaves the submitter responsible for cleanup | Handoff and lending have different effects even with identical bytes |
+| Completion and discard | Matching completion restores its grant, result moves to caller or cleanup | No completion leaves the grant outstanding | Restored access cannot renew p or discharge the result |
+| Host or persistent invocation | Imported assumptions and surviving values enter explicitly | Rollback preserves the previous committed state | No implicit empty world or reuse of retired identities |
+
+### Reduction and abstraction obligations
+
+1. **Resolve** a place or snapshot once at evaluation time. Project its
+   typed leaves on demand. Keep identity, current version, saved version,
+   and permissions separate. The same operation must accept a parameter,
+   a field and a selected member after resolution.
+2. **Transfer** a guarded bundle of obligations and captured observations.
+   For each concrete outstanding linear obligation, exactly one responsible
+   carrier remains on every normal path until discharge. A carrier can be
+   a value, a hidden domain or a pending execution. Aliases of the carrier
+   do not count as additional owners. Borrowing changes access independently.
+3. **Hide** only what the continuation cannot distinguish. Keep named
+   identities exact while external aliases, pending completion or cleanup
+   can select them. For anonymous populations, investigate splitting one
+   witnessed member from a residual population and folding it back after
+   use. The witness is fresh as a name only. The member inherits its old
+   dependencies and cannot alias a simultaneously outstanding extraction
+   of the same linear token. If membership, exclusion or residual cleanup
+   cannot be justified, reject the operation. A local occupancy promise
+   supplies none of those proofs by itself.
+4. **Reduce** with the whole interface in scope. Reading through p then
+   returning unchanged and doing nothing have identical final storage.
+   A suspended grant or a no-access contract distinguishes them. Keep
+   the access requirement at the version where it occurred until checked
+   against all relevant bounds. A later completion cannot justify it.
+   Preserve diagnostic provenance separately from the semantic key.
+5. **Close** loops and recursive calls over the same projected interface.
+   Bound the set of named witnesses, projection paths and guard predicates
+   before claiming finiteness. Repeated extraction with escaping aliases
+   challenges all three bounds. A finite set of allocation sites alone
+   cannot solve it. If folding discards a distinction, justify inclusion
+   of both continuations above, including errors before divergence.
+
+### Implications for production
+
+At `85ed78843`, `value_shape.transport` classifies structural transport.
+It cannot express a residual population. `opaqueResult` accepts plain
+payloads, `requireErasedAccess` limits dispatch to access-only effects,
+and `Publisher.inferFlow` rejects a pending callee. `Closure.compose`
+still pairs alternatives before reduction. Extending each independently
+would choose four different answers to the same question about hiding.
+
+First compare the ordinary move and its projection through a call for
+the example above. Then derive the weakest information required by both
+cleanup continuations, the public contract and a pending loan. Try to
+falsify the proposed projection with repeated selection and aliasing
+before introducing storage for it. Reuse existing graph roots whenever
+they express that information. Replace specialized boundary checks once
+the shared projection subsumes them. Keep runtime cleanup flags only for
+choices the emitted program must still make. No runtime witness table
+or second abstract interpreter follows from this design.
+
 ## Structural operands
 
 Derive paths from [value shape](../src/4_semantics/safety/value_shape.zig).
