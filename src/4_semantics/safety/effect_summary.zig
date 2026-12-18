@@ -511,10 +511,9 @@ pub const EffectSummary = struct {
             if (left == .borrowed) {
                 if (!original.expected) return error.UnsupportedInheritedAccess;
                 const rhs = original.other orelse return error.UnsupportedInheritedAccess;
-                const right = self.effect.nodes.items[@intFromEnum(self.followKnownDecision(rhs))];
-                if (right != .borrowed) return error.UnsupportedInheritedAccess;
-                const dependencies = try (Observation{ .origin = left.borrowed[0], .snapshot = right.borrowed[0] }).dependencies(self);
-                for (dependencies ++ [_]Observation{.{ .origin = left.borrowed[1], .snapshot = right.borrowed[1] }}) |part| {
+                const loan = try (Observation{ .origin = operand, .snapshot = self.followKnownDecision(rhs) }).parts(self, .borrowed);
+                const dependencies = try loan[0].parts(self, .dependent);
+                for (dependencies ++ [_]Observation{loan[1]}) |part| {
                     if (!try self.recordCheck(allocator, .{ .operand = part.origin, .other = part.snapshot, .expected = true, .origin = original.origin })) return false;
                 }
                 return true;
@@ -2666,14 +2665,14 @@ pub const EffectSummary = struct {
         origin: Id,
         snapshot: Id,
 
-        fn dependencies(self: Observation, builder: *const Builder) ![2]Observation {
+        fn parts(self: Observation, builder: *const Builder, comptime kind: std.meta.Tag(Node)) ![2]Observation {
             const origins = builder.effect.nodes.items[@intFromEnum(self.origin)];
             const snapshots = builder.effect.nodes.items[@intFromEnum(self.snapshot)];
-            if (origins != .dependent or snapshots != .dependent) return error.UnsupportedInheritedAccess;
-            if (origins.dependent.name != snapshots.dependent.name) return error.UnsupportedInheritedAccess;
+            if (origins != kind or snapshots != kind) return error.UnsupportedInheritedAccess;
+            if (kind == .dependent and origins.dependent.name != snapshots.dependent.name) return error.UnsupportedInheritedAccess;
             var pair: [2]Observation = undefined;
-            for (&pair, origins.dependent.parts, snapshots.dependent.parts) |*part, origin, snapshot|
-                part.* = .{ .origin = origin, .snapshot = snapshot };
+            for (&pair, origins.operands(), snapshots.operands()) |*part, origin, snapshot|
+                part.* = .{ .origin = origin.?, .snapshot = snapshot.? };
             return pair;
         }
 
@@ -2803,7 +2802,14 @@ pub const EffectSummary = struct {
                     _ = try builder.recordCheck(allocator, .{ .operand = .no, .expected = true, .origin = transfer.unavailable });
                     return builder.sealTerminal(allocator);
                 }
-                const parts = try observation.dependencies(&builder);
+                // Restrictions add obligations without changing the selection.
+                // A borrow grants read access only and cannot be peeled here.
+                while (builder.effect.nodes.items[@intFromEnum(observation.origin)] == .restricted) {
+                    const bound = try observation.parts(&builder, .restricted);
+                    if (!try bound[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
+                    observation = bound[0];
+                }
+                const parts = try observation.parts(&builder, .dependent);
                 consumed = .{ .name = builder.effect.nodes.items[@intFromEnum(observation.origin)].dependent.name };
                 if (!try parts[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
                 observation = parts[0];
@@ -9773,7 +9779,8 @@ test "compositional opaque slot access retains independent snapshots and backing
         .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .generation_snapshot },
         .{ .region = 2, .kind = .backing_valid },       .{ .region = 3, .kind = .backing_valid },
         .{ .region = 4, .kind = .reference_origin },    .{ .region = 4, .kind = .generation_snapshot },
-        .{ .region = 4, .kind = .backing_valid },
+        .{ .region = 4, .kind = .backing_valid },       .{ .region = 5, .kind = .generation },
+        .{ .region = 5, .kind = .generation_snapshot }, .{ .region = 5, .kind = .backing_valid },
     };
     var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[1] }, .destination = 2 } } },
@@ -9816,8 +9823,10 @@ test "compositional opaque slot access retains independent snapshots and backing
         .source = .{ .region = 1, .observation = ports[6] },
         .destination = 4,
         .mode = .restrict,
-    } } };
-    var bounded = try aliased.thenAccessInstructions(a, &.{ restrict, restrict });
+    } }, .diagnostic = dead };
+    var extra = restrict;
+    extra.operation.observe.source = .{ .region = 5, .observation = ports[18] };
+    var bounded = try aliased.thenAccessInstructions(a, &.{ extra, restrict });
     defer bounded.deinit(a);
     var exhausted = try bounded.thenAccessInstructions(a, &.{consume});
     defer exhausted.deinit(a);
@@ -9826,7 +9835,6 @@ test "compositional opaque slot access retains independent snapshots and backing
 
     var borrow = restrict;
     borrow.operation.observe.mode = .borrow;
-    borrow.diagnostic = dead;
     var loan = try aliased.thenAccessInstructions(a, &.{borrow});
     defer loan.deinit(a);
     var read = consume;
@@ -9867,6 +9875,10 @@ test "compositional opaque slot access retains independent snapshots and backing
     var use_saved = consume;
     use_saved.operation.access_observation.origin = ports[14];
     use_saved.operation.access_observation.use.read.validation.generation = ports[15];
+    var through_bounds = try bounded.thenAccessInstructions(a, &.{use_saved});
+    defer through_bounds.deinit(a);
+    for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(through_bounds.exitIsAbsentObservation(port));
+    try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenAccessInstructions(a, &.{use_saved}));
     var emptied = try remaining.thenAccessInstructions(a, &.{use_saved});
     defer emptied.deinit(a);
     try std.testing.expect(emptied.has_normal_exit);
@@ -9875,21 +9887,24 @@ test "compositional opaque slot access retains independent snapshots and backing
     const backing: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const anchor: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     const yes: EffectSummary.Value = .{ .boolean = true };
-    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3, 4, 4, 4 };
+    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3, 4, 4, 4, 5, 5, 5 };
     var output: [ports.len]EffectSummary.Value = undefined;
-    for (0..64) |bits| {
-        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes, .absent_observation, .absent_observation, yes };
+    for (0..128) |bits| {
+        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes, .absent_observation, .absent_observation, yes, anchor, anchor, yes };
         if (bits & 1 != 0) input[7].boolean = false;
         if (bits & 2 != 0) input[6] = backing;
         if (bits & 4 != 0) input[2].boolean = false;
         if (bits & 8 != 0) input[1] = anchor;
         if (bits & 16 != 0) input[4].boolean = false;
         if (bits & 32 != 0) input[3].boolean = false;
-        const expected: EffectSummary.Outcome = if (bits == 0) .normal else .{ .failure = switch (@ctz(bits)) {
+        const expected: EffectSummary.Outcome = if (bits & 63 == 0) .normal else .{ .failure = switch (@ctz(bits)) {
             0, 2 => dead,
             1, 3 => stale,
             else => denied,
         } };
+        const bounded_expected: EffectSummary.Outcome = if (bits & 64 != 0 and bits & 3 == 0) .{ .failure = stale } else expected;
+        if (bits & 64 != 0) input[18] = backing;
+        try std.testing.expectEqualDeep(bounded_expected, try through_bounds.executeChecked(a, &mapping, &input, &output, 1));
         const outcome = try readable.executeChecked(a, &mapping, &input, &output, 1);
         try std.testing.expectEqual(bits & 31 == 0, outcome == .normal);
         if (bits & 31 == 16) try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, outcome);
