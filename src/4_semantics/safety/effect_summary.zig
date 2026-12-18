@@ -4237,10 +4237,6 @@ pub const EffectSummary = struct {
                 .vacant_custody => value == .vacant_custody,
                 .permitted_sources => |allowed| switch (value) {
                     .input, .storage_identity => |port| allowed[port],
-                    .lifetime_root => |base| switch (self.nodes.items[@intFromEnum(base)]) {
-                        .storage_identity => |port| allowed[port],
-                        else => false,
-                    },
                     .absent_observation, .fresh => true,
                     else => false,
                 },
@@ -4248,6 +4244,14 @@ pub const EffectSummary = struct {
             if (proven and guard != .select) continue;
             const entry = try visited.getOrPut(allocator, pair);
             if (entry.found_existing) continue;
+            // Observation constructors retain every dependency under the
+            // same outcome guard. A decision selects one branch instead.
+            if (predicate == .permitted_sources and value != .select and value.operands()[0] != null) {
+                for (value.operands()) |child| {
+                    try pending.append(allocator, .{ .value = child orelse continue, .guard = pair.guard });
+                }
+                continue;
+            }
             if (value != .select) {
                 if (guard != .select) return false;
                 try pending.appendSlice(allocator, &.{

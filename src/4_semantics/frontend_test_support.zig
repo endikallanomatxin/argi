@@ -4604,13 +4604,14 @@ test "production compositional safety bounds Virtual observations by the active 
         \\Maker#(.T: Type): Contract = (
         \\    .create: (.self: &T, .other: &Factory, .success: Bool) -> (.result: Outcome) where {
     ;
-    const implementation =
+    const start =
         \\    }
         \\)
         \\implement Maker#(Factory) (
         \\    .create = (.self: &Factory, .other: &Factory, .success: Bool) -> (.result: Outcome) {
         \\        if success {
-        \\            value: Owner = (.capture = other)
+    ;
+    const end =
         \\            result = ..some ~value
         \\        } else {
         \\            result = ..none
@@ -4622,6 +4623,21 @@ test "production compositional safety bounds Virtual observations by the active 
         \\    handle := Virtual#(Maker)(&factory)
         \\}
     ;
+    const implementation = start ++ "\n            value: Owner = (.capture = other)\n" ++ end;
+    const restricted = start ++ "\n" ++
+        \\            bounded ::= depend_on#(.t: &Factory)(
+        \\                .value = other, .on = erase_reference#(.t: Factory)(.base = self).reference
+        \\            ).result
+        \\            value: Owner = (.capture = bounded)
+    ++ "\n" ++ end;
+    inline for (.{ "other, self", "other", "self" }, 0..) |dependencies, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("virtual_restricted_result_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = interface ++
+                "\n        on result ..some { owns(result) depends_on(result, " ++ dependencies ++ ") }\n" ++ restricted }},
+            .diagnostic = if (index == 0) null else .{ .message = "Virtual implementation returns a dependency outside the declared output contract" },
+        });
+    }
     _ = try environment.check(.{
         .name = "virtual_observation_allowed",
         .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..some { owns(result) depends_on(result, other) }\n" ++ implementation }},
