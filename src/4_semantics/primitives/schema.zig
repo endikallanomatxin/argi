@@ -190,6 +190,7 @@ pub const SafetyPrimitive = enum {
     recover_task_output_evidence,
     bind_task_output,
     require_live_storage,
+    trusted_opaque_borrow,
 };
 
 pub const FunctionFlags = packed struct(u32) {

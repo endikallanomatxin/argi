@@ -152,9 +152,21 @@ Trusted primitives form the explicit boundary for these transitions:
 tracked value -> opaque storage           trusted_opaque_move_in
 opaque storage -> tracked value           trusted_opaque_move_out
 opaque storage -> opaque storage           trusted_opaque_relocate
+occupied slot -> bounded read-only loan   trusted_opaque_borrow
 opaque slot -> destroyed slot             trusted_opaque_drop
 opaque domain -> known empty domain        trusted_opaque_mark_empty
 ```
+
+`trusted_opaque_borrow(.slot = slot, .on = bound)` promises that the
+selected position holds a live value and that its owner will end the
+bound generation before removing, moving or replacing that value. This
+obligation includes mutations through independent selections of the same
+bytes. Range checks alone cannot establish it. The promise applies only
+to the returned loan. Reading still requires live backing, the original
+anchor, the bound generation and read authority on the backing. The loan
+cannot establish disjointness, confer write authority or transfer custody.
+The current checker supports plain payloads here. An implementation that
+breaks this protocol can expose uninitialized or retired storage.
 
 `trusted_opaque_mark_empty` is an assertion about occupancy. It does not free
 memory, destroy slots, or terminate the storage; it only permits the checker

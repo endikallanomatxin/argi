@@ -26,6 +26,8 @@ pub const EffectSummary = struct {
         /// Only the first observation supplies the referent. The second
         /// bounds its lifetime without contributing access permissions.
         restricted: [2]Id,
+        /// The bound also witnesses occupancy of this opaque selection.
+        borrowed: [2]Id,
         /// A known field and its containing place, in that order. Unlike
         /// opaque dependencies, the field has its own version and custody.
         projected: [2]Id,
@@ -49,7 +51,7 @@ pub const EffectSummary = struct {
             return switch (node) {
                 .lifetime_root => |base| .{ base, null },
                 .dependent => |selection| .{ selection.parts[0], selection.parts[1] },
-                .restricted, .projected => |pair| .{ pair[0], pair[1] },
+                .restricted, .borrowed, .projected => |pair| .{ pair[0], pair[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
             };
@@ -59,7 +61,7 @@ pub const EffectSummary = struct {
             return switch (node.*) {
                 .lifetime_root => |*base| base,
                 .dependent => |*selection| &selection.parts[operand],
-                .restricted, .projected => |*pair| &pair[operand],
+                .restricted, .borrowed, .projected => |*pair| &pair[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
             };
@@ -506,6 +508,17 @@ pub const EffectSummary = struct {
             const operand = self.followKnownDecision(original.operand);
             if (!self.unresolved(operand)) return self.recordAtomicCheck(allocator, original);
             const left = self.effect.nodes.items[@intFromEnum(operand)];
+            if (left == .borrowed) {
+                if (!original.expected) return error.UnsupportedInheritedAccess;
+                const rhs = original.other orelse return error.UnsupportedInheritedAccess;
+                const right = self.effect.nodes.items[@intFromEnum(self.followKnownDecision(rhs))];
+                if (right != .borrowed) return error.UnsupportedInheritedAccess;
+                const dependencies = try (Observation{ .origin = left.borrowed[0], .snapshot = right.borrowed[0] }).dependencies(self);
+                for (dependencies ++ [_]Observation{.{ .origin = left.borrowed[1], .snapshot = right.borrowed[1] }}) |part| {
+                    if (!try self.recordCheck(allocator, .{ .operand = part.origin, .other = part.snapshot, .expected = true, .origin = original.origin })) return false;
+                }
+                return true;
+            }
             if (left == .restricted) {
                 if (!original.expected) return error.UnsupportedInheritedAccess;
                 const peers: [2]?Id = if (original.other) |rhs| pair: {
@@ -714,7 +727,7 @@ pub const EffectSummary = struct {
             @memset(self.uses.items[previous_len..], .{});
             const id: Id = @enumFromInt(index);
             self.enqueueUnreferenced(id);
-            self.uses.items[index].unresolved = node == .lifetime_root or node == .dependent or node == .restricted or node == .projected;
+            self.uses.items[index].unresolved = node == .lifetime_root or node == .dependent or node == .restricted or node == .borrowed or node == .projected;
             for (node.operands(), 0..) |maybe_producer, slot| {
                 if (maybe_producer) |producer| self.connect(producer, Edge.of(id, @intCast(slot)));
             }
@@ -912,7 +925,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1119,7 +1132,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1711,8 +1724,9 @@ pub const EffectSummary = struct {
                     } else if (source.observation.kind != .generation_snapshot) return error.InvalidProperty;
                     const backing = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
                     const live = try builder.read(allocator, backing, ports);
-                    if (transfer.mode == .restrict and instruction.parallel_copy) return error.InvalidProperty;
-                    if ((capture or transfer.mode == .restrict) and !try builder.recordCheck(allocator, .{
+                    const bound = transfer.mode == .restrict or transfer.mode == .borrow;
+                    if (bound and instruction.parallel_copy) return error.InvalidProperty;
+                    if ((capture or bound) and !try builder.recordCheck(allocator, .{
                         .operand = live,
                         .expected = true,
                         .origin = instruction.diagnostic,
@@ -1763,6 +1777,9 @@ pub const EffectSummary = struct {
                                 try builder.intern(allocator, .{ .lifetime_root = value })
                             else
                                 value,
+                            .borrow => if (kind == .backing_valid) continue else try builder.intern(allocator, .{ .borrowed = .{
+                                try builder.read(allocator, target, ports), value,
+                            } }),
                             .restrict => if (kind == .backing_valid) continue else try builder.intern(allocator, .{ .restricted = .{
                                 try builder.read(allocator, target, ports), value,
                             } }),
@@ -2385,7 +2402,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
+            .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -2485,6 +2502,27 @@ pub const EffectSummary = struct {
             const versions = self.versions;
             const coordinates = self.coordinates;
             const missing = self.missing;
+            if (node == .borrowed) {
+                if (self.checked_inputs != null or self.require_storage or selection != .read) return error.UnsupportedInheritedAccess;
+                const origin = builder.effect.nodes.items[@intFromEnum(node.borrowed[0])];
+                if (origin != .dependent) return error.UnsupportedInheritedAccess;
+                const parts = origin.dependent.parts;
+                switch (selection.read) {
+                    .occupancy => return .yes,
+                    .read_authority => return self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(parts[0])]),
+                    .generation, .backing_valid => {},
+                    else => return error.UnsupportedInheritedAccess,
+                }
+                const backing = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(parts[0])]);
+                const anchor = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(parts[1])]);
+                const bound = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(node.borrowed[1])]);
+                if (selection.read == .generation) {
+                    const version = try builder.intern(allocator, .{ .dependent = .{ .name = origin.dependent.name, .parts = .{ backing, anchor } } });
+                    return builder.intern(allocator, .{ .borrowed = .{ version, bound } });
+                }
+                const pair = try builder.intern(allocator, .{ .restricted = .{ backing, anchor } });
+                return builder.intern(allocator, .{ .restricted = .{ pair, bound } });
+            }
             if (node == .dependent or node == .restricted) {
                 if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
                 if (selection == .identity) return builder.intern(allocator, node);
@@ -3079,7 +3117,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .lifetime_root, .dependent, .restricted, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
+                .lifetime_root, .dependent, .restricted, .borrowed, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -3386,7 +3424,7 @@ pub const EffectSummary = struct {
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
                 },
-                .lifetime_root, .dependent, .restricted, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
+                .lifetime_root, .dependent, .restricted, .borrowed, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -3402,7 +3440,7 @@ pub const EffectSummary = struct {
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
             .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
-            .dependent, .restricted, .projected => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
+            .dependent, .restricted, .borrowed, .projected => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -3905,7 +3943,7 @@ pub const EffectSummary = struct {
                 .lifetime_root => |base| try pending.append(allocator, .{ .left = base, .right = right.lifetime_root }),
                 .storage_identity => |port| if (port != right.storage_identity) return false,
                 .fresh, .fresh_receipt, .fresh_custody => {},
-                .dependent, .restricted, .projected => for (left.operands(), right.operands()) |a, b|
+                .dependent, .restricted, .borrowed, .projected => for (left.operands(), right.operands()) |a, b|
                     try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
                     const rhs = right.select;
@@ -3932,7 +3970,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .dependent, .restricted, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -3983,7 +4021,7 @@ pub const EffectSummary = struct {
             .vacant_custody => .{ .custody = null },
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
-            .dependent, .restricted, .projected => .unresolved_position,
+            .dependent, .restricted, .borrowed, .projected => .unresolved_position,
             .input => |port| readEntry(input, port, self.ports[port]),
             .lifetime_root => |base| switch (self.resolveLeafWithInput(base, mapping, overlap, input).?) {
                 .storage_identity => |port| .{ .lifetime_root = mapping[port] },
@@ -4610,7 +4648,7 @@ pub const EffectSummary = struct {
                 else => null,
             },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
-            .dependent, .restricted, .projected => null,
+            .dependent, .restricted, .borrowed, .projected => null,
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },
@@ -9782,6 +9820,26 @@ test "compositional opaque slot access retains independent snapshots and backing
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(exhausted.exitIsAbsentObservation(port));
     for (exhausted.nodes.items) |node| try std.testing.expect(node != .dependent and node != .restricted);
 
+    var borrow = restrict;
+    borrow.operation.observe.mode = .borrow;
+    borrow.diagnostic = dead;
+    var loan = try aliased.thenAccessInstructions(a, &.{borrow});
+    defer loan.deinit(a);
+    var read = consume;
+    read.operation.access_observation.origin = ports[14];
+    const request = &read.operation.access_observation.use.read;
+    request.validation.generation = ports[15];
+    request.consume_slot = null;
+    request.occupancy = denied;
+    try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenAccessInstructions(a, &.{read}));
+    request.write_authority = null;
+    try std.testing.expectError(error.UnsupportedInheritedAccess, bounded.thenAccessInstructions(a, &.{read}));
+    var readable = try loan.thenAccessInstructions(a, &.{read});
+    defer readable.deinit(a);
+    var retired = try loan.thenAccessInstructions(a, &.{consume});
+    defer retired.deinit(a);
+    for ([_]usize{ 14, 15 }) |port| try std.testing.expect(retired.exitIsAbsentObservation(port));
+
     var reselected = try bounded.then(a, &selected);
     defer reselected.deinit(a);
     var kept = try reselected.thenAccessInstructions(a, &.{consume});
@@ -9828,6 +9886,9 @@ test "compositional opaque slot access retains independent snapshots and backing
             1, 3 => stale,
             else => denied,
         } };
+        const outcome = try readable.executeChecked(a, &mapping, &input, &output, 1);
+        try std.testing.expectEqual(bits & 31 == 0, outcome == .normal);
+        if (bits & 31 == 16) try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, outcome);
         try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
     }
 }

@@ -1701,12 +1701,15 @@ pub const ReducedRelocations = struct {
                                     const anchor = try self.forwardedObservationOperand(arguments[1].value);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, source, &sites, &ops);
                                     try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, anchor, &sites, &ops);
+                                    const borrow = primitive == .trusted_opaque_borrow;
+                                    if (borrow and !value_shape.isPlainValue(graph, value_shape.describe(graph, graph.binding(update.binding.?).ty).reference.child))
+                                        return error.UnsupportedOpaquePayload;
                                     const original = try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, source, &.{}, false) orelse return error.UnsupportedProjection;
                                     const bound = try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, anchor, &.{}, false) orelse return error.UnsupportedProjection;
                                     if (bound.bundle_region == target.region) return error.UnsupportedBody;
                                     try transportObservation(allocator, target.region, original, statement, &sites, &ops);
                                     try ops.append(allocator, .{
-                                        .operation = .{ .observe = .{ .destination = target.region, .source = bound, .mode = .restrict } },
+                                        .operation = .{ .observe = .{ .destination = target.region, .source = bound, .mode = if (borrow) .borrow else .restrict } },
                                         .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                     });
                                     if (try appendAccessTransitions(allocator, edge_arena.allocator(), ops.items, edge.destination, &row.transitions)) continue;

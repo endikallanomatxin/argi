@@ -9,6 +9,13 @@ trusted_opaque_move := #(.t: Type) (.destination: $&t, .source: t) -> () {
     destination&= ~source
 }
 
+-- The selected slot contains a live t. The caller must end the generation
+-- of on before removing, moving or replacing that value. Other selections
+-- of the same bytes must obey the same protocol. This grants no authority.
+trusted_opaque_borrow := #(.t: Type) (.slot: &t, .on: &Any) -> (.reference: &t) {
+    reference = slot
+}
+
 -- Storage-aware form. `storage` is the stable structural domain shared by the
 -- opaque slots whose contents are summarized together. It has no runtime role;
 -- the safety checker uses its Place to retain hidden temporal dependencies.

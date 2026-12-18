@@ -62,6 +62,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .trusted_opaque_drop, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_drop", .signatures = &.{
         "#(.t: Type)(.slot: $&t) -> ()",
     } },
+    .{ .primitive = .trusted_opaque_borrow, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_borrow", .signatures = &.{"#(.t: Type)(.slot: &t, .on: &Any) -> (.reference: &t)"} },
     .{ .primitive = .trusted_opaque_mark_empty, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_mark_empty", .signatures = &.{"#(.t: Type)(.storage: $&t) -> ()"} },
     .{ .primitive = .raw_released_storage, .path = "core/libc/libc.rg", .name = "_free", .signatures = &.{"(.address: UIntNative) -> ()"}, .declaration = .extern_function },
     .{ .primitive = .raw_released_storage, .path = "core/libc/libc.rg", .name = "_aligned_free", .signatures = &.{"(.address: UIntNative) -> ()"}, .declaration = .extern_function },
@@ -272,7 +273,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .require_live_storage => .{ .value = .empty, .observed_storage_input = .{ .input_index = 0 } },
         .reference_offset, .mutable_reference_offset, .reinterpret_reference, .mutable_reinterpret_reference => .{ .value = .reference_view },
         .read_reference => .{ .value = .reference_copy },
-        .restrict_reference => .{ .value = .restrict_reference },
+        .trusted_opaque_borrow, .restrict_reference => .{ .value = .restrict_reference },
         .depend_on => .{ .value = .depend_on },
         .relocate => .{ .value = .relocate, .input = .relocate },
         .trusted_opaque_move => .{
@@ -330,6 +331,7 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         .read_reference,
         .establish_storage,
         .retire_storage,
+        .trusted_opaque_borrow,
         .restrict_reference,
         .depend_on,
         .execution_lend,
