@@ -5796,6 +5796,51 @@ test "compositional Virtual invalidation survives an empty implementation" {
     });
 }
 
+test "compositional isolated entry checks module authority through calls and cleanup" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Callback() -> (.result: CInt): CFunctionPointer(.isolated = true)
+        \\number :: CInt = 42
+        \\constant: CInt = 7
+        \\Item := (.field: CInt)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () { number = 0 })
+        \\helper := () -> (.result: CInt) { result = number }
+    ;
+    const main =
+        \\main := () -> () {
+        \\    ordinary ::= helper()
+        \\    callback ::= Callback(.function = worker)
+        \\}
+    ;
+    const worker = prefix ++ "\nworker := () -> (.result: CInt): CFunction {\n";
+    _ = try environment.check(.{
+        .name = "isolated_constant",
+        .files = &.{.{ .path = "main.rg", .code = worker ++ "    result = constant\n}\n" ++ main }},
+    });
+    _ = try environment.check(.{
+        .name = "isolated_shared_helper",
+        .files = &.{.{ .path = "main.rg", .code = worker ++ "    result = helper()\n}\n" ++ main }},
+        .diagnostic = .{ .message = "isolated callback cannot read mutable global storage 'number'" },
+    });
+    _ = try environment.check(.{
+        .name = "isolated_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = worker ++ "    item ::= Item(7)\n    result = constant\n}\n" ++ main }},
+        .diagnostic = .{ .message = "isolated callback cannot write mutable global storage 'number'" },
+    });
+    _ = try environment.check(.{
+        .name = "isolated_foreign_access_bound",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\_absolute(.value: CInt) -> (.result: CInt): CFunction(.symbol = "abs") where { no_access() }
+            \\worker := () -> (.result: CInt): CFunction {
+            \\    storage ::= ForeignFunctionInterface()
+            \\    result = _absolute(.value = 7, .ffi = $&storage)
+            \\}
+        ++ "\n" ++ main }},
+        .diagnostic = .{ .message = "isolated callback cannot access foreign or unresolved functions" },
+    });
+}
+
 test "compositional module scalar updates preserve destructor execution and RHS obligations" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

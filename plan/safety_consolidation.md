@@ -379,9 +379,10 @@ A successful local test cannot establish equivalence through aliases or erasure.
   proof invalidation and codegen annotations consistent with the new
   checker. Recheck persistent sessions after failed submissions and edits.
 - Direct accesses to literal-initialized module scalars rely on stable
-  occupancy and the current rejection of isolated execution boundaries.
-  Before permitting module borrows or concurrent entry, represent their
-  shared access effects explicitly, including accesses in destructors.
+  occupancy. Closed isolated callbacks must discharge the same effects
+  as sequential roots without ambient authority over mutable globals.
+  Keep module borrows and changes of grant unsupported until the graph
+  can track their temporal extent.
 
 ## Release evidence
 

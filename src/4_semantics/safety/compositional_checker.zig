@@ -3,6 +3,7 @@ const std = @import("std");
 const Graph = @import("../global/graph.zig");
 const Diagnostics = @import("../../1_base/diagnostic.zig").Diagnostics;
 const reachability = @import("../global/reachability.zig");
+const once = @import("../global/once_verify.zig");
 const Reduced = @import("relocation_effects.zig").ReducedRelocations;
 const Cancellation = @import("../../1_base/cancellation.zig").Token;
 
@@ -45,18 +46,46 @@ pub const Checker = struct {
         defer self.publisher.annotations = null;
         var unit = try reachability.dependencyUnit(self.allocator, self.graph, roots);
         defer unit.deinit();
+        // A function address introduces a second execution root even if
+        // the constructing caller never invokes it. Verify the same cached
+        // graph under each entry's grants before erasing the target.
+        var isolated: std.AutoArrayHashMapUnmanaged(Graph.GlobalFunctionId, void) = .empty;
+        defer isolated.deinit(self.allocator);
+        var nodes = unit.nodes.keyIterator();
+        while (nodes.next()) |site| {
+            const node = self.graph.node(site.*);
+            if (node.content != .function_address) continue;
+            const prototype = once.isolatedPrototype(self.graph, node.ty) orelse return self.reject(node.source, "this callback type");
+            if (self.graph.function(prototype).declared_access != null)
+                return self.reject(node.source, "this callback contract");
+            const entry = try isolated.getOrPut(self.allocator, node.content.function_address);
+            if (!entry.found_existing) try once.verifyCallback(self.allocator, self.graph, self.diagnostics, site.*);
+        }
         var functions = unit.values.keyIterator();
         while (functions.next()) |id| {
             const function = self.graph.function(id.*);
-            if ((function.flags.is_c_abi and function.flags.has_declared_body) or function.flags.is_c_function_pointer or
-                function.flags.is_isolated_callback or function.flags.is_comptime_host_entry)
+            if ((function.flags.is_c_abi and function.flags.has_declared_body and !isolated.contains(id.*)) or
+                function.flags.is_c_function_pointer or function.flags.is_isolated_callback or function.flags.is_comptime_host_entry)
                 return self.reject(self.graph.declaration(function.declaration).source, "external or isolated execution boundaries");
         }
+        try self.checkEntries(isolated.keys(), .isolated);
+        try self.checkEntries(roots, .sequential);
+        var descriptors = unit.virtualizes.keyIterator();
+        while (descriptors.next()) |id| {
+            const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
+            self.publisher.checkErasedRequirements(descriptor) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.UnsupportedVirtual => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
+            };
+        }
+    }
+
+    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: enum { sequential, isolated }) !void {
         for (roots) |id| {
             try self.cancellation.check();
             const function = self.graph.function(id);
             const source = self.graph.declaration(function.declaration).source;
-            if (function.input.len != 0 or function.safety_primitive != .none or function.flags.is_c_abi)
+            if (function.input.len != 0 or function.safety_primitive != .none or function.flags.is_c_abi != (execution == .isolated))
                 return self.reject(source, "external entry arguments or primitive entries");
             const publication = self.publisher.inferFlow(id) catch |err| {
                 const failure: Reduced.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
@@ -127,11 +156,19 @@ pub const Checker = struct {
                 });
             };
             if (publication.inputs.len != 0) return error.InvalidClosedEffectInterface;
-            // This closed sequential execution owns module storage.
-            // Isolated and external entries are rejected above.
+            // Only a sequential entry has ambient module authority.
             for (publication.effects.effects.items) |*effect| {
                 for (effect.checks.items) |check| {
-                    if (effect.moduleRequirement(check) != null) continue;
+                    if (effect.moduleRequirement(check)) |permission| {
+                        if (execution == .sequential) continue;
+                        const binding = self.graph.binding(@enumFromInt(permission.region));
+                        const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, source);
+                        try self.diagnostics.add(location, .semantic, "isolated callback cannot {s} mutable global storage '{s}'", .{
+                            if (permission.kind == .authority) @as([]const u8, "write") else "read",
+                            self.graph.text(binding.name),
+                        });
+                        return error.Reported;
+                    }
                     if (check.origin) |diagnostic| {
                         const site = publication.diagnostic_sites[@intFromEnum(diagnostic)];
                         const failure = site.operation orelse site.call;
@@ -162,14 +199,6 @@ pub const Checker = struct {
             }
             self.stats.functions += 1;
             self.stats.alternatives += publication.effects.effects.items.len;
-        }
-        var descriptors = unit.virtualizes.keyIterator();
-        while (descriptors.next()) |id| {
-            const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
-            self.publisher.checkErasedRequirements(descriptor) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.UnsupportedVirtual => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
-            };
         }
     }
 

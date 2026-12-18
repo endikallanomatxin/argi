@@ -210,7 +210,14 @@ pub const ReducedRelocations = struct {
                 return error.UnsupportedBody;
             const input = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
-            if (signature.flags.is_c_abi) return self.foreignFlow(signature, input, results);
+            if (signature.flags.is_c_abi) {
+                if (!signature.flags.has_declared_body) return self.foreignFlow(signature, input, results);
+                // Closed Argi bodies use ordinary flow. Imported functions
+                // have no such proof and still need an explicit contract.
+                if (signature.declared_access != null or signature.flags.is_c_function_pointer or input.len != 0)
+                    return error.UnsupportedForeign;
+                for (results) |result| if (!plainScalar(graph, graph.binding(result).ty)) return error.UnsupportedForeign;
+            }
             for (results) |result| {
                 const ty = graph.binding(result).ty;
                 if (!value_shape.transport(graph, ty).carriesState() and valueFact(graph, ty) == null)
@@ -2585,8 +2592,8 @@ pub const ReducedRelocations = struct {
 
         // A literal-initialized module scalar is occupied throughout execution.
         // This permits direct value access only. Its address has no lexical
-        // region and cannot be passed as a reference. Isolated execution
-        // remains rejected at the unit boundary.
+        // region and cannot be passed as a reference. Mutable accesses
+        // still require a grant from the execution consuming the summary.
         fn staticScalar(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) bool {
             const binding = graph.binding(id);
             if (binding.deferred_initialization or !plainScalar(graph, binding.ty)) return false;
@@ -3499,6 +3506,7 @@ pub const ReducedRelocations = struct {
             const value = value_shape.Value.fromType(graph, ty);
             if (value.requires_custody or value.observesStorage()) return null;
             if (@import("../global/types.zig").isBuiltin(graph, ty, .Bool)) return .boolean;
+            if (@import("../global/c_abi.zig").isFunctionPointer(graph, ty)) return .initialization;
             if (value_shape.plainBinaryChoice(graph, ty) != null) return .choice_tag;
             if (!value_shape.isPlainValue(graph, ty)) return null;
             return .initialization;
@@ -3962,7 +3970,7 @@ pub const ReducedRelocations = struct {
                 const ty = node.ty orelse return error.UnsupportedBody;
                 if (valueFact(graph, ty) == null) return error.UnsupportedBody;
                 switch (node.content) {
-                    .int_literal, .float_literal, .bool_literal, .char_literal => {},
+                    .int_literal, .float_literal, .bool_literal, .char_literal, .function_address => {},
                     .move_value => {
                         const binding = try moveBinding(graph, site);
                         const coordinate = locals.get(binding) orelse return error.UnsupportedBody;

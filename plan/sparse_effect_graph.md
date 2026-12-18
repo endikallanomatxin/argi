@@ -34,6 +34,14 @@ the ordinary ordered checks for this requirement, including on paths
 that never return. Repeated demands can collapse while the execution's
 grant is invariant. The closed sequential root supplies the grant.
 
+Taking an isolated callback address establishes a separate entry, even
+when the constructing execution never calls it. Verify repeated invocation
+and isolation at that boundary, then discharge the ordinary body summary
+without ambient module authority. A helper or destructor shared with the
+sequential entry keeps its requirements in both contexts. This covers
+address formation for closed bodies with scalar or void results. Indirect
+invocation and external inputs still need an explicit account of grants.
+
 The current erased access contract only accounts for argument regions.
 Reject a hidden module requirement there. Before permitting an execution
 that can suspend or return these grants, bind them to reaching versions

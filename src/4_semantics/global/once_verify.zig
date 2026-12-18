@@ -101,6 +101,34 @@ pub fn verify(
 
 const cleanup_activation = @import("../safety/cleanup_activation.zig");
 
+pub fn isolatedPrototype(graph: *const graph_mod.GlobalSemanticGraph, ty: ?graph_mod.GlobalTypeId) ?graph_mod.GlobalFunctionId {
+    const semantic = graph.resolvedSemanticType(ty orelse return null) orelse return null;
+    if (semantic != .nominal) return null;
+    const definition = graph.typeDefinition(semantic.nominal);
+    if (definition.struct_layout != .c_function_pointer) return null;
+    const id = definition.function_id orelse return null;
+    return if (graph.function(id).flags.is_isolated_callback) id else null;
+}
+
+/// A foreign holder may invoke an address repeatedly. Its once-use state
+/// and active calls are independent of the constructing execution.
+pub fn verifyCallback(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, diagnostics: *diagnostics_mod.Diagnostics, site: graph_mod.GlobalNodeId) !void {
+    const node = graph.node(site);
+    var state = State{
+        .allocator = allocator,
+        .graph = graph,
+        .diagnostics = diagnostics,
+        .seen_once = Uses.init(allocator),
+        .active_functions = std.AutoHashMap(graph_mod.GlobalFunctionId, void).init(allocator),
+        .callback_source = site,
+        .isolation_source = if (isolatedPrototype(graph, node.ty) != null) site else null,
+    };
+    defer state.seen_once.deinit();
+    defer state.active_functions.deinit();
+    try state.walkCall(site, node.content.function_address);
+    if (state.had_error) return error.Reported;
+}
+
 const State = struct {
     allocator: std.mem.Allocator,
     graph: *const graph_mod.GlobalSemanticGraph,
@@ -192,26 +220,12 @@ const State = struct {
                     try self.isolationError(origin, "indirect or unresolved calls");
                     return;
                 }
-                // A foreign holder can invoke the address arbitrarily often.
-                // Check the complete reachable body without consuming the
-                // enclosing entrypoint's once-use state.
-                if (self.callback_source == null) {
-                    const outer = self.seen_once;
-                    const outer_active = self.active_functions;
-                    self.seen_once = Uses.init(self.allocator);
-                    self.active_functions = std.AutoHashMap(graph_mod.GlobalFunctionId, void).init(self.allocator);
-                    defer {
-                        self.seen_once.deinit();
-                        self.seen_once = outer;
-                        self.active_functions.deinit();
-                        self.active_functions = outer_active;
-                    }
-                    self.callback_source = node_id;
-                    defer self.callback_source = null;
-                    if (self.isIsolatedCallback(node.ty)) self.isolation_source = node_id;
-                    defer self.isolation_source = null;
+                // Isolated targets have their own execution root. Safety
+                // verifies each once, including units without a program entry.
+                if (isolatedPrototype(self.graph, node.ty) != null) return;
+                if (self.callback_source != null) {
                     try self.walkCall(node_id, callee);
-                } else try self.walkCall(node_id, callee);
+                } else try verifyCallback(self.allocator, self.graph, self.diagnostics, node_id);
             },
             .binding_use => |binding| try self.checkGlobalBinding(binding),
             .declaration,
@@ -389,14 +403,6 @@ const State = struct {
             if (field.deinit_fn) |callee| try self.walkCall(origin, callee);
             try self.walkCleanupFields(origin, field.fields);
         }
-    }
-
-    fn isIsolatedCallback(self: *const State, ty: ?graph_mod.GlobalTypeId) bool {
-        const semantic = self.graph.resolvedSemanticType(ty orelse return false) orelse return false;
-        if (semantic != .nominal) return false;
-        const definition = self.graph.typeDefinition(semantic.nominal);
-        if (definition.struct_layout != .c_function_pointer) return false;
-        return self.graph.function(definition.function_id orelse return false).flags.is_isolated_callback;
     }
 
     fn checkGlobalBinding(self: *State, binding: graph_mod.GlobalBindingId) !void {
