@@ -5926,6 +5926,52 @@ test "compositional cleanup follows custody when a helper refills its first sour
     }, .{}));
 }
 
+test "compositional owner views preserve independent permissions and cleanup" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Resource := (.number: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Resource) (
+        \\    .deinit = (.self: $&Resource) -> () { drops = drops + self&.number }
+        \\)
+        \\inspect := (.source: &Resource) -> (.n: Int32) { n = source&.number }
+        \\update := (.destination: $&Resource) -> () { destination&.number = 42 }
+    ;
+    inline for (.{ true, false }) |read_first| {
+        const signature = if (read_first) ".source: &Resource, .target: $&Resource" else ".target: $&Resource, .source: &Resource";
+        const actuals = if (read_first) "&item, $&item" else "$&item, &item";
+        const code = prefix ++ "\nuse_views := (" ++ signature ++ ") -> () {\n" ++
+            \\    if source&.number == 7 { update(target) }
+            \\}
+            \\main := () -> (.status_code: Int32) {
+            \\    {
+            \\        item :: Resource = (.number = 7)
+        ++ "\n        use_views(" ++ actuals ++ ")\n" ++
+            \\        observed ::= inspect(&item)
+            \\    }
+            \\    status_code = drops
+            \\}
+        ;
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = if (read_first) "read_view_first" else "write_view_first",
+            .files = &.{.{ .path = "main.rg", .code = code }},
+        }, .{}));
+    }
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "constant_owner_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\main := () -> (.status_code: Int32) {
+            \\    {
+            \\        item: Resource = (.number = 7)
+            \\        observed ::= inspect(&item)
+            \\    }
+            \\    status_code = drops
+            \\}
+        }},
+    }, .{}));
+}
+
 test "compositional saved borrows retain their own generations across an owner transfer" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

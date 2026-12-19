@@ -71,13 +71,23 @@ occupancy, an RHS read precedes the write check. A grant supplied by the
 callee can authorize its continuation. It cannot authorize an argument
 already evaluated. This test assumes an authorized grant transition.
 
-Before admitting execution loans, replace any temporary grant produced
-from pointer mutability alone with a restriction of the reaching grant.
-A readonly view must leave the owner's grant intact and a writable view
-cannot restore suspended authority. Cleanup also needs the right to run
-the destructor. Check both cases with a conflicting outstanding loan and
-with a different receipt completing first. The graph test does not prove
-receipt authenticity, handoff or restoration.
+A lexical owner starts with disposal authority even when declared
+constant. Binding a reference restricts what the formal can do with
+the reaching grant. A readonly formal receives no write grant and must
+preserve that port on normal return. A writable formal receives only
+the reaching grant. Multiple views can therefore disagree about
+mutability while sharing one custody obligation. Moving or destroying
+an occupied owner requires write authority even for an empty destructor.
+Inactive cleanup does not demand that authority.
+
+The graph test `compositional binding withholds` covers independent read
+and write grants. The frontend test `compositional owner views` exercises
+both argument orders and automatic cleanup. Neither establishes the
+authenticity of an execution receipt. A private temporary opened for a
+by-value argument still assumes exclusive access. Before supporting
+outstanding loans across such calls, prove that the source can hand off
+the value and that only matching completion restores access. Exercise
+a conflicting loan through cleanup and completion of an unrelated receipt.
 
 ### What the current binding proves
 

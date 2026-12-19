@@ -10540,3 +10540,40 @@ test "compositional fixed and stored selections check reaching grants across a c
         }
     }
 }
+
+test "compositional binding withholds a view's write grant without modifying the place" {
+    const a = std.testing.allocator;
+    const grant: Property = .{ .region = 0, .kind = .authority };
+    const read: Property = .{ .region = 0, .kind = .read_authority };
+    const ports = [_]Property{ grant, read };
+    var caller = try EffectSummary.publishIdentity(a, &ports);
+    defer caller.deinit(a);
+    const denied: DiagnosticId = @enumFromInt(0);
+    for ([_]Property{ read, grant }) |demand| {
+        var stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+            .operation = .{ .property = .{ .target = demand, .action = .{ .require = true } } },
+            .diagnostic = denied,
+        }} };
+        var body = try EffectSummary.publishInstructions(a, &ports, &stream);
+        defer body.deinit(a);
+        for ([_]bool{ false, true }) |mutable| {
+            const call: EffectSummary.CallTransition = .{
+                .coordinates = &.{ if (mutable) 0 else EffectSummary.absent_input, 1 },
+                .origins = &.{},
+                .input_count = ports.len,
+            };
+            var result = try call.apply(a, &caller, &body);
+            defer result.deinit(a);
+            for (0..4) |flags| {
+                const writable = flags & 1 != 0;
+                const readable = flags & 2 != 0;
+                const input = [_]EffectSummary.Value{ .{ .boolean = writable }, .{ .boolean = readable } };
+                var output: [ports.len]EffectSummary.Value = undefined;
+                const permitted = if (demand.kind == .authority) mutable and writable else readable;
+                const expected: EffectSummary.Outcome = if (permitted) .normal else .{ .failure = denied };
+                try std.testing.expectEqualDeep(expected, try result.executeChecked(a, &.{ 0, 0 }, &input, &output, 1));
+                if (permitted) try std.testing.expectEqualDeep(input, output);
+            }
+        }
+    }
+}
