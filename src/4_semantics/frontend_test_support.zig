@@ -6513,3 +6513,68 @@ test "compositional isolated entry checks unused pointer fields before reducing 
         .diagnostic = .{ .message = "compositional safety does not yet support this foreign signature or access contract" },
     });
 }
+
+test "compositional worker input requires a handoff even when the buffer is unused" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/execution_access.rg")) break candidate;
+    } else return error.MissingExecutionAccess;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{
+        original,
+        \\
+        \\WorkerPayload := (.value: $&Int32)
+        \\WorkerAddress(.invocation: _ExecutionInvocation) -> (): CFunctionPointer(.isolated = true)
+        \\probe_worker := (.invocation: _ExecutionInvocation) -> (): CFunction {
+        \\    anchor: UInt8 = 0
+        \\    root ::= erase_reference#(UInt8)(.base = &anchor)
+        \\    slot ::= _execution_input#(WorkerPayload)(.invocation = invocation, .anchor = root)
+        \\}
+        \\probe_entry := () -> () { entry ::= WorkerAddress(.function = probe_worker) }
+        \\
+        ,
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    _ = try environment.check(.{
+        .name = "unbound_worker_input",
+        .files = &.{.{ .path = "main.rg", .code = "main := () -> () { probe_entry() }" }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "worker input without a verified execution handoff" },
+    });
+}
+
+test "compositional worker payload copies retain the selected referent through ordinary calls" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Payload := (.first: &Int32, .second: &Int32)
+        \\read := (.input: Payload) -> (.result: Int32) { result = input.second& }
+        \\worker := (.slot: &Payload) -> (.result: Int32) {
+        \\    snapshot ::= slot&
+        \\    result = read(snapshot)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    missing :: Int32
+        \\    live: Int32 = 42
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "live_captured_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    payload: Payload = (.first = &missing, .second = &live)
+            \\    status_code = worker(&payload)
+            \\}
+        }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "vacant_captured_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    payload: Payload = (.first = &live, .second = &missing)
+            \\    status_code = worker(&payload)
+            \\}
+        }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}

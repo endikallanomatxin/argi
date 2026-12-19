@@ -31,6 +31,7 @@ pub const ReducedRelocations = struct {
         pub const write_backing_step = std.math.maxInt(u32) - 12;
         pub const choice_payload_step = std.math.maxInt(u32) - 13;
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
+        pub const execution_required_step = std.math.maxInt(u32) - 29;
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
@@ -103,12 +104,13 @@ pub const ReducedRelocations = struct {
 
     const Cache = std.AutoHashMapUnmanaged(*const relocation.RelocationSummary, *ReducedRelocations);
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedExecution, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
+            error.UnsupportedExecution => error.UnsupportedExecution,
             error.UnsupportedCleanup => error.UnsupportedCleanup,
             error.UnsupportedReplacement => error.UnsupportedReplacement,
             error.UnsupportedVirtual => error.UnsupportedVirtual,
@@ -280,9 +282,20 @@ pub const ReducedRelocations = struct {
             defer body_nodes.deinit();
             var traversed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
             defer traversed.deinit(allocator);
+            var ingress: ?Graph.GlobalBindingId = null;
             var field_nodes = body_nodes.keyIterator();
             while (field_nodes.next()) |site| {
                 const node = graph.node(site.*);
+                if (signature.flags.is_c_abi and node.content == .binding_declaration) {
+                    const binding = node.content.binding_declaration;
+                    const value = graph.binding(binding).initialization orelse continue;
+                    const call = checkedObservationCall(graph, callProjection(graph, value).site) orelse continue;
+                    if (graph.function(call.callee).safety_primitive != .execution_input) continue;
+                    if (ingress != null or value_shape.describe(graph, graph.binding(binding).ty) != .reference)
+                        return error.UnsupportedExecution;
+                    ingress = binding;
+                    continue;
+                }
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
                     if (call.callee_value == null)
@@ -299,7 +312,7 @@ pub const ReducedRelocations = struct {
                     const source = if (handle == .address_of) graph.node(handle.address_of).content else handle;
                     if (source == .binding_use) try traversed.put(allocator, source.binding_use, {});
                 }
-                if (node.content != .struct_field_access) continue;
+                if (node.content != .struct_field_access and node.content != .dereference) continue;
                 const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
                 if (!leaf.observesStorage() and !value_shape.containsObservation(graph, node.ty.?) and !value_shape.containsCustody(graph, node.ty.?)) continue;
                 const receiver = graph.node(try peelFields(graph, site.*, null)).content;
@@ -308,7 +321,23 @@ pub const ReducedRelocations = struct {
                 if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
             }
 
-            for (input) |binding| {
+            // The typed buffer is an extra symbolic parameter. The native
+            // invocation contains no storage rights. Bind those separately
+            // and require a handoff even if no payload field is read.
+            if (ingress) |binding| {
+                const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
+                next_region += 1;
+                for ([1]Property{.{ .region = region, .kind = .execution_receipt }} ++ referentPorts(region)) |property| {
+                    try ports.append(allocator, property);
+                    try boundary.append(allocator, .{ .binding = binding, .property = property });
+                }
+            }
+
+            const value_inputs = if (ingress) |binding|
+                try std.mem.concat(paths.allocator(), Graph.GlobalBindingId, &.{ input, &.{binding} })
+            else
+                input;
+            for (value_inputs) |binding| {
                 const ty = graph.binding(binding).ty;
                 const input_transport = value_shape.transport(graph, ty);
                 const owner = input_transport.movesOwner();
@@ -615,6 +644,10 @@ pub const ReducedRelocations = struct {
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
+                if (ingress == node.binding_declaration) {
+                    if (mutated.contains(node.binding_declaration) or addressed.contains(node.binding_declaration)) return error.UnsupportedExecution;
+                    continue;
+                }
                 const shape = value_shape.describe(graph, binding.ty);
                 const binding_transport = value_shape.transport(graph, binding.ty);
                 const borrowed_record = binding_transport.copiesObservations() and shape == .record;
@@ -1141,6 +1174,7 @@ pub const ReducedRelocations = struct {
                             var selected_origins: std.ArrayList(?Property) = .empty;
                             defer selected_origins.deinit(allocator);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
+                                if (formal.property.kind == .execution_receipt) return error.UnsupportedExecution;
                                 const formal_name = graph.binding(formal.binding).name;
                                 var selection = formal;
                                 const argument = argument: {
@@ -1662,6 +1696,25 @@ pub const ReducedRelocations = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
+                                if (transfer.value == .execution_input) {
+                                    const binding = ingress orelse return error.UnsupportedExecution;
+                                    if (node != .binding_declaration or node.binding_declaration != binding) return error.UnsupportedExecution;
+                                    const arguments = try selectedCallArguments(graph, call.input, function_info.input);
+                                    if (arguments.len != 2 or input.len != 1) return error.UnsupportedExecution;
+                                    const invocation = graph.node(arguments[0].value).content;
+                                    if (invocation != .binding_use or invocation.binding_use != input[0] or mutated.contains(input[0]) or addressed.contains(input[0]))
+                                        return error.UnsupportedExecution;
+                                    var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer reads.deinit(allocator);
+                                    const receipt = findValuePort(boundary.items, binding, &.{}, .execution_receipt) orelse return error.InvalidInterface;
+                                    try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.execution_required_step, .{
+                                        .target = receipt.property,
+                                        .action = .{ .require_available = true },
+                                    });
+                                    _ = try observeReference(allocator, graph, boundary.items, &snapshots, arguments[1].value, statement, &sites, &reads);
+                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                    continue;
+                                }
                                 if (transfer.value == .depend_on or transfer.value == .restrict_reference) {
                                     const update = write orelse return error.UnsupportedBody;
                                     const target = ports.items[update.target];
@@ -2861,6 +2914,14 @@ pub const ReducedRelocations = struct {
             return relocation.forwardedBinding(graph, node.move_value);
         }
 
+        fn referentPorts(region: u32) [semantics.regionPorts(0).len + 3]Property {
+            return semantics.regionPorts(region) ++ [3]Property{
+                .{ .region = region, .kind = .generation_snapshot },
+                .{ .region = region, .kind = .read_authority },
+                .{ .region = region, .kind = .backing_valid },
+            };
+        }
+
         fn appendValuePorts(
             graph: *const Graph.GlobalSemanticGraph,
             allocator: std.mem.Allocator,
@@ -2961,11 +3022,7 @@ pub const ReducedRelocations = struct {
                         return false;
                     }
                     const observation = referencePorts(region);
-                    const referent = semantics.regionPorts(region) ++ [3]Property{
-                        .{ .region = region, .kind = .generation_snapshot },
-                        .{ .region = region, .kind = .read_authority },
-                        .{ .region = region, .kind = .backing_valid },
-                    };
+                    const referent = referentPorts(region);
                     // A replaceable field stores the observation itself. The
                     // referent of its entry value need not survive a write.
                     const stored = referent ++ [1]Property{observation[0]};
@@ -3145,7 +3202,7 @@ pub const ReducedRelocations = struct {
                         try requireObservationAccess(allocator, reference, expression, .address, sites, reads);
                     }
                 },
-                .struct_field_access => {
+                .dereference, .struct_field_access => {
                     if (!value_shape.Value.fromType(graph, ty).observesStorage()) {
                         const base = graph.node(try peelFields(graph, expression, null));
                         if ((base.content != .binding_use and base.content != .dereference) or
@@ -5225,7 +5282,7 @@ pub const ReducedRelocations = struct {
             if (callee.output.len != 1) return null;
             switch (registry.forPrimitive(callee.safety_primitive).value) {
                 .reference_view => if (registry.preservesReferenceStorage(graph, callee)) return null,
-                .depend_on, .restrict_reference, .inherited_reference, .inherited_storage, .fresh_storage, .selected_storage, .opaque_move_out => {},
+                .execution_input, .depend_on, .restrict_reference, .inherited_reference, .inherited_storage, .fresh_storage, .selected_storage, .opaque_move_out => {},
                 else => return null,
             }
             return node.function_call;

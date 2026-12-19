@@ -142,6 +142,7 @@ pub const Checker = struct {
                 const reason = Reduced.unsupportedFlow(err) orelse return err;
                 return self.reject(failure_source, switch (reason) {
                     error.UnsupportedBody => "the effects in this function body",
+                    error.UnsupportedExecution => "worker input without a verified execution handoff",
                     error.UnsupportedCleanup => "the reachable cleanup effects",
                     error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                     error.UnsupportedVirtual => "this Virtual dispatch or contract",
@@ -158,6 +159,8 @@ pub const Checker = struct {
             // The native caller can choose any data. Check every reachable
             // alternative, including failures on paths without a normal exit.
             for (publication.inputs) |port| {
+                if (port.property.kind == .execution_receipt)
+                    return self.reject(source, "worker input without a verified execution handoff");
                 if (execution != .isolated or !port.property.kind.isControl())
                     return self.reject(source, "storage requirements at this execution boundary");
             }

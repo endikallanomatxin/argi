@@ -111,14 +111,32 @@ without granting ambient module access. The frontend tests exercise
 native records, a nested unused raw pointer, conditional global access
 and helper calls.
 
-After this change both concurrency 01 and 06X reach `_execution_input`
-at `future.rg:25` in the single-worker Debug object probes. Neither yet
-tests the conflict at the caller. The invocation record transports native
-data. Its bits cannot justify a reference to the worker buffer. Bind the
-typed worker input to the captured argument snapshot at submission,
-keeping buffer lifetime separate from the generations and grants of
-its referenced places. Check the same worker with different actual
-aliases and reject invocation data without a matching handoff.
+The worker buffer enters the graph as a hidden reference parameter.
+Its receipt is required even if no field is read. The declaration checks
+the invocation operand and the anchor. Its typed contents use the same
+projection path as copying a record through an ordinary reference.
+The two `compositional worker` tests check that an unbound callback
+cannot obtain the buffer and that a copied record preserves which field
+selects a vacant referent. The latter runs through ordinary functions.
+
+In single-worker Debug object probes, concurrency 01 and 06X now pass
+the buffer load and stop at `future.rg:27`. Both remain blocked before
+the conflict at the caller. The other fourteen probes in the December
+20 rerun retain their first result.
+
+The semantic graph lowers `invoke` to a value sequence that prepares an
+argument record and calls through its projected fields. Lower the sequence
+in evaluation order, preserving the result across trailing cleanup. A
+result also present in the statement list must run once. Compare direct
+calls, packed calls and wrappers, including failure before return.
+
+Publication retains a worker requirement. Ordinary calls and isolated
+entry checks cannot supply it. Binding at submission still needs to
+connect the selected worker to its actual input snapshot and receipt.
+Prove the buffer lifetime through callback return, including the anchor
+after ingress. Keep it separate from generations and grants of captured
+places. Reject unbound, mismatched and repeated handoffs. Passing a
+receipt availability check alone cannot authorize an invocation.
 
 ### What the current binding proves
 
