@@ -147,7 +147,11 @@ pub const Environment = struct {
             try std.testing.expectEqual(@as(usize, 0), diagnostics.list.items.len);
             try std.testing.expect(pipeline.safety_ctx != null);
         }
-        if (check_graph) |inspect| try inspect(graph orelse return error.MissingGraph);
+        if (check_graph) |inspect| {
+            // A rejected entry can still have a completed semantic graph.
+            if (pipeline.safety_ctx == null or pipeline.global_graph == null) return error.MissingGraph;
+            try inspect(&pipeline.global_graph.?);
+        }
         if (execution) |request| {
             const checked = graph orelse return error.MissingExecutionGraph;
             const entry = for (checked.functions.items, 0..) |function, index| {
@@ -6721,4 +6725,97 @@ test "compositional private moves through results keep mixed record fields toget
             .diagnostic = .{ .message = "cannot read an uninitialized value" },
         });
     }
+}
+
+test "compositional worker publication initializes only the invocation output" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/execution_access.rg")) break candidate;
+    } else return error.MissingExecutionAccess;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{
+        original,
+        \\
+        \\PublishAddress(.invocation: _ExecutionInvocation) -> (): CFunctionPointer(.isolated = true)
+        \\publish_entry := () -> () { entry ::= PublishAddress(.function = publish_worker) }
+        \\publish_worker := (.invocation: _ExecutionInvocation) -> (): CFunction {
+        \\    anchor: UInt8 = 0
+        \\    root ::= erase_reference#(UInt8)(.base = &anchor)
+        \\    slot ::= _execution_input#(Int32)(.invocation = invocation, .anchor = root)
+        \\    value: Int32 = 42
+        \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
+        \\}
+        \\
+        ,
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    _ = try environment.check(.{
+        .name = "worker_output",
+        .files = &.{.{ .path = "main.rg", .code = "main := () -> () { publish_entry() }" }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "worker input without a verified execution handoff" },
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                defer publisher.deinit();
+                for (graph.functions.items, 0..) |function, index| {
+                    if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "publish_worker")) continue;
+                    const flow = try publisher.inferFlow(@enumFromInt(index));
+                    try std.testing.expect(flow.execution_output_type != null);
+                    const invocation = graph.binding_refs.items[function.input_bindings.start];
+                    const effect = &flow.effects.effects.items[0];
+                    const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                    const alloc = std.testing.allocator;
+                    const mapping = try alloc.alloc(u32, flow.inputs.len);
+                    defer alloc.free(mapping);
+                    const entry = try alloc.alloc(Effect.Value, flow.inputs.len);
+                    defer alloc.free(entry);
+                    const exit = try alloc.alloc(Effect.Value, flow.inputs.len);
+                    defer alloc.free(exit);
+                    var destination: ?usize = null;
+                    for (flow.inputs, 0..) |port, i| {
+                        const output = port.binding == invocation;
+                        mapping[i] = port.property.region;
+                        entry[i] = switch (port.property.kind) {
+                            .execution_receipt => .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } },
+                            .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = mapping[i] } },
+                            .custody => .{ .custody = null },
+                            .occupancy => blk: {
+                                if (output) destination = i;
+                                break :blk .{ .boolean = !output };
+                            },
+                            .authority, .read_authority, .backing_valid => .{ .boolean = true },
+                            else => return error.UnexpectedWorkerPort,
+                        };
+                    }
+                    try std.testing.expectEqual(Effect.Outcome.normal, try effect.executeChecked(alloc, mapping, entry, exit, 1));
+                    entry[destination orelse return error.MissingOutput].boolean = true;
+                    try std.testing.expectEqualDeep(entry, exit);
+                    try std.testing.expect(try effect.executeChecked(alloc, mapping, entry, exit, 2) == .failure);
+                    entry[destination.?].boolean = false;
+                    var denied: usize = 0;
+                    for (flow.inputs, 0..) |port, i| {
+                        if (port.binding != invocation and port.property.kind != .execution_receipt) continue;
+                        const saved = entry[i];
+                        defer entry[i] = saved;
+                        entry[i] = switch (port.property.kind) {
+                            .execution_receipt => .absent_receipt,
+                            .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = 99 } },
+                            .authority, .backing_valid => .{ .boolean = false },
+                            else => continue,
+                        };
+                        try std.testing.expect(try effect.executeChecked(alloc, mapping, entry, exit, 2) == .failure);
+                        denied += 1;
+                    }
+                    try std.testing.expectEqual(4, denied);
+                    return;
+                }
+                return error.MissingWorker;
+            }
+        }.check,
+    });
 }

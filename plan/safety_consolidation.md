@@ -144,13 +144,26 @@ The `compositional private` tests exercise packed invocation, field moves,
 conditional consumption, reuse and a mixed record returned by a call.
 Keep checking stale referents independently of slot occupancy.
 
+The trusted core boundary now includes the existing
+`_initialize_task_output` operation. Its body checks layout and performs
+the native move. The adapter must supply aligned, disjoint buffers that
+remain live for the callback. The local anchor cannot establish those
+facts. No new runtime metadata is generated.
+
+The worker summary carries the plain output type and a separate place
+bound to the invocation. Publication consumes the supplied argument
+according to its ordinary lowering, requires the execution receipt, checks
+backing, generation, write access and vacancy, then sets occupancy.
+The worker test executes the inferred graph with distinct buffers and
+rejects a second write, stale generation, missing receipt, expired
+backing and denied write access. Output carrying dependencies or custody
+remains unsupported.
+
 In the December 20 single-worker Debug rerun, concurrency 01 and 06X
-pass packed invocation and stop at `execution_access.rg:69` in
-`_initialize_task_output`. The other fourteen first results are unchanged.
-Both cases still stop before checking the caller conflict. Bind output
-storage to its invocation, initialize it on the worker and expose the
-result after certified completion. The local anchor alone cannot identify
-that destination.
+reach the unbound worker entry at `future.rg:22`. The other fourteen
+first results are unchanged. Neither case reaches the caller conflict.
+At submission, match the output type and prove the slot initialized on
+every normal return before allowing withdrawal after certified completion.
 
 Publication retains a worker requirement. Ordinary calls and isolated
 entry checks cannot supply it. Binding at submission still needs to

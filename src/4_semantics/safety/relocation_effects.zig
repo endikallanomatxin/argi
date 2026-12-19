@@ -283,6 +283,7 @@ pub const ReducedRelocations = struct {
             var traversed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
             defer traversed.deinit(allocator);
             var ingress: ?Graph.GlobalBindingId = null;
+            var output_type: ?Graph.GlobalTypeId = null;
             var field_nodes = body_nodes.keyIterator();
             while (field_nodes.next()) |site| {
                 const node = graph.node(site.*);
@@ -298,6 +299,14 @@ pub const ReducedRelocations = struct {
                 }
                 if (node.content == .function_call) {
                     const call = node.content.function_call;
+                    if (call.callee_value == null and graph.function(call.callee).safety_primitive == .execution_output) {
+                        const fields = graph.function(call.callee).input;
+                        if (fields.len != 2) return error.InvalidInterface;
+                        const ty = graph.fields.items[fields.start + 1].ty;
+                        if (!value_shape.isPlainExecutionStorage(graph, ty) or (output_type != null and output_type.? != ty))
+                            return error.UnsupportedExecution;
+                        output_type = ty;
+                    }
                     if (call.callee_value == null)
                         try self.demandForwardedPointees(graph, allocator, call.input, call.callee, input, &traversed);
                 }
@@ -330,6 +339,18 @@ pub const ReducedRelocations = struct {
                 for ([1]Property{.{ .region = region, .kind = .execution_receipt }} ++ referentPorts(region)) |property| {
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });
+                }
+            }
+
+            // The output belongs to the invocation, independently of the
+            // input payload. All publication sites address the same slot.
+            if (output_type != null) {
+                if (ingress == null or input.len != 1) return error.UnsupportedExecution;
+                const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
+                next_region += 1;
+                for (referentPorts(region)) |property| {
+                    try ports.append(allocator, property);
+                    try boundary.append(allocator, .{ .binding = input[0], .property = property });
                 }
             }
 
@@ -1719,9 +1740,9 @@ pub const ReducedRelocations = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
-                                if (transfer.value == .execution_input) {
+                                if (transfer.value == .execution_input or primitive == .execution_output) {
                                     const binding = ingress orelse return error.UnsupportedExecution;
-                                    if (node != .binding_declaration or node.binding_declaration != binding) return error.UnsupportedExecution;
+                                    if (primitive == .execution_input and (node != .binding_declaration or node.binding_declaration != binding)) return error.UnsupportedExecution;
                                     const arguments = try selectedCallArguments(graph, call.input, function_info.input);
                                     if (arguments.len != 2 or input.len != 1) return error.UnsupportedExecution;
                                     const invocation = graph.node(arguments[0].value).content;
@@ -1734,7 +1755,23 @@ pub const ReducedRelocations = struct {
                                         .target = receipt.property,
                                         .action = .{ .require_available = true },
                                     });
-                                    _ = try observeReference(allocator, graph, boundary.items, &snapshots, arguments[1].value, statement, &sites, &reads);
+                                    if (primitive == .execution_input) {
+                                        _ = try observeReference(allocator, graph, boundary.items, &snapshots, arguments[1].value, statement, &sites, &reads);
+                                    } else {
+                                        if (node != .function_call or output_type == null) return error.UnsupportedExecution;
+                                        try self.lowerArgument(allocator, graph, arguments[1].value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                        const slot = findValuePort(boundary.items, input[0], &.{}, .occupancy) orelse return error.InvalidInterface;
+                                        const region = slot.property.region;
+                                        try requireObservationAccess(allocator, .{
+                                            .region = region,
+                                            .observation = .{ .region = region, .kind = .generation_snapshot },
+                                        }, statement, .backing_write, &sites, &reads);
+                                        try appendAccessCheck(allocator, &sites, &reads, statement, semantics.destination_occupancy_step, .{
+                                            .target = slot.property,
+                                            .action = .{ .require = false },
+                                        });
+                                        try reads.append(allocator, booleanWrite(slot.property, true));
+                                    }
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                     continue;
                                 }
@@ -2524,6 +2561,7 @@ pub const ReducedRelocations = struct {
             return .{
                 .effects = effects,
                 .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.keys()),
+                .execution_output_type = output_type,
                 .inputs = inputs,
                 .paths = paths,
                 .results = results,
@@ -5593,6 +5631,7 @@ pub const ReducedRelocations = struct {
         };
 
         // Indexed in the same order as every alternative's interface.
+        execution_output_type: ?@import("../global/graph.zig").GlobalTypeId = null,
         inputs: []const Port,
         paths: std.heap.ArenaAllocator,
         results: []const Graph.GlobalBindingId,

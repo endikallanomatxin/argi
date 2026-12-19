@@ -31,6 +31,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .recover_task_output_evidence, .path = "core/tasks/owned_output.rg", .name = "_recover_task_output_evidence", .signatures = &.{"#(.T: Type, .Receipt: Type)(.value: T, .receipt: &Receipt) -> (.result: T)"} },
     .{ .primitive = .require_task_output_transfer, .path = "core/tasks/future.rg", .name = "_require_task_output_transfer", .signatures = &.{"#(.T: Type, .F: Function)(.value: &T) -> ()"} },
     .{ .primitive = .execution_complete, .path = "core/memory/execution_access.rg", .name = "_execution_complete", .signatures = &.{"(.receipt: $&_ExecutionReceipt, .join: ?_ExecutionJoin = ..none) -> ()"} },
+    .{ .primitive = .execution_output, .path = "core/memory/execution_access.rg", .name = "_initialize_task_output", .signatures = &.{"#(.t: Type)(.invocation: _ExecutionInvocation, .value: t) -> ()"} },
     .{ .primitive = .execution_input, .path = "core/memory/execution_access.rg", .name = "_execution_input", .signatures = &.{"#(.t: Type)(.invocation: _ExecutionInvocation, .anchor: &Any) -> (.reference: $&t)"} },
     .{ .primitive = .prepare_storage_metadata, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_prepare_storage_metadata", .signatures = &.{"#(.t: Type)(.window: _StorageWindow) -> (.state: UIntNative)"} },
     .{ .primitive = .allocation_metadata_layout, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_allocation_metadata_layout", .signatures = &.{"#(.t: Type)() -> (.layout: _AllocationMetadataLayout)"} },
@@ -256,7 +257,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
         .execution_lend, .execution_transfer => .{ .value = .execution_lend },
         .execution_complete => .{ .value = .execution_complete },
         .execution_input => .{ .value = .execution_input },
-        .none, .recover_ordinary, .float_math, .allocation_metadata_layout, .prepare_storage_metadata, .task_input_handoff, .require_task_input_transfer, .require_task_output_transfer, .recover_task_output_evidence, .bind_task_output => .{ .value = .empty },
+        .execution_output, .none, .recover_ordinary, .float_math, .allocation_metadata_layout, .prepare_storage_metadata, .task_input_handoff, .require_task_input_transfer, .require_task_output_transfer, .recover_task_output_evidence, .bind_task_output => .{ .value = .empty },
         // Physical release identity selects an execution boundary. Language
         // consumption remains in checked allocation-owner cleanup, not raw ABI.
         .raw_released_storage => .{ .value = .empty },
@@ -319,6 +320,7 @@ const window_backing: safety.InputPath = .{ .input_index = 0, .projections = &.{
 
 pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.InputAccess {
     return switch (primitive) {
+        .execution_output => null,
         .float_math,
         .allocation_metadata_layout,
         .establish_inherited_reference,
