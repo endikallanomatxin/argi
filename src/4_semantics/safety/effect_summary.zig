@@ -1993,23 +1993,12 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
-    /// Publish one execution of an acquisition. The outcome is a value
-    /// that survives receipt consumption. Either transition can be taken
-    /// again at the next execution of the producer.
-    pub fn acquireOnInterface(self: *const EffectSummary, allocator: std.mem.Allocator, outcome: Property, receipt: Property, diagnostic: DiagnosticId) ![2]EffectSummary {
-        if (outcome.kind != .local_control or receipt.kind != .acquisition_receipt)
-            return error.InvalidProperty;
+    fn acquireOnInterface(self: *const EffectSummary, allocator: std.mem.Allocator, outcome: Property, receipt: Property, diagnostic: DiagnosticId) ![2]EffectSummary {
         var effects: [2]EffectSummary = undefined;
         var count: usize = 0;
         errdefer for (effects[0..count]) |*effect| effect.deinit(allocator);
         for ([_]bool{ false, true }) |success| {
-            const operations = [_]elementary.Instruction{
-                .{ .operation = .{ .property = .{
-                    .target = receipt,
-                    .action = if (success) .fresh else .{ .require_available = false },
-                } }, .diagnostic = diagnostic },
-                .{ .operation = .{ .property = .{ .target = outcome, .action = .{ .set = success } } } },
-            };
+            const operations = try elementary.Instruction.acquisition(outcome, receipt, diagnostic, success);
             var stream: elementary.Instruction.Cursor = .{ .remaining = &operations };
             effects[count] = try self.publishOnInterface(allocator, &stream);
             count += 1;

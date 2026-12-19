@@ -203,6 +203,20 @@ pub const Instruction = struct {
         }
     };
 
+    /// One possible outcome of an acquisition. The outcome remains
+    /// observable after the receipt is consumed. Failure issues no token.
+    pub fn acquisition(outcome: Property, receipt: Property, diagnostic: DiagnosticId, success: bool) ![2]Instruction {
+        if (outcome.kind != .local_control or receipt.kind != .acquisition_receipt)
+            return error.InvalidProperty;
+        return [_]Instruction{
+            .{ .operation = .{ .property = .{
+                .target = receipt,
+                .action = if (success) .fresh else .{ .require_available = false },
+            } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = .{ .target = outcome, .action = .{ .set = success } } } },
+        };
+    }
+
     pub const ObservationAccess = struct {
         origin: Property,
         use: union(enum) {
