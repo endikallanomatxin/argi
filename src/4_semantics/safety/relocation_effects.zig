@@ -1333,73 +1333,51 @@ pub const ReducedRelocations = struct {
                                 continuation = close_borrows.items;
                             }
                             try bindPlaces(allocator, graph, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items);
-                            if (selected_origins.items.len != 0) {
-                                const arena = edge_arena.allocator();
-                                const selected_call: EffectSummary.SelectedCall = .{
-                                    .staging = staging,
-                                    .coordinates = try arena.dupe(u32, mapping),
-                                    .origins = try arena.dupe(?Property, selected_origins.items),
-                                    .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
-                                    .continuation = try arena.dupe(effect_instruction.Instruction, continuation),
-                                    .receipt_vacancy = receipt_vacancy,
-                                    .input_count = formal_inputs.len,
-                                };
-                                for (alternatives) |*alternative| {
-                                    if (alternative.has_normal_exit) {
-                                        for (formal_inputs, 0..) |formal, port| {
-                                            if (alternative.exitPreservesEntry(port)) continue;
-                                            // The graph validates symbolic writes after binding.
-                                            // Only renewal requires additional type information.
-                                            if (formal.property.kind == .generation_snapshot and !formal.stored_observation) {
-                                                for (formal_inputs, 0..) |current, generation| {
-                                                    if (current.property.kind == .generation and current.property.region == formal.property.region and
-                                                        (selected_origins.items[generation] == null or alternative.exitRenewsObservation(generation, port))) break;
-                                                } else return error.UnsupportedBody;
-                                                continue;
-                                            }
-                                            if (formal.property.kind != .generation or selected_origins.items[port] == null or alternative.reflectsWrites(port)) continue;
-                                            if (!alternative.supportsSelectedInput(port)) return error.UnsupportedBody;
-                                            if (try isAddressPort(graph, formal)) {
-                                                for (formal_inputs, 0..) |other, backing_port| {
-                                                    if (other.property.region == formal.property.region and other.property.kind == .backing_valid and
-                                                        alternative.exitIsBooleanConstant(backing_port, false)) break;
-                                                } else return error.UnsupportedBody;
-                                                continue;
-                                            }
-                                            var ty = graph.binding(formal.binding).ty;
-                                            for (formal.projections) |step|
-                                                ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
-                                            const pointer = graph.semanticType(ty);
-                                            if (pointer != .pointer or !value_shape.isPlainValue(graph, pointer.pointer.child)) return error.UnsupportedBody;
-                                        }
-                                    }
-                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                    row.transitions.appendAssumeCapacity(.{
-                                        .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
-                                        .selected_call = selected_call,
-                                        .target = edge.destination,
-                                    });
-                                }
-                                continue;
-                            }
-                            var read_effect = if (reads.items.len == 0) null else result: {
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = reads.items };
-                                break :result try identity.publishOnInterface(allocator, &instructions);
+                            const arena = edge_arena.allocator();
+                            const call_transition: EffectSummary.CallTransition = .{
+                                .staging = staging,
+                                .coordinates = try arena.dupe(u32, mapping),
+                                .origins = try arena.dupe(?Property, selected_origins.items),
+                                .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
+                                .continuation = try arena.dupe(effect_instruction.Instruction, continuation),
+                                .receipt_vacancy = receipt_vacancy,
+                                .input_count = formal_inputs.len,
                             };
-                            defer if (read_effect) |*effect| effect.deinit(allocator);
                             for (alternatives) |*alternative| {
-                                try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                var bound = try alternative.composeCall(allocator, ports.items, mapping, if (read_effect) |*effect| effect else null, .{
-                                    .context = &context,
-                                    .resolve = DiagnosticProjection.resolve,
-                                }, formal_inputs.len, receipt_vacancy);
-                                if (continuation.len != 0) {
-                                    defer bound.deinit(allocator);
-                                    const initialized = try bound.thenAccessInstructions(allocator, continuation);
-                                    row.transitions.appendAssumeCapacity(.{ .effect = initialized, .target = edge.destination });
-                                } else {
-                                    row.transitions.appendAssumeCapacity(.{ .effect = bound, .target = edge.destination });
+                                if (selected_origins.items.len != 0 and alternative.has_normal_exit) {
+                                    for (formal_inputs, 0..) |formal, port| {
+                                        if (alternative.exitPreservesEntry(port)) continue;
+                                        // The graph validates symbolic writes after binding.
+                                        // Only renewal requires additional type information.
+                                        if (formal.property.kind == .generation_snapshot and !formal.stored_observation) {
+                                            for (formal_inputs, 0..) |current, generation| {
+                                                if (current.property.kind == .generation and current.property.region == formal.property.region and
+                                                    (selected_origins.items[generation] == null or alternative.exitRenewsObservation(generation, port))) break;
+                                            } else return error.UnsupportedBody;
+                                            continue;
+                                        }
+                                        if (formal.property.kind != .generation or selected_origins.items[port] == null or alternative.reflectsWrites(port)) continue;
+                                        if (!alternative.supportsSelectedInput(port)) return error.UnsupportedBody;
+                                        if (try isAddressPort(graph, formal)) {
+                                            for (formal_inputs, 0..) |other, backing_port| {
+                                                if (other.property.region == formal.property.region and other.property.kind == .backing_valid and
+                                                    alternative.exitIsBooleanConstant(backing_port, false)) break;
+                                            } else return error.UnsupportedBody;
+                                            continue;
+                                        }
+                                        var ty = graph.binding(formal.binding).ty;
+                                        for (formal.projections) |step|
+                                            ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
+                                        const pointer = graph.semanticType(ty);
+                                        if (pointer != .pointer or !value_shape.isPlainValue(graph, pointer.pointer.child)) return error.UnsupportedBody;
+                                    }
                                 }
+                                try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                row.transitions.appendAssumeCapacity(.{
+                                    .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
+                                    .call_transition = call_transition,
+                                    .target = edge.destination,
+                                });
                             }
                             continue;
                         }
@@ -1598,15 +1576,11 @@ pub const ReducedRelocations = struct {
                                         try validateBacking(snapshots.checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
                                     slot.* = try bindReference(arena, ports.items, callee.inputs, ordinal, reference, &origins);
                                 }
-                                if (origins.items.len == 0) {
-                                    try origins.resize(arena, callee.inputs.len);
-                                    @memset(origins.items, null);
-                                }
                                 if (!direct) try retirement.appendSlice(arena, &.{
                                     booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
                                     .{ .operation = .{ .retire_storage = receiver }, .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step) },
                                 });
-                                const call: EffectSummary.SelectedCall = .{
+                                const call: EffectSummary.CallTransition = .{
                                     .input_count = callee.inputs.len,
                                     .coordinates = mapping,
                                     .origins = origins.items,
@@ -1618,7 +1592,7 @@ pub const ReducedRelocations = struct {
                                 for (effects) |*alternative| {
                                     row.transitions.appendAssumeCapacity(.{
                                         .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
-                                        .selected_call = call,
+                                        .call_transition = call,
                                         .target = edge.destination,
                                     });
                                 }
@@ -2323,7 +2297,7 @@ pub const ReducedRelocations = struct {
                         .target = transition.target,
                         .effect = if (transition.effect) |*effect| effect else null,
                         .accesses = transition.accesses,
-                        .selected_call = transition.selected_call,
+                        .call_transition = transition.call_transition,
                     };
                     if (transition.effect == null or transition.effect.?.has_normal_exit)
                         try pending.append(allocator, transition.target);
@@ -4127,7 +4101,7 @@ pub const ReducedRelocations = struct {
         const Transition = struct {
             effect: ?EffectSummary = null,
             target: usize,
-            selected_call: ?EffectSummary.SelectedCall = null,
+            call_transition: ?EffectSummary.CallTransition = null,
             accesses: []const effect_instruction.Instruction = &.{},
         };
 

@@ -3596,7 +3596,7 @@ pub const EffectSummary = struct {
         return closeFlow(allocator, ports, &.{ edges, &.{} }, 0, 1);
     }
 
-    pub const SelectedCall = struct {
+    pub const CallTransition = struct {
         staging: ?u32 = null,
         coordinates: []const u32,
         origins: []const ?Property,
@@ -3614,8 +3614,8 @@ pub const EffectSummary = struct {
             unreachable;
         }
 
-        fn apply(call: SelectedCall, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
-            if (call.input_count > callee.ports.len or call.origins.len != call.input_count or call.coordinates.len != callee.ports.len)
+        fn apply(call: CallTransition, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
+            if (call.input_count > callee.ports.len or (call.origins.len != 0 and call.origins.len != call.input_count) or call.coordinates.len != callee.ports.len)
                 return error.InvalidInterface;
             var evaluated = if (call.arguments.len == 0) incoming.share() else try incoming.thenAccessInstructions(allocator, call.arguments);
             defer evaluated.deinit(allocator);
@@ -3628,7 +3628,7 @@ pub const EffectSummary = struct {
             var regions: std.AutoHashMapUnmanaged(Property, ?u32) = .empty;
             defer regions.deinit(allocator);
             var has_symbolic = false;
-            for (symbolic, mapping[0..call.input_count], callee.ports[0..call.input_count]) |*source, *slot, formal| {
+            for (symbolic, mapping[0..symbolic.len], callee.ports[0..symbolic.len]) |*source, *slot, formal| {
                 const origin = source.* orelse continue;
                 const region = try regions.getOrPut(allocator, origin);
                 if (!region.found_existing)
@@ -3709,12 +3709,12 @@ pub const EffectSummary = struct {
     pub const FlowEdge = struct {
         target: usize,
         effect: ?*const EffectSummary = null,
-        selected_call: ?SelectedCall = null,
+        call_transition: ?CallTransition = null,
         accesses: []const elementary.Instruction = &.{},
     };
 
     /// Publish all returning effects and reachable failures of a graph.
-    /// Edges use the flow interface. A selected call binds its separate
+    /// Edges use the flow interface. A call binds its separate
     /// callee interface to the reaching state before composing.
     pub fn closeFlow(allocator: std.mem.Allocator, ports: []const Property, edges: []const []const FlowEdge, entry: usize, exit: usize) !Closure {
         if (entry >= edges.len or exit >= edges.len or edges[exit].len != 0)
@@ -3724,9 +3724,9 @@ pub const EffectSummary = struct {
         for (edges) |outgoing| for (outgoing) |edge| {
             if (edge.target >= edges.len) return error.InvalidInterface;
             if (edge.effect) |effect| {
-                if (edge.accesses.len != 0 or (edge.selected_call == null and !sameInterface(ports, effect.ports)))
+                if (edge.accesses.len != 0 or (edge.call_transition == null and !sameInterface(ports, effect.ports)))
                     return error.InvalidInterface;
-            } else if (edge.accesses.len == 0 or edge.selected_call != null) return error.InvalidInterface;
+            } else if (edge.accesses.len == 0 or edge.call_transition != null) return error.InvalidInterface;
         };
         // A block whose predecessors have all been processed can reduce
         // its incoming alternatives before any successor sees them.
@@ -3803,7 +3803,7 @@ pub const EffectSummary = struct {
             }
             for (edges[visit.block]) |edge| {
                 var next = if (edge.effect) |effect| next: {
-                    if (edge.selected_call) |call| break :next try call.apply(allocator, &prefix, effect);
+                    if (edge.call_transition) |call| break :next try call.apply(allocator, &prefix, effect);
                     if (prefix.excludesSuccessor(effect)) continue;
                     break :next try prefix.thenCompatible(allocator, effect, null);
                 } else try prefix.thenAccessInstructions(allocator, edge.accesses);
@@ -8837,7 +8837,7 @@ test "compositional storage selection uses current versions and preserves the fr
     try renewal.emitFrom(allocator, formal_snapshot, formal_generation, .copy);
     var renew = try EffectSummary.publish(allocator, &renewal, &.{ formal_generation, formal_snapshot });
     defer renew.deinit(allocator);
-    const call: EffectSummary.SelectedCall = .{
+    const call: EffectSummary.CallTransition = .{
         .coordinates = &.{ EffectSummary.discarded_result, 1 },
         .origins = &.{ origin, null },
         .input_count = 2,
@@ -8859,7 +8859,7 @@ test "compositional storage selection uses current versions and preserves the fr
     }} };
     var retirement = try EffectSummary.publishInstructions(allocator, &retirement_ports, &retire_stream);
     defer retirement.deinit(allocator);
-    const retire_call: EffectSummary.SelectedCall = .{
+    const retire_call: EffectSummary.CallTransition = .{
         .coordinates = &.{ 0, 0, 0, 0, 0, 0 },
         .origins = &.{ origin, origin, origin, origin, origin, origin },
         .input_count = retirement_ports.len,
@@ -9535,7 +9535,7 @@ test "compositional storage binds alias predicates across correlated selections"
     defer callee.deinit(allocator);
 
     for ([_]?Property{ null, first, second }) |other| {
-        const call: EffectSummary.SelectedCall = .{
+        const call: EffectSummary.CallTransition = .{
             .coordinates = &.{ EffectSummary.discarded_result, 1 },
             .origins = &.{ first, other },
             .input_count = 2,
@@ -9606,7 +9606,7 @@ test "compositional storage publication checks separation from selected inputs" 
     };
     var reaching = caller;
     defer reaching.deinit(allocator);
-    const call: EffectSummary.SelectedCall = .{
+    const call: EffectSummary.CallTransition = .{
         .coordinates = &.{ 0, EffectSummary.discarded_result, 2, 3, 4, 5, 6, 7, 8, 9 },
         .origins = &.{ null, selected },
         .input_count = 2,
