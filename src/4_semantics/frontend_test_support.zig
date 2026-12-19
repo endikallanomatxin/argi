@@ -1255,21 +1255,31 @@ test "safety effect graph infers retirement from the real relocation implementat
                 const reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 var publisher = reduced.Publisher.init(allocator, graph);
                 defer publisher.deinit();
+                const id: @import("global/graph.zig").GlobalFunctionId = @enumFromInt(index);
+                const flow = try publisher.inferFlow(id);
+                try std.testing.expectEqual(flow, try publisher.inferFlow(id));
                 const callee_id = graph.node(call.site.?).content.function_call.callee;
-                const caller = try publisher.infer(@enumFromInt(index));
-                // The caller's inference publishes the callee on demand.
-                try std.testing.expectEqual(@as(usize, 2), publisher.cache.count());
-                try std.testing.expectEqual(@as(usize, 0), (try publisher.lowering.infer(callee_id)).operations.capacity);
-                const callee = try publisher.infer(callee_id);
-                try std.testing.expectEqual(@as(usize, 0), (try publisher.lowering.infer(@enumFromInt(index))).operations.capacity);
-                try std.testing.expectEqual(caller, try publisher.infer(@enumFromInt(index)));
-                try std.testing.expectEqual(@as(usize, 2), publisher.cache.count());
-                try std.testing.expectEqual(caller.effect.checks.items.len, caller.diagnostic_sites.len);
-                const callee_site = callee.diagnostic_sites[@intFromEnum(callee.effect.checks.items[0].origin.?)];
-                const caller_site = caller.diagnostic_sites[@intFromEnum(caller.effect.checks.items[0].origin.?)];
-                try std.testing.expectEqual(null, callee_site.call);
-                try std.testing.expectEqual(call.site, caller_site.call);
-                try std.testing.expectEqual(callee_site.operation, caller_site.operation);
+                const callee = try publisher.inferFlow(callee_id);
+                // Several predicates can share one source operation. Check
+                // the live provenance of every obligation across this wrapper.
+                var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.diagnostic_sites.len);
+                defer live.deinit(allocator);
+                try std.testing.expect(callee.diagnostic_sites.len > 0);
+                for (flow.effects.effects.items) |effect| {
+                    for (effect.checks.items) |obligation| {
+                        const origin = @intFromEnum(obligation.origin orelse continue);
+                        try std.testing.expect(origin < flow.diagnostic_sites.len);
+                        live.set(origin);
+                    }
+                }
+                try std.testing.expectEqual(flow.diagnostic_sites.len, live.count());
+                for (callee.diagnostic_sites) |site| {
+                    var projected = site;
+                    if (projected.call == null) projected.call = call.site;
+                    for (flow.diagnostic_sites) |actual| {
+                        if (std.meta.eql(actual, projected)) break;
+                    } else return error.MissingProjectedDiagnostic;
+                }
 
                 var input = [2]effects.State{ .occupied, .vacant };
                 var round_trip: effects.CheckedWrites = .{};
@@ -1657,13 +1667,14 @@ test "sparse compositional graph publishes divergence after a real relocation ca
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
                 const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
-                defer publisher.deinit();
+                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
+                defer summaries.deinit();
                 const loop_id = for (graph.functions.items, 0..) |function, index| {
                     if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "stop"))
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingLoop;
-                const loop = try publisher.infer(loop_id);
+                var loop = try Reduced.init(allocator, try summaries.infer(loop_id));
+                defer loop.deinit(allocator);
                 try std.testing.expect(!loop.effect.has_normal_exit);
                 try std.testing.expectEqual(@as(usize, 0), loop.effect.outputs.items.len);
                 var loop_occupancy = [2]bool{ true, false };
@@ -1674,7 +1685,8 @@ test "sparse compositional graph publishes divergence after a real relocation ca
                 try std.testing.expectEqual(Reduced.DiagnosticSite.separation_step, loop.diagnostic_sites[violation].step);
                 for (graph.functions.items, 0..) |function, index| {
                     if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_then_stop")) continue;
-                    const publication = try publisher.infer(@enumFromInt(index));
+                    var publication = try Reduced.init(allocator, try summaries.infer(@enumFromInt(index)));
+                    defer publication.deinit(allocator);
                     try std.testing.expect(!publication.effect.has_normal_exit);
                     var occupancy = [2]bool{ true, false };
                     var observed = [2]bool{ true, true };

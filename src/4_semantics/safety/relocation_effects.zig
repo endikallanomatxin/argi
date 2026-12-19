@@ -127,8 +127,8 @@ pub const ReducedRelocations = struct {
     /// One publication session per immutable Semantic Graph.
     pub const Publisher = struct {
         const evidence = @import("../global/contract_evidence.zig");
-        lowering: relocation.RelocationSummaries,
-        cache: Cache = .empty,
+        allocator: std.mem.Allocator,
+        graph: *const Graph.GlobalSemanticGraph,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
         failure: ?LoweringFailure = null,
         annotations: ?*@import("annotations.zig").Annotations = null,
@@ -146,11 +146,11 @@ pub const ReducedRelocations = struct {
         };
 
         pub fn init(allocator: std.mem.Allocator, graph: *const @import("../global/graph.zig").GlobalSemanticGraph) Publisher {
-            return .{ .lowering = .{ .allocator = allocator, .graph = graph } };
+            return .{ .allocator = allocator, .graph = graph };
         }
 
         pub fn deinit(self: *Publisher) void {
-            const allocator = self.lowering.allocator;
+            const allocator = self.allocator;
             var flows = self.flows.valueIterator();
             while (flows.next()) |entry| {
                 if (entry.* != .published) continue;
@@ -160,18 +160,6 @@ pub const ReducedRelocations = struct {
             }
             self.erased_accesses.deinit(allocator);
             self.flows.deinit(allocator);
-            deinitCache(self.lowering.allocator, &self.cache);
-            self.lowering.deinit();
-        }
-
-        /// The returned publication is borrowed for the lifetime of the session.
-        pub fn infer(self: *Publisher, function: @import("../global/graph.zig").GlobalFunctionId) !*const ReducedRelocations {
-            // Publish each callee before its caller resumes lowering. Only
-            // boundaries and reduced effects survive in the session.
-            self.lowering.publication = .{ .context = self, .publish = publishInferred };
-            defer self.lowering.publication = null;
-            const summary = try self.lowering.infer(function);
-            return publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
         }
 
         pub fn inferFlow(self: *Publisher, function: Graph.GlobalFunctionId) !*const FlowPublication {
@@ -184,7 +172,7 @@ pub const ReducedRelocations = struct {
                 },
                 .published => |publication| publication,
             };
-            const allocator = self.lowering.allocator;
+            const allocator = self.allocator;
             try self.flows.put(allocator, function, .pending);
             errdefer {
                 if (self.flows.get(function).? == .pending) _ = self.flows.remove(function);
@@ -203,8 +191,8 @@ pub const ReducedRelocations = struct {
         }
 
         fn compileFlow(self: *Publisher, function: Graph.GlobalFunctionId) anyerror!FlowPublication {
-            const allocator = self.lowering.allocator;
-            const graph = self.lowering.graph;
+            const allocator = self.allocator;
+            const graph = self.graph;
             const signature = graph.function(function);
             if (signature.output.len != signature.output_bindings.len or signature.input.len != signature.input_bindings.len)
                 return error.UnsupportedBody;
@@ -2201,10 +2189,11 @@ pub const ReducedRelocations = struct {
                                     break :blk identity.share();
                                 }
                             }
-                            var lowered: relocation.RelocationSummary = .{ .formals = storage_formals.items };
-                            defer lowered.releaseOperations(allocator);
-                            try relocation.lowerStatement(&self.lowering, &lowered, statement);
-                            break :blk try compileSequence(allocator, lowered.operations.items, identity.ports, &identity, &snapshots, &sites, &self.cache, &self.lowering);
+                            if (node == .abort_statement) {
+                                var stop: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .stop }} };
+                                break :blk try identity.publishOnInterface(allocator, &stop);
+                            }
+                            return error.UnsupportedBody;
                         },
                         .condition => |condition| blk: {
                             const expected = edge.outcome == .matched;
@@ -2530,8 +2519,8 @@ pub const ReducedRelocations = struct {
         }
 
         fn foreignFlow(self: *Publisher, signature: Graph.Function, input: []const Graph.GlobalBindingId, results: []const Graph.GlobalBindingId) !FlowPublication {
-            const graph = self.lowering.graph;
-            const allocator = self.lowering.allocator;
+            const graph = self.graph;
+            const allocator = self.allocator;
             if (signature.body != null or signature.flags.has_declared_body or signature.flags.is_c_function_pointer or
                 signature.flags.is_once or !signature.flags.has_foreign_capability or input.len == 0)
                 return error.UnsupportedForeign;
@@ -2677,7 +2666,7 @@ pub const ReducedRelocations = struct {
             // destructor, field plans only run for partially occupied storage,
             // which whole-value transitions cannot produce.
             if (cleanup.self_field_index != 0 or cleanup.input == null) return null;
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             const function = graph.function(callee);
             if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
             const arguments = selectedCallArguments(graph, cleanup.input.?, function.input) catch return null;
@@ -3091,7 +3080,7 @@ pub const ReducedRelocations = struct {
         /// A nested call can reuse its argument's observation when its
         /// published effect proves forwarding with no checks or state changes.
         fn forwardedObservationOperand(self: *Publisher, root: Site) !Site {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             var site = root;
             while (true) {
                 const ty = graph.node(site).ty orelse return site;
@@ -3589,7 +3578,7 @@ pub const ReducedRelocations = struct {
             ports: *std.ArrayList(Property),
             values: *std.ArrayList(FlowPublication.Port),
         ) anyerror!void {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             const projection = callProjection(graph, value);
             const function = try self.discoverTarget(snapshots, projection.site) orelse return;
             if (graph.function(function).safety_primitive != .none) return;
@@ -3598,7 +3587,7 @@ pub const ReducedRelocations = struct {
             const selected = callee.results[projection.index];
             for (callee.outputs) |port| {
                 if (port.binding != selected or port.property.kind != .acquisition_receipt) continue;
-                try appendReceiptPort(self.lowering.allocator, paths, binding, port.projections, next_region, ports, values);
+                try appendReceiptPort(self.allocator, paths, binding, port.projections, next_region, ports, values);
             }
         }
 
@@ -3919,7 +3908,7 @@ pub const ReducedRelocations = struct {
                 if (effect.checks.items.len != 0) return error.UnsupportedBody;
                 if (!effect.has_normal_exit) continue;
                 for (publication.outputs, 0..) |port, coordinate| {
-                    if (!try FlowPublication.constructedPort(self.lowering.allocator, effect, port, coordinate)) return error.UnsupportedBody;
+                    if (!try FlowPublication.constructedPort(self.allocator, effect, port, coordinate)) return error.UnsupportedBody;
                 }
                 returns = true;
             }
@@ -4488,7 +4477,7 @@ pub const ReducedRelocations = struct {
         };
 
         fn requireErasedAccess(self: *Publisher, call: Graph.VirtualCall) !Graph.FieldRange {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
             const contract = method.safety_contract orelse return error.UnsupportedVirtual;
             const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
@@ -4504,7 +4493,7 @@ pub const ReducedRelocations = struct {
             };
             if (!accessSignature(graph, inputs, inputs)) return error.UnsupportedVirtual;
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
-            const requirement = try self.erased_accesses.getOrPut(self.lowering.allocator, operation);
+            const requirement = try self.erased_accesses.getOrPut(self.allocator, operation);
             if (requirement.found_existing) {
                 if (!accessSignature(graph, requirement.value_ptr.*, inputs)) return error.UnsupportedVirtual;
             } else requirement.value_ptr.* = inputs;
@@ -4532,7 +4521,7 @@ pub const ReducedRelocations = struct {
         /// Link erased entry requirements once, after all roots have been
         /// lowered. A concrete call still applies the full implementation.
         pub fn checkErasedRequirements(self: *Publisher, descriptor: Graph.Virtualize) !void {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             for (0..descriptor.methods.len) |index| {
                 const contract = self.erased_accesses.get(.{ .contract = descriptor.contract_decl, .index = @intCast(index) }) orelse continue;
                 const implementation = graph.function_refs.items[descriptor.methods.start + index];
@@ -4543,8 +4532,8 @@ pub const ReducedRelocations = struct {
                 if (!accessSignature(graph, contract, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
                 // Only direct arguments have been validated by the caller.
                 // A reference stored inside one of them has its own generation.
-                var writable = try std.DynamicBitSetUnmanaged.initEmpty(self.lowering.allocator, publication.inputs.len);
-                defer writable.deinit(self.lowering.allocator);
+                var writable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
+                defer writable.deinit(self.allocator);
                 for (publication.inputs, 0..) |port, ordinal| {
                     const shape = value_shape.describe(graph, graph.binding(port.binding).ty);
                     if (port.projections.len != 0 or shape != .reference) return error.UnsupportedVirtual;
@@ -4563,7 +4552,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn verifyVirtualDescriptor(self: *Publisher, descriptor: Graph.Virtualize) !void {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             if (descriptor.domains.len != 0) return error.UnsupportedVirtual;
             const methods = graph.virtual_registry_refs.items[descriptor.safety_methods.start..][0..descriptor.safety_methods.len];
             const implementations = graph.function_refs.items[descriptor.methods.start..][0..descriptor.methods.len];
@@ -4583,7 +4572,7 @@ pub const ReducedRelocations = struct {
                 const signature = graph.function(implementation);
                 const publication = try self.inferFlow(implementation);
                 const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
-                const allocator = self.lowering.allocator;
+                const allocator = self.allocator;
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                 defer operations.deinit(allocator);
                 // A transfer preserves the complete result, including each
@@ -4660,7 +4649,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn proveVirtualResults(self: *Publisher, publication: *const FlowPublication, inputs: []const Graph.GlobalBindingId, contract: @import("../primitives/schema.zig").MethodSafetyContract) !void {
-            const allocator = self.lowering.allocator;
+            const allocator = self.allocator;
             const allowed = try allocator.alloc(bool, publication.inputs.len + publication.outputs.len);
             defer allocator.free(allowed);
             results: for (publication.results, 0..) |result, ordinal| {
@@ -4671,7 +4660,7 @@ pub const ReducedRelocations = struct {
                 }
                 // Check the complement of declared outcomes too. An omitted
                 // variant inherits only the unconditional permissions.
-                const variants = variantCount(self.lowering.graph, self.lowering.graph.binding(result).ty);
+                const variants = variantCount(self.graph, self.graph.binding(result).ty);
                 for (0..@max(1, variants)) |variant| {
                     @memset(allowed, false);
                     var active: ?usize = null;
@@ -4723,15 +4712,15 @@ pub const ReducedRelocations = struct {
                     if (port.binding == binding and port.property.kind == .value_custody) break index;
                 } else return error.VirtualOwnershipNotProven;
                 for (publication.effects.effects.items) |*effect| {
-                    if (!try effect.exitProvesFreshCustody(self.lowering.allocator, coordinate, active))
+                    if (!try effect.exitProvesFreshCustody(self.allocator, coordinate, active))
                         return error.VirtualOwnershipNotProven;
                 }
             }
         }
 
         fn virtualDescriptor(self: *Publisher, snapshots: *Snapshots, binding: Graph.GlobalBindingId) !Graph.Virtualize {
-            const allocator = self.lowering.allocator;
-            const graph = self.lowering.graph;
+            const allocator = self.allocator;
+            const graph = self.graph;
             var path: std.ArrayList(Graph.GlobalBindingId) = .empty;
             defer path.deinit(allocator);
             var current = binding;
@@ -4895,7 +4884,7 @@ pub const ReducedRelocations = struct {
         // Discovery is speculative. Reachable calls repeat selection against
         // the cached descriptor and report unsupported dispatch at the use.
         fn discoverTarget(self: *Publisher, snapshots: *Snapshots, site: Site) !?Graph.GlobalFunctionId {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             const node = graph.node(site).content;
             if (node == .function_call and node.function_call.callee_value == null) return node.function_call.callee;
             if (node != .virtual_call) return null;
@@ -4928,7 +4917,7 @@ pub const ReducedRelocations = struct {
         }
 
         fn selectDispatch(self: *Publisher, snapshots: *Snapshots, call: Graph.VirtualCall) !?Dispatch {
-            const graph = self.lowering.graph;
+            const graph = self.graph;
             const address = graph.node(call.handle).content;
             const descriptor = switch (address) {
                 .address_of => |target| known: {
@@ -5503,12 +5492,6 @@ pub const ReducedRelocations = struct {
             }
             return null;
         }
-
-        fn publishInferred(context: *anyopaque, summary: *const relocation.RelocationSummary) !bool {
-            const self: *Publisher = @ptrCast(@alignCast(context));
-            const publication = try publishCached(self.lowering.allocator, summary, &self.cache, &self.lowering);
-            return publication.effect.has_normal_exit;
-        }
     };
 
     pub const FlowPublication = struct {
@@ -5702,7 +5685,7 @@ pub const ReducedRelocations = struct {
     pub fn init(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary) !ReducedRelocations {
         var cache: Cache = .empty;
         defer deinitCache(allocator, &cache);
-        return compile(allocator, summary, &cache, null);
+        return compile(allocator, summary, &cache);
     }
 
     const InstructionStream = struct {
@@ -5712,7 +5695,6 @@ pub const ReducedRelocations = struct {
         operation_site: ?Site = null,
         instructions: ?semantics.Instructions = null,
         offset: usize = 0,
-        snapshots: ?*const Snapshots,
 
         pub fn next(self: *InstructionStream, allocator: std.mem.Allocator) !?effect_instruction.Instruction {
             if (self.instructions == null or self.offset == self.instructions.?.len) {
@@ -5721,22 +5703,6 @@ pub const ReducedRelocations = struct {
                 const elementary = operation.elementary() orelse return null;
                 self.operation_site = elementary.site;
                 self.instructions = elementary.instructions;
-                if (self.snapshots) |snapshots| switch (operation) {
-                    .move => |move| {
-                        const regions = [2]u32{ @intFromEnum(move.regions[0]), @intFromEnum(move.regions[1]) };
-                        const operands = move.operands orelse return error.UnsupportedBody;
-                        self.instructions = semantics.observedRelocation(regions, .{
-                            snapshot(snapshots, operands[0], regions[0]),
-                            snapshot(snapshots, operands[1], regions[1]),
-                        }, false);
-                    },
-                    .invalidate => |effect| {
-                        const region = @intFromEnum(effect.region);
-                        const operand = effect.operand orelse return error.UnsupportedBody;
-                        self.instructions = semantics.observedInvalidation(region, snapshot(snapshots, operand, region));
-                    },
-                    else => {},
-                };
                 self.index += 1;
                 self.offset = 0;
             }
@@ -5796,18 +5762,17 @@ pub const ReducedRelocations = struct {
         cache.deinit(allocator);
     }
 
-    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!*const ReducedRelocations {
+    fn publishCached(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache) anyerror!*const ReducedRelocations {
         if (cache.get(summary)) |publication| return publication;
         const publication = try allocator.create(ReducedRelocations);
         errdefer allocator.destroy(publication);
-        publication.* = try compile(allocator, summary, cache, lowering);
+        publication.* = try compile(allocator, summary, cache);
         errdefer publication.deinit(allocator);
         try cache.put(allocator, summary, publication);
-        if (lowering) |owner| owner.releaseBody(summary.function.?);
         return publication;
     }
 
-    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!ReducedRelocations {
+    fn compile(allocator: std.mem.Allocator, summary: *const relocation.RelocationSummary, cache: *Cache) anyerror!ReducedRelocations {
         var sites: Sites = .empty;
         defer sites.deinit(allocator);
         const ports = try allocator.alloc(Property, try std.math.mul(usize, summary.formals.len, region_width));
@@ -5818,21 +5783,21 @@ pub const ReducedRelocations = struct {
         }
         const operations = summary.operations.items;
         var result = if (summary.backedge_start) |start| loop: {
-            var prefix = try compileSequence(allocator, operations[0..start], ports, null, null, &sites, cache, lowering);
+            var prefix = try compileSequence(allocator, operations[0..start], ports, &sites, cache);
             defer prefix.deinit(allocator);
             if (!prefix.has_normal_exit) break :loop prefix.share();
-            var body = try compileSequence(allocator, operations[start..], ports, null, null, &sites, cache, lowering);
+            var body = try compileSequence(allocator, operations[start..], ports, &sites, cache);
             defer body.deinit(allocator);
             var closed = try body.repeatForever(allocator);
             defer closed.deinit(allocator);
             break :loop try prefix.then(allocator, &closed);
-        } else try compileSequence(allocator, operations, ports, null, null, &sites, cache, lowering);
+        } else try compileSequence(allocator, operations, ports, &sites, cache);
         errdefer result.deinit(allocator);
         const live_sites = try compactDiagnostics(allocator, (&result)[0..1], sites.keys());
         return .{ .effect = result, .diagnostic_sites = live_sites };
     }
 
-    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, interface: ?*const EffectSummary, snapshots: ?*const Snapshots, sites: *Sites, cache: *Cache, lowering: ?*relocation.RelocationSummaries) anyerror!EffectSummary {
+    fn compileSequence(allocator: std.mem.Allocator, operations: []const relocation.RelocationSummary.Operation, ports: []const Property, sites: *Sites, cache: *Cache) anyerror!EffectSummary {
         var result: ?EffectSummary = null;
         errdefer if (result) |*effect| effect.deinit(allocator);
         var index: usize = 0;
@@ -5846,18 +5811,14 @@ pub const ReducedRelocations = struct {
                         .operations = operations,
                         .sites = sites,
                         .index = index,
-                        .snapshots = snapshots,
                     };
-                    const effect = if (interface) |shared|
-                        try shared.publishOnInterface(allocator, &stream)
-                    else
-                        try EffectSummary.publishInstructions(allocator, ports, &stream);
+                    const effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
                     index = stream.index;
                     break :elementary effect;
                 },
                 .call => |call| {
                     index += 1;
-                    const callee = try publishCached(allocator, call.summary, cache, lowering);
+                    const callee = try publishCached(allocator, call.summary, cache);
                     const bound = try bindCall(allocator, callee, if (result) |*prefix| prefix else null, call.mapping, ports, call.site, sites);
                     if (result) |*prefix| prefix.deinit(allocator);
                     result = bound;
@@ -5873,7 +5834,7 @@ pub const ReducedRelocations = struct {
                 result = next;
             }
         }
-        return result orelse if (interface) |shared| shared.share() else try EffectSummary.publishIdentity(allocator, ports);
+        return result orelse try EffectSummary.publishIdentity(allocator, ports);
     }
 
     pub fn deinit(self: *ReducedRelocations, allocator: std.mem.Allocator) void {

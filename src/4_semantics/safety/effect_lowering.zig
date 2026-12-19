@@ -7,8 +7,8 @@ const Graph = @import("../global/graph.zig");
 pub const RelocationSummary = struct {
     pub const Operation = union(enum) {
         stop,
-        move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null, operands: ?[2]Graph.GlobalBindingId = null },
-        invalidate: struct { region: Region, site: Graph.GlobalNodeId, operand: ?Graph.GlobalBindingId = null },
+        move: struct { regions: [2]Region, site: ?Graph.GlobalNodeId = null },
+        invalidate: struct { region: Region, site: Graph.GlobalNodeId },
         call: struct { summary: *const RelocationSummary, mapping: []const Region, site: ?Graph.GlobalNodeId = null },
 
         pub const Elementary = struct {
@@ -36,22 +36,17 @@ pub const RelocationSummary = struct {
         }
     };
 
-    function: ?Graph.GlobalFunctionId = null,
     formals: []const Graph.GlobalBindingId = &.{},
     has_normal_exit: bool = true,
     operations: std.ArrayList(Operation) = .empty,
     backedge_start: ?usize = null,
 
-    pub fn releaseOperations(self: *RelocationSummary, allocator: std.mem.Allocator) void {
+    fn deinitOwned(self: *RelocationSummary, allocator: std.mem.Allocator) void {
         for (self.operations.items) |operation| {
             if (operation == .call) allocator.free(operation.call.mapping);
         }
         self.operations.deinit(allocator);
-        self.operations = .empty;
-    }
 
-    fn deinitOwned(self: *RelocationSummary, allocator: std.mem.Allocator) void {
-        self.releaseOperations(allocator);
         allocator.free(self.formals);
     }
 };
@@ -59,15 +54,9 @@ pub const RelocationSummary = struct {
 // Cache belongs to one immutable Semantic Graph. Each allocated summary
 // keeps its address when the index grows during recursive inference.
 pub const RelocationSummaries = struct {
-    pub const Publication = struct {
-        context: *anyopaque,
-        publish: *const fn (*anyopaque, *const RelocationSummary) anyerror!bool,
-    };
-
     allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
     entries: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, ?*RelocationSummary) = .empty,
-    publication: ?Publication = null,
 
     pub fn deinit(self: *RelocationSummaries) void {
         var entries = self.entries.valueIterator();
@@ -77,10 +66,6 @@ pub const RelocationSummaries = struct {
             self.allocator.destroy(summary);
         }
         self.entries.deinit(self.allocator);
-    }
-
-    pub fn releaseBody(self: *RelocationSummaries, function: Graph.GlobalFunctionId) void {
-        self.entries.get(function).?.?.releaseOperations(self.allocator);
     }
 
     pub fn infer(self: *RelocationSummaries, function: Graph.GlobalFunctionId) !*const RelocationSummary {
@@ -94,10 +79,6 @@ pub const RelocationSummaries = struct {
         summary.* = try inferRelocationBody(self, function);
         errdefer summary.deinitOwned(self.allocator);
         self.entries.getPtr(function).?.* = summary;
-        // The reduced effect can prove an exit unreachable even when the
-        // syntax has a return edge. Callers need that stronger reachability.
-        if (self.publication) |publication|
-            summary.has_normal_exit = try publication.publish(publication.context, summary);
         return summary;
     }
 };
@@ -123,7 +104,6 @@ fn inferRelocationBody(
             try formals.append(allocator, binding);
     }
     var result: RelocationSummary = .{
-        .function = function,
         .formals = try formals.toOwnedSlice(allocator),
     };
     errdefer result.deinitOwned(allocator);
@@ -242,7 +222,7 @@ pub fn lowerStatement(summaries: *RelocationSummaries, effect: *RelocationSummar
                 const target = try forwardedBinding(graph, values[input].value);
                 const region = try resolveInputRegion(graph, formals, target);
                 try effect.operations.append(allocator, .{
-                    .invalidate = .{ .region = region, .site = statement, .operand = target },
+                    .invalidate = .{ .region = region, .site = statement },
                 });
             }
             return;
@@ -286,7 +266,7 @@ fn recordRelocation(
 ) !void {
     const source = try resolveInputRegion(graph, formals, operands[0]);
     const target = try resolveInputRegion(graph, formals, operands[1]);
-    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site, .operands = operands } });
+    try effect.operations.append(allocator, .{ .move = .{ .regions = .{ source, target }, .site = site } });
 }
 
 fn constantInitializer(graph: *const Graph.GlobalSemanticGraph, id: Graph.GlobalBindingId) !Graph.GlobalNodeId {
