@@ -30,9 +30,30 @@ pub const Flow = struct {
         };
         action: Action,
         cleanup: union(enum) { whole, field: u32, variant: u32, finish, captured: graph.GlobalNodeId } = .whole,
-        prepared_move: ?graph.GlobalNodeId = null,
+        // The destination stays at the original statement. Only the
+        // expression evaluated at this point changes.
+        operand: union(enum) { original, replacement: graph.GlobalNodeId, result: graph.GlobalNodeId } = .original,
         // Tests have matching and nonmatching destinations in that order.
         successors: [2]?usize,
+
+        pub const BindingWrite = struct { binding: graph.GlobalBindingId, value: graph.GlobalNodeId };
+
+        /// Discovery and transfer must agree on the producer, including
+        /// a result evaluated inside a sequence or a replacement commit.
+        pub fn bindingWrite(self: Block, semantic: *const graph.GlobalSemanticGraph) ?BindingWrite {
+            if (self.action != .statement) return null;
+            const node = semantic.node(self.action.statement).content;
+            const binding = switch (node) {
+                .binding_declaration => |binding| binding,
+                .assignment => |assignment| assignment.binding,
+                else => return null,
+            };
+            const value = switch (self.operand) {
+                .original => if (node == .assignment) node.assignment.value else semantic.binding(binding).initialization orelse return null,
+                .result, .replacement => |value| value,
+            };
+            return .{ .binding = binding, .value = value };
+        }
     };
 
     pub const Edge = struct {
@@ -186,6 +207,10 @@ const Builder = struct {
     }
 
     fn lowerBlock(self: *Builder, id: graph.GlobalBlockId, exit: usize, return_exit: usize, parent: ?LoopTargets) anyerror!usize {
+        return self.lowerBlockInto(id, exit, return_exit, parent, null);
+    }
+
+    fn lowerBlockInto(self: *Builder, id: graph.GlobalBlockId, exit: usize, return_exit: usize, parent: ?LoopTargets, destination: ?graph.GlobalNodeId) anyerror!usize {
         const block = self.semantic.blocks.items[@intFromEnum(id)];
         const nodes = self.semantic.node_refs.items[block.nodes.start..][0..block.nodes.len];
         var next = try self.leaveScope(id, exit);
@@ -194,16 +219,35 @@ const Builder = struct {
             .on_break = try self.leaveScope(id, targets.on_break),
             .on_continue = try self.leaveScope(id, targets.on_continue),
         } else null;
-        if (self.expand_sequences) if (block.ret_val) |result| {
-            if (std.mem.indexOfScalar(graph.GlobalNodeId, nodes, result) == null)
-                return error.UnsupportedBody;
-        };
+        const result = if (self.expand_sequences) block.ret_val else null;
+        if (destination != null and result == null) return error.UnsupportedBody;
+        // A detached result runs after the statements. An embedded result
+        // runs in place, before any trailing cleanup, exactly once.
+        if (result) |value| {
+            if (std.mem.indexOfScalar(graph.GlobalNodeId, nodes, value) == null)
+                next = try self.lowerResult(value, destination, next, on_return, loop);
+        }
         var index = nodes.len;
         while (index != 0) {
             index -= 1;
-            next = try self.lowerNode(nodes[index], next, on_return, loop);
+            next = if (nodes[index] == result)
+                try self.lowerResult(nodes[index], destination, next, on_return, loop)
+            else
+                try self.lowerNode(nodes[index], next, on_return, loop);
         }
         return next;
+    }
+
+    fn lowerResult(self: *Builder, value: graph.GlobalNodeId, destination: ?graph.GlobalNodeId, next: usize, on_return: usize, loop: ?LoopTargets) anyerror!usize {
+        const statement = destination orelse return self.lowerNode(value, next, on_return, loop);
+        const expression = self.semantic.node(value).content;
+        if (expression == .value_sequence)
+            return self.lowerBlockInto(expression.value_sequence, next, on_return, loop, statement);
+        return self.append(.{
+            .action = .{ .statement = statement },
+            .operand = .{ .result = value },
+            .successors = .{ next, null },
+        });
     }
 
     // Expand only complete, unconditionally selected records. A destructor
@@ -244,6 +288,14 @@ const Builder = struct {
     fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const node = self.semantic.node(id);
         switch (node.content) {
+            .binding_declaration => |binding| {
+                if (self.expand_sequences) if (self.semantic.binding(binding).initialization) |initializer| {
+                    const value = self.semantic.node(initializer).content;
+                    if (value == .value_sequence)
+                        return self.lowerBlockInto(value.value_sequence, next, on_return, parent, id);
+                };
+                return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+            },
             .auto_deinit_binding => |cleanup_id| {
                 const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
                 const tail = try self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
@@ -294,7 +346,7 @@ const Builder = struct {
                 }
                 const commit = try self.append(.{
                     .action = .{ .statement = replacement.write },
-                    .prepared_move = replacement.result,
+                    .operand = .{ .replacement = replacement.result },
                     .successors = .{ tail, null },
                 });
                 const cleanup = try self.lowerNode(nodes[1], commit, on_return, parent);
@@ -722,4 +774,43 @@ test "safety structured effects execute sequence results once before leaving sco
     const tail = flow.blocks[result.successors[0].?];
     try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(2)), tail.action.statement);
     try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), flow.blocks[tail.successors[0].?].action.leave_scope);
+}
+
+test "compositional sequence binds the result at its evaluation point before cleanup" {
+    const allocator = std.testing.allocator;
+    var semantic: graph.GlobalSemanticGraph = .{};
+    defer semantic.deinit(allocator);
+    const source: @FieldType(graph.Node, "source") = .{ .file_index = 0, .offset = 0 };
+    const destination: graph.GlobalBindingId = @enumFromInt(0);
+    const result: graph.GlobalNodeId = @enumFromInt(2);
+    try semantic.bindings.append(allocator, .{
+        .source = source,
+        .name = try semantic.addString(allocator, "value"),
+        .ty = @enumFromInt(0),
+        .mutability = .constant,
+        .initialization = @enumFromInt(1),
+    });
+    try semantic.nodes.appendSlice(allocator, &.{
+        .{ .source = source, .ty = null, .content = .{ .binding_declaration = destination } },
+        .{ .source = source, .ty = null, .content = .{ .value_sequence = @enumFromInt(1) } },
+        .{ .source = source, .ty = null, .content = .{ .bool_literal = true } },
+        .{ .source = source, .ty = null, .content = .{ .bool_literal = false } },
+    });
+    try semantic.node_refs.appendSlice(allocator, &.{ @enumFromInt(0), result, @enumFromInt(3) });
+    try semantic.blocks.appendSlice(allocator, &.{
+        .{ .nodes = .{ .start = 0, .len = 1 } },
+        .{ .nodes = .{ .start = 1, .len = 2 }, .ret_val = result },
+    });
+    for ([_]bool{ true, false }) |embedded| {
+        if (!embedded) semantic.blocks.items[1].nodes = .{ .start = 2, .len = 1 };
+        const flow = try Flow.lowerEffects(allocator, &semantic, @enumFromInt(0));
+        defer flow.deinit(allocator);
+        const first = flow.blocks[flow.entry];
+        const second = flow.blocks[first.successors[0].?];
+        const write = (if (embedded) first else second).bindingWrite(&semantic).?;
+        try std.testing.expectEqual(destination, write.binding);
+        try std.testing.expectEqual(result, write.value);
+        try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(3)), (if (embedded) second else first).action.statement);
+        try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), flow.blocks[second.successors[0].?].action.leave_scope);
+    }
 }

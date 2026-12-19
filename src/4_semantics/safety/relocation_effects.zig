@@ -460,14 +460,10 @@ pub const ReducedRelocations = struct {
             var acquisition_sources: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure) = .empty;
             defer acquisition_sources.deinit(allocator);
             for (flow.blocks) |block| {
-                if (block.action != .statement) continue;
+                const write = block.bindingWrite(graph) orelse continue;
+                const binding = write.binding;
+                const value = write.value;
                 const statement = graph.node(block.action.statement).content;
-                const binding = switch (statement) {
-                    .binding_declaration => |binding| binding,
-                    .assignment => |assignment| assignment.binding,
-                    else => continue,
-                };
-                const value = if (statement == .assignment) statement.assignment.value else graph.binding(binding).initialization orelse continue;
                 // Resolve stable dispatch before sizing the result boundary.
                 // Only the descriptor is static. The receiver is read at the call.
                 if (statement == .binding_declaration) {
@@ -510,15 +506,10 @@ pub const ReducedRelocations = struct {
                     });
                     continue;
                 }
-                if (block.action != .statement) continue;
-                const statement = graph.node(block.action.statement).content;
-                const binding = switch (statement) {
-                    .binding_declaration => |id| id,
-                    .assignment => |assignment| assignment.binding,
-                    else => continue,
-                };
+                const write = block.bindingWrite(graph) orelse continue;
+                const binding = write.binding;
+                const value = write.value;
                 if (!value_shape.transport(graph, graph.binding(binding).ty).movesOwner()) continue;
-                const value = if (statement == .assignment) statement.assignment.value else graph.binding(binding).initialization orelse continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
                 try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, value, binding, &path, &routes, &next_region, &ports, &value_ports);
@@ -684,7 +675,7 @@ pub const ReducedRelocations = struct {
                         try ports.appendSlice(allocator, &.{ acquisition.outcome, acquisition.receipt });
                     }
                 }
-                const initializer = binding.initialization;
+                const initializer = if (block.bindingWrite(graph)) |write| write.value else null;
                 if (snapshots.coordinates.get(node.binding_declaration)) |slot| {
                     const region = slot.region;
                     if (value_shape.describe(graph, binding.ty) == .virtual) {
@@ -730,7 +721,7 @@ pub const ReducedRelocations = struct {
                 const kind = valueFact(graph, binding.ty) orelse continue;
                 if ((binding.deferred_initialization or binding.initialization == null) and !acquisitions.contains(node.binding_declaration)) continue;
                 if (kind == .boolean and binding.mutability == .constant) {
-                    const value = graph.node(binding.initialization.?).content;
+                    const value = graph.node(initializer.?).content;
                     const candidate = if (value == .struct_field_access) graph.node(value.struct_field_access.value).content else value;
                     if (candidate != .function_call) continue;
                 }
@@ -910,7 +901,7 @@ pub const ReducedRelocations = struct {
                         block.action.capture_destination
                     else if (block.cleanup == .captured)
                         block.cleanup.captured
-                    else if (block.prepared_move != null and graph.node(statement_site.?).content != .assignment)
+                    else if (block.operand == .replacement and graph.node(statement_site.?).content != .assignment)
                         statement_site
                     else
                         null;
@@ -936,7 +927,8 @@ pub const ReducedRelocations = struct {
                             try requireObservationAccess(allocator, parent, write_site, .{ .value = true }, &sites, &operations);
                             try checkSelection(allocator, slot, write_site, &sites, &operations);
                         }
-                        if (block.prepared_move) |prepared| {
+                        if (block.operand == .replacement) {
+                            const prepared = block.operand.replacement;
                             const binding = try moveBinding(graph, prepared);
                             const source = ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedReplacement);
                             const destination = for (boundary.items) |port| {
@@ -973,12 +965,7 @@ pub const ReducedRelocations = struct {
                         continue;
                     }
                     const write: ?ValueWrite = switch (block.action) {
-                        .statement => |site| if (block.prepared_move) |prepared| replacement: {
-                            var commit = (try valueWrite(allocator, graph, site, &locals, ports.items, value_ports.items)) orelse return error.UnsupportedReplacement;
-                            if (commit.kind != .owner) return error.UnsupportedReplacement;
-                            commit.operand = prepared;
-                            break :replacement commit;
-                        } else try valueWrite(allocator, graph, site, &locals, ports.items, value_ports.items),
+                        .statement => try valueWrite(allocator, graph, block, &locals, ports.items, value_ports.items),
                         .choice_value => |expression| captureWrite(&captured_results, expression, .choice_tag),
                         .condition => |condition| captureWrite(&captured_results, condition.expression, .boolean),
                         else => null,
@@ -1134,6 +1121,17 @@ pub const ReducedRelocations = struct {
                                 }
                             }
                             const selected_result = if (write != null) blk: {
+                                // A call with no output ports still initializes
+                                // its Void destination on a normal return.
+                                if (callee.results.len == 0) {
+                                    const update = write.?;
+                                    const binding = update.binding orelse return error.UnsupportedBody;
+                                    if (update.kind != .initialization or update.field != null or
+                                        !@import("../global/types.zig").isBuiltin(graph, graph.binding(binding).ty, .Void))
+                                        return error.UnsupportedBody;
+                                    try close_borrows.append(allocator, booleanWrite(ports.items[update.target], true));
+                                    break :blk null;
+                                }
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
                             } else null;
@@ -5427,30 +5425,22 @@ pub const ReducedRelocations = struct {
             return valueFact(graph, ty).?;
         }
 
-        fn valueWrite(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, site: Site, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) !?ValueWrite {
-            return switch (graph.node(site).content) {
-                .binding_declaration => |binding| .{
-                    .target = locals.get(binding) orelse return null,
-                    .binding = binding,
-                    .operand = graph.binding(binding).initialization orelse return null,
-                    .kind = writableFact(graph, graph.binding(binding).ty),
-                },
-                .assignment => |assignment| .{
-                    .target = locals.get(assignment.binding) orelse return null,
-                    .binding = assignment.binding,
-                    .operand = assignment.value,
-                    .kind = writableFact(graph, graph.binding(assignment.binding).ty),
-                },
-                else => field: {
-                    const store = storeOperand(graph, site) orelse return null;
-                    const selection = store.selection orelse return null;
-                    if (selection != .field) return null;
-                    if (store.target != .direct) return null;
-                    const base = store.target.direct;
-                    const ty = value_shape.projectedType(graph, graph.node(base).ty orelse return null, selection.projection()) orelse return null;
-                    break :field try fieldWrite(allocator, graph, base, selection.field, ty, store.value, locals, ports, values);
-                },
-            };
+        fn valueWrite(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, block: @import("structured_flow.zig").Flow.Block, locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32), ports: []const Property, values: []const FlowPublication.Port) !?ValueWrite {
+            if (block.bindingWrite(graph)) |write| {
+                const coordinate = locals.get(write.binding) orelse {
+                    if (block.operand != .original) return error.UnsupportedBody;
+                    return null;
+                };
+                const kind = writableFact(graph, graph.binding(write.binding).ty);
+                if (block.operand == .replacement and kind != .owner) return error.UnsupportedReplacement;
+                return .{ .target = coordinate, .binding = write.binding, .operand = write.value, .kind = kind };
+            }
+            const store = storeOperand(graph, block.action.statement) orelse return null;
+            const selection = store.selection orelse return null;
+            if (selection != .field or store.target != .direct) return null;
+            const base = store.target.direct;
+            const ty = value_shape.projectedType(graph, graph.node(base).ty orelse return null, selection.projection()) orelse return null;
+            return fieldWrite(allocator, graph, base, selection.field, ty, store.value, locals, ports, values);
         }
 
         const ProjectionBuffer = struct {

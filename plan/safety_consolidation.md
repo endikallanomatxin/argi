@@ -125,10 +125,21 @@ the conflict at the caller. The other fourteen probes in the December
 20 rerun retain their first result.
 
 The semantic graph lowers `invoke` to a value sequence that prepares an
-argument record and calls through its projected fields. Lower the sequence
-in evaluation order, preserving the result across trailing cleanup. A
-result also present in the statement list must run once. Compare direct
-calls, packed calls and wrappers, including failure before return.
+argument record and calls through its projected fields. Structured flow
+now routes a declaration's initializer to the point where its result is
+evaluated. An embedded result runs once before trailing cleanup. A detached
+result runs after the statements. Discovery of acquisition and custody
+paths and transfer use the same binding and operand. This also applies
+to the prepared operand of a replacement. A call returning Void initializes
+its destination on normal return.
+
+The `compositional sequence` tests check both result positions, execution
+of a counter update with empty packed arguments and an invalid read in
+the invoked function. A successful empty invocation leaves the argument
+transfer problem open. Test whole moves into temporaries and projected
+moves out of them with the same occupancy and generation rules as ordinary
+arguments. Check a second move, a stale observation and an untouched
+sibling. Never unwrap a move as a copy to unblock dispatch.
 
 Publication retains a worker requirement. Ordinary calls and isolated
 entry checks cannot supply it. Binding at submission still needs to

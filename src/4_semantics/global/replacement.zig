@@ -246,5 +246,5 @@ fn expectCaptureOrder(a: @import("std").mem.Allocator, graph: *const g.GlobalSem
     try testing.expectEqual(transition.cleanup, graph.node(cleanup.action.statement).content.auto_deinit_binding);
     const commit = flow.blocks[cleanup.successors[0].?];
     try testing.expectEqual(transition.write, commit.action.statement);
-    try testing.expectEqual(transition.result, commit.prepared_move.?);
+    try testing.expectEqual(transition.result, commit.operand.replacement);
 }

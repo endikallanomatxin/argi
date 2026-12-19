@@ -6578,3 +6578,46 @@ test "compositional worker payload copies retain the selected referent through o
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
 }
+
+test "compositional sequence evaluates the call result once and keeps its obligations" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const main =
+        \\main := () -> (.status_code: Int32) {
+        \\    args: inputs_of#(compute) = ()
+        \\    value ::= invoke#(compute)(.args = ~args)
+        \\    status_code = value
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "sequence_return",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\count :: Int32 = 41
+        \\compute := () -> (.result: Int32) { count = count + 1 result = count }
+        ++ "\n" ++ main }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "sequence_failure",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\compute := () -> (.result: Int32) { vacant :: Int32 alias := &vacant result = alias& }
+        ++ "\n" ++ main }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
+test "compositional sequence initializes Void only after a normal call" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "sequence_void_result",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\count :: Int32 = 41
+        \\increment := () -> () { count = count + 1 }
+        \\main := () -> (.status_code: Int32) {
+        \\    args: inputs_of#(increment) = ()
+        \\    value ::= invoke#(increment)(.args = ~args)
+        \\    status_code = count
+        \\}
+        }},
+    }, .{}));
+}
